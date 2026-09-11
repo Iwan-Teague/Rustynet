@@ -1,0 +1,445 @@
+#![forbid(unsafe_code)]
+
+mod live_lab_support;
+
+use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use live_lab_support::{LiveLabContext, Logger, repo_root};
+
+fn main() {
+    if let Err(err) = run() {
+        let code = classify_live_lab_error(err.as_str());
+        let hint = code.operator_hint();
+        if hint.is_empty() {
+            eprintln!("error [{code}]: {err}");
+        } else {
+            eprintln!("error [{code}]: {err}\n  hint: {hint}");
+        }
+        std::process::exit(code.as_i32());
+    }
+}
+
+/// X6 taxonomy classifier for live-lab test binaries. Mirrors the
+/// classifier in `live_linux_exit_handoff_test.rs`.
+fn classify_live_lab_error(message: &str) -> rustynetd::exit_codes::ExitCode {
+    use rustynetd::exit_codes::ExitCode;
+    let lower = message.to_ascii_lowercase();
+    if lower.contains("missing required")
+        || lower.contains("unknown command")
+        || lower.contains("missing required argument")
+    {
+        ExitCode::BadArgs
+    } else if lower.contains("drift")
+        || lower.contains("fail-closed")
+        || lower.contains("signature verification")
+        || lower.contains("policy reject")
+        || lower.contains("forbidden")
+    {
+        ExitCode::PolicyReject
+    } else if lower.contains("missing required command")
+        || lower.contains("identity file")
+        || lower.contains("invalid path")
+        || lower.contains("config")
+        || lower.contains("schema")
+    {
+        ExitCode::ConfigError
+    } else if lower.contains("ssh")
+        || lower.contains("scp")
+        || lower.contains("timed out")
+        || lower.contains("connection refused")
+        || lower.contains("transient")
+        || lower.contains("retry")
+    {
+        ExitCode::TransientFailure
+    } else {
+        ExitCode::GenericFailure
+    }
+}
+
+fn run() -> Result<(), String> {
+    let root_dir = repo_root()?;
+    let args = std::env::args().skip(1).collect::<Vec<_>>();
+    let mut client_host = String::new();
+    let mut rogue_endpoint_ip = String::new();
+    let mut ssh_identity_file = String::new();
+    let mut socket_path = String::from("/run/rustynet/rustynetd.sock");
+    let mut assignment_path = String::from("/var/lib/rustynet/rustynetd.assignment");
+    let mut report_path = root_dir.join("artifacts/phase10/live_linux_endpoint_hijack_report.json");
+    let mut log_path = root_dir.join("artifacts/phase10/source/live_linux_endpoint_hijack.log");
+
+    let mut idx = 0usize;
+    while idx < args.len() {
+        match args[idx].as_str() {
+            "--ssh-identity-file" => {
+                idx += 1;
+                ssh_identity_file = required_value(&args, idx, "--ssh-identity-file")?;
+            }
+            "--client-host" => {
+                idx += 1;
+                client_host = required_value(&args, idx, "--client-host")?;
+            }
+            "--rogue-endpoint-ip" => {
+                idx += 1;
+                rogue_endpoint_ip = required_value(&args, idx, "--rogue-endpoint-ip")?;
+            }
+            "--socket-path" => {
+                idx += 1;
+                socket_path = required_value(&args, idx, "--socket-path")?;
+            }
+            "--assignment-path" => {
+                idx += 1;
+                assignment_path = required_value(&args, idx, "--assignment-path")?;
+            }
+            "--report-path" => {
+                idx += 1;
+                report_path = PathBuf::from(required_value(&args, idx, "--report-path")?);
+            }
+            "--log-path" => {
+                idx += 1;
+                log_path = PathBuf::from(required_value(&args, idx, "--log-path")?);
+            }
+            "-h" | "--help" => {
+                print_usage();
+                return Ok(());
+            }
+            other => {
+                print_usage();
+                return Err(format!("unknown command: {other}"));
+            }
+        }
+        idx += 1;
+    }
+
+    if ssh_identity_file.is_empty() || client_host.is_empty() || rogue_endpoint_ip.is_empty() {
+        print_usage();
+        return Err(
+            "missing required argument: --ssh-identity-file, --client-host, --rogue-endpoint-ip"
+                .to_owned(),
+        );
+    }
+    rogue_endpoint_ip
+        .parse::<std::net::Ipv4Addr>()
+        .map_err(|err| {
+            format!("invalid path: rogue endpoint IPv4 address {rogue_endpoint_ip:?}: {err}")
+        })?;
+
+    if let Some(parent) = report_path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|err| format!("failed to create {}: {err}", parent.display()))?;
+    }
+    if let Some(parent) = log_path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|err| format!("failed to create {}: {err}", parent.display()))?;
+    }
+
+    let logger = Logger::new(&log_path)?;
+    let mut ctx = LiveLabContext::new(
+        "rustynet-endpoint-hijack",
+        PathBuf::from(&ssh_identity_file).as_path(),
+    )?;
+
+    ctx.push_sudo_password(&client_host)?;
+    ctx.wait_for_daemon_socket(&client_host, &socket_path, 20, 2)?;
+
+    let baseline_status_output = ctx.capture_root_allow_failure(
+        &client_host,
+        &[
+            "env",
+            &format!("RUSTYNET_DAEMON_SOCKET={socket_path}"),
+            live_lab_support::REMOTE_RUSTYNET_BIN,
+            "status",
+        ],
+    )?;
+    let baseline_netcheck_output = ctx.capture_root_allow_failure(
+        &client_host,
+        &[
+            "env",
+            &format!("RUSTYNET_DAEMON_SOCKET={socket_path}"),
+            live_lab_support::REMOTE_RUSTYNET_BIN,
+            "netcheck",
+        ],
+    )?;
+    let baseline_endpoints =
+        ctx.capture_root_allow_failure(&client_host, &["wg", "show", "rustynet0", "endpoints"])?;
+
+    if baseline_status_output.contains("state=FailClosed") {
+        return Err(
+            "baseline runtime is already fail-closed; refusing endpoint hijack test".to_owned(),
+        );
+    }
+
+    let mut assignment_timer_was_active = false;
+    if ctx
+        .capture_root_allow_failure(
+            &client_host,
+            &[
+                "systemctl",
+                "is-active",
+                "rustynetd-assignment-refresh.timer",
+            ],
+        )
+        .map(|state| state.trim() == "active")
+        .unwrap_or(false)
+    {
+        assignment_timer_was_active = true;
+    }
+    let _ = ctx.run_root_allow_failure(
+        &client_host,
+        &["systemctl", "stop", "rustynetd-assignment-refresh.timer"],
+    );
+    let _ = ctx.run_root_allow_failure(
+        &client_host,
+        &["systemctl", "stop", "rustynetd-assignment-refresh.service"],
+    );
+
+    let backup_path = format!(
+        "/var/lib/rustynet/rustynetd.assignment.endpoint-hijack.{}.bak",
+        now_unix()
+    );
+    let mut rollback = EndpointHijackRollback {
+        ctx: ctx.clone(),
+        client_host: client_host.clone(),
+        assignment_path: assignment_path.clone(),
+        backup_path: Some(backup_path.clone()),
+        watermark_path: "/var/lib/rustynet/rustynetd.assignment.watermark".to_owned(),
+        timer_was_active: assignment_timer_was_active,
+    };
+
+    ctx.run_root(&client_host, &["cp", &assignment_path, &backup_path])?;
+    ctx.run_root(
+        &client_host,
+        &[
+            live_lab_support::REMOTE_RUSTYNET_BIN,
+            "ops",
+            "rewrite-assignment-peer-endpoint-ip",
+            "--assignment-path",
+            &assignment_path,
+            "--endpoint-ip",
+            &rogue_endpoint_ip,
+        ],
+    )?;
+    let _ = ctx.run_root_allow_failure(
+        &client_host,
+        &[
+            "rm",
+            "-f",
+            "/var/lib/rustynet/rustynetd.assignment.watermark",
+        ],
+    );
+    reset_failed_then_restart_rustynetd(&ctx, &client_host)?;
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    ctx.wait_for_daemon_socket(&client_host, &socket_path, 20, 1)?;
+
+    let status_after_hijack = ctx.capture_root_allow_failure(
+        &client_host,
+        &[
+            "env",
+            &format!("RUSTYNET_DAEMON_SOCKET={socket_path}"),
+            live_lab_support::REMOTE_RUSTYNET_BIN,
+            "status",
+        ],
+    )?;
+    let netcheck_after_hijack = ctx.capture_root_allow_failure(
+        &client_host,
+        &[
+            "env",
+            &format!("RUSTYNET_DAEMON_SOCKET={socket_path}"),
+            live_lab_support::REMOTE_RUSTYNET_BIN,
+            "netcheck",
+        ],
+    )?;
+    let endpoints_after_hijack =
+        ctx.capture_root_allow_failure(&client_host, &["wg", "show", "rustynet0", "endpoints"])?;
+
+    ctx.run_root(&client_host, &["cp", &backup_path, &assignment_path])?;
+    let _ = ctx.run_root_allow_failure(
+        &client_host,
+        &[
+            "rm",
+            "-f",
+            &backup_path,
+            "/var/lib/rustynet/rustynetd.assignment.watermark",
+        ],
+    );
+    reset_failed_then_restart_rustynetd(&ctx, &client_host)?;
+    rollback.backup_path = None;
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    ctx.wait_for_daemon_socket(&client_host, &socket_path, 20, 1)?;
+    if assignment_timer_was_active {
+        let _ = ctx.run_root_allow_failure(
+            &client_host,
+            &["systemctl", "start", "rustynetd-assignment-refresh.timer"],
+        );
+    }
+
+    let status_after_recovery = ctx.capture_root_allow_failure(
+        &client_host,
+        &[
+            "env",
+            &format!("RUSTYNET_DAEMON_SOCKET={socket_path}"),
+            live_lab_support::REMOTE_RUSTYNET_BIN,
+            "status",
+        ],
+    )?;
+    let endpoints_after_recovery =
+        ctx.capture_root_allow_failure(&client_host, &["wg", "show", "rustynet0", "endpoints"])?;
+
+    logger.block("Baseline status", &baseline_status_output)?;
+    logger.block("Baseline netcheck", &baseline_netcheck_output)?;
+    logger.block("Baseline endpoints", &baseline_endpoints)?;
+    logger.block("Status after hijack", &status_after_hijack)?;
+    logger.block("Netcheck after hijack", &netcheck_after_hijack)?;
+    logger.block("Endpoints after hijack", &endpoints_after_hijack)?;
+    logger.block("Status after recovery", &status_after_recovery)?;
+    logger.block("Endpoints after recovery", &endpoints_after_recovery)?;
+
+    let captured_at_utc = now_utc();
+    let captured_at_unix = now_unix();
+    // In-process, not `cargo run … ops …`: the subprocess built a
+    // default-feature binary lacking this `vm-lab`-gated verb, so the write
+    // failed with `unknown ops subcommand` and the stage recorded FAIL after
+    // its assertions had already passed. captured_at_unix keeps the CLI
+    // parser's unwrap_or(0) so a clock-read failure does not fail the stage.
+    let report_status =
+        rustynet_cli::ops_live_lab_orchestrator::execute_ops_write_live_linux_endpoint_hijack_report(
+            rustynet_cli::ops_live_lab_orchestrator::WriteLiveLinuxEndpointHijackReportConfig {
+                report_path: report_path.clone(),
+                rogue_endpoint_ip: rogue_endpoint_ip.clone(),
+                baseline_status: baseline_status_output.clone(),
+                baseline_netcheck: baseline_netcheck_output.clone(),
+                baseline_endpoints: baseline_endpoints.clone(),
+                status_after_hijack: status_after_hijack.clone(),
+                netcheck_after_hijack: netcheck_after_hijack.clone(),
+                endpoints_after_hijack: endpoints_after_hijack.clone(),
+                status_after_recovery: status_after_recovery.clone(),
+                endpoints_after_recovery: endpoints_after_recovery.clone(),
+                captured_at_utc,
+                captured_at_unix: captured_at_unix.parse::<u64>().unwrap_or(0),
+            },
+        )?;
+
+    if report_status != "pass" {
+        return Err(format!(
+            "endpoint hijack test failed; see {}",
+            report_path.display()
+        ));
+    }
+
+    logger.line(format!(
+        "Endpoint hijack report written: {}",
+        report_path.display()
+    ))?;
+    Ok(())
+}
+
+struct EndpointHijackRollback {
+    ctx: LiveLabContext,
+    client_host: String,
+    assignment_path: String,
+    backup_path: Option<String>,
+    watermark_path: String,
+    timer_was_active: bool,
+}
+
+impl Drop for EndpointHijackRollback {
+    fn drop(&mut self) {
+        let Some(backup_path) = self.backup_path.as_ref() else {
+            return;
+        };
+        let _ = self.ctx.run_root_allow_failure(
+            &self.client_host,
+            &["cp", backup_path, &self.assignment_path],
+        );
+        let _ = self.ctx.run_root_allow_failure(
+            &self.client_host,
+            &["rm", "-f", backup_path, &self.watermark_path],
+        );
+        // reset-failed first: the Drop path fires after an abort, where the
+        // unit may have auto-restart-failed and latched its start limiter.
+        let _ = self.ctx.run_root_allow_failure(
+            &self.client_host,
+            &["systemctl", "reset-failed", "rustynetd.service"],
+        );
+        let _ = self.ctx.run_root_allow_failure(
+            &self.client_host,
+            &["systemctl", "restart", "rustynetd.service"],
+        );
+        if self.timer_was_active {
+            let _ = self.ctx.run_root_allow_failure(
+                &self.client_host,
+                &["systemctl", "start", "rustynetd-assignment-refresh.timer"],
+            );
+        }
+    }
+}
+
+/// `systemctl restart rustynetd.service` preceded by `reset-failed`: a daemon
+/// that auto-restart-failed earlier arms the unit's start limiter, and a bare
+/// restart is then refused ("Start request repeated too quickly") — the live
+/// 2026-09-10 cascade class that left the node down for later stages.
+/// `reset-failed` itself is best-effort: on the happy path nothing is failed
+/// and the limiter is not armed.
+fn reset_failed_then_restart_rustynetd(ctx: &LiveLabContext, host: &str) -> Result<(), String> {
+    let _ = ctx.run_root_allow_failure(host, reset_failed_rustynetd_command());
+    ctx.run_root(host, restart_rustynetd_command())
+}
+
+fn reset_failed_rustynetd_command() -> &'static [&'static str] {
+    &["systemctl", "reset-failed", "rustynetd.service"]
+}
+
+fn restart_rustynetd_command() -> &'static [&'static str] {
+    &["systemctl", "restart", "rustynetd.service"]
+}
+
+fn required_value(args: &[String], idx: usize, flag: &str) -> Result<String, String> {
+    if idx >= args.len() {
+        return Err(format!("missing required argument value for {flag}"));
+    }
+    Ok(args[idx].clone())
+}
+
+fn print_usage() {
+    println!(
+        "usage: live_linux_endpoint_hijack_test.sh --ssh-identity-file <path> --client-host <user@host> --rogue-endpoint-ip <ipv4> [options]"
+    );
+}
+
+fn now_unix() -> String {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or_else(
+        |_| "0".to_owned(),
+        |duration| duration.as_secs().to_string(),
+    )
+}
+
+fn now_utc() -> String {
+    now_unix()
+}
+
+#[cfg(test)]
+mod tests {
+    // Every rustynetd restart in this bin (happy path and rollback Drop) must
+    // clear the unit's start limiter first: a daemon that auto-restart-failed
+    // arms the limiter, and a bare restart is refused ("Start request
+    // repeated too quickly") — the live 2026-09-10 cascade class.
+    #[test]
+    fn restarts_reset_start_limit_before_start() {
+        let reset = super::reset_failed_rustynetd_command();
+        let restart = super::restart_rustynetd_command();
+        // The pair must run reset-failed FIRST, then restart.
+        let pair: Vec<&&str> = reset.iter().chain(restart.iter()).collect();
+        let reset_idx = pair
+            .iter()
+            .position(|c| **c == "reset-failed")
+            .expect("reset-failed in the command pair");
+        let restart_idx = pair
+            .iter()
+            .position(|c| **c == "restart")
+            .expect("restart in the command pair");
+        assert!(
+            reset_idx < restart_idx,
+            "reset-failed must precede restart: {reset:?} then {restart:?}"
+        );
+    }
+}

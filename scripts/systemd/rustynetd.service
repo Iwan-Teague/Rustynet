@@ -1,0 +1,140 @@
+[Unit]
+Description=Rustynet Daemon
+Documentation=https://github.com/Iwan-Teague/Rustynet
+After=network-online.target
+Wants=network-online.target
+After=rustynetd-privileged-helper.service
+Requires=rustynetd-privileged-helper.service
+StartLimitBurst=5
+StartLimitIntervalSec=60
+
+[Service]
+Type=simple
+EnvironmentFile=-/etc/default/rustynetd
+Environment=RUSTYNET_NODE_ID=daemon-local
+Environment=RUSTYNET_NODE_ROLE=client
+Environment=RUSTYNET_SOCKET=/run/rustynet/rustynetd.sock
+Environment=RUSTYNET_STATE=/var/lib/rustynet/rustynetd.state
+Environment=RUSTYNET_TRUST_EVIDENCE=/var/lib/rustynet/rustynetd.trust
+Environment=RUSTYNET_TRUST_VERIFIER_KEY=/etc/rustynet/trust-evidence.pub
+Environment=RUSTYNET_TRUST_WATERMARK=/var/lib/rustynet/rustynetd.trust.watermark
+Environment=RUSTYNET_MEMBERSHIP_SNAPSHOT=/var/lib/rustynet/membership.snapshot
+Environment=RUSTYNET_MEMBERSHIP_LOG=/var/lib/rustynet/membership.log
+Environment=RUSTYNET_MEMBERSHIP_WATERMARK=/var/lib/rustynet/membership.watermark
+Environment=RUSTYNET_ANCHOR_BUNDLE_PULL_ADDR=127.0.0.1:51822
+Environment=RUSTYNET_ANCHOR_BUNDLE_PULL_ALLOW_LAN=false
+Environment=RUSTYNET_GOSSIP_WATERMARK=/var/lib/rustynet/rustynetd.gossip.watermark
+Environment=RUSTYNET_ENROLLMENT_SECRET=/var/lib/rustynet/keys/enrollment.secret
+Environment=RUSTYNET_ENROLLMENT_LEDGER=/var/lib/rustynet/rustynetd.enrollment.ledger
+Environment=RUSTYNET_MEMBERSHIP_OWNER_SIGNING_KEY=/etc/rustynet/membership.owner.key
+Environment=RUSTYNET_AUTO_TUNNEL_ENFORCE=true
+Environment=RUSTYNET_AUTO_TUNNEL_BUNDLE=/var/lib/rustynet/rustynetd.assignment
+Environment=RUSTYNET_AUTO_TUNNEL_VERIFIER_KEY=/etc/rustynet/assignment.pub
+Environment=RUSTYNET_AUTO_TUNNEL_WATERMARK=/var/lib/rustynet/rustynetd.assignment.watermark
+Environment=RUSTYNET_AUTO_TUNNEL_MAX_AGE_SECS=300
+Environment=RUSTYNET_DNS_ZONE_BUNDLE=/var/lib/rustynet/rustynetd.dns-zone
+Environment=RUSTYNET_DNS_ZONE_VERIFIER_KEY=/etc/rustynet/dns-zone.pub
+Environment=RUSTYNET_DNS_ZONE_WATERMARK=/var/lib/rustynet/rustynetd.dns-zone.watermark
+Environment=RUSTYNET_DNS_ZONE_MAX_AGE_SECS=300
+Environment=RUSTYNET_DNS_ZONE_NAME=rustynet
+Environment=RUSTYNET_DNS_RESOLVER_BIND_ADDR=127.0.0.1:53535
+Environment=RUSTYNET_TRAVERSAL_BUNDLE=/var/lib/rustynet/rustynetd.traversal
+Environment=RUSTYNET_TRAVERSAL_VERIFIER_KEY=/etc/rustynet/traversal.pub
+Environment=RUSTYNET_TRAVERSAL_WATERMARK=/var/lib/rustynet/rustynetd.traversal.watermark
+Environment=RUSTYNET_TRAVERSAL_MAX_AGE_SECS=120
+Environment=RUSTYNET_TRAVERSAL_STUN_SERVERS=
+Environment=RUSTYNET_TRAVERSAL_STUN_GATHER_TIMEOUT_MS=2000
+Environment=RUSTYNET_BACKEND=linux-wireguard
+Environment=RUSTYNET_WG_INTERFACE=rustynet0
+Environment=RUSTYNET_WG_LISTEN_PORT=51820
+Environment=RUSTYNET_WG_PRIVATE_KEY=/run/rustynet/wireguard.key
+Environment=RUSTYNET_WG_ENCRYPTED_PRIVATE_KEY=/var/lib/rustynet/keys/wireguard.key.enc
+Environment=RUSTYNET_WG_KEY_PASSPHRASE=%d/wg_key_passphrase
+Environment=RUSTYNET_WG_KEY_PASSPHRASE_CREDENTIAL_PATH=%d/wg_key_passphrase
+Environment=RUSTYNET_WG_PUBLIC_KEY=/var/lib/rustynet/keys/wireguard.pub
+Environment=RUSTYNET_EGRESS_INTERFACE=auto
+Environment=RUSTYNET_AUTO_PORT_FORWARD_EXIT=false
+Environment=RUSTYNET_AUTO_PORT_FORWARD_LEASE_SECS=1200
+Environment=RUSTYNET_DATAPLANE_MODE=hybrid-native
+Environment=RUSTYNET_PRIVILEGED_HELPER_SOCKET=/run/rustynet/rustynetd-privileged.sock
+Environment=RUSTYNET_PRIVILEGED_HELPER_TIMEOUT_MS=2000
+Environment=RUSTYNET_RECONCILE_INTERVAL_MS=1000
+Environment=RUSTYNET_MAX_RECONCILE_FAILURES=5
+Environment=RUSTYNET_FAIL_CLOSED_SSH_ALLOW=false
+Environment=RUSTYNET_FAIL_CLOSED_SSH_ALLOW_CIDRS=
+# Mandatory encrypted systemd credential source for runtime WireGuard passphrase material.
+LoadCredentialEncrypted=wg_key_passphrase:/etc/rustynet/credentials/wg_key_passphrase.cred
+ExecStart=/usr/local/bin/rustynetd daemon --node-id ${RUSTYNET_NODE_ID} --node-role ${RUSTYNET_NODE_ROLE} --socket ${RUSTYNET_SOCKET} --state ${RUSTYNET_STATE} --trust-evidence ${RUSTYNET_TRUST_EVIDENCE} --trust-verifier-key ${RUSTYNET_TRUST_VERIFIER_KEY} --trust-watermark ${RUSTYNET_TRUST_WATERMARK} --membership-snapshot ${RUSTYNET_MEMBERSHIP_SNAPSHOT} --membership-log ${RUSTYNET_MEMBERSHIP_LOG} --membership-watermark ${RUSTYNET_MEMBERSHIP_WATERMARK} --anchor-bundle-pull-addr ${RUSTYNET_ANCHOR_BUNDLE_PULL_ADDR} --anchor-bundle-pull-token-path ${RUSTYNET_ANCHOR_BUNDLE_PULL_TOKEN_PATH} --anchor-bundle-pull-allow-lan ${RUSTYNET_ANCHOR_BUNDLE_PULL_ALLOW_LAN} --gossip-watermark ${RUSTYNET_GOSSIP_WATERMARK} --enrollment-secret ${RUSTYNET_ENROLLMENT_SECRET} --enrollment-ledger ${RUSTYNET_ENROLLMENT_LEDGER} --auto-tunnel-enforce ${RUSTYNET_AUTO_TUNNEL_ENFORCE} --auto-tunnel-bundle ${RUSTYNET_AUTO_TUNNEL_BUNDLE} --auto-tunnel-verifier-key ${RUSTYNET_AUTO_TUNNEL_VERIFIER_KEY} --auto-tunnel-watermark ${RUSTYNET_AUTO_TUNNEL_WATERMARK} --auto-tunnel-max-age-secs ${RUSTYNET_AUTO_TUNNEL_MAX_AGE_SECS} --dns-zone-bundle ${RUSTYNET_DNS_ZONE_BUNDLE} --dns-zone-verifier-key ${RUSTYNET_DNS_ZONE_VERIFIER_KEY} --dns-zone-watermark ${RUSTYNET_DNS_ZONE_WATERMARK} --dns-zone-max-age-secs ${RUSTYNET_DNS_ZONE_MAX_AGE_SECS} --dns-zone-name ${RUSTYNET_DNS_ZONE_NAME} --dns-resolver-bind-addr ${RUSTYNET_DNS_RESOLVER_BIND_ADDR} --traversal-bundle ${RUSTYNET_TRAVERSAL_BUNDLE} --traversal-verifier-key ${RUSTYNET_TRAVERSAL_VERIFIER_KEY} --traversal-watermark ${RUSTYNET_TRAVERSAL_WATERMARK} --traversal-max-age-secs ${RUSTYNET_TRAVERSAL_MAX_AGE_SECS} --traversal-stun-servers ${RUSTYNET_TRAVERSAL_STUN_SERVERS} --traversal-stun-gather-timeout-ms ${RUSTYNET_TRAVERSAL_STUN_GATHER_TIMEOUT_MS} --backend ${RUSTYNET_BACKEND} --wg-interface ${RUSTYNET_WG_INTERFACE} --wg-listen-port ${RUSTYNET_WG_LISTEN_PORT} --wg-private-key ${RUSTYNET_WG_PRIVATE_KEY} --wg-encrypted-private-key ${RUSTYNET_WG_ENCRYPTED_PRIVATE_KEY} --wg-key-passphrase ${RUSTYNET_WG_KEY_PASSPHRASE} --wg-public-key ${RUSTYNET_WG_PUBLIC_KEY} --egress-interface ${RUSTYNET_EGRESS_INTERFACE} --auto-port-forward-exit ${RUSTYNET_AUTO_PORT_FORWARD_EXIT} --auto-port-forward-lease-secs ${RUSTYNET_AUTO_PORT_FORWARD_LEASE_SECS} --dataplane-mode ${RUSTYNET_DATAPLANE_MODE} --privileged-helper-socket ${RUSTYNET_PRIVILEGED_HELPER_SOCKET} --privileged-helper-timeout-ms ${RUSTYNET_PRIVILEGED_HELPER_TIMEOUT_MS} --reconcile-interval-ms ${RUSTYNET_RECONCILE_INTERVAL_MS} --max-reconcile-failures ${RUSTYNET_MAX_RECONCILE_FAILURES} --fail-closed-ssh-allow ${RUSTYNET_FAIL_CLOSED_SSH_ALLOW} --fail-closed-ssh-allow-cidrs ${RUSTYNET_FAIL_CLOSED_SSH_ALLOW_CIDRS}
+# Graceful stop window. The daemon's Unix signal handler
+# (unix_shutdown_signals) catches SIGTERM and runs
+# Phase10Controller::shutdown to roll back the killswitch nftables
+# programming, remove the tunnel interface, and clear policy
+# routing rules before exiting. 15 s is comfortably above the
+# observed steady-state shutdown time on the live lab while still
+# bounding restart latency. Hitting the timeout still surfaces as
+# SIGKILL → ungraceful exit, which is what the ExecStopPost
+# fail-safe below covers.
+TimeoutStopSec=15s
+# Fail-safe kernel-state scrubber. Runs after the daemon exits
+# whether the exit was graceful, panic-driven, or SIGKILL'd. Calls
+# the same `disconnect-cleanup` op an operator would run manually
+# after a hard crash: enumerates and deletes every `inet
+# rustynet_g*` / `ip rustynet_nat_g*` table, deletes the tunnel
+# interface, flushes route table 51820, and removes its policy
+# rule. Leading `-` makes systemd ignore the exit code so a
+# perfectly clean shutdown (where `disconnect-cleanup` finds
+# nothing to remove and reports residual errors as "ok") cannot
+# mask the unit's primary exit status. Without this fail-safe the
+# next start would hit the L8 boot-time killswitch check with a
+# split kernel-side state (interface up but no killswitch table)
+# and refuse to come up.
+ExecStopPost=-/usr/local/bin/rustynet ops disconnect-cleanup
+Restart=on-failure
+RestartSec=2s
+StateDirectory=rustynet
+StateDirectoryMode=0700
+PermissionsStartOnly=true
+ExecStartPre=/usr/bin/test -f ${RUSTYNET_WG_ENCRYPTED_PRIVATE_KEY}
+ExecStartPre=/usr/bin/test -f /etc/rustynet/credentials/wg_key_passphrase.cred
+ExecStartPre=/usr/bin/test -f ${RUSTYNET_WG_PUBLIC_KEY}
+ExecStartPre=/usr/bin/test -f ${RUSTYNET_TRUST_EVIDENCE}
+ExecStartPre=/usr/bin/test -f ${RUSTYNET_TRUST_VERIFIER_KEY}
+ExecStartPre=/usr/bin/test -S ${RUSTYNET_PRIVILEGED_HELPER_SOCKET}
+# L8 — boot-time killswitch invariant.  Installs a pre-protective
+# `inet rustynet_boot` killswitch with SSH-allow rules derived from
+# RUSTYNET_FAIL_CLOSED_SSH_ALLOW / RUSTYNET_FAIL_CLOSED_SSH_ALLOW_CIDRS
+# (read from /etc/default/rustynetd), then verifies the L8 drift
+# invariant.  The boot table survives daemon teardown so an operator
+# can always SSH in to fix stale bundles even after disconnect-cleanup
+# removes the daemon's generation-rotated tables.
+# Also refuses to start the daemon when the WireGuard interface is
+# already up but the reviewed `inet rustynet` killswitch table is not
+# programmed (cold-boot pre-up window and steady-state both pass).
+# When the L8 gate fails, bring the iface down manually before retrying:
+#   ip link delete ${RUSTYNET_WG_INTERFACE}
+ExecStartPre=/usr/local/bin/rustynetd linux-killswitch-boot-check --iface ${RUSTYNET_WG_INTERFACE} --install-boot-killswitch --fail-closed-ssh-allow ${RUSTYNET_FAIL_CLOSED_SSH_ALLOW} --fail-closed-ssh-allow-cidrs ${RUSTYNET_FAIL_CLOSED_SSH_ALLOW_CIDRS} --wg-listen-port ${RUSTYNET_WG_LISTEN_PORT} --traversal-stun-servers ${RUSTYNET_TRAVERSAL_STUN_SERVERS}
+User=rustynetd
+Group=rustynetd
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+BindPaths=/dev/net/tun
+ProtectSystem=strict
+ProtectHome=true
+ProtectControlGroups=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+MemoryDenyWriteExecute=true
+LockPersonality=true
+RestrictSUIDSGID=true
+RestrictRealtime=true
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+AmbientCapabilities=
+DeviceAllow=/dev/net/tun rw
+ReadWritePaths=-/run/rustynet /var/lib/rustynet /etc/rustynet
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

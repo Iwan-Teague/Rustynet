@@ -1,0 +1,54 @@
+[package]
+name = "rustynet-backend-wireguard"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+rustynet-backend-api = { path = "../rustynet-backend-api" }
+base64 = "0.22"
+boringtun = { path = "../../third_party/boringtun" }
+rustynet-tun = { path = "../../third_party/rustynet-tun" }
+# NEW dependency (flagged): FIS-0028 Phase 1 — safe socket wrapper used by the
+# read-only UDP offload capability probe (`udp_offload_probe`). Already in the
+# workspace lockfile via rustynet-cli (vm-lab) and rustynet-mcp; this makes it
+# available to the backend for the eventual batched send/recv path. Phase 1
+# performs detection only — no packet send/receive path uses it.
+socket2 = "0.6"
+zeroize = "1"
+
+[target.'cfg(windows)'.dependencies]
+rustynet-windows-native = { path = "../rustynet-windows-native" }
+
+[features]
+test-harness = []
+# boringtun is a path dependency inside the workspace directory, so the
+# workspace gate (`--workspace --all-features`) activates its `mock-instant`
+# feature and every boringtun timer runs on a frozen mock clock. Forwarding
+# the feature here lets the engine's timer tests advance that clock
+# explicitly instead of sleeping, so they are deterministic under the gate.
+boringtun-mock-instant = ["boringtun/mock-instant"]
+
+[dev-dependencies]
+tempfile = "3"
+# NEW dev-dependency (flagged): criterion for the dataplane hot-path
+# benchmark. `default-features = false` drops the plotters/rayon/html
+# tree to keep the supply-chain surface minimal — the bench reports
+# plain-text estimates. Dev-only; never in the shipped dependency graph.
+criterion = { version = "0.5", default-features = false }
+# Dev-only counting allocator for the perfprobe examples (internal
+# crate in third_party, no external code; flagged in the perf docs).
+rustynet-alloc-meter = { path = "../../third_party/rustynet-alloc-meter" }
+
+[[bench]]
+name = "dataplane_engine"
+harness = false
+required-features = ["test-harness"]
+
+[[example]]
+name = "perfprobe_engine"
+required-features = ["test-harness"]
+
+[lints]
+workspace = true

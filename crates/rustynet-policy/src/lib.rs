@@ -1,0 +1,3507 @@
+#![forbid(unsafe_code)]
+
+use std::collections::{BTreeSet, HashMap};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Protocol {
+    Any,
+    Tcp,
+    Udp,
+    Icmp,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrafficContext {
+    Mesh,
+    SharedSubnetRouter,
+    SharedExit,
+    /// Session access to a `serves_nas` host's tunnel-bound storage
+    /// API (D13). Service contexts are never matched by rules with
+    /// an empty `contexts` list — access requires a rule that names
+    /// the context explicitly.
+    NasService,
+    /// Session access to a `serves_llm` host's tunnel-bound
+    /// inference API (D13). Same explicit-naming requirement as
+    /// [`TrafficContext::NasService`].
+    LlmService,
+}
+
+impl TrafficContext {
+    /// Whether this is a service-hosting access context
+    /// (application-layer session to a nas/llm host) as opposed to
+    /// a dataplane traffic context.
+    pub fn is_service_context(self) -> bool {
+        matches!(
+            self,
+            TrafficContext::NasService | TrafficContext::LlmService
+        )
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RuleAction {
+    Allow,
+    Deny,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PolicyRule {
+    pub src: String,
+    pub dst: String,
+    pub protocol: Protocol,
+    pub action: RuleAction,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccessRequest {
+    pub src: String,
+    pub dst: String,
+    pub protocol: Protocol,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContextualAccessRequest {
+    pub src: String,
+    pub dst: String,
+    pub protocol: Protocol,
+    pub context: TrafficContext,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Decision {
+    Allow,
+    Deny,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MembershipStatus {
+    Active,
+    Revoked,
+    Unknown,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct MembershipDirectory {
+    nodes: HashMap<String, MembershipStatus>,
+    selector_members: HashMap<String, Vec<String>>,
+}
+
+impl MembershipDirectory {
+    pub fn set_node_status(&mut self, node_id: impl Into<String>, status: MembershipStatus) {
+        self.nodes.insert(node_id.into(), status);
+    }
+
+    pub fn set_selector_members<I, S>(&mut self, selector: impl Into<String>, node_ids: I)
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.selector_members.insert(
+            selector.into(),
+            node_ids.into_iter().map(Into::into).collect(),
+        );
+    }
+
+    pub fn node_status(&self, node_id: &str) -> MembershipStatus {
+        self.nodes
+            .get(node_id)
+            .copied()
+            .unwrap_or(MembershipStatus::Unknown)
+    }
+
+    /// Returns `true` if at least one node has been registered in this directory.
+    ///
+    /// # This is NOT a governance-disabled bypass (POL-06)
+    ///
+    /// The previous doc comment claimed that on an empty directory "the
+    /// membership enforcement gate treats nodes as pre-membership and skips the
+    /// check so that deployments that have not yet adopted governance are not
+    /// broken." **That bypass does not exist and must not be reintroduced.**
+    /// `8cca1458` removed it under RN-11 ("empty membership directory denies peer
+    /// provisioning") and deleted the twin comment in `phase10.rs`, but left this
+    /// one standing as untouched context — so the crate's own documentation
+    /// advertised a fail-open that the code had already closed.
+    ///
+    /// What the code actually does: `selector_membership_allowed` never consults
+    /// this method, and an empty directory with a `node:` selector evaluates to
+    /// `Deny`. That is the mandated posture — absent trust state denies — and the
+    /// test named after this comment pins it.
+    ///
+    /// Correcting the comment is the point. A stale doc describing a removed
+    /// fail-open is an invitation to "restore" it, and this one had already
+    /// outlived the code it described by long enough to be cited as current
+    /// behaviour in a security review.
+    ///
+    /// Remaining callers use this as an *advisory* signal about whether
+    /// membership state has been distributed yet, never to decide access.
+    pub fn is_populated(&self) -> bool {
+        !self.nodes.is_empty()
+    }
+
+    fn selector_members(&self, selector: &str) -> Option<&[String]> {
+        self.selector_members.get(selector).map(Vec::as_slice)
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct PolicySet {
+    pub rules: Vec<PolicyRule>,
+}
+
+impl PolicySet {
+    pub fn evaluate(&self, request: &AccessRequest) -> Decision {
+        for rule in &self.rules {
+            if !selector_matches(&rule.src, &request.src) {
+                continue;
+            }
+            if !selector_matches(&rule.dst, &request.dst) {
+                continue;
+            }
+            if rule.protocol != Protocol::Any && rule.protocol != request.protocol {
+                continue;
+            }
+
+            return match rule.action {
+                RuleAction::Allow => Decision::Allow,
+                RuleAction::Deny => Decision::Deny,
+            };
+        }
+
+        Decision::Deny
+    }
+
+    pub fn evaluate_with_membership(
+        &self,
+        request: &AccessRequest,
+        membership: &MembershipDirectory,
+    ) -> Decision {
+        if !membership_request_allowed(request.src.as_str(), request.dst.as_str(), membership) {
+            return Decision::Deny;
+        }
+
+        for rule in &self.rules {
+            if !membership_rule_allowed(rule.src.as_str(), rule.dst.as_str(), membership) {
+                continue;
+            }
+            if !selector_matches(&rule.src, &request.src) {
+                continue;
+            }
+            if !selector_matches(&rule.dst, &request.dst) {
+                continue;
+            }
+            if rule.protocol != Protocol::Any && rule.protocol != request.protocol {
+                continue;
+            }
+
+            return match rule.action {
+                RuleAction::Allow => Decision::Allow,
+                RuleAction::Deny => Decision::Deny,
+            };
+        }
+
+        Decision::Deny
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContextualPolicyRule {
+    pub src: String,
+    pub dst: String,
+    pub protocol: Protocol,
+    pub action: RuleAction,
+    pub contexts: Vec<TrafficContext>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ContextualPolicySet {
+    pub rules: Vec<ContextualPolicyRule>,
+}
+
+impl ContextualPolicySet {
+    pub fn evaluate(&self, request: &ContextualAccessRequest) -> Decision {
+        for rule in &self.rules {
+            if !selector_matches(&rule.src, &request.src) {
+                continue;
+            }
+            if !selector_matches(&rule.dst, &request.dst) {
+                continue;
+            }
+            if rule.protocol != Protocol::Any && rule.protocol != request.protocol {
+                continue;
+            }
+            if !context_matches(&rule.contexts, request.context) {
+                continue;
+            }
+
+            return match rule.action {
+                RuleAction::Allow => Decision::Allow,
+                RuleAction::Deny => Decision::Deny,
+            };
+        }
+
+        Decision::Deny
+    }
+
+    pub fn evaluate_with_membership(
+        &self,
+        request: &ContextualAccessRequest,
+        membership: &MembershipDirectory,
+    ) -> Decision {
+        if !membership_request_allowed(request.src.as_str(), request.dst.as_str(), membership) {
+            return Decision::Deny;
+        }
+
+        for rule in &self.rules {
+            if !membership_rule_allowed(rule.src.as_str(), rule.dst.as_str(), membership) {
+                continue;
+            }
+            if !selector_matches(&rule.src, &request.src) {
+                continue;
+            }
+            if !selector_matches(&rule.dst, &request.dst) {
+                continue;
+            }
+            if rule.protocol != Protocol::Any && rule.protocol != request.protocol {
+                continue;
+            }
+            if !context_matches(&rule.contexts, request.context) {
+                continue;
+            }
+
+            return match rule.action {
+                RuleAction::Allow => Decision::Allow,
+                RuleAction::Deny => Decision::Deny,
+            };
+        }
+
+        Decision::Deny
+    }
+}
+
+/// Per-peer (or per-group) restriction attached to an existing
+/// `LlmService` allow decision. Scopes only ever *narrow* what an
+/// authorised peer may do — they are never an authorisation source:
+/// the gateway must first obtain `Decision::Allow` from
+/// [`ContextualPolicySet::evaluate_with_membership`] for
+/// `TrafficContext::LlmService`, then apply the scope.
+///
+/// Deny-on-absent (default-deny): a granted peer with **no** scope
+/// entry — an absent scopes file, no line matching the peer, or a
+/// bare selector line with no keys ([`LlmAccessScope::default`]) —
+/// is denied every model. Absence never means unrestricted. The only
+/// way to express full access is the explicit [`LlmAccessScope::unrestricted`]
+/// marker on the peer's scope line; it cannot be combined with any
+/// limit key, and the gateway's loader hard-errors on that
+/// contradiction instead of degrading.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct LlmAccessScope {
+    /// Models the peer may invoke. With `unrestricted == false`,
+    /// `None` denies every model (no explicit model grant — never
+    /// "any model"); `Some(list)` permits only the named models, and
+    /// an empty list denies every model. With
+    /// [`LlmAccessScope::unrestricted`], every model is permitted and
+    /// this field must stay `None`.
+    pub allowed_models: Option<Vec<String>>,
+    /// Token budget per accounting window. `None` imposes no token
+    /// quota (scopes never invent a default quota; the deny posture
+    /// comes from the model list, not from a fabricated limit). Must
+    /// stay `None` on an [`LlmAccessScope::unrestricted`] scope.
+    pub max_tokens_per_window: Option<u64>,
+    /// Request-rate ceiling per minute. `None` imposes no rate
+    /// ceiling. Must stay `None` on an
+    /// [`LlmAccessScope::unrestricted`] scope.
+    pub max_requests_per_minute: Option<u32>,
+    /// Explicit full-access marker. `false` (the `Default`) is the
+    /// deny posture: `permits_model` answers from
+    /// `allowed_models` alone, where `None` denies. `true` is the
+    /// only path to "any model, no quota, no rate ceiling" and is
+    /// mutually exclusive with every limit field by construction —
+    /// see [`LlmAccessScope::unrestricted`].
+    pub unrestricted: bool,
+}
+
+impl LlmAccessScope {
+    /// The explicit full-access scope: every model permitted, no
+    /// quota, no rate ceiling. The ONLY way to reproduce
+    /// "unrestricted" under deny-on-absent semantics — it must be
+    /// written explicitly into the peer's scope line; absence of a
+    /// scope never resolves to this.
+    pub fn unrestricted() -> Self {
+        Self {
+            allowed_models: None,
+            max_tokens_per_window: None,
+            max_requests_per_minute: None,
+            unrestricted: true,
+        }
+    }
+
+    /// Whether this scope permits invoking `model`. Purely a
+    /// restriction check — callers must already hold an Allow
+    /// decision for the peer. Fail-closed: an unknown model, or a
+    /// scoped scope with no model list, denies.
+    pub fn permits_model(&self, model: &str) -> bool {
+        if self.unrestricted {
+            return true;
+        }
+        match &self.allowed_models {
+            // Deny-on-absent: a scope without an explicit model list
+            // grants nothing (it is `Default`, the deny posture).
+            None => false,
+            Some(models) => models.iter().any(|m| m == model),
+        }
+    }
+
+    /// Whether this scope is at least as permissive as `baseline`
+    /// for every capability `baseline` grants: it permits every
+    /// model `baseline` permits and never sets a lower limit.
+    ///
+    /// Used for mid-stream scope-currency checks: an in-flight
+    /// request admitted under `baseline` must be severed the moment
+    /// the freshly loaded scope is NOT a superset of it (narrowed or
+    /// removed). An `unrestricted` baseline is only matched by an
+    /// `unrestricted` current scope — losing the marker mid-stream is
+    /// a narrowing and severs the stream.
+    pub fn is_at_least_as_permissive_as(&self, baseline: &LlmAccessScope) -> bool {
+        if baseline.unrestricted {
+            return self.unrestricted;
+        }
+        if self.unrestricted {
+            // Widening relative to a scoped baseline; never narrower.
+            return true;
+        }
+        let models_ok = match &baseline.allowed_models {
+            // A deny-all baseline permits nothing; anything matches.
+            None => true,
+            Some(list) => match &self.allowed_models {
+                Some(mine) => list.iter().all(|m| mine.contains(m)),
+                None => false,
+            },
+        };
+        // A limit of `None` imposes no ceiling, so a current scope that
+        // dropped a limit is wider, never narrower; only a lower `Some`
+        // narrows. (The in-flight request keeps its admission-time
+        // accounting regardless, so a dropped limit never widens it.)
+        let quota_ok = match (baseline.max_tokens_per_window, self.max_tokens_per_window) {
+            (None, _) | (Some(_), None) => true,
+            (Some(baseline_limit), Some(limit)) => limit >= baseline_limit,
+        };
+        let rate_ok = match (
+            baseline.max_requests_per_minute,
+            self.max_requests_per_minute,
+        ) {
+            (None, _) | (Some(_), None) => true,
+            (Some(baseline_limit), Some(limit)) => limit >= baseline_limit,
+        };
+        models_ok && quota_ok && rate_ok
+    }
+}
+
+/// Selector → [`LlmAccessScope`] table distributed alongside the
+/// signed service-access policy.
+///
+/// # Specificity is the CALLER's responsibility (POL-12)
+///
+/// This doc used to claim that "lookup prefers the most specific selector: an
+/// exact peer selector (e.g. `node:laptop-1`) wins over a group selector (e.g.
+/// `group:family`); first match wins within each specificity tier". There is no
+/// tier concept, no prefix parsing and no ranking anywhere in this type —
+/// [`LlmScopePolicy::scope_for`] walks the selectors the CALLER supplies, in the
+/// order supplied, and returns the first entry that matches one of them.
+///
+/// The outcome the old comment described does happen, but only because callers
+/// pass `["node:<id>", "group:<g>", …]` in that order. Hand it
+/// `["group:family", "node:laptop-1"]` and the group scope wins. The obligation
+/// is real and it is the caller's; documenting it as a property of this type hid
+/// that, and a reader could reasonably have added a caller that ordered
+/// selectors differently and silently widened every scope it resolved.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LlmScopePolicy {
+    pub entries: Vec<(String, LlmAccessScope)>,
+}
+
+impl LlmScopePolicy {
+    /// Resolve the effective scope for a peer.
+    ///
+    /// `peer_selectors` MUST be ordered by decreasing specificity — typically
+    /// `["node:<id>", "group:<g1>", …]`. This method does not sort, rank or
+    /// parse them; it returns the scope for the first supplied selector that has
+    /// an entry, so the caller's ordering IS the precedence (POL-12).
+    ///
+    /// Returns `None` when no entry applies. Deny-on-absent: the
+    /// consumer MUST treat a `None` resolution as "no access" (deny
+    /// every model) — absence never means unrestricted, and the only
+    /// full-access value is an explicit
+    /// [`LlmAccessScope::unrestricted`] entry. The ordering
+    /// obligation above still matters: a mis-ordered call does not
+    /// error, it silently resolves whichever selector the caller
+    /// listed first — under deny-on-absent the realistic
+    /// mis-resolution is a wrong *narrow* scope (confusing denies),
+    /// never a silent widening.
+    pub fn scope_for<'a>(&'a self, peer_selectors: &[String]) -> Option<&'a LlmAccessScope> {
+        for selector in peer_selectors {
+            if let Some((_, scope)) = self
+                .entries
+                .iter()
+                .find(|(entry_selector, _)| entry_selector == selector)
+            {
+                return Some(scope);
+            }
+        }
+        None
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RolloutError {
+    UnsafeAllowAll,
+    UnknownRevision,
+    /// POL-08: a revision id that is already staged. Ids are the rollback
+    /// target's only handle, so reusing one silently redefines what rolling back
+    /// to it means.
+    DuplicateRevision,
+    /// POL-09: a rollback target that has never been active. "Rollback" must
+    /// return to a known-good state, not activate something never observed.
+    RevisionNeverPromoted,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct PolicyRolloutController {
+    revisions: HashMap<String, ContextualPolicySet>,
+    active_revision: Option<String>,
+    canary_revision: Option<String>,
+    /// Revision ids that have been active at least once. POL-09: `rollback_to`
+    /// requires membership here, so a staged-but-never-observed revision cannot
+    /// be activated by a method whose name reads as a safety action.
+    promoted_revisions: BTreeSet<String>,
+}
+
+impl PolicyRolloutController {
+    /// Stage a revision as the canary.
+    ///
+    /// POL-08: a duplicate id is REFUSED rather than overwriting. The id is the
+    /// rollback target's only handle, so a bare `insert` meant
+    /// `stage("rev-1", tcp)` → promote → `stage("rev-1", udp)` →
+    /// `rollback_to("rev-1")` succeeded while silently activating different
+    /// content than the operator rolled back to — and re-staging also silently
+    /// made that id the canary again. Rollback is the control operators reach for
+    /// when something is already wrong; it must not be the step that changes
+    /// what they are returning to.
+    ///
+    /// Refusing is chosen over content-addressing because it keeps operator-named
+    /// ids meaningful. Content-addressed revisions would also fix this and remain
+    /// a reasonable future change; either way the invariant is that one id names
+    /// one policy forever.
+    pub fn stage_revision(
+        &mut self,
+        revision_id: String,
+        policy: ContextualPolicySet,
+    ) -> Result<(), RolloutError> {
+        validate_policy_safety(&policy)?;
+        if self.revisions.contains_key(&revision_id) {
+            return Err(RolloutError::DuplicateRevision);
+        }
+        self.revisions.insert(revision_id.clone(), policy);
+        self.canary_revision = Some(revision_id);
+        Ok(())
+    }
+
+    pub fn promote_canary(&mut self) -> Result<(), RolloutError> {
+        let Some(canary) = self.canary_revision.clone() else {
+            return Err(RolloutError::UnknownRevision);
+        };
+        self.promoted_revisions.insert(canary.clone());
+        self.active_revision = Some(canary);
+        self.canary_revision = None;
+        Ok(())
+    }
+
+    /// Return to a previously-active revision.
+    ///
+    /// POL-09: the target must have been promoted at least once. The old check
+    /// was `contains_key`, so `stage_revision("rev-evil", …)` followed directly
+    /// by `rollback_to("rev-evil")` activated it — skipping the runbook's
+    /// "promote to canary, observe canary metrics and audit events" steps
+    /// entirely, under a method name that reads as a safety action rather than a
+    /// deployment.
+    ///
+    /// `UnknownRevision` and `RevisionNeverPromoted` are kept distinct so an
+    /// operator can tell a typo from a revision that exists but was never
+    /// observed running.
+    pub fn rollback_to(&mut self, revision_id: &str) -> Result<(), RolloutError> {
+        if !self.revisions.contains_key(revision_id) {
+            return Err(RolloutError::UnknownRevision);
+        }
+        if !self.promoted_revisions.contains(revision_id) {
+            return Err(RolloutError::RevisionNeverPromoted);
+        }
+        self.active_revision = Some(revision_id.to_owned());
+        self.canary_revision = None;
+        Ok(())
+    }
+
+    pub fn active_revision(&self) -> Option<&str> {
+        self.active_revision.as_deref()
+    }
+}
+
+/// Refuse to stage a policy that allows everything to everything.
+///
+/// # POL-07 / RSA-0006: the protocol enumeration evaded this
+///
+/// The check used to require `protocol == Protocol::Any`, so three rules
+/// `*`/`*`/`Tcp`, `*`/`*`/`Udp` and `*`/`*`/`Icmp` staged successfully while
+/// being operationally equivalent to allow-all. Enumerating the protocol set is
+/// not a narrowing, and a guard that can be stepped around by writing the same
+/// policy in three lines is not a guard.
+///
+/// Any `*` → `*` Allow is now refused regardless of protocol. A rule that
+/// genuinely needs to be that broad must name a real selector on at least one
+/// side, which is the point: the operator has to say who.
+///
+/// Scope, stated honestly: this checks the `*`/`*` shape only. It does not model
+/// coverage — a rule pair that names every selector in the fleet individually is
+/// still equivalent to allow-all and still stages. Closing that needs a
+/// membership-aware coverage analysis, which this function does not attempt.
+fn validate_policy_safety(policy: &ContextualPolicySet) -> Result<(), RolloutError> {
+    let contains_allow_all = policy
+        .rules
+        .iter()
+        .any(|rule| rule.src == "*" && rule.dst == "*" && rule.action == RuleAction::Allow);
+    if contains_allow_all {
+        return Err(RolloutError::UnsafeAllowAll);
+    }
+    Ok(())
+}
+
+fn selector_matches(rule_value: &str, candidate: &str) -> bool {
+    // POL-03: an empty selector is absent trust state, not a harmless literal, so
+    // it must never match — in either position.
+    //
+    // Previously `selector_matches("*", "")` was true, so a request carrying an
+    // empty identity was admitted by any wildcard rule. An empty *rule* field
+    // likewise matched an empty request field. Now an empty candidate matches
+    // nothing (evaluation falls through to the terminal `Decision::Deny`) and a
+    // rule with an accidentally-empty selector is inert rather than dangerously
+    // permissive.
+    //
+    // Note precisely what this does and does not do: the deny comes from *this*
+    // function, not from the membership gate. `selector_membership_allowed` also
+    // refuses an empty selector now (see there), but any future evaluator that
+    // consults membership without routing through `selector_matches` would need
+    // its own guard. No caller in this workspace emits an empty selector, so this
+    // cannot false-reject a real request.
+    // The `candidate` half is what actually closes the hole. The `rule_value` half
+    // is currently REDUNDANT and no test can distinguish it: under equality
+    // matching an empty rule value already fails (`"" != "*"` and `"" != <any real
+    // identity>`), so the only case it decides is both-empty, which the candidate
+    // half already covers. It is kept anyway so the invariant is stated locally
+    // rather than depending on the matching semantics below — if this function ever
+    // gains prefix or glob matching, an empty pattern could otherwise match
+    // everything. Stated explicitly so nobody reads it as tested behaviour.
+    if rule_value.is_empty() || candidate.is_empty() {
+        return false;
+    }
+    rule_value == "*" || rule_value == candidate
+}
+
+fn context_matches(allowed_contexts: &[TrafficContext], candidate: TrafficContext) -> bool {
+    if allowed_contexts.is_empty() {
+        // An empty contexts list is the legacy "applies to all
+        // dataplane contexts" form. It deliberately does NOT match
+        // service-hosting contexts: a pre-D13 rule must never start
+        // granting application-layer NAS/LLM access just because the
+        // context taxonomy grew. Service access requires a rule that
+        // names the service context explicitly (default-deny).
+        return !candidate.is_service_context();
+    }
+    allowed_contexts.contains(&candidate)
+}
+
+fn membership_rule_allowed(
+    src_selector: &str,
+    dst_selector: &str,
+    membership: &MembershipDirectory,
+) -> bool {
+    selector_membership_allowed(src_selector, membership)
+        && selector_membership_allowed(dst_selector, membership)
+}
+
+fn membership_request_allowed(src: &str, dst: &str, membership: &MembershipDirectory) -> bool {
+    selector_membership_allowed(src, membership) && selector_membership_allowed(dst, membership)
+}
+
+fn selector_membership_allowed(selector: &str, membership: &MembershipDirectory) -> bool {
+    // POL-03: an empty selector is absent trust state — refuse it here too, so the
+    // revocation gate does not depend on `selector_matches` having already
+    // rejected it. Before POL-01 removed it, `selector_requires_membership("")`
+    // returned false here and an empty identity passed the gate unexamined.
+    if selector.is_empty() {
+        return false;
+    }
+    // POL-01: an unrecognised selector is unresolvable trust state, not a
+    // harmless literal. This match is exhaustive over `SelectorKind` on purpose:
+    // adding a variant without deciding its membership semantics fails to
+    // compile, so a future selector form cannot silently inherit an allow.
+    let Some(kind) = parse_selector(selector) else {
+        return false;
+    };
+    match kind {
+        // Matches anything; there is no identity to resolve.
+        SelectorKind::Wildcard => return true,
+        // A literal network destination carries no membership. See
+        // `SelectorKind::Cidr` — an explicitly enumerated allow, not a
+        // fallthrough, and unchanged in behaviour from before this fix.
+        SelectorKind::Cidr(_) => return true,
+        SelectorKind::Node(_)
+        | SelectorKind::User(_)
+        | SelectorKind::Group(_)
+        | SelectorKind::Tag(_) => {}
+    }
+    let Some(node_id) = selector_node_id(selector) else {
+        let Some(members) = membership.selector_members(selector) else {
+            return false;
+        };
+        return !members.is_empty()
+            && members
+                .iter()
+                .all(|node_id| membership.node_status(node_id) == MembershipStatus::Active);
+    };
+    membership.node_status(node_id) == MembershipStatus::Active
+}
+
+fn selector_node_id(selector: &str) -> Option<&str> {
+    match parse_selector(selector) {
+        Some(SelectorKind::Node(id)) => Some(id),
+        _ => None,
+    }
+}
+
+/// Every selector form this engine recognises.
+///
+/// POL-01: the point of this enum is that the set is CLOSED. The previous design
+/// asked "does this selector start with a known prefix?" and, on a miss, returned
+/// `false` from the former `selector_requires_membership` helper — which
+/// `selector_membership_allowed` read as "not an identity, therefore nothing to
+/// check" and allowed. So an unrecognised string was reclassified as harmless
+/// rather than as unresolvable trust state, and the revocation check never ran.
+///
+/// Confirmed consequences of that inversion, against the daemon's own shipped
+/// default policy with `revoked-node` marked `Revoked`: `node:revoked-node` was
+/// correctly denied, while `NODE:revoked-node`, `Node:revoked-node`,
+/// `nodes:revoked-node`, `svc:revoked-node`, `" node:revoked-node"` (leading
+/// space) and the bare `revoked-node` were all ALLOWED.
+///
+/// Now every selector must parse into one of these variants and anything else
+/// denies. Each variant that permits without a membership lookup does so
+/// EXPLICITLY, so the allow is enumerated rather than reached by fallthrough.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SelectorKind<'a> {
+    /// `*` — matches anything. No identity to resolve.
+    Wildcard,
+    /// `node:<id>` — resolves to a single membership entry.
+    Node(&'a str),
+    /// `user:<name>` — resolves via the directory's selector members.
+    User(&'a str),
+    /// `group:<name>`.
+    Group(&'a str),
+    /// `tag:<name>`.
+    Tag(&'a str),
+    /// A literal network destination such as `192.168.1.0/24` or `100.64.0.2/32`.
+    ///
+    /// Not an identity, so no membership lookup applies — but it is a real and
+    /// load-bearing selector form: LAN-route grants and exit-route intents pass
+    /// `route.destination_cidr` / `request.cidr` straight through as `dst`.
+    /// Recognising it explicitly is what lets the miss branch deny without
+    /// breaking route authorization. Whether a literal CIDR *should* be
+    /// authorizable without resolving a peer is a separate open question
+    /// (POL-02); this change does not alter that behaviour, only stops it sharing
+    /// a code path with an unrecognised string.
+    Cidr(&'a str),
+}
+
+/// Parse a selector into its kind, or `None` if it conforms to no known form.
+///
+/// Deliberately strict, and deliberately NOT canonicalising:
+///
+/// - **Case-sensitive.** `NODE:x` is rejected rather than folded to `node:x`.
+///   Folding would make a mis-cased selector start MATCHING, which widens what a
+///   rule admits; rejecting keeps the failure direction closed.
+/// - **No trimming.** `" node:x"` is rejected rather than trimmed. Trimming is
+///   also a widening: it makes two distinct strings match.
+/// - **A prefix with an empty body is malformed**, so `node:` cannot reach a
+///   membership lookup with an empty id.
+///
+/// Note: this REPLACES the former `selector_requires_membership` helper rather
+/// than sitting alongside it. That helper's whole contract was "false means no
+/// membership check applies", which is the fail-open shape POL-01 is about, so
+/// keeping it available would leave the defect one call site away from returning.
+fn parse_selector(selector: &str) -> Option<SelectorKind<'_>> {
+    if selector == "*" {
+        return Some(SelectorKind::Wildcard);
+    }
+    if selector.is_empty() {
+        return None;
+    }
+    if let Some(body) = selector.strip_prefix("node:") {
+        return (!body.is_empty()).then_some(SelectorKind::Node(body));
+    }
+    if let Some(body) = selector.strip_prefix("user:") {
+        return (!body.is_empty()).then_some(SelectorKind::User(body));
+    }
+    if let Some(body) = selector.strip_prefix("group:") {
+        return (!body.is_empty()).then_some(SelectorKind::Group(body));
+    }
+    if let Some(body) = selector.strip_prefix("tag:") {
+        return (!body.is_empty()).then_some(SelectorKind::Tag(body));
+    }
+    if selector_is_literal_cidr(selector) {
+        return Some(SelectorKind::Cidr(selector));
+    }
+    None
+}
+
+/// Whether a selector is a syntactically valid literal CIDR.
+///
+/// Validated rather than sniffed for a `/`: "contains a slash" would simply move
+/// the fail-open miss branch behind a cheaper test, which is the defect this
+/// change exists to remove. The address must parse and the prefix length must be
+/// in range for its family.
+fn selector_is_literal_cidr(selector: &str) -> bool {
+    let Some((address, prefix)) = selector.split_once('/') else {
+        return false;
+    };
+    // Reject a redundantly-written prefix such as `/024`, so one network has one
+    // spelling and any allowlist keyed on the text cannot be bypassed by
+    // rewriting it.
+    if prefix.len() > 1 && prefix.starts_with('0') {
+        return false;
+    }
+    // A signed spelling (`/+24`) parses as the same network but reads as
+    // different text — the same one-spelling bypass `/024` was rejected for.
+    // Digits only; signs are never part of a canonical prefix.
+    if !prefix.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    let Ok(prefix_len) = prefix.parse::<u8>() else {
+        return false;
+    };
+    match address.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(_)) => prefix_len <= 32,
+        Ok(std::net::IpAddr::V6(_)) => prefix_len <= 128,
+        Err(_) => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        AccessRequest, ContextualAccessRequest, ContextualPolicyRule, ContextualPolicySet,
+        Decision, LlmAccessScope, LlmScopePolicy, MembershipDirectory, MembershipStatus,
+        PolicyRolloutController, PolicyRule, PolicySet, Protocol, RolloutError, RuleAction,
+        TrafficContext, selector_membership_allowed,
+    };
+
+    /// POL-01, verbatim from the review's confirmed exploit table.
+    ///
+    /// Each of these was ALLOWED against the daemon's shipped default policy with
+    /// `revoked-node` marked `Revoked`, because the former
+    /// `selector_requires_membership` helper returned false on a prefix miss and
+    /// the caller read that as "nothing to check". Every one must now be denied.
+    #[test]
+    fn unrecognised_selectors_do_not_skip_the_revocation_check() {
+        let mut membership = MembershipDirectory::default();
+        membership.set_node_status("revoked-node", MembershipStatus::Revoked);
+        membership.set_node_status("active-node", MembershipStatus::Active);
+
+        // The control: the correctly-spelled selector was already denied.
+        assert!(
+            !selector_membership_allowed("node:revoked-node", &membership),
+            "the correctly-spelled revoked selector must deny"
+        );
+
+        for evasion in [
+            // Case variants -- rejected rather than folded, since folding would
+            // make a mis-cased selector start matching.
+            "NODE:revoked-node",
+            "Node:revoked-node",
+            "nOdE:revoked-node",
+            // Near-miss prefixes.
+            "nodes:revoked-node",
+            "svc:revoked-node",
+            "node-revoked-node",
+            "node.revoked-node",
+            // Whitespace -- rejected rather than trimmed.
+            " node:revoked-node",
+            "node:revoked-node ",
+            "\tnode:revoked-node",
+            // No prefix at all: a bare id is not a selector.
+            "revoked-node",
+            // A prefix with no body cannot reach a membership lookup.
+            "node:",
+            "user:",
+            "group:",
+            "tag:",
+            // Not a valid CIDR, so it must not be classified as one. Sniffing for
+            // a `/` would simply relocate the fail-open branch.
+            "node/revoked",
+            "999.999.999.999/24",
+            "192.168.1.0/33",
+            "192.168.1.0/",
+            "192.168.1.0/24extra",
+            "::1/129",
+            // A redundantly-written prefix: one network, one spelling.
+            "192.168.1.0/024",
+            // Signed prefixes parse to the same network but read as different
+            // text — same spelling-bypass shape as `/024`.
+            "192.168.1.0/+24",
+            "192.168.1.0/-24",
+        ] {
+            assert!(
+                !selector_membership_allowed(evasion, &membership),
+                "an unrecognised selector must deny, not skip the revocation check: {evasion:?}"
+            );
+        }
+    }
+
+    /// The other direction: every selector form this workspace actually emits
+    /// must still resolve, or the strict parser breaks real authorization.
+    ///
+    /// The literal-CIDR form is the one that makes this non-obvious. LAN-route
+    /// grants and exit-route intents pass `route.destination_cidr` /
+    /// `request.cidr` through as `dst`, so denying unrecognised selectors without
+    /// recognising a CIDR would have failed route authorization closed.
+    #[test]
+    fn every_selector_form_in_use_still_resolves() {
+        let mut membership = MembershipDirectory::default();
+        membership.set_node_status("active-node", MembershipStatus::Active);
+        membership.set_selector_members("user:local", vec!["active-node".to_owned()]);
+        membership.set_selector_members("group:family", vec!["active-node".to_owned()]);
+        membership.set_selector_members("tag:servers", vec!["active-node".to_owned()]);
+
+        for allowed in [
+            "*",
+            "node:active-node",
+            "user:local",
+            "group:family",
+            "tag:servers",
+            // Literal destinations, as emitted by the route paths.
+            "192.168.1.0/24",
+            "100.64.0.2/32",
+            "0.0.0.0/0",
+            "10.0.0.0/8",
+            "fd00::/8",
+            "::1/128",
+        ] {
+            assert!(
+                selector_membership_allowed(allowed, &membership),
+                "a selector form this workspace emits must still resolve: {allowed:?}"
+            );
+        }
+    }
+
+    /// POL-06: an empty membership directory DENIES; `is_populated()` is not a
+    /// bypass. This is the behaviour the corrected doc comment on
+    /// `MembershipDirectory::is_populated` describes, pinned so the removed
+    /// fail-open cannot come back with the comment that used to advertise it.
+    /// Post-gate empty-set terminal: with selectors that RESOLVE (bare-id
+    /// directory keys matching the `node:` inner ids) the membership gate
+    /// passes, so the deny must come from rule evaluation itself. Every
+    /// earlier membership test registered `node:`-prefixed keys while its
+    /// selectors resolved to bare ids, short-circuiting at the gate — this
+    /// pin is the first to reach the terminal with an empty rule set.
+    #[test]
+    fn gate_passing_empty_set_still_denies_at_the_terminal() {
+        let empty = PolicySet::default();
+        assert!(empty.rules.is_empty());
+        let mut membership = MembershipDirectory::default();
+        membership.set_node_status("a", MembershipStatus::Active);
+        membership.set_node_status("b", MembershipStatus::Active);
+        let request = AccessRequest {
+            src: "node:a".to_owned(),
+            dst: "node:b".to_owned(),
+            protocol: Protocol::Tcp,
+        };
+        assert_eq!(
+            empty.evaluate_with_membership(&request, &membership),
+            Decision::Deny,
+            "an empty ACL denies even when the membership gate itself passes"
+        );
+    }
+
+    /// Mirror of `gate_passing_empty_set_still_denies_at_the_terminal` for
+    /// the contextual engine: resolvable selectors pass the gate, so the
+    /// empty rule set itself must produce the terminal deny.
+    #[test]
+    fn contextual_gate_passing_empty_set_still_denies_at_the_terminal() {
+        let empty = ContextualPolicySet::default();
+        assert!(empty.rules.is_empty());
+        let mut membership = MembershipDirectory::default();
+        membership.set_node_status("a", MembershipStatus::Active);
+        membership.set_node_status("b", MembershipStatus::Active);
+        let request = ContextualAccessRequest {
+            src: "node:a".to_owned(),
+            dst: "node:b".to_owned(),
+            protocol: Protocol::Tcp,
+            context: TrafficContext::Mesh,
+        };
+        assert_eq!(
+            empty.evaluate_with_membership(&request, &membership),
+            Decision::Deny,
+            "an empty contextual ACL denies even when the membership gate passes"
+        );
+    }
+
+    #[test]
+    fn an_empty_membership_directory_denies_rather_than_skipping_the_check() {
+        let membership = MembershipDirectory::default();
+        assert!(
+            !membership.is_populated(),
+            "the directory under test must be empty"
+        );
+        for selector in ["node:any-node", "user:local", "group:family", "tag:servers"] {
+            assert!(
+                !selector_membership_allowed(selector, &membership),
+                "an empty directory must deny {selector:?}, not treat it as pre-membership"
+            );
+        }
+        // The wildcard resolves no identity, so it is unaffected either way --
+        // stated so the assertion above is not misread as "everything denies".
+        assert!(selector_membership_allowed("*", &membership));
+    }
+
+    fn allow_all_rule(protocol: Protocol) -> ContextualPolicyRule {
+        ContextualPolicyRule {
+            src: "*".to_owned(),
+            dst: "*".to_owned(),
+            protocol,
+            action: RuleAction::Allow,
+            contexts: vec![TrafficContext::Mesh],
+        }
+    }
+
+    /// POL-07 / RSA-0006: enumerating protocols was equivalent to allow-all and
+    /// staged successfully, because the guard required `Protocol::Any`.
+    #[test]
+    fn protocol_enumeration_no_longer_evades_the_allow_all_guard() {
+        for protocol in [Protocol::Any, Protocol::Tcp, Protocol::Udp, Protocol::Icmp] {
+            let mut controller = PolicyRolloutController::default();
+            let policy = ContextualPolicySet {
+                rules: vec![allow_all_rule(protocol)],
+            };
+            assert_eq!(
+                controller.stage_revision("rev-1".to_owned(), policy),
+                Err(RolloutError::UnsafeAllowAll),
+                "a `*` -> `*` Allow must be refused for protocol {protocol:?}"
+            );
+        }
+
+        // The original reported evasion: the three specific protocols together.
+        let mut controller = PolicyRolloutController::default();
+        let enumerated = ContextualPolicySet {
+            rules: vec![
+                allow_all_rule(Protocol::Tcp),
+                allow_all_rule(Protocol::Udp),
+                allow_all_rule(Protocol::Icmp),
+            ],
+        };
+        assert_eq!(
+            controller.stage_revision("rev-enum".to_owned(), enumerated),
+            Err(RolloutError::UnsafeAllowAll)
+        );
+    }
+
+    /// A rule that names a real selector on either side must still stage, or the
+    /// guard blocks every usable policy.
+    #[test]
+    fn a_policy_naming_a_real_selector_still_stages() {
+        let mut controller = PolicyRolloutController::default();
+        let policy = ContextualPolicySet {
+            rules: vec![
+                ContextualPolicyRule {
+                    src: "user:local".to_owned(),
+                    dst: "*".to_owned(),
+                    protocol: Protocol::Any,
+                    action: RuleAction::Allow,
+                    contexts: vec![TrafficContext::Mesh],
+                },
+                // A `*` -> `*` DENY is a tightening, not an allow-all.
+                ContextualPolicyRule {
+                    src: "*".to_owned(),
+                    dst: "*".to_owned(),
+                    protocol: Protocol::Any,
+                    action: RuleAction::Deny,
+                    contexts: vec![TrafficContext::Mesh],
+                },
+            ],
+        };
+        controller
+            .stage_revision("rev-1".to_owned(), policy)
+            .expect("a policy naming a real selector must stage");
+    }
+
+    fn narrow_policy(protocol: Protocol) -> ContextualPolicySet {
+        ContextualPolicySet {
+            rules: vec![ContextualPolicyRule {
+                src: "user:local".to_owned(),
+                dst: "node:target".to_owned(),
+                protocol,
+                action: RuleAction::Allow,
+                contexts: vec![TrafficContext::Mesh],
+            }],
+        }
+    }
+
+    /// POL-08: re-staging an id silently redefined what rolling back to it meant.
+    ///
+    /// The confirmed sequence was stage `rev-1` (Tcp) -> promote -> re-stage
+    /// `rev-1` (Udp) -> `rollback_to("rev-1")` -> Ok, with the content replaced.
+    #[test]
+    fn a_duplicate_revision_id_is_refused_rather_than_overwriting() {
+        let mut controller = PolicyRolloutController::default();
+        controller
+            .stage_revision("rev-1".to_owned(), narrow_policy(Protocol::Tcp))
+            .expect("first stage should succeed");
+        controller.promote_canary().expect("promote should succeed");
+
+        assert_eq!(
+            controller.stage_revision("rev-1".to_owned(), narrow_policy(Protocol::Udp)),
+            Err(RolloutError::DuplicateRevision),
+            "one id must name one policy forever"
+        );
+        // And the refusal must not have disturbed the active revision or made the
+        // re-staged id the canary again.
+        assert_eq!(controller.active_revision(), Some("rev-1"));
+        controller
+            .rollback_to("rev-1")
+            .expect("the original revision must still be the rollback target");
+    }
+
+    /// POL-09: `rollback_to` activated never-promoted revisions, skipping the
+    /// runbook's canary-observation steps under a method name that reads as a
+    /// safety action.
+    #[test]
+    fn rollback_refuses_a_revision_that_was_never_promoted() {
+        let mut controller = PolicyRolloutController::default();
+        controller
+            .stage_revision("rev-evil".to_owned(), narrow_policy(Protocol::Tcp))
+            .expect("stage should succeed");
+
+        assert_eq!(
+            controller.rollback_to("rev-evil"),
+            Err(RolloutError::RevisionNeverPromoted),
+            "a staged-but-never-observed revision must not be activatable via rollback"
+        );
+        assert_eq!(controller.active_revision(), None);
+
+        // A typo stays distinguishable from a never-promoted revision.
+        assert_eq!(
+            controller.rollback_to("rev-typo"),
+            Err(RolloutError::UnknownRevision)
+        );
+
+        // Once actually promoted, rollback to it works -- so this is a gate on
+        // provenance, not a block on the feature.
+        controller.promote_canary().expect("promote should succeed");
+        controller
+            .stage_revision("rev-2".to_owned(), narrow_policy(Protocol::Udp))
+            .expect("stage should succeed");
+        controller.promote_canary().expect("promote should succeed");
+        assert_eq!(controller.active_revision(), Some("rev-2"));
+        controller
+            .rollback_to("rev-evil")
+            .expect("a previously-promoted revision is a valid rollback target");
+        assert_eq!(controller.active_revision(), Some("rev-evil"));
+    }
+
+    /// POL-12: `scope_for` has no specificity logic — the CALLER's selector order
+    /// is the precedence. The pre-existing test passes because it happens to pass
+    /// node-first, which reads as proof of tiering the code does not have.
+    #[test]
+    fn scope_for_precedence_comes_from_the_caller_order_not_from_specificity() {
+        let node_scope = LlmAccessScope {
+            allowed_models: Some(vec!["small-model".to_owned()]),
+            ..LlmAccessScope::default()
+        };
+        let group_scope = LlmAccessScope {
+            allowed_models: Some(vec!["small-model".to_owned(), "big-model".to_owned()]),
+            ..LlmAccessScope::default()
+        };
+        let policy = LlmScopePolicy {
+            entries: vec![
+                ("group:family".to_owned(), group_scope.clone()),
+                ("node:laptop-1".to_owned(), node_scope.clone()),
+            ],
+        };
+
+        // Node-first: the narrow scope wins.
+        assert_eq!(
+            policy.scope_for(&["node:laptop-1".to_owned(), "group:family".to_owned()]),
+            Some(&node_scope)
+        );
+        // Group-first, SAME table: the broad scope wins. If any tiering existed
+        // this would still resolve the node scope. It does not, which is exactly
+        // what the corrected doc comment now says.
+        assert_eq!(
+            policy.scope_for(&["group:family".to_owned(), "node:laptop-1".to_owned()]),
+            Some(&group_scope),
+            "a mis-ordered call silently resolves the BROADER scope -- the ordering \
+             obligation is the caller's and is documented as such"
+        );
+    }
+
+    #[test]
+    fn policy_defaults_to_deny() {
+        let set = PolicySet::default();
+        let request = AccessRequest {
+            src: "group:family".to_owned(),
+            dst: "tag:servers".to_owned(),
+            protocol: Protocol::Tcp,
+        };
+
+        assert_eq!(set.evaluate(&request), Decision::Deny);
+    }
+
+    #[test]
+    fn empty_policy_set_denies_every_request_shape() {
+        // Core default-deny invariant, broader than
+        // `policy_defaults_to_deny`: an EMPTY set denies EVERY
+        // request shape — every protocol, both policy engines, and
+        // even requests from fully-active membership. No rule means
+        // no allow, ever.
+        let empty = PolicySet::default();
+        let empty_contextual = ContextualPolicySet::default();
+        let mut membership = MembershipDirectory::default();
+        membership.set_node_status("node-a", MembershipStatus::Active);
+        membership.set_node_status("node-b", MembershipStatus::Active);
+
+        for protocol in [Protocol::Tcp, Protocol::Udp, Protocol::Any] {
+            let request = AccessRequest {
+                src: "node:a".to_owned(),
+                dst: "node:b".to_owned(),
+                protocol,
+            };
+            assert_eq!(
+                empty.evaluate(&request),
+                Decision::Deny,
+                "empty set must deny plain request ({protocol:?})"
+            );
+            assert_eq!(
+                empty.evaluate_with_membership(&request, &membership),
+                Decision::Deny,
+                "empty set must deny active-membership request ({protocol:?})"
+            );
+
+            for context in [
+                TrafficContext::Mesh,
+                TrafficContext::SharedExit,
+                TrafficContext::NasService,
+            ] {
+                let contextual = ContextualAccessRequest {
+                    src: "node:a".to_owned(),
+                    dst: "node:b".to_owned(),
+                    protocol,
+                    context,
+                };
+                assert_eq!(
+                    empty_contextual.evaluate(&contextual),
+                    Decision::Deny,
+                    "empty contextual set must deny ({protocol:?}, {context:?})"
+                );
+                assert_eq!(
+                    empty_contextual.evaluate_with_membership(&contextual, &membership),
+                    Decision::Deny,
+                    "empty contextual set must deny with active membership \
+                     ({protocol:?}, {context:?})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn policy_respects_first_match() {
+        let set = PolicySet {
+            rules: vec![
+                PolicyRule {
+                    src: "group:family".to_owned(),
+                    dst: "tag:servers".to_owned(),
+                    protocol: Protocol::Tcp,
+                    action: RuleAction::Allow,
+                },
+                PolicyRule {
+                    src: "*".to_owned(),
+                    dst: "*".to_owned(),
+                    protocol: Protocol::Any,
+                    action: RuleAction::Deny,
+                },
+            ],
+        };
+
+        let request = AccessRequest {
+            src: "group:family".to_owned(),
+            dst: "tag:servers".to_owned(),
+            protocol: Protocol::Tcp,
+        };
+
+        assert_eq!(set.evaluate(&request), Decision::Allow);
+    }
+
+    #[test]
+    fn nonempty_policy_set_denies_request_matching_no_rule() {
+        // Default-deny holds WITH rules present: every rule here is
+        // an ALLOW, and none of them matches this request (wrong src,
+        // wrong dst, wrong protocol) — so evaluation falls through
+        // every rule and must still terminate in Deny.
+        let set = PolicySet {
+            rules: vec![
+                PolicyRule {
+                    src: "node:a".to_owned(),
+                    dst: "node:b".to_owned(),
+                    protocol: Protocol::Tcp,
+                    action: RuleAction::Allow,
+                },
+                PolicyRule {
+                    src: "group:x".to_owned(),
+                    dst: "tag:y".to_owned(),
+                    protocol: Protocol::Udp,
+                    action: RuleAction::Allow,
+                },
+            ],
+        };
+        let mut membership = MembershipDirectory::default();
+        membership.set_node_status("node-a", MembershipStatus::Active);
+        membership.set_node_status("node-c", MembershipStatus::Active);
+
+        let off_src = AccessRequest {
+            src: "node:c".to_owned(),
+            dst: "node:b".to_owned(),
+            protocol: Protocol::Tcp,
+        };
+        assert_eq!(set.evaluate(&off_src), Decision::Deny);
+        assert_eq!(
+            set.evaluate_with_membership(&off_src, &membership),
+            Decision::Deny
+        );
+
+        let off_dst = AccessRequest {
+            src: "node:a".to_owned(),
+            dst: "node:z".to_owned(),
+            protocol: Protocol::Tcp,
+        };
+        assert_eq!(set.evaluate(&off_dst), Decision::Deny);
+
+        let off_protocol = AccessRequest {
+            src: "node:a".to_owned(),
+            dst: "node:b".to_owned(),
+            protocol: Protocol::Udp,
+        };
+        assert_eq!(set.evaluate(&off_protocol), Decision::Deny);
+    }
+
+    #[test]
+    fn deny_rule_wins_when_it_matches_first() {
+        // First-match semantics are fail-safe only because a DENY
+        // rule that matches the tuple terminates evaluation before
+        // any later ALLOW for the SAME tuple can be reached. Both
+        // engines must honour that ordering.
+        let set = PolicySet {
+            rules: vec![
+                PolicyRule {
+                    src: "node:a".to_owned(),
+                    dst: "node:b".to_owned(),
+                    protocol: Protocol::Tcp,
+                    action: RuleAction::Deny,
+                },
+                PolicyRule {
+                    src: "node:a".to_owned(),
+                    dst: "node:b".to_owned(),
+                    protocol: Protocol::Tcp,
+                    action: RuleAction::Allow,
+                },
+            ],
+        };
+        let request = AccessRequest {
+            src: "node:a".to_owned(),
+            dst: "node:b".to_owned(),
+            protocol: Protocol::Tcp,
+        };
+        assert_eq!(set.evaluate(&request), Decision::Deny);
+        let mut membership = MembershipDirectory::default();
+        membership.set_node_status("node-a", MembershipStatus::Active);
+        membership.set_node_status("node-b", MembershipStatus::Active);
+        assert_eq!(
+            set.evaluate_with_membership(&request, &membership),
+            Decision::Deny
+        );
+
+        let contextual_set = ContextualPolicySet {
+            rules: vec![
+                ContextualPolicyRule {
+                    src: "node:a".to_owned(),
+                    dst: "node:b".to_owned(),
+                    protocol: Protocol::Tcp,
+                    action: RuleAction::Deny,
+                    contexts: vec![TrafficContext::Mesh],
+                },
+                ContextualPolicyRule {
+                    src: "node:a".to_owned(),
+                    dst: "node:b".to_owned(),
+                    protocol: Protocol::Tcp,
+                    action: RuleAction::Allow,
+                    contexts: vec![TrafficContext::Mesh],
+                },
+            ],
+        };
+        let contextual_request = ContextualAccessRequest {
+            src: "node:a".to_owned(),
+            dst: "node:b".to_owned(),
+            protocol: Protocol::Tcp,
+            context: TrafficContext::Mesh,
+        };
+        assert_eq!(contextual_set.evaluate(&contextual_request), Decision::Deny);
+    }
+
+    #[test]
+    fn absent_or_unknown_tag_requests_are_denied_even_against_wildcard() {
+        // POL-03, evaluator level: an EMPTY identity in either
+        // position is absent trust state and matches NOTHING — not
+        // even a wildcard ALLOW rule. An unknown tag simply matches
+        // no rule. Both must fall through to terminal Deny.
+        let set = PolicySet {
+            rules: vec![PolicyRule {
+                src: "*".to_owned(),
+                dst: "*".to_owned(),
+                protocol: Protocol::Any,
+                action: RuleAction::Allow,
+            }],
+        };
+        let mut membership = MembershipDirectory::default();
+        membership.set_node_status("node:a", MembershipStatus::Active);
+        membership.set_node_status("tag:servers", MembershipStatus::Active);
+
+        let empty_src = AccessRequest {
+            src: String::new(),
+            dst: "tag:servers".to_owned(),
+            protocol: Protocol::Tcp,
+        };
+        assert_eq!(set.evaluate(&empty_src), Decision::Deny);
+        assert_eq!(
+            set.evaluate_with_membership(&empty_src, &membership),
+            Decision::Deny
+        );
+
+        let empty_dst = AccessRequest {
+            src: "node:a".to_owned(),
+            dst: String::new(),
+            protocol: Protocol::Tcp,
+        };
+        assert_eq!(set.evaluate(&empty_dst), Decision::Deny);
+
+        // A malformed empty-body tag ("tag:") is NOT the empty-string
+        // case: the raw engine's equality matching lets a wildcard
+        // match it, and rejecting malformed selector FORMS is the
+        // membership gate's job — so pin the denial there.
+        let empty_body_tag = AccessRequest {
+            src: "node:a".to_owned(),
+            dst: "tag:".to_owned(),
+            protocol: Protocol::Tcp,
+        };
+        assert_eq!(
+            set.evaluate_with_membership(&empty_body_tag, &membership),
+            Decision::Deny,
+            "the membership gate must reject the malformed 'tag:' form"
+        );
+
+        let unknown_tag = AccessRequest {
+            src: "node:a".to_owned(),
+            dst: "tag:never-provisioned".to_owned(),
+            protocol: Protocol::Tcp,
+        };
+        assert_eq!(
+            set.evaluate_with_membership(&unknown_tag, &membership),
+            Decision::Deny
+        );
+    }
+
+    #[test]
+    fn single_tag_allow_admits_matching_tag_and_denies_others() {
+        let set = PolicySet {
+            rules: vec![PolicyRule {
+                src: "*".to_owned(),
+                dst: "tag:web".to_owned(),
+                protocol: Protocol::Any,
+                action: RuleAction::Allow,
+            }],
+        };
+
+        let web_request = AccessRequest {
+            src: "node:a".to_owned(),
+            dst: "tag:web".to_owned(),
+            protocol: Protocol::Tcp,
+        };
+        assert_eq!(
+            set.evaluate(&web_request),
+            Decision::Allow,
+            "a request tagged 'web' must be allowed by the tag rule"
+        );
+
+        let db_request = AccessRequest {
+            src: "node:a".to_owned(),
+            dst: "tag:db".to_owned(),
+            protocol: Protocol::Tcp,
+        };
+        assert_eq!(
+            set.evaluate(&db_request),
+            Decision::Deny,
+            "a request tagged 'db' matches no allow rule and must be denied"
+        );
+    }
+
+    #[test]
+    fn tcp_only_tag_rule_denies_udp_requests_for_same_tag() {
+        // Protocol-specific enforcement: the rule grants ONLY TCP for
+        // tag:web. A UDP request for the same tag misses the protocol
+        // filter, matches no rule, and must be denied.
+        let set = PolicySet {
+            rules: vec![PolicyRule {
+                src: "*".to_owned(),
+                dst: "tag:web".to_owned(),
+                protocol: Protocol::Tcp,
+                action: RuleAction::Allow,
+            }],
+        };
+
+        let tcp_request = AccessRequest {
+            src: "node:a".to_owned(),
+            dst: "tag:web".to_owned(),
+            protocol: Protocol::Tcp,
+        };
+        assert_eq!(set.evaluate(&tcp_request), Decision::Allow);
+
+        let udp_request = AccessRequest {
+            src: "node:a".to_owned(),
+            dst: "tag:web".to_owned(),
+            protocol: Protocol::Udp,
+        };
+        assert_eq!(
+            set.evaluate(&udp_request),
+            Decision::Deny,
+            "the TCP-only rule must not admit UDP traffic for tag:web"
+        );
+    }
+
+    #[test]
+    fn icmp_allow_rule_does_not_admit_tcp_to_same_destination() {
+        // Protocol isolation: an ICMP-only allow rule must not leak
+        // into TCP. The TCP request misses the protocol filter,
+        // matches nothing, and falls through to terminal Deny.
+        let set = PolicySet {
+            rules: vec![PolicyRule {
+                src: "node:a".to_owned(),
+                dst: "tag:web".to_owned(),
+                protocol: Protocol::Icmp,
+                action: RuleAction::Allow,
+            }],
+        };
+
+        let icmp_request = AccessRequest {
+            src: "node:a".to_owned(),
+            dst: "tag:web".to_owned(),
+            protocol: Protocol::Icmp,
+        };
+        assert_eq!(set.evaluate(&icmp_request), Decision::Allow);
+
+        let tcp_request = AccessRequest {
+            src: "node:a".to_owned(),
+            dst: "tag:web".to_owned(),
+            protocol: Protocol::Tcp,
+        };
+        assert_eq!(
+            set.evaluate(&tcp_request),
+            Decision::Deny,
+            "an ICMP-only rule must not admit TCP traffic to the same destination"
+        );
+    }
+
+    #[test]
+    fn allow_rule_for_source_x_denies_request_from_source_y() {
+        // Default-deny for unmatched sources: the ONLY allow rule is
+        // scoped to node:x. A request from node:y hits no rule and
+        // must be denied even though the destination matches.
+        let set = PolicySet {
+            rules: vec![PolicyRule {
+                src: "node:x".to_owned(),
+                dst: "tag:data".to_owned(),
+                protocol: Protocol::Tcp,
+                action: RuleAction::Allow,
+            }],
+        };
+
+        let from_y = AccessRequest {
+            src: "node:y".to_owned(),
+            dst: "tag:data".to_owned(),
+            protocol: Protocol::Tcp,
+        };
+        assert_eq!(
+            set.evaluate(&from_y),
+            Decision::Deny,
+            "a source with no matching rule must be denied"
+        );
+
+        // Control: the granted source itself is admitted.
+        let from_x = AccessRequest {
+            src: "node:x".to_owned(),
+            dst: "tag:data".to_owned(),
+            protocol: Protocol::Tcp,
+        };
+        assert_eq!(set.evaluate(&from_x), Decision::Allow);
+    }
+
+    #[test]
+    fn empty_set_denies_representative_request() {
+        // Default-deny: no rules means no allows, ever.
+        let empty = PolicySet::default();
+        assert!(empty.rules.is_empty());
+        let request = AccessRequest {
+            src: "node:laptop".to_owned(),
+            dst: "tag:nas".to_owned(),
+            protocol: Protocol::Tcp,
+        };
+        assert_eq!(empty.evaluate(&request), Decision::Deny);
+    }
+
+    #[test]
+    fn icmp_request_on_empty_acl_denies() {
+        // Default-deny must also hold for ICMP — the one protocol
+        // shape the broader empty-set sweep omits. An empty ACL
+        // allows nothing, for any protocol, ever.
+        let empty = PolicySet::default();
+        assert!(empty.rules.is_empty());
+        let request = AccessRequest {
+            src: "node:a".to_owned(),
+            dst: "tag:nas".to_owned(),
+            protocol: Protocol::Icmp,
+        };
+        assert_eq!(empty.evaluate(&request), Decision::Deny);
+
+        // Same shape through the membership-aware path: even a fully
+        // active directory must not let an empty ACL allow ICMP.
+        let mut membership = MembershipDirectory::default();
+        membership.set_node_status("node-a", MembershipStatus::Active);
+        membership.set_node_status("node-b", MembershipStatus::Active);
+        assert_eq!(
+            empty.evaluate_with_membership(&request, &membership),
+            Decision::Deny,
+            "empty ACL denies ICMP even with fully-active membership"
+        );
+    }
+
+    #[test]
+    fn icmp_only_tag_rule_denies_udp_requests_for_same_tag() {
+        // Protocol isolation (ICMP variant): the rule grants ONLY
+        // ICMP for tag:a. A UDP request for the same tag misses the
+        // protocol filter, matches nothing, and must be denied.
+        let set = PolicySet {
+            rules: vec![PolicyRule {
+                src: "*".to_owned(),
+                dst: "tag:a".to_owned(),
+                protocol: Protocol::Icmp,
+                action: RuleAction::Allow,
+            }],
+        };
+
+        let icmp_request = AccessRequest {
+            src: "node:a".to_owned(),
+            dst: "tag:a".to_owned(),
+            protocol: Protocol::Icmp,
+        };
+        assert_eq!(set.evaluate(&icmp_request), Decision::Allow);
+
+        let udp_request = AccessRequest {
+            src: "node:a".to_owned(),
+            dst: "tag:a".to_owned(),
+            protocol: Protocol::Udp,
+        };
+        assert_eq!(
+            set.evaluate(&udp_request),
+            Decision::Deny,
+            "the ICMP-only rule must not admit UDP traffic for tag:a"
+        );
+    }
+
+    #[test]
+    fn composite_selector_never_partially_matches_a_rule() {
+        // Real semantics pinned: a request carries EXACTLY ONE src
+        // and ONE dst selector, matched by full-string equality.
+        // There is no multi-tag/any-tag-match mode, so a composite
+        // destination string containing an allowed tag must NOT
+        // partially match the rule — it matches nothing and denies.
+        let set = PolicySet {
+            rules: vec![PolicyRule {
+                src: "*".to_owned(),
+                dst: "tag:a".to_owned(),
+                protocol: Protocol::Any,
+                action: RuleAction::Allow,
+            }],
+        };
+
+        // Control: exact selector match admits.
+        let exact = AccessRequest {
+            src: "node:a".to_owned(),
+            dst: "tag:a".to_owned(),
+            protocol: Protocol::Tcp,
+        };
+        assert_eq!(set.evaluate(&exact), Decision::Allow);
+
+        // Composite strings never partially match.
+        let mut composite = AccessRequest {
+            src: "node:a".to_owned(),
+            dst: "tag:a,tag:b".to_owned(),
+            protocol: Protocol::Tcp,
+        };
+        assert_eq!(
+            set.evaluate(&composite),
+            Decision::Deny,
+            "a composite selector must not partially match 'tag:a'"
+        );
+
+        composite.dst = "tag:ab".to_owned();
+        assert_eq!(set.evaluate(&composite), Decision::Deny);
+    }
+
+    #[test]
+    fn single_explicit_deny_rule_denies_matching_request() {
+        // Explicit deny holds: a lone DENY rule for a tuple denies
+        // the matching request — and, being the only rule, also
+        // everything else (fall-through default-deny).
+        let set = PolicySet {
+            rules: vec![PolicyRule {
+                src: "node:a".to_owned(),
+                dst: "tag:secret".to_owned(),
+                protocol: Protocol::Tcp,
+                action: RuleAction::Deny,
+            }],
+        };
+
+        let matching = AccessRequest {
+            src: "node:a".to_owned(),
+            dst: "tag:secret".to_owned(),
+            protocol: Protocol::Tcp,
+        };
+        assert_eq!(set.evaluate(&matching), Decision::Deny);
+
+        // Non-matching requests still deny via default-deny.
+        let other = AccessRequest {
+            src: "node:a".to_owned(),
+            dst: "tag:public".to_owned(),
+            protocol: Protocol::Tcp,
+        };
+        assert_eq!(set.evaluate(&other), Decision::Deny);
+    }
+
+    #[test]
+    fn policy_with_no_rules_denies() {
+        let set = PolicySet { rules: vec![] };
+        let request = AccessRequest {
+            src: "node:n".to_owned(),
+            dst: "tag:t".to_owned(),
+            protocol: Protocol::Udp,
+        };
+        assert_eq!(set.evaluate(&request), Decision::Deny);
+    }
+
+    #[test]
+    fn adding_a_rule_does_not_allow_requests_it_does_not_match() {
+        // Growing a policy never widens it beyond its rules: before
+        // the rule, everything denies. After adding an allow rule for
+        // tag:a, a request for tag:b must STILL deny — the new rule
+        // authorizes exactly its own tuple and nothing else.
+        let mut set = PolicySet { rules: vec![] };
+        let request_b = AccessRequest {
+            src: "node:n".to_owned(),
+            dst: "tag:b".to_owned(),
+            protocol: Protocol::Tcp,
+        };
+        assert_eq!(set.evaluate(&request_b), Decision::Deny);
+
+        set.rules.push(PolicyRule {
+            src: "node:n".to_owned(),
+            dst: "tag:a".to_owned(),
+            protocol: Protocol::Tcp,
+            action: RuleAction::Allow,
+        });
+        assert_eq!(
+            set.evaluate(&request_b),
+            Decision::Deny,
+            "adding a rule for tag:a must not allow tag:b"
+        );
+
+        // The added rule authorizes exactly its own tuple.
+        let request_a = AccessRequest {
+            src: "node:n".to_owned(),
+            dst: "tag:a".to_owned(),
+            protocol: Protocol::Tcp,
+        };
+        assert_eq!(set.evaluate(&request_a), Decision::Allow);
+    }
+
+    #[test]
+    fn independent_sets_from_same_rules_decide_identically() {
+        // Determinism: evaluation is a pure function of (rules,
+        // request) — no hidden per-instance state. Two independently
+        // built sets from the SAME rule list must decide every
+        // request identically.
+        let build = || PolicySet {
+            rules: vec![
+                PolicyRule {
+                    src: "node:a".to_owned(),
+                    dst: "tag:open".to_owned(),
+                    protocol: Protocol::Tcp,
+                    action: RuleAction::Allow,
+                },
+                PolicyRule {
+                    src: "node:a".to_owned(),
+                    dst: "tag:vault".to_owned(),
+                    protocol: Protocol::Any,
+                    action: RuleAction::Deny,
+                },
+            ],
+        };
+        let set_1 = build();
+        let set_2 = build();
+
+        let cases = [
+            ("node:a", "tag:open", Protocol::Tcp, Decision::Allow),
+            ("node:a", "tag:vault", Protocol::Udp, Decision::Deny),
+            ("node:b", "tag:open", Protocol::Tcp, Decision::Deny),
+            ("node:b", "tag:vault", Protocol::Tcp, Decision::Deny),
+        ];
+        for (src, dst, protocol, expected) in cases {
+            let request = AccessRequest {
+                src: src.to_owned(),
+                dst: dst.to_owned(),
+                protocol,
+            };
+            let d1 = set_1.evaluate(&request);
+            let d2 = set_2.evaluate(&request);
+            assert_eq!(d1, d2, "{src:?}→{dst:?} must decide identically");
+            assert_eq!(
+                d1, expected,
+                "{src:?}→{dst:?} must match the pinned decision"
+            );
+        }
+    }
+
+    #[test]
+    fn tcp_scoped_rule_does_not_match_udp_request_same_tag_and_dst() {
+        let set = PolicySet {
+            rules: vec![PolicyRule {
+                src: "node:a".to_owned(),
+                dst: "tag:api".to_owned(),
+                protocol: Protocol::Tcp,
+                action: RuleAction::Allow,
+            }],
+        };
+
+        let tcp_request = AccessRequest {
+            src: "node:a".to_owned(),
+            dst: "tag:api".to_owned(),
+            protocol: Protocol::Tcp,
+        };
+        assert_eq!(set.evaluate(&tcp_request), Decision::Allow);
+
+        let udp_request = AccessRequest {
+            src: "node:a".to_owned(),
+            dst: "tag:api".to_owned(),
+            protocol: Protocol::Udp,
+        };
+        assert_eq!(
+            set.evaluate(&udp_request),
+            Decision::Deny,
+            "the TCP-scoped rule must not match a UDP request for the same tag+dst"
+        );
+    }
+
+    #[test]
+    fn tcp_allow_rule_for_tag_a_denies_icmp_request_for_tag_a() {
+        let set = PolicySet {
+            rules: vec![PolicyRule {
+                src: "*".to_owned(),
+                dst: "tag:a".to_owned(),
+                protocol: Protocol::Tcp,
+                action: RuleAction::Allow,
+            }],
+        };
+
+        let tcp_request = AccessRequest {
+            src: "node:n".to_owned(),
+            dst: "tag:a".to_owned(),
+            protocol: Protocol::Tcp,
+        };
+        assert_eq!(set.evaluate(&tcp_request), Decision::Allow);
+
+        let icmp_request = AccessRequest {
+            src: "node:n".to_owned(),
+            dst: "tag:a".to_owned(),
+            protocol: Protocol::Icmp,
+        };
+        assert_eq!(
+            set.evaluate(&icmp_request),
+            Decision::Deny,
+            "the TCP-only rule must not admit ICMP traffic for tag:a"
+        );
+    }
+
+    #[test]
+    fn two_allow_rules_admit_a_and_b_and_deny_c() {
+        let set = PolicySet {
+            rules: vec![
+                PolicyRule {
+                    src: "*".to_owned(),
+                    dst: "tag:a".to_owned(),
+                    protocol: Protocol::Any,
+                    action: RuleAction::Allow,
+                },
+                PolicyRule {
+                    src: "*".to_owned(),
+                    dst: "tag:b".to_owned(),
+                    protocol: Protocol::Any,
+                    action: RuleAction::Allow,
+                },
+            ],
+        };
+
+        let mk = |dst: &str| AccessRequest {
+            src: "node:n".to_owned(),
+            dst: dst.to_owned(),
+            protocol: Protocol::Tcp,
+        };
+        assert_eq!(set.evaluate(&mk("tag:a")), Decision::Allow);
+        assert_eq!(set.evaluate(&mk("tag:b")), Decision::Allow);
+        assert_eq!(
+            set.evaluate(&mk("tag:c")),
+            Decision::Deny,
+            "tag:c is unlisted and must be denied"
+        );
+    }
+
+    #[test]
+    fn cidr_rule_matches_only_its_literal_string_not_contained_addresses() {
+        // Pinned real semantics: PolicySet selectors are exact-string
+        // matches. A CIDR-form destination ("10.0.0.0/8") is an
+        // opaque literal here — it does NOT do address containment,
+        // so "10.1.2.3" matches nothing and denies. (CIDR recognition
+        // lives in the membership GATE, where a Cidr selector means
+        // "explicitly enumerated, no membership lookup" — see
+        // SelectorKind::Cidr.) The rule admits only requests whose
+        // dst is the literal CIDR string itself.
+        let set = PolicySet {
+            rules: vec![PolicyRule {
+                src: "*".to_owned(),
+                dst: "10.0.0.0/8".to_owned(),
+                protocol: Protocol::Any,
+                action: RuleAction::Allow,
+            }],
+        };
+
+        let contained_address = AccessRequest {
+            src: "node:a".to_owned(),
+            dst: "10.1.2.3".to_owned(),
+            protocol: Protocol::Tcp,
+        };
+        assert_eq!(
+            set.evaluate(&contained_address),
+            Decision::Deny,
+            "the engine has no CIDR containment: '10.1.2.3' must not match '10.0.0.0/8'"
+        );
+
+        let outside_address = AccessRequest {
+            src: "node:a".to_owned(),
+            dst: "192.168.0.1".to_owned(),
+            protocol: Protocol::Tcp,
+        };
+        assert_eq!(set.evaluate(&outside_address), Decision::Deny);
+
+        // Control: the literal CIDR string itself matches.
+        let literal = AccessRequest {
+            src: "node:a".to_owned(),
+            dst: "10.0.0.0/8".to_owned(),
+            protocol: Protocol::Tcp,
+        };
+        assert_eq!(set.evaluate(&literal), Decision::Allow);
+    }
+
+    #[test]
+    fn endpoint_string_with_port_443_does_not_match_port_8443() {
+        // This engine has NO port dimension: selectors are opaque
+        // strings matched by full equality. Pinned here via
+        // port-bearing endpoint strings: a rule naming ":443"
+        // admits exactly that string and must not match an ":8443"
+        // variant — no prefix/range/substring widening exists.
+        let set = PolicySet {
+            rules: vec![PolicyRule {
+                src: "*".to_owned(),
+                dst: "svc:web.example:443".to_owned(),
+                protocol: Protocol::Tcp,
+                action: RuleAction::Allow,
+            }],
+        };
+
+        let p443 = AccessRequest {
+            src: "node:a".to_owned(),
+            dst: "svc:web.example:443".to_owned(),
+            protocol: Protocol::Tcp,
+        };
+        assert_eq!(set.evaluate(&p443), Decision::Allow);
+
+        let p8443 = AccessRequest {
+            src: "node:a".to_owned(),
+            dst: "svc:web.example:8443".to_owned(),
+            protocol: Protocol::Tcp,
+        };
+        assert_eq!(
+            set.evaluate(&p8443),
+            Decision::Deny,
+            "the ':443' rule must not admit the ':8443' endpoint"
+        );
+    }
+
+    #[test]
+    fn source_tag_scoped_rule_denies_request_from_other_source_tag() {
+        // Source isolation with TAG-form selectors: a rule scoped to
+        // src "tag:team-a" admits only requests FROM that source;
+        // "tag:team-b" matches no rule and denies.
+        let set = PolicySet {
+            rules: vec![PolicyRule {
+                src: "tag:team-a".to_owned(),
+                dst: "tag:data".to_owned(),
+                protocol: Protocol::Tcp,
+                action: RuleAction::Allow,
+            }],
+        };
+
+        let from_a = AccessRequest {
+            src: "tag:team-a".to_owned(),
+            dst: "tag:data".to_owned(),
+            protocol: Protocol::Tcp,
+        };
+        assert_eq!(set.evaluate(&from_a), Decision::Allow);
+
+        let from_b = AccessRequest {
+            src: "tag:team-b".to_owned(),
+            dst: "tag:data".to_owned(),
+            protocol: Protocol::Tcp,
+        };
+        assert_eq!(
+            set.evaluate(&from_b),
+            Decision::Deny,
+            "a different source tag must not match the team-a rule"
+        );
+    }
+
+    #[test]
+    fn cidr_dst_needs_no_dst_membership_but_src_still_gated() {
+        // Adversarial edge of the CIDR pin, corrected after probing:
+        // SelectorKind::Cidr exempts ONLY THE DESTINATION side from
+        // membership lookup ("explicitly enumerated network, no
+        // identity"). The SOURCE is still gated normally:
+        //   - empty directory  -> src unresolvable -> DENY (fail closed)
+        //   - src node Active  -> admitted despite no dst membership
+        //   - src node Revoked -> DENIED
+        let set = PolicySet {
+            rules: vec![PolicyRule {
+                src: "*".to_owned(),
+                dst: "10.0.0.0/8".to_owned(),
+                protocol: Protocol::Any,
+                action: RuleAction::Allow,
+            }],
+        };
+        let request = AccessRequest {
+            src: "node:a".to_owned(),
+            dst: "10.0.0.0/8".to_owned(),
+            protocol: Protocol::Tcp,
+        };
+
+        let empty_directory = MembershipDirectory::default();
+        assert_eq!(
+            set.evaluate_with_membership(&request, &empty_directory),
+            Decision::Deny,
+            "an unresolvable source must deny even toward a CIDR destination"
+        );
+
+        let mut active = MembershipDirectory::default();
+        // DOCUMENTED CONVENTION (probed empirically): a `node:X`
+        // selector is resolved against the DIRECTORY KEY X — the
+        // `node:` prefix is stripped by selector_node_id before
+        // lookup. Callers must therefore register membership under
+        // the bare node id.
+        active.set_node_status("a", MembershipStatus::Active);
+        assert_eq!(
+            set.evaluate_with_membership(&request, &active),
+            Decision::Allow,
+            "an active source is admitted; the CIDR dst needs no dst membership"
+        );
+
+        let mut revoked = MembershipDirectory::default();
+        revoked.set_node_status("a", MembershipStatus::Revoked);
+        assert_eq!(
+            set.evaluate_with_membership(&request, &revoked),
+            Decision::Deny,
+            "a revoked source must be denied even toward a CIDR destination"
+        );
+    }
+
+    #[test]
+    fn partially_revoked_tag_denies_even_when_some_members_are_active() {
+        // ALL-members semantics: a tag whose member list contains ANY
+        // non-Active node is unresolvable trust state — the whole tag
+        // denies. One good node plus one revoked node must NOT admit.
+        let set = PolicySet {
+            rules: vec![PolicyRule {
+                src: "*".to_owned(),
+                dst: "tag:servers".to_owned(),
+                protocol: Protocol::Tcp,
+                action: RuleAction::Allow,
+            }],
+        };
+
+        let mut membership = MembershipDirectory::default();
+        // Request source must itself be an active member (bare-id key
+        // convention — see the CIDR gate test).
+        membership.set_node_status("client", MembershipStatus::Active);
+        membership.set_node_status("node-good", MembershipStatus::Active);
+        membership.set_node_status("node-revoked", MembershipStatus::Revoked);
+        membership.set_selector_members(
+            "tag:servers",
+            vec!["node-good".to_owned(), "node-revoked".to_owned()],
+        );
+
+        let request = AccessRequest {
+            src: "node:client".to_owned(),
+            dst: "tag:servers".to_owned(),
+            protocol: Protocol::Tcp,
+        };
+        assert_eq!(
+            set.evaluate_with_membership(&request, &membership),
+            Decision::Deny,
+            "a tag with any revoked member must deny"
+        );
+
+        // Control: same tag with BOTH members active admits.
+        let mut healthy = MembershipDirectory::default();
+        healthy.set_node_status("client", MembershipStatus::Active);
+        healthy.set_node_status("node-good", MembershipStatus::Active);
+        healthy.set_node_status("node-revoked", MembershipStatus::Active);
+        healthy.set_selector_members(
+            "tag:servers",
+            vec!["node-good".to_owned(), "node-revoked".to_owned()],
+        );
+        assert_eq!(
+            set.evaluate_with_membership(&request, &healthy),
+            Decision::Allow
+        );
+    }
+
+    #[test]
+    fn evaluate_with_membership_falls_through_to_terminal_default_deny_when_no_rule_matches() {
+        // Terminal default-deny pin: the membership gate ADMITS the
+        // request (both endpoints Active) and a rule IS present whose
+        // selectors resolve cleanly against the directory — yet nothing
+        // matches the request tuple. The only correct outcome is the
+        // fall-through Decision::Deny at the end of
+        // evaluate_with_membership; flipping it to Allow must fail
+        // this test.
+        let set = PolicySet {
+            rules: vec![PolicyRule {
+                src: "*".to_owned(),
+                dst: "tag:other-servers".to_owned(),
+                protocol: Protocol::Tcp,
+                action: RuleAction::Allow,
+            }],
+        };
+
+        let mut membership = MembershipDirectory::default();
+        // Bare-id key convention (see the CIDR gate test above).
+        membership.set_node_status("a", MembershipStatus::Active);
+        membership.set_node_status("b", MembershipStatus::Active);
+        // The rule's dst tag resolves to an ACTIVE member, so the rule
+        // passes its OWN membership gate too — the deny below comes
+        // purely from selector non-match, not a trust-state skip.
+        membership.set_node_status("member-of-other-tag", MembershipStatus::Active);
+        membership
+            .set_selector_members("tag:other-servers", vec!["member-of-other-tag".to_owned()]);
+
+        let request = AccessRequest {
+            src: "node:a".to_owned(),
+            dst: "node:b".to_owned(),
+            protocol: Protocol::Tcp,
+        };
+        assert_eq!(
+            set.evaluate_with_membership(&request, &membership),
+            Decision::Deny,
+            "an admitted request matched by no rule must fall through to the terminal default-deny"
+        );
+    }
+
+    #[test]
+    fn removing_a_tag_from_the_acl_revokes_previously_allowed_requests() {
+        // Revocation takes effect with no stale allow: while
+        // tag:ephemeral has an active member, the request admits.
+        // Once the ACL entry is REMOVED (empty member list), the
+        // same request must deny — removal cannot leave a stale
+        // authorization behind.
+        let set = PolicySet {
+            rules: vec![PolicyRule {
+                src: "*".to_owned(),
+                dst: "tag:ephemeral".to_owned(),
+                protocol: Protocol::Tcp,
+                action: RuleAction::Allow,
+            }],
+        };
+        let request = AccessRequest {
+            src: "node:client".to_owned(),
+            dst: "tag:ephemeral".to_owned(),
+            protocol: Protocol::Tcp,
+        };
+
+        let mut membership = MembershipDirectory::default();
+        membership.set_node_status("client", MembershipStatus::Active);
+        membership.set_node_status("node-x", MembershipStatus::Active);
+        membership.set_selector_members("tag:ephemeral", vec!["node-x".to_owned()]);
+        assert_eq!(
+            set.evaluate_with_membership(&request, &membership),
+            Decision::Allow
+        );
+
+        // Remove the ACL entry: overwrite with an empty member list.
+        membership.set_selector_members("tag:ephemeral", Vec::<String>::new());
+        assert_eq!(
+            set.evaluate_with_membership(&request, &membership),
+            Decision::Deny,
+            "a removed ACL entry must revoke previously allowed access"
+        );
+    }
+
+    #[test]
+    fn contextual_engine_revokes_on_acl_removal_like_the_plain_engine() {
+        // Cross-engine consistency: ACL removal must revoke in BOTH
+        // evaluators. The contextual rule names Mesh explicitly so
+        // the only variable across the two phases is the membership
+        // entry itself.
+        let set = ContextualPolicySet {
+            rules: vec![ContextualPolicyRule {
+                src: "*".to_owned(),
+                dst: "tag:ephemeral".to_owned(),
+                protocol: Protocol::Tcp,
+                action: RuleAction::Allow,
+                contexts: vec![TrafficContext::Mesh],
+            }],
+        };
+        let request = AccessRequest {
+            src: "node:client".to_owned(),
+            dst: "tag:ephemeral".to_owned(),
+            protocol: Protocol::Tcp,
+        };
+        let contextual_request = ContextualAccessRequest {
+            src: "node:client".to_owned(),
+            dst: "tag:ephemeral".to_owned(),
+            protocol: Protocol::Tcp,
+            context: TrafficContext::Mesh,
+        };
+
+        let mut membership = MembershipDirectory::default();
+        membership.set_node_status("client", MembershipStatus::Active);
+        membership.set_node_status("node-x", MembershipStatus::Active);
+        membership.set_selector_members("tag:ephemeral", vec!["node-x".to_owned()]);
+
+        let plain_set = PolicySet {
+            rules: vec![PolicyRule {
+                src: "*".to_owned(),
+                dst: "tag:ephemeral".to_owned(),
+                protocol: Protocol::Tcp,
+                action: RuleAction::Allow,
+            }],
+        };
+
+        // Phase 1: ACL present — both engines admit.
+        assert_eq!(
+            plain_set.evaluate_with_membership(&request, &membership),
+            Decision::Allow
+        );
+        assert_eq!(
+            set.evaluate_with_membership(&contextual_request, &membership),
+            Decision::Allow
+        );
+
+        // Phase 2: ACL entry removed — both engines must deny.
+        membership.set_selector_members("tag:ephemeral", Vec::<String>::new());
+        assert_eq!(
+            plain_set.evaluate_with_membership(&request, &membership),
+            Decision::Deny
+        );
+        assert_eq!(
+            set.evaluate_with_membership(&contextual_request, &membership),
+            Decision::Deny,
+            "the contextual engine must revoke on ACL removal like the plain engine"
+        );
+    }
+
+    #[test]
+    fn contextual_policy_defaults_to_deny_in_shared_contexts() {
+        let set = ContextualPolicySet::default();
+        let request = ContextualAccessRequest {
+            src: "group:family".to_owned(),
+            dst: "tag:servers".to_owned(),
+            protocol: Protocol::Tcp,
+            context: TrafficContext::SharedExit,
+        };
+        assert_eq!(set.evaluate(&request), Decision::Deny);
+    }
+
+    #[test]
+    fn protocol_filter_is_preserved_for_shared_exit_context() {
+        let set = ContextualPolicySet {
+            rules: vec![
+                ContextualPolicyRule {
+                    src: "group:family".to_owned(),
+                    dst: "tag:servers".to_owned(),
+                    protocol: Protocol::Tcp,
+                    action: RuleAction::Allow,
+                    contexts: vec![TrafficContext::SharedExit],
+                },
+                ContextualPolicyRule {
+                    src: "*".to_owned(),
+                    dst: "*".to_owned(),
+                    protocol: Protocol::Any,
+                    action: RuleAction::Deny,
+                    contexts: vec![
+                        TrafficContext::Mesh,
+                        TrafficContext::SharedSubnetRouter,
+                        TrafficContext::SharedExit,
+                    ],
+                },
+            ],
+        };
+
+        let tcp_request = ContextualAccessRequest {
+            src: "group:family".to_owned(),
+            dst: "tag:servers".to_owned(),
+            protocol: Protocol::Tcp,
+            context: TrafficContext::SharedExit,
+        };
+        let udp_request = ContextualAccessRequest {
+            src: "group:family".to_owned(),
+            dst: "tag:servers".to_owned(),
+            protocol: Protocol::Udp,
+            context: TrafficContext::SharedExit,
+        };
+
+        assert_eq!(set.evaluate(&tcp_request), Decision::Allow);
+        assert_eq!(set.evaluate(&udp_request), Decision::Deny);
+    }
+
+    #[test]
+    fn contextual_policy_does_not_widen_between_shared_router_and_exit() {
+        let set = ContextualPolicySet {
+            rules: vec![ContextualPolicyRule {
+                src: "group:family".to_owned(),
+                dst: "tag:servers".to_owned(),
+                protocol: Protocol::Icmp,
+                action: RuleAction::Allow,
+                contexts: vec![TrafficContext::SharedSubnetRouter],
+            }],
+        };
+
+        let router_request = ContextualAccessRequest {
+            src: "group:family".to_owned(),
+            dst: "tag:servers".to_owned(),
+            protocol: Protocol::Icmp,
+            context: TrafficContext::SharedSubnetRouter,
+        };
+        let exit_request = ContextualAccessRequest {
+            src: "group:family".to_owned(),
+            dst: "tag:servers".to_owned(),
+            protocol: Protocol::Icmp,
+            context: TrafficContext::SharedExit,
+        };
+
+        assert_eq!(set.evaluate(&router_request), Decision::Allow);
+        assert_eq!(set.evaluate(&exit_request), Decision::Deny);
+    }
+
+    #[test]
+    fn rollout_controller_rejects_allow_all_and_supports_rollback() {
+        let mut controller = PolicyRolloutController::default();
+
+        let invalid_policy = ContextualPolicySet {
+            rules: vec![ContextualPolicyRule {
+                src: "*".to_owned(),
+                dst: "*".to_owned(),
+                protocol: Protocol::Any,
+                action: RuleAction::Allow,
+                contexts: vec![
+                    TrafficContext::Mesh,
+                    TrafficContext::SharedSubnetRouter,
+                    TrafficContext::SharedExit,
+                ],
+            }],
+        };
+        let rejected_result = controller.stage_revision("rev-blocked".to_owned(), invalid_policy);
+        assert_eq!(rejected_result.err(), Some(RolloutError::UnsafeAllowAll));
+
+        let safe_policy_v1 = ContextualPolicySet {
+            rules: vec![ContextualPolicyRule {
+                src: "group:family".to_owned(),
+                dst: "tag:servers".to_owned(),
+                protocol: Protocol::Tcp,
+                action: RuleAction::Allow,
+                contexts: vec![TrafficContext::Mesh],
+            }],
+        };
+        controller
+            .stage_revision("rev-1".to_owned(), safe_policy_v1)
+            .expect("safe revision should stage");
+        controller.promote_canary().expect("canary should promote");
+        assert_eq!(controller.active_revision(), Some("rev-1"));
+
+        let safe_policy_v2 = ContextualPolicySet {
+            rules: vec![ContextualPolicyRule {
+                src: "group:family".to_owned(),
+                dst: "tag:servers".to_owned(),
+                protocol: Protocol::Udp,
+                action: RuleAction::Allow,
+                contexts: vec![TrafficContext::Mesh],
+            }],
+        };
+        controller
+            .stage_revision("rev-2".to_owned(), safe_policy_v2)
+            .expect("second safe revision should stage");
+        controller.promote_canary().expect("canary should promote");
+        assert_eq!(controller.active_revision(), Some("rev-2"));
+
+        controller
+            .rollback_to("rev-1")
+            .expect("rollback should target known revision");
+        assert_eq!(controller.active_revision(), Some("rev-1"));
+    }
+
+    #[test]
+    fn membership_aware_contextual_policy_denies_revoked_and_unknown_nodes() {
+        let set = ContextualPolicySet {
+            rules: vec![ContextualPolicyRule {
+                src: "user:local".to_owned(),
+                dst: "node:node-exit".to_owned(),
+                protocol: Protocol::Any,
+                action: RuleAction::Allow,
+                contexts: vec![TrafficContext::SharedExit],
+            }],
+        };
+
+        let request = ContextualAccessRequest {
+            src: "user:local".to_owned(),
+            dst: "node:node-exit".to_owned(),
+            protocol: Protocol::Tcp,
+            context: TrafficContext::SharedExit,
+        };
+
+        let unknown_membership = MembershipDirectory::default();
+        assert_eq!(
+            set.evaluate_with_membership(&request, &unknown_membership),
+            Decision::Deny
+        );
+
+        let mut revoked_membership = MembershipDirectory::default();
+        revoked_membership.set_node_status("local-operator", MembershipStatus::Active);
+        revoked_membership.set_node_status("node-exit", MembershipStatus::Revoked);
+        revoked_membership.set_selector_members("user:local", ["local-operator"]);
+        assert_eq!(
+            set.evaluate_with_membership(&request, &revoked_membership),
+            Decision::Deny
+        );
+
+        let mut active_membership = MembershipDirectory::default();
+        active_membership.set_node_status("local-operator", MembershipStatus::Active);
+        active_membership.set_node_status("node-exit", MembershipStatus::Active);
+        active_membership.set_selector_members("user:local", ["local-operator"]);
+        assert_eq!(
+            set.evaluate_with_membership(&request, &active_membership),
+            Decision::Allow
+        );
+    }
+
+    #[test]
+    fn membership_aware_policy_preserves_protocol_filters() {
+        let set = ContextualPolicySet {
+            rules: vec![ContextualPolicyRule {
+                src: "user:local".to_owned(),
+                dst: "node:node-a".to_owned(),
+                protocol: Protocol::Tcp,
+                action: RuleAction::Allow,
+                contexts: vec![TrafficContext::Mesh],
+            }],
+        };
+        let mut membership = MembershipDirectory::default();
+        membership.set_node_status("local-operator", MembershipStatus::Active);
+        membership.set_node_status("node-a", MembershipStatus::Active);
+        membership.set_selector_members("user:local", ["local-operator"]);
+
+        let tcp = ContextualAccessRequest {
+            src: "user:local".to_owned(),
+            dst: "node:node-a".to_owned(),
+            protocol: Protocol::Tcp,
+            context: TrafficContext::Mesh,
+        };
+        let udp = ContextualAccessRequest {
+            src: "user:local".to_owned(),
+            dst: "node:node-a".to_owned(),
+            protocol: Protocol::Udp,
+            context: TrafficContext::Mesh,
+        };
+
+        assert_eq!(
+            set.evaluate_with_membership(&tcp, &membership),
+            Decision::Allow
+        );
+        assert_eq!(
+            set.evaluate_with_membership(&udp, &membership),
+            Decision::Deny
+        );
+    }
+
+    #[test]
+    fn membership_aware_policy_denies_node_selectors_when_directory_empty() {
+        let set = PolicySet {
+            rules: vec![PolicyRule {
+                src: "node:node-a".to_owned(),
+                dst: "node:node-b".to_owned(),
+                protocol: Protocol::Any,
+                action: RuleAction::Allow,
+            }],
+        };
+        let request = AccessRequest {
+            src: "node:node-a".to_owned(),
+            dst: "node:node-b".to_owned(),
+            protocol: Protocol::Tcp,
+        };
+        let membership = MembershipDirectory::default();
+
+        assert!(!membership.is_populated());
+        assert_eq!(
+            set.evaluate_with_membership(&request, &membership),
+            Decision::Deny
+        );
+    }
+
+    #[test]
+    fn wildcard_rule_does_not_bypass_revoked_node_request_membership() {
+        let set = PolicySet {
+            rules: vec![PolicyRule {
+                src: "*".to_owned(),
+                dst: "*".to_owned(),
+                protocol: Protocol::Any,
+                action: RuleAction::Allow,
+            }],
+        };
+        let request = AccessRequest {
+            src: "node:revoked-node".to_owned(),
+            dst: "node:active-node".to_owned(),
+            protocol: Protocol::Tcp,
+        };
+        let mut membership = MembershipDirectory::default();
+        membership.set_node_status("revoked-node", MembershipStatus::Revoked);
+        membership.set_node_status("active-node", MembershipStatus::Active);
+
+        assert_eq!(
+            set.evaluate_with_membership(&request, &membership),
+            Decision::Deny
+        );
+    }
+
+    #[test]
+    fn non_node_selectors_require_membership_resolution() {
+        let set = PolicySet {
+            rules: vec![PolicyRule {
+                src: "group:family".to_owned(),
+                dst: "tag:servers".to_owned(),
+                protocol: Protocol::Any,
+                action: RuleAction::Allow,
+            }],
+        };
+        let request = AccessRequest {
+            src: "group:family".to_owned(),
+            dst: "tag:servers".to_owned(),
+            protocol: Protocol::Tcp,
+        };
+
+        let mut unresolved = MembershipDirectory::default();
+        unresolved.set_node_status("node-a", MembershipStatus::Active);
+        unresolved.set_node_status("node-server", MembershipStatus::Active);
+        assert_eq!(
+            set.evaluate_with_membership(&request, &unresolved),
+            Decision::Deny,
+            "unmapped non-node selectors must fail closed"
+        );
+
+        let mut with_revoked_member = MembershipDirectory::default();
+        with_revoked_member.set_node_status("node-a", MembershipStatus::Revoked);
+        with_revoked_member.set_node_status("node-server", MembershipStatus::Active);
+        with_revoked_member.set_selector_members("group:family", ["node-a"]);
+        with_revoked_member.set_selector_members("tag:servers", ["node-server"]);
+        assert_eq!(
+            set.evaluate_with_membership(&request, &with_revoked_member),
+            Decision::Deny,
+            "revoked selector member must deny the grouped allow rule"
+        );
+
+        let mut active = MembershipDirectory::default();
+        active.set_node_status("node-a", MembershipStatus::Active);
+        active.set_node_status("node-server", MembershipStatus::Active);
+        active.set_selector_members("group:family", ["node-a"]);
+        active.set_selector_members("tag:servers", ["node-server"]);
+        assert_eq!(
+            set.evaluate_with_membership(&request, &active),
+            Decision::Allow
+        );
+    }
+
+    #[test]
+    fn literal_route_destinations_do_not_require_membership_resolution() {
+        let set = ContextualPolicySet {
+            rules: vec![ContextualPolicyRule {
+                src: "user:local".to_owned(),
+                dst: "*".to_owned(),
+                protocol: Protocol::Any,
+                action: RuleAction::Allow,
+                contexts: vec![TrafficContext::Mesh],
+            }],
+        };
+        let request = ContextualAccessRequest {
+            src: "user:local".to_owned(),
+            dst: "100.64.0.2/32".to_owned(),
+            protocol: Protocol::Any,
+            context: TrafficContext::Mesh,
+        };
+        let mut membership = MembershipDirectory::default();
+        membership.set_node_status("local-operator", MembershipStatus::Active);
+        membership.set_selector_members("user:local", ["local-operator"]);
+
+        assert_eq!(
+            set.evaluate_with_membership(&request, &membership),
+            Decision::Allow
+        );
+    }
+
+    /// M5: A revoked node's traffic must be denied even when a permissive ACL
+    /// rule would otherwise allow it (revocation check runs before rule eval).
+    #[test]
+    fn test_revoked_node_acl_denied_before_rule_evaluation() {
+        // Wildcard allow-all rule — most permissive possible
+        let set = ContextualPolicySet {
+            rules: vec![ContextualPolicyRule {
+                src: "*".to_owned(),
+                dst: "node:revoked-node".to_owned(),
+                protocol: Protocol::Any,
+                action: RuleAction::Allow,
+                contexts: vec![TrafficContext::Mesh],
+            }],
+        };
+        let request = ContextualAccessRequest {
+            src: "user:alice".to_owned(),
+            dst: "node:revoked-node".to_owned(),
+            protocol: Protocol::Tcp,
+            context: TrafficContext::Mesh,
+        };
+
+        let mut membership = MembershipDirectory::default();
+        membership.set_node_status("revoked-node", MembershipStatus::Revoked);
+
+        // Must deny despite the permissive rule
+        assert_eq!(
+            set.evaluate_with_membership(&request, &membership),
+            Decision::Deny,
+            "revoked node must be denied even with a permissive allow rule"
+        );
+    }
+
+    /// D13.b E2: an empty policy set denies service-context access
+    /// (the engine's `Decision::Deny` default covers the service
+    /// contexts exactly like the dataplane contexts).
+    #[test]
+    fn service_contexts_default_to_deny_on_empty_policy() {
+        let set = ContextualPolicySet::default();
+        for context in [TrafficContext::NasService, TrafficContext::LlmService] {
+            let request = ContextualAccessRequest {
+                src: "node:laptop-1".to_owned(),
+                dst: "node:service-host".to_owned(),
+                protocol: Protocol::Tcp,
+                context,
+            };
+            assert_eq!(
+                set.evaluate(&request),
+                Decision::Deny,
+                "empty policy must deny {context:?}"
+            );
+        }
+    }
+
+    /// D13.b E2: an explicit (peer → NasService) allow grants exactly
+    /// that peer and exactly that service — a different peer stays
+    /// denied, and the same peer stays denied for `LlmService`
+    /// (no cross-service widening).
+    #[test]
+    fn service_allow_is_scoped_to_peer_and_service() {
+        let set = ContextualPolicySet {
+            rules: vec![ContextualPolicyRule {
+                src: "node:laptop-1".to_owned(),
+                dst: "node:nas-host".to_owned(),
+                protocol: Protocol::Tcp,
+                action: RuleAction::Allow,
+                contexts: vec![TrafficContext::NasService],
+            }],
+        };
+
+        let allowed_peer = ContextualAccessRequest {
+            src: "node:laptop-1".to_owned(),
+            dst: "node:nas-host".to_owned(),
+            protocol: Protocol::Tcp,
+            context: TrafficContext::NasService,
+        };
+        let other_peer = ContextualAccessRequest {
+            src: "node:laptop-2".to_owned(),
+            ..allowed_peer.clone()
+        };
+        let other_service = ContextualAccessRequest {
+            context: TrafficContext::LlmService,
+            ..allowed_peer.clone()
+        };
+
+        assert_eq!(set.evaluate(&allowed_peer), Decision::Allow);
+        assert_eq!(
+            set.evaluate(&other_peer),
+            Decision::Deny,
+            "allow for laptop-1 must not leak to laptop-2"
+        );
+        assert_eq!(
+            set.evaluate(&other_service),
+            Decision::Deny,
+            "NasService allow must not widen to LlmService"
+        );
+    }
+
+    /// D13.b hazard pin: a rule with an EMPTY `contexts` list is the
+    /// legacy "all dataplane contexts" form. It matches
+    /// Mesh/SharedSubnetRouter/SharedExit but deliberately does NOT
+    /// match the service contexts — a pre-D13 wildcard-context rule
+    /// must never silently start granting NAS/LLM application access
+    /// (see `context_matches`).
+    #[test]
+    fn empty_contexts_rule_matches_dataplane_but_never_service_contexts() {
+        let set = ContextualPolicySet {
+            rules: vec![ContextualPolicyRule {
+                src: "group:family".to_owned(),
+                dst: "tag:servers".to_owned(),
+                protocol: Protocol::Any,
+                action: RuleAction::Allow,
+                contexts: vec![],
+            }],
+        };
+
+        let request_in = |context| ContextualAccessRequest {
+            src: "group:family".to_owned(),
+            dst: "tag:servers".to_owned(),
+            protocol: Protocol::Tcp,
+            context,
+        };
+
+        for dataplane_context in [
+            TrafficContext::Mesh,
+            TrafficContext::SharedSubnetRouter,
+            TrafficContext::SharedExit,
+        ] {
+            assert_eq!(
+                set.evaluate(&request_in(dataplane_context)),
+                Decision::Allow,
+                "legacy empty-contexts rule must keep matching {dataplane_context:?}"
+            );
+        }
+        for service_context in [TrafficContext::NasService, TrafficContext::LlmService] {
+            assert_eq!(
+                set.evaluate(&request_in(service_context)),
+                Decision::Deny,
+                "legacy empty-contexts rule must never match {service_context:?}"
+            );
+        }
+    }
+
+    /// D13.b E2: the membership gate runs for service contexts too —
+    /// a revoked or unknown `node:*` selector is denied even when a
+    /// permissive allow rule names the service context.
+    #[test]
+    fn service_context_membership_gate_denies_revoked_and_unknown_peers() {
+        let set = ContextualPolicySet {
+            rules: vec![ContextualPolicyRule {
+                src: "*".to_owned(),
+                dst: "node:nas-host".to_owned(),
+                protocol: Protocol::Any,
+                action: RuleAction::Allow,
+                contexts: vec![TrafficContext::NasService],
+            }],
+        };
+        let request = ContextualAccessRequest {
+            src: "node:peer-1".to_owned(),
+            dst: "node:nas-host".to_owned(),
+            protocol: Protocol::Tcp,
+            context: TrafficContext::NasService,
+        };
+
+        let mut revoked_membership = MembershipDirectory::default();
+        revoked_membership.set_node_status("peer-1", MembershipStatus::Revoked);
+        revoked_membership.set_node_status("nas-host", MembershipStatus::Active);
+        assert_eq!(
+            set.evaluate_with_membership(&request, &revoked_membership),
+            Decision::Deny,
+            "revoked peer must be denied service access despite the allow rule"
+        );
+
+        let mut unknown_membership = MembershipDirectory::default();
+        unknown_membership.set_node_status("nas-host", MembershipStatus::Active);
+        assert_eq!(
+            set.evaluate_with_membership(&request, &unknown_membership),
+            Decision::Deny,
+            "unknown peer must be denied service access despite the allow rule"
+        );
+
+        let mut active_membership = MembershipDirectory::default();
+        active_membership.set_node_status("peer-1", MembershipStatus::Active);
+        active_membership.set_node_status("nas-host", MembershipStatus::Active);
+        assert_eq!(
+            set.evaluate_with_membership(&request, &active_membership),
+            Decision::Allow,
+            "active peer proceeds to rule evaluation"
+        );
+    }
+
+    #[test]
+    fn is_service_context_truth_table() {
+        assert!(!TrafficContext::Mesh.is_service_context());
+        assert!(!TrafficContext::SharedSubnetRouter.is_service_context());
+        assert!(!TrafficContext::SharedExit.is_service_context());
+        assert!(TrafficContext::NasService.is_service_context());
+        assert!(TrafficContext::LlmService.is_service_context());
+    }
+
+    /// D13.b: scope model-restriction truth table — deny-on-absent.
+    /// `Default` (a bare selector line) denies every model; the
+    /// explicit `unrestricted` marker permits any model;
+    /// `Some(list)` permits only the listed models, and
+    /// `Some(empty)` permits none.
+    #[test]
+    fn llm_access_scope_permits_model_truth_table() {
+        let deny_all = LlmAccessScope::default();
+        assert!(!deny_all.unrestricted);
+        assert!(
+            !deny_all.permits_model("any-model"),
+            "deny-on-absent: a scope with no model list and no marker denies"
+        );
+
+        let marker = LlmAccessScope::unrestricted();
+        assert!(marker.permits_model("any-model"));
+        assert!(marker.permits_model("another-model"));
+
+        let listed = LlmAccessScope {
+            allowed_models: Some(vec!["small-model".to_owned(), "code-model".to_owned()]),
+            ..LlmAccessScope::default()
+        };
+        assert!(listed.permits_model("small-model"));
+        assert!(listed.permits_model("code-model"));
+        assert!(!listed.permits_model("big-model"));
+
+        let none_allowed = LlmAccessScope {
+            allowed_models: Some(vec![]),
+            ..LlmAccessScope::default()
+        };
+        assert!(
+            !none_allowed.permits_model("small-model"),
+            "an explicit empty model list must deny every model"
+        );
+    }
+
+    /// Deny-on-absent: the explicit `unrestricted` marker is the only
+    /// full-access scope, and the mid-stream narrowing check treats
+    /// losing the marker, dropping a model, or lowering a limit as a
+    /// narrowing (sever), while an equal-or-wider scope is not one.
+    #[test]
+    fn llm_access_scope_unrestricted_marker_and_narrowing_detection() {
+        let marker = LlmAccessScope::unrestricted();
+        assert!(marker.is_at_least_as_permissive_as(&marker));
+        // Losing the marker is a narrowing, whatever replaces it.
+        assert!(
+            !LlmAccessScope::default().is_at_least_as_permissive_as(&marker),
+            "replacing `unrestricted` with any scoped scope must count as a narrowing"
+        );
+        let scoped = LlmAccessScope {
+            allowed_models: Some(vec!["small-model".to_owned()]),
+            max_tokens_per_window: Some(100),
+            max_requests_per_minute: Some(5),
+            unrestricted: false,
+        };
+        // Equal scope is not a narrowing.
+        assert!(scoped.is_at_least_as_permissive_as(&scoped));
+        // Widening is not a narrowing.
+        let wider = LlmAccessScope {
+            allowed_models: Some(vec!["small-model".to_owned(), "big-model".to_owned()]),
+            max_tokens_per_window: Some(200),
+            max_requests_per_minute: Some(10),
+            unrestricted: false,
+        };
+        assert!(wider.is_at_least_as_permissive_as(&scoped));
+        // Dropping a model, lowering a quota, or lowering the rate
+        // each narrow on their own axis.
+        let fewer_models = LlmAccessScope {
+            allowed_models: Some(vec![]),
+            ..scoped.clone()
+        };
+        assert!(!fewer_models.is_at_least_as_permissive_as(&scoped));
+        let lower_quota = LlmAccessScope {
+            max_tokens_per_window: Some(99),
+            ..scoped.clone()
+        };
+        assert!(!lower_quota.is_at_least_as_permissive_as(&scoped));
+        let lower_rate = LlmAccessScope {
+            max_requests_per_minute: Some(4),
+            ..scoped.clone()
+        };
+        assert!(!lower_rate.is_at_least_as_permissive_as(&scoped));
+        // Dropping a limit altogether removes a ceiling: wider, not
+        // narrower, on that axis.
+        let no_limits = LlmAccessScope {
+            max_tokens_per_window: None,
+            max_requests_per_minute: None,
+            ..scoped.clone()
+        };
+        assert!(no_limits.is_at_least_as_permissive_as(&scoped));
+        // A deny-all baseline is trivially matched by anything
+        // equally scoped (no model grant to lose).
+        let deny_all = LlmAccessScope::default();
+        assert!(deny_all.is_at_least_as_permissive_as(&deny_all));
+    }
+
+    /// D13.b: scope lookup follows the peer's selector specificity —
+    /// the FIRST selector in `peer_selectors` that has an entry wins
+    /// (node beats group because the caller lists node first), and a
+    /// peer with no entry keeps the unrestricted grant (`None`).
+    #[test]
+    fn llm_scope_policy_scope_for_prefers_most_specific_selector() {
+        let node_scope = LlmAccessScope {
+            allowed_models: Some(vec!["small-model".to_owned()]),
+            ..LlmAccessScope::default()
+        };
+        let group_scope = LlmAccessScope {
+            allowed_models: Some(vec!["small-model".to_owned(), "big-model".to_owned()]),
+            ..LlmAccessScope::default()
+        };
+        let policy = LlmScopePolicy {
+            entries: vec![
+                ("group:family".to_owned(), group_scope.clone()),
+                ("node:laptop-1".to_owned(), node_scope.clone()),
+            ],
+        };
+
+        let node_selectors = vec!["node:laptop-1".to_owned(), "group:family".to_owned()];
+        assert_eq!(
+            policy.scope_for(&node_selectors),
+            Some(&node_scope),
+            "node entry must win even though the group entry is listed first"
+        );
+
+        let group_only_selectors = vec!["node:laptop-2".to_owned(), "group:family".to_owned()];
+        assert_eq!(policy.scope_for(&group_only_selectors), Some(&group_scope));
+
+        let unmatched_selectors = vec!["node:laptop-3".to_owned(), "group:guests".to_owned()];
+        assert_eq!(
+            policy.scope_for(&unmatched_selectors),
+            None,
+            "no entry resolves to None, which the gateway denies (deny-on-absent)"
+        );
+    }
+
+    /// M5: An active node's traffic proceeds to rule evaluation normally.
+    #[test]
+    fn test_active_node_acl_proceeds_to_rule_evaluation() {
+        let set = ContextualPolicySet {
+            rules: vec![ContextualPolicyRule {
+                src: "user:alice".to_owned(),
+                dst: "node:active-node".to_owned(),
+                protocol: Protocol::Tcp,
+                action: RuleAction::Allow,
+                contexts: vec![TrafficContext::Mesh],
+            }],
+        };
+        let request = ContextualAccessRequest {
+            src: "user:alice".to_owned(),
+            dst: "node:active-node".to_owned(),
+            protocol: Protocol::Tcp,
+            context: TrafficContext::Mesh,
+        };
+
+        let mut membership = MembershipDirectory::default();
+        membership.set_node_status("alice-node", MembershipStatus::Active);
+        membership.set_node_status("active-node", MembershipStatus::Active);
+        membership.set_selector_members("user:alice", ["alice-node"]);
+
+        // Active node — rule evaluation runs and the allow rule fires
+        assert_eq!(
+            set.evaluate_with_membership(&request, &membership),
+            Decision::Allow,
+            "active node must proceed to rule evaluation"
+        );
+    }
+
+    /// POL-03: an empty identity must never be admitted.
+    ///
+    /// Pre-fix `selector_matches("*", "")` was true and
+    /// the former `selector_requires_membership("")` was false, so a request carrying an empty
+    /// src or dst skipped the revocation gate entirely and was then admitted by any
+    /// wildcard allow rule — a fail-open on absent trust state, which
+    /// `CLAUDE.md` §10.4 explicitly forbids ("empty/missing/malformed → deny").
+    #[test]
+    fn empty_identity_is_never_allowed_pol03() {
+        let set = PolicySet {
+            rules: vec![PolicyRule {
+                src: "*".to_owned(),
+                dst: "*".to_owned(),
+                protocol: Protocol::Any,
+                action: RuleAction::Allow,
+            }],
+        };
+
+        for (src, dst, label) in [
+            ("", "node:b", "empty src"),
+            ("node:a", "", "empty dst"),
+            ("", "", "both empty"),
+        ] {
+            let request = AccessRequest {
+                src: src.to_owned(),
+                dst: dst.to_owned(),
+                protocol: Protocol::Tcp,
+            };
+            assert_eq!(
+                set.evaluate(&request),
+                Decision::Deny,
+                "{label} must be denied even under a wildcard allow rule"
+            );
+
+            // And with the membership gate engaged, for the same reason.
+            let mut membership = MembershipDirectory::default();
+            membership.set_node_status("a", MembershipStatus::Active);
+            membership.set_node_status("b", MembershipStatus::Active);
+            assert_eq!(
+                set.evaluate_with_membership(&request, &membership),
+                Decision::Deny,
+                "{label} must be denied on the membership-aware path too"
+            );
+        }
+    }
+
+    /// The rule-side half of the empty-selector guard is behaviourally
+    /// redundant under equality matching (documented at the function), so no
+    /// behavioral test can distinguish its removal. Source-grep pins it the
+    /// way CRY-11 pins the seed wipe: if matching ever gains glob/prefix
+    /// semantics, this guard becomes load-bearing and must still be present.
+    #[test]
+    fn selector_matches_keeps_its_local_empty_guard() {
+        let body = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/lib.rs"))
+            .expect("policy source readable");
+        let start = body
+            .find("fn selector_matches(")
+            .expect("selector_matches must exist");
+        let window = &body[start..(start + 4_000).min(body.len())];
+        assert!(
+            window.contains("if rule_value.is_empty() || candidate.is_empty() {"),
+            "selector_matches must keep its local both-sides-empty guard"
+        );
+        let guard = window
+            .find("if rule_value.is_empty() || candidate.is_empty() {")
+            .expect("guard present");
+        let closing = window[guard..]
+            .find("return false;")
+            .expect("guard must return false");
+        // The false return must be INSIDE the guard, not after it.
+        assert!(
+            guard + closing < guard + 120,
+            "the empty guard must return false directly"
+        );
+    }
+
+    /// Per-variant classification pin for `is_service_context`: the
+    /// three dataplane contexts are NOT service contexts and both
+    /// D13 hosting contexts ARE. Pins the predicate directly so an
+    /// inversion or missed variant is caught at the classifier, not
+    /// only through downstream rule matching.
+    #[test]
+    fn is_service_context_classifies_every_variant() {
+        assert!(!TrafficContext::Mesh.is_service_context());
+        assert!(!TrafficContext::SharedSubnetRouter.is_service_context());
+        assert!(!TrafficContext::SharedExit.is_service_context());
+        assert!(TrafficContext::NasService.is_service_context());
+        assert!(TrafficContext::LlmService.is_service_context());
+    }
+
+    /// POL-03: a rule whose selector is accidentally empty must be inert, not
+    /// dangerously permissive — it must not match an empty request field.
+    #[test]
+    fn empty_rule_selector_matches_nothing_pol03() {
+        let set = PolicySet {
+            rules: vec![PolicyRule {
+                src: String::new(),
+                dst: String::new(),
+                protocol: Protocol::Any,
+                action: RuleAction::Allow,
+            }],
+        };
+
+        // Both-empty: covered by either half of the guard.
+        assert_eq!(
+            set.evaluate(&AccessRequest {
+                src: String::new(),
+                dst: String::new(),
+                protocol: Protocol::Tcp,
+            }),
+            Decision::Deny,
+            "an empty rule selector must not match an empty request field"
+        );
+
+        // Empty RULE against a NON-empty request. Note this does NOT pin the
+        // rule-side guard: an empty rule value fails equality anyway, so a
+        // candidate-only guard passes this too (verified by mutation). It is kept
+        // as a behavioural assertion of the outcome, not as coverage of that
+        // branch — see `selector_matches` for why the branch is retained.
+        assert_eq!(
+            set.evaluate(&AccessRequest {
+                src: "node:a".to_owned(),
+                dst: "node:b".to_owned(),
+                protocol: Protocol::Tcp,
+            }),
+            Decision::Deny,
+            "an empty rule selector must not match a real identity"
+        );
+    }
+
+    /// POL-03: the membership gate must independently refuse an empty selector.
+    ///
+    /// Tested directly because no public path reaches it without
+    /// `selector_matches` having already rejected the request — the guard exists so
+    /// that a future evaluator which consults membership on its own cannot
+    /// reintroduce the fail-open. Removing it left every other test green.
+    #[test]
+    fn membership_gate_refuses_an_empty_selector_pol03() {
+        let mut membership = MembershipDirectory::default();
+        membership.set_node_status("a", MembershipStatus::Active);
+        assert!(
+            !selector_membership_allowed("", &membership),
+            "an empty selector is absent trust state and must not pass the gate"
+        );
+        // A wildcard still passes, so the guard has not broken the normal path.
+        assert!(selector_membership_allowed("*", &membership));
+    }
+
+    #[test]
+    fn selector_matching_is_case_sensitive_in_the_evaluator() {
+        // Fail-closed on case folding: a rule scoped to lowercase
+        // `node:a` must NOT admit a request whose selector differs
+        // only by case (`NODE:A`). Case-folding would widen what a
+        // rule matches; mismatch means no-match means deny.
+        let set = PolicySet {
+            rules: vec![PolicyRule {
+                src: "node:a".to_owned(),
+                dst: "tag:data".to_owned(),
+                protocol: Protocol::Tcp,
+                action: RuleAction::Allow,
+            }],
+        };
+        let mut membership = MembershipDirectory::default();
+        membership.set_node_status("node:a", MembershipStatus::Active);
+
+        let control = AccessRequest {
+            src: "node:a".to_owned(),
+            dst: "tag:data".to_owned(),
+            protocol: Protocol::Tcp,
+        };
+        assert_eq!(set.evaluate(&control), Decision::Allow);
+
+        let upper_src = AccessRequest {
+            src: "NODE:A".to_owned(),
+            dst: "tag:data".to_owned(),
+            protocol: Protocol::Tcp,
+        };
+        assert_eq!(
+            set.evaluate(&upper_src),
+            Decision::Deny,
+            "case-folded source must not match the lowercase rule"
+        );
+        assert_eq!(
+            set.evaluate_with_membership(&upper_src, &membership),
+            Decision::Deny
+        );
+
+        let mixed_dst = AccessRequest {
+            src: "node:a".to_owned(),
+            dst: "TAG:Data".to_owned(),
+            protocol: Protocol::Tcp,
+        };
+        assert_eq!(set.evaluate(&mixed_dst), Decision::Deny);
+    }
+
+    #[test]
+    fn revoked_destination_denied_in_gated_plain_evaluation() {
+        // Revocation takes effect on the DESTINATION side: an allow
+        // rule matching both src and dst is overridden when the dst
+        // node has been revoked in the membership directory. The
+        // active-pair control proves the rule itself is valid.
+        let set = PolicySet {
+            rules: vec![PolicyRule {
+                src: "node:a".to_owned(),
+                dst: "node:b".to_owned(),
+                protocol: Protocol::Tcp,
+                action: RuleAction::Allow,
+            }],
+        };
+        let mut membership = MembershipDirectory::default();
+        // Bare-id key convention: selectors are stripped to their id
+        // before the status lookup.
+        membership.set_node_status("a", MembershipStatus::Active);
+        membership.set_node_status("b", MembershipStatus::Revoked);
+
+        let request = AccessRequest {
+            src: "node:a".to_owned(),
+            dst: "node:b".to_owned(),
+            protocol: Protocol::Tcp,
+        };
+        assert_eq!(
+            set.evaluate_with_membership(&request, &membership),
+            Decision::Deny,
+            "a revoked destination must deny even with a matching allow rule"
+        );
+
+        // Control: same rule with both nodes active admits.
+        let mut healthy = MembershipDirectory::default();
+        healthy.set_node_status("a", MembershipStatus::Active);
+        healthy.set_node_status("b", MembershipStatus::Active);
+        assert_eq!(
+            set.evaluate_with_membership(&request, &healthy),
+            Decision::Allow
+        );
+    }
+
+    /// Precedence edge: `PolicySet`/`ContextualPolicySet` are FIRST-MATCH
+    /// engines — rule ORDER decides, rule SPECIFICITY does not. A broad
+    /// wildcard ALLOW placed before a narrower DENY for the same tuple
+    /// admits the traffic; the narrower deny later in the list never gets
+    /// to speak. Reversing the order denies.
+    //
+    // NOTE: the Allow verdict here is the engine's documented by-design
+    // first-match semantics (see `policy_respects_first_match`), not a
+    // fail-open: the operator ordering contract is that deny rules must be
+    // listed before the broader allows they are meant to constrain. This
+    // test pins that contract so a future change to specificity-based
+    // resolution cannot happen silently.
+    #[test]
+    fn first_match_ordering_outranks_specificity_in_both_engines() {
+        // Plain engine: wildcard Allow FIRST, specific Deny SECOND.
+        let allow_first = PolicySet {
+            rules: vec![
+                PolicyRule {
+                    src: "*".to_owned(),
+                    dst: "*".to_owned(),
+                    protocol: Protocol::Any,
+                    action: RuleAction::Allow,
+                },
+                PolicyRule {
+                    src: "node:a".to_owned(),
+                    dst: "node:b".to_owned(),
+                    protocol: Protocol::Tcp,
+                    action: RuleAction::Deny,
+                },
+            ],
+        };
+        let request = AccessRequest {
+            src: "node:a".to_owned(),
+            dst: "node:b".to_owned(),
+            protocol: Protocol::Tcp,
+        };
+        assert_eq!(
+            allow_first.evaluate(&request),
+            Decision::Allow,
+            "the first matching rule decides; the later narrower deny is shadowed"
+        );
+
+        // Same rules, deny listed first: deny wins.
+        let deny_first = PolicySet {
+            rules: allow_first.rules.iter().rev().cloned().collect(),
+        };
+        assert_eq!(deny_first.evaluate(&request), Decision::Deny);
+
+        // Contextual engine: same ordering precedence.
+        let contextual_allow_first = ContextualPolicySet {
+            rules: vec![
+                ContextualPolicyRule {
+                    src: "*".to_owned(),
+                    dst: "*".to_owned(),
+                    protocol: Protocol::Any,
+                    action: RuleAction::Allow,
+                    contexts: vec![TrafficContext::Mesh],
+                },
+                ContextualPolicyRule {
+                    src: "node:a".to_owned(),
+                    dst: "node:b".to_owned(),
+                    protocol: Protocol::Tcp,
+                    action: RuleAction::Deny,
+                    contexts: vec![TrafficContext::Mesh],
+                },
+            ],
+        };
+        let contextual_request = ContextualAccessRequest {
+            src: "node:a".to_owned(),
+            dst: "node:b".to_owned(),
+            protocol: Protocol::Tcp,
+            context: TrafficContext::Mesh,
+        };
+        assert_eq!(
+            contextual_allow_first.evaluate(&contextual_request),
+            Decision::Allow,
+            "contextual engine is also first-match, not most-specific-match"
+        );
+        let contextual_deny_first = ContextualPolicySet {
+            rules: contextual_allow_first.rules.iter().rev().cloned().collect(),
+        };
+        assert_eq!(
+            contextual_deny_first.evaluate(&contextual_request),
+            Decision::Deny
+        );
+    }
+
+    /// Default-deny edge: a request carrying `Protocol::Any` is NEVER
+    /// admitted by a protocol-scoped ALLOW rule, even with an exact
+    /// selector match — `rule.protocol != Any && rule.protocol !=
+    /// request.protocol` fails the protocol gate for both sides. An
+    /// under-specified request cannot ride a narrow allow.
+    #[test]
+    fn any_protocol_request_is_never_admitted_by_a_protocol_scoped_allow_rule() {
+        let set = PolicySet {
+            rules: vec![PolicyRule {
+                src: "node:a".to_owned(),
+                dst: "node:b".to_owned(),
+                protocol: Protocol::Tcp,
+                action: RuleAction::Allow,
+            }],
+        };
+        let mut membership = MembershipDirectory::default();
+        membership.set_node_status("node-a", MembershipStatus::Active);
+        membership.set_node_status("node-b", MembershipStatus::Active);
+
+        let underspecified = AccessRequest {
+            src: "node:a".to_owned(),
+            dst: "node:b".to_owned(),
+            protocol: Protocol::Any,
+        };
+        assert_eq!(
+            set.evaluate(&underspecified),
+            Decision::Deny,
+            "an Any-protocol request must not match a Tcp-only allow rule"
+        );
+        assert_eq!(
+            set.evaluate_with_membership(&underspecified, &membership),
+            Decision::Deny,
+            "the protocol gate must hold under the membership engine too"
+        );
+
+        // Same edge in the contextual engine.
+        let contextual_set = ContextualPolicySet {
+            rules: vec![ContextualPolicyRule {
+                src: "node:a".to_owned(),
+                dst: "node:b".to_owned(),
+                protocol: Protocol::Tcp,
+                action: RuleAction::Allow,
+                contexts: vec![TrafficContext::Mesh],
+            }],
+        };
+        let contextual_request = ContextualAccessRequest {
+            src: "node:a".to_owned(),
+            dst: "node:b".to_owned(),
+            protocol: Protocol::Any,
+            context: TrafficContext::Mesh,
+        };
+        assert_eq!(
+            contextual_set.evaluate(&contextual_request),
+            Decision::Deny,
+            "an Any-protocol request must not match a Tcp-only contextual allow"
+        );
+    }
+
+    /// Precedence edge: a protocol-scoped DENY rule does not shadow a
+    /// request carrying `Protocol::Any` — exact protocol matching means
+    /// the deny is skipped and a later protocol-unrestricted allow
+    /// decides.
+    //
+    // NOTE: the Allow verdict is the engine's documented exact-match
+    // protocol semantics, not a fail-open: the deny rule only ever applied
+    // to Tcp, and the request is not provably Tcp. Pinning the actual
+    // behaviour so the interaction between protocol scoping and
+    // first-match ordering cannot drift silently.
+    #[test]
+    fn protocol_scoped_deny_rule_does_not_shadow_an_any_protocol_request() {
+        let set = PolicySet {
+            rules: vec![
+                PolicyRule {
+                    src: "node:a".to_owned(),
+                    dst: "node:b".to_owned(),
+                    protocol: Protocol::Tcp,
+                    action: RuleAction::Deny,
+                },
+                PolicyRule {
+                    src: "*".to_owned(),
+                    dst: "*".to_owned(),
+                    protocol: Protocol::Any,
+                    action: RuleAction::Allow,
+                },
+            ],
+        };
+        let any_protocol_request = AccessRequest {
+            src: "node:a".to_owned(),
+            dst: "node:b".to_owned(),
+            protocol: Protocol::Any,
+        };
+        assert_eq!(
+            set.evaluate(&any_protocol_request),
+            Decision::Allow,
+            "the Tcp-scoped deny must not match an Any-protocol request; \
+             the unrestricted allow that follows decides"
+        );
+
+        // Control: the same Tcp request IS stopped by the scoped deny.
+        let tcp_request = AccessRequest {
+            protocol: Protocol::Tcp,
+            ..any_protocol_request.clone()
+        };
+        assert_eq!(set.evaluate(&tcp_request), Decision::Deny);
+    }
+
+    /// Default-deny edge: a rule whose selector is MALFORMED — a `node:`
+    /// prefix with an empty body, or a non-canonical casing an operator
+    /// mistyped — is INERT. The plain engine's equality match never
+    /// fires, and the membership engine's gate refuses to resolve the
+    /// selector, so the rule is skipped entirely instead of widening.
+    #[test]
+    fn malformed_rule_selectors_are_inert_in_both_engines() {
+        let malformed_variants = ["node:", "NODE:a", " svc:a"];
+        for selector in malformed_variants {
+            let set = PolicySet {
+                rules: vec![PolicyRule {
+                    src: selector.to_owned(),
+                    dst: "node:b".to_owned(),
+                    protocol: Protocol::Tcp,
+                    action: RuleAction::Allow,
+                }],
+            };
+            let mut membership = MembershipDirectory::default();
+            membership.set_node_status("node-a", MembershipStatus::Active);
+            membership.set_node_status("node-b", MembershipStatus::Active);
+
+            let request = AccessRequest {
+                src: "node:a".to_owned(),
+                dst: "node:b".to_owned(),
+                protocol: Protocol::Tcp,
+            };
+            assert_eq!(
+                set.evaluate(&request),
+                Decision::Deny,
+                "malformed rule selector {selector:?} must never match a real identity"
+            );
+            assert_eq!(
+                set.evaluate_with_membership(&request, &membership),
+                Decision::Deny,
+                "the membership gate must skip a rule with unresolvable selector {selector:?} \
+                 even for a fully-active pair"
+            );
+        }
+
+        // Control: the canonical spelling of the same grant works.
+        let canonical = PolicySet {
+            rules: vec![PolicyRule {
+                src: "node:a".to_owned(),
+                dst: "node:b".to_owned(),
+                protocol: Protocol::Tcp,
+                action: RuleAction::Allow,
+            }],
+        };
+        let mut membership = MembershipDirectory::default();
+        membership.set_node_status("a", MembershipStatus::Active);
+        membership.set_node_status("b", MembershipStatus::Active);
+        let request = AccessRequest {
+            src: "node:a".to_owned(),
+            dst: "node:b".to_owned(),
+            protocol: Protocol::Tcp,
+        };
+        assert_eq!(
+            canonical.evaluate_with_membership(&request, &membership),
+            Decision::Allow,
+            "the canonical selector must still resolve, proving the deny is selector-specific"
+        );
+    }
+
+    /// Default-deny edge: a rule that names exactly one context admits
+    /// ONLY that context. Every OTHER `TrafficContext` variant — the two
+    /// dataplane contexts it does not list, and BOTH service-hosting
+    /// contexts — stays denied, in the plain and membership engines.
+    #[test]
+    fn unlisted_context_variants_stay_denied_when_rule_names_one_context() {
+        let set = ContextualPolicySet {
+            rules: vec![ContextualPolicyRule {
+                src: "*".to_owned(),
+                dst: "node:host".to_owned(),
+                protocol: Protocol::Any,
+                action: RuleAction::Allow,
+                contexts: vec![TrafficContext::SharedExit],
+            }],
+        };
+        let mut membership = MembershipDirectory::default();
+        membership.set_node_status("host", MembershipStatus::Active);
+        membership.set_node_status("peer", MembershipStatus::Active);
+
+        for context in [
+            TrafficContext::Mesh,
+            TrafficContext::SharedSubnetRouter,
+            TrafficContext::NasService,
+            TrafficContext::LlmService,
+        ] {
+            let request = ContextualAccessRequest {
+                src: "node:peer".to_owned(),
+                dst: "node:host".to_owned(),
+                protocol: Protocol::Tcp,
+                context,
+            };
+            assert_eq!(
+                set.evaluate(&request),
+                Decision::Deny,
+                "{context:?} is not listed by the rule and must stay denied"
+            );
+            assert_eq!(
+                set.evaluate_with_membership(&request, &membership),
+                Decision::Deny,
+                "{context:?} must stay denied under the membership engine too"
+            );
+        }
+
+        // Control: the listed context is admitted for the active pair.
+        let listed = ContextualAccessRequest {
+            src: "node:peer".to_owned(),
+            dst: "node:host".to_owned(),
+            protocol: Protocol::Tcp,
+            context: TrafficContext::SharedExit,
+        };
+        assert_eq!(set.evaluate(&listed), Decision::Allow);
+        assert_eq!(
+            set.evaluate_with_membership(&listed, &membership),
+            Decision::Allow
+        );
+    }
+}

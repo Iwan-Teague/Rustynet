@@ -1,0 +1,444 @@
+{
+  "version": 1,
+  "hosts": [
+    {
+      "host_id": "mac-utm-1",
+      "kind": "local_utm",
+      "notes": "iwan's MacBook Pro; UTM guests; discovery via vm-lab-discover-local-utm",
+      "utm_documents_roots": [
+        "/Users/iwan/Desktop/OS_images/UTM images",
+        "/Users/iwan/Library/Containers/com.utmapp.UTM/Data/Documents"
+      ],
+      "repo_dir": "/Users/iwan/Desktop/Rustynet"
+    },
+    {
+      "host_id": "ubuntu-kvm-1",
+      "kind": "libvirt",
+      "connect_uri": "qemu+ssh://ubuntu-server@ubuntu-headless/system",
+      "guest_subnet": "192.168.121.0/24",
+      "notes": "AMD Ryzen 7 7700X, 61GiB, nested virt on; reached over tailnet (100.117.1.47)",
+      "repo_dir": "/home/ubuntu-server/Rustynet",
+      "pool_disk_model": "Samsung SSD 870 EVO 500GB",
+      "alt_ssh_endpoints": [
+        "ubuntu-server@172.23.56.5"
+      ]
+    },
+    {
+      "host_id": "lenovo-bot",
+      "kind": "libvirt",
+      "connect_uri": "qemu+ssh://ubuntu@192.168.0.29/system",
+      "guest_subnet": "192.168.0.0/24",
+      "notes": "Lenovo, Intel i3-4170 2C/4T, 8GiB; THIN host (Linux guests only, no nested-virt/Windows); guests BRIDGED onto LAN via br0/hostbr (real 192.168.0.x IPs, not NAT)",
+      "repo_dir": "/home/ubuntu/Rustynet",
+      "pool_disk_model": "MTFDDAK120MBB-1A",
+      "alt_ssh_endpoints": [
+        "ubuntu@lenovo-bot"
+      ]
+    },
+    {
+      "host_id": "katana",
+      "kind": "libvirt",
+      "connect_uri": "qemu+ssh://debian@192.168.18.44/system",
+      "guest_subnet": "192.168.122.0/24",
+      "notes": "Katana laptop, Debian 13, i7-11800H 8C/16T, 15GiB, RTX 3070, 413G free NVMe; nested virt ON (kvm_intel nested=Y), swtpm+ovmf+virtio-win present so a Windows 11 x64 guest is possible; Wi-Fi-only uplink (wlo1 192.168.18.44/24, its own LAN distinct from lenovo-bot's 192.168.0.0/24) so guests are NAT'd on virbr0, not bridged; reached on its own Wi-Fi LAN 192.168.18.0/24 (the Mac sits on that LAN too as 192.168.18.16) or over the tailnet (100.122.143.29, tailscale name 'debian') when the Mac's Tailscale client is running",
+      "repo_dir": "/home/debian/Rustynet",
+      "alt_ssh_endpoints": [
+        "debian@100.122.143.29"
+      ]
+    }
+  ],
+  "entries": [
+    {
+      "alias": "debian-headless-2",
+      "controller": {
+        "bundle_path": "/Users/iwan/Desktop/OS_images/UTM images/debian-headless-2.utm",
+        "type": "local_utm",
+        "utm_name": "debian-headless-2"
+      },
+      "exit_capable": false,
+      "lab_role": "client",
+      "last_known_ip": "192.168.64.4",
+      "last_known_network": "utm-shared-192.168.64.0/24",
+      "live_ips": [
+        "192.168.64.4",
+        "192.168.65.4",
+        "10.47.225.61",
+        "192.168.64.201",
+        "192.168.0.201",
+        "fd21:69d4:6afd:fa50:4344:bf8a:e4ff:3154",
+        "fe80::a419:949:1c4a:4d9f"
+      ],
+      "mesh_ip": "100.64.0.2",
+      "network_group": "utm-shared-192.168.64.0/24",
+      "node_id": "client-1",
+      "os": "Debian/Linux",
+      "parent_device": "iwan's MacBook Pro",
+      "relay_capable": false,
+      "rustynet_src_dir": "/home/debian/Rustynet",
+      "ssh_target": "192.168.64.4",
+      "ssh_user": "debian"
+    },
+    {
+      "alias": "debian-headless-4",
+      "controller": {
+        "bundle_path": "/Users/iwan/Desktop/OS_images/UTM images/debian-headless-4.utm",
+        "type": "local_utm",
+        "utm_name": "debian-headless-4"
+      },
+      "exit_capable": false,
+      "lab_role": "client",
+      "last_known_ip": "192.168.64.10",
+      "last_known_network": "utm-shared-192.168.64.0/24",
+      "live_ips": [
+        "192.168.64.10",
+        "192.168.65.5",
+        "10.230.76.58",
+        "192.168.15.253",
+        "10.47.225.60",
+        "192.168.0.203",
+        "192.168.64.6",
+        "fd21:69d4:6afd:fa50:dc8c:2918:43ca:d40d",
+        "fe80::cadd:6589:4e14:8590"
+      ],
+      "mesh_ip": "100.64.0.4",
+      "network_group": "utm-shared-192.168.64.0/24",
+      "node_id": "aux-1",
+      "os": "Debian/Linux",
+      "parent_device": "iwan's MacBook Pro",
+      "relay_capable": true,
+      "rustynet_src_dir": "/home/debian/Rustynet",
+      "ssh_target": "192.168.64.10",
+      "ssh_user": "debian"
+    },
+    {
+      "alias": "debian-lan-11",
+      "include_in_all": false,
+      "last_known_ip": "192.168.0.11",
+      "last_known_network": "192.168.0.0/24",
+      "network_group": "lan-192.168.0.0/24",
+      "os": "Debian/Linux",
+      "parent_device": "Debian device on 192.168.0.0/24",
+      "rustynet_src_dir": "/home/debian/Rustynet",
+      "ssh_target": "debian-lan-11",
+      "ssh_user": "debian"
+    },
+    {
+      "alias": "macos-utm-1",
+      "controller": {
+        "bundle_path": "/Users/iwan/Desktop/OS_images/UTM images/macOS.utm",
+        "type": "local_utm",
+        "utm_name": "macOS"
+      },
+      "exit_capable": false,
+      "include_in_all": false,
+      "lab_role": "macos_client",
+      "last_known_ip": "192.168.64.18",
+      "last_known_network": "utm-shared-192.168.65.0/24",
+      "live_ips": [
+        "192.168.64.18",
+        "192.168.65.101",
+        "192.168.65.2",
+        "192.168.0.210"
+      ],
+      "mesh_ip": "100.64.0.7",
+      "network_group": "utm-shared-192.168.65.0/24",
+      "node_id": "macos-client-1",
+      "os": "macOS 26.5 (arm64)",
+      "parent_device": "iwan's MacBook Pro",
+      "platform": "macos",
+      "relay_capable": false,
+      "rustynet_src_dir": "/Users/mac/Rustynet",
+      "ssh_target": "192.168.64.18",
+      "ssh_user": "mac"
+    },
+    {
+      "alias": "windows-utm-1",
+      "controller": {
+        "bundle_path": "/Users/iwan/Library/Containers/com.utmapp.UTM/Data/Documents/Windows11.utm",
+        "type": "local_utm",
+        "utm_name": "Windows11"
+      },
+      "guest_exec_mode": "windows_powershell",
+      "include_in_all": false,
+      "lab_role": "windows_client",
+      "last_known_ip": "192.168.64.25",
+      "last_known_network": "utm-shared-192.168.64.0/24",
+      "mesh_ip": "100.64.0.6",
+      "network_group": "utm-shared-192.168.64.0/24",
+      "node_id": "windows-client-1",
+      "os": "Windows 11 Pro",
+      "parent_device": "iwan's MacBook Pro",
+      "platform": "windows",
+      "remote_shell": "powershell",
+      "rustynet_src_dir": "C:\\Rustynet",
+      "service_manager": "windows_service",
+      "ssh_target": "192.168.64.25",
+      "ssh_user": "windows",
+      "utm_staging_dir": "C:\\Users\\windows\\rustynet-utm-stage",
+      "notes": "x86_64 (AMD64) emulated on Apple Silicon; Windows 11 Pro build 26200; rustup 1.88.0-x86_64-pc-windows-gnu installed; sshd via manual OpenSSH-Win64 install (no internet egress, host proxy 192.168.64.1:8736 for online installs). WinNAT/exit-role NOT supported (nested virt unavailable in emulated guest)."
+    },
+    {
+      "alias": "fedora-utm-1",
+      "controller": {
+        "bundle_path": "/Users/iwan/Desktop/OS_images/UTM images/Fedora.utm",
+        "type": "local_utm",
+        "utm_name": "Fedora"
+      },
+      "exit_capable": false,
+      "lab_role": "fedora_client",
+      "last_known_ip": "192.168.64.103",
+      "last_known_network": "utm-shared-192.168.64.0/24",
+      "live_ips": [
+        "192.168.64.103",
+        "192.168.65.10",
+        "192.168.64.20",
+        "10.230.76.59"
+      ],
+      "mesh_ip": "100.64.0.8",
+      "network_group": "utm-shared-192.168.64.0/24",
+      "node_id": "fedora-client-1",
+      "os": "Fedora Linux 44 (Server Edition, aarch64)",
+      "parent_device": "iwan's MacBook Pro",
+      "platform": "linux",
+      "relay_capable": false,
+      "rustynet_src_dir": "/home/fedora/Rustynet",
+      "ssh_target": "192.168.64.103",
+      "ssh_user": "fedora"
+    },
+    {
+      "alias": "ubuntu-utm-1",
+      "controller": {
+        "bundle_path": "/Users/iwan/Desktop/OS_images/UTM images/ubuntu.utm",
+        "type": "local_utm",
+        "utm_name": "ubuntu"
+      },
+      "exit_capable": false,
+      "lab_role": "ubuntu_client",
+      "last_known_ip": "192.168.65.9",
+      "last_known_network": "utm-shared-192.168.64.0/24",
+      "live_ips": [
+        "192.168.65.9",
+        "192.168.64.21"
+      ],
+      "mesh_ip": "100.64.0.9",
+      "network_group": "utm-shared-192.168.64.0/24",
+      "node_id": "ubuntu-client-1",
+      "os": "Ubuntu 26.04 LTS (aarch64)",
+      "parent_device": "iwan's MacBook Pro",
+      "platform": "linux",
+      "relay_capable": false,
+      "rustynet_src_dir": "/home/ubuntu/Rustynet",
+      "ssh_target": "192.168.65.9",
+      "ssh_user": "ubuntu"
+    },
+    {
+      "alias": "rocky-utm-1",
+      "controller": {
+        "bundle_path": "/Users/iwan/Desktop/OS_images/UTM images/rocky_10.utm",
+        "type": "local_utm",
+        "utm_name": "rocky_10"
+      },
+      "exit_capable": true,
+      "lab_role": "aux",
+      "last_known_ip": "192.168.64.105",
+      "last_known_network": "utm-shared-192.168.64.0/24",
+      "live_ips": [
+        "192.168.64.105",
+        "192.168.65.11",
+        "192.168.64.22"
+      ],
+      "mesh_ip": "100.64.0.10",
+      "network_group": "utm-shared-192.168.64.0/24",
+      "node_id": "rocky-client-1",
+      "os": "Rocky Linux 10.2 (Red Quartz, aarch64)",
+      "parent_device": "iwan's MacBook Pro",
+      "platform": "linux",
+      "relay_capable": false,
+      "rustynet_src_dir": "/home/rocky/Rustynet",
+      "ssh_target": "192.168.64.105",
+      "ssh_user": "rocky"
+    },
+    {
+      "alias": "linux-x86-client-1",
+      "include_in_all": true,
+      "ssh_target": "192.168.121.137",
+      "ssh_user": "debian",
+      "os": "Debian GNU/Linux 13 (trixie) (x86_64)",
+      "platform": "linux",
+      "last_known_ip": "192.168.121.137",
+      "last_known_network": "192.168.121.0/24",
+      "network_group": "libvirt-192.168.121.0/24",
+      "node_id": "linux-x86-client-1",
+      "lab_role": "linux_client",
+      "parent_device": "ubuntu-kvm-1 (x86_64 KVM host)",
+      "rustynet_src_dir": "/home/debian/Rustynet",
+      "controller": {
+        "type": "libvirt",
+        "domain": "linux-x86-client-1",
+        "host_id": "ubuntu-kvm-1"
+      },
+      "mesh_ip": "100.64.0.11"
+    },
+    {
+      "alias": "linux-x86-exit-1",
+      "include_in_all": true,
+      "ssh_target": "192.168.121.26",
+      "ssh_user": "debian",
+      "os": "Debian GNU/Linux 13 (trixie) (x86_64)",
+      "platform": "linux",
+      "last_known_ip": "192.168.121.26",
+      "last_known_network": "192.168.121.0/24",
+      "network_group": "libvirt-192.168.121.0/24",
+      "node_id": "linux-x86-exit-1",
+      "lab_role": "linux_exit",
+      "exit_capable": true,
+      "relay_capable": false,
+      "parent_device": "ubuntu-kvm-1 (x86_64 KVM host)",
+      "rustynet_src_dir": "/home/debian/Rustynet",
+      "controller": {
+        "type": "libvirt",
+        "domain": "linux-x86-exit-1",
+        "host_id": "ubuntu-kvm-1"
+      },
+      "mesh_ip": "100.64.0.12"
+    },
+    {
+      "alias": "windows-x86-1",
+      "include_in_all": false,
+      "ssh_target": "192.168.121.108",
+      "ssh_user": "labadmin",
+      "os": "Windows 11 Pro (x86_64, 25H2)",
+      "platform": "windows",
+      "last_known_ip": "192.168.121.108",
+      "last_known_network": "192.168.121.0/24",
+      "network_group": "libvirt-192.168.121.0/24",
+      "node_id": "windows-x86-1",
+      "lab_role": "windows_client",
+      "exit_capable": true,
+      "parent_device": "ubuntu-kvm-1 (x86_64 KVM host)",
+      "rustynet_src_dir": "C:\\Rustynet",
+      "guest_exec_mode": "windows_powershell",
+      "remote_shell": "powershell",
+      "service_manager": "windows_service",
+      "controller": {
+        "type": "libvirt",
+        "domain": "windows-x86-1",
+        "host_id": "ubuntu-kvm-1"
+      },
+      "notes": "Windows 11 Pro 25H2 on the x86-64 KVM box; nested virt (Hyper-V) works so WinNAT/exit-role is capable \u2014 New-NetNat + Get-NetNatSession proven live 2026-07-24 (impossible on the Apple-Silicon UTM guest). SSH user labadmin, password in the untracked secrets sidecar. Key-auth as labadmin VERIFIED; rustc/cargo 1.88.0 installed; MSVC Build Tools installed at C:\\BuildTools with link.exe confirmed resolving through VsDevCmd (2026-07-25) \u2014 the repo pins channel 1.88.0 against rustup's default host (msvc), and release ships msvc only, so msvc is required here rather than the gnu toolchain also present. NOTE: this guest does not answer ICMP (Windows Defender blocks inbound echo) \u2014 judge reachability by TCP/22 or virsh domain state, never ping. The active_exit / WinNAT cell run itself is still PENDING."
+    },
+    {
+      "alias": "fedora-x86-1",
+      "include_in_all": false,
+      "ssh_target": "192.168.121.227",
+      "ssh_user": "fedora",
+      "os": "Fedora Linux 42 (Adams) (x86_64)",
+      "platform": "linux",
+      "last_known_ip": "192.168.121.227",
+      "last_known_network": "192.168.121.0/24",
+      "network_group": "libvirt-192.168.121.0/24",
+      "node_id": "fedora-x86-1",
+      "lab_role": "fedora_client",
+      "exit_capable": true,
+      "relay_capable": true,
+      "parent_device": "ubuntu-kvm-1 (x86_64 KVM host)",
+      "rustynet_src_dir": "/home/fedora/Rustynet",
+      "controller": {
+        "type": "libvirt",
+        "domain": "fedora-x86-1",
+        "host_id": "ubuntu-kvm-1"
+      },
+      "notes": "Fedora 42 x86-64 cloud guest on the KVM box; NetworkManager active + firewalld available (distinct network/firewall stack vs Debian \u2014 native x86-64 coverage of the NM/firewalld path, cf the enforce_baseline_runtime NM regression). key-auth via fedora user (box host key). Needs provision_guest_toolchain (dnf) before a rustynet build."
+    },
+    {
+      "alias": "lenovo-client-1",
+      "include_in_all": false,
+      "ssh_target": "192.168.0.30",
+      "ssh_user": "debian",
+      "os": "Debian GNU/Linux 13 (trixie) (x86_64)",
+      "platform": "linux",
+      "last_known_ip": "192.168.0.30",
+      "last_known_network": "192.168.0.0/24",
+      "network_group": "bridge-192.168.0.0/24",
+      "node_id": "lenovo-client-1",
+      "lab_role": "linux_client",
+      "parent_device": "lenovo-bot (x86_64 KVM host)",
+      "rustynet_src_dir": "/home/debian/Rustynet",
+      "controller": {
+        "type": "libvirt",
+        "domain": "lenovo-client-1",
+        "host_id": "lenovo-bot"
+      },
+      "mesh_ip": "100.64.0.13"
+    },
+    {
+      "alias": "lenovo-exit-1",
+      "include_in_all": false,
+      "ssh_target": "192.168.0.31",
+      "ssh_user": "debian",
+      "os": "Debian GNU/Linux 13 (trixie) (x86_64)",
+      "platform": "linux",
+      "last_known_ip": "192.168.0.31",
+      "last_known_network": "192.168.0.0/24",
+      "network_group": "bridge-192.168.0.0/24",
+      "node_id": "lenovo-exit-1",
+      "lab_role": "linux_exit",
+      "parent_device": "lenovo-bot (x86_64 KVM host)",
+      "rustynet_src_dir": "/home/debian/Rustynet",
+      "controller": {
+        "type": "libvirt",
+        "domain": "lenovo-exit-1",
+        "host_id": "lenovo-bot"
+      },
+      "mesh_ip": "100.64.0.14",
+      "exit_capable": true,
+      "relay_capable": false
+    },
+    {
+      "alias": "katana-client-1",
+      "include_in_all": false,
+      "ssh_target": "192.168.122.45",
+      "ssh_user": "debian",
+      "os": "Debian GNU/Linux 13 (trixie) (x86_64)",
+      "platform": "linux",
+      "last_known_ip": "192.168.122.45",
+      "last_known_network": "192.168.122.0/24",
+      "network_group": "libvirt-nat-192.168.122.0/24",
+      "node_id": "katana-client-1",
+      "lab_role": "linux_client",
+      "parent_device": "katana (x86_64 KVM host, Debian 13 laptop)",
+      "rustynet_src_dir": "/home/debian/Rustynet",
+      "controller": {
+        "type": "libvirt",
+        "domain": "katana-client-1",
+        "host_id": "katana"
+      },
+      "notes": "NAT'd on katana's virbr0: reachable from katana itself (runs are launched ON katana via vm-lab-launch-on-host), not from the Mac directly",
+      "mesh_ip": "100.64.0.3"
+    },
+    {
+      "alias": "katana-exit-1",
+      "include_in_all": false,
+      "ssh_target": "192.168.122.222",
+      "ssh_user": "debian",
+      "os": "Debian GNU/Linux 13 (trixie) (x86_64)",
+      "platform": "linux",
+      "last_known_ip": "192.168.122.222",
+      "last_known_network": "192.168.122.0/24",
+      "network_group": "libvirt-nat-192.168.122.0/24",
+      "node_id": "katana-exit-1",
+      "lab_role": "linux_exit",
+      "parent_device": "katana (x86_64 KVM host, Debian 13 laptop)",
+      "rustynet_src_dir": "/home/debian/Rustynet",
+      "controller": {
+        "type": "libvirt",
+        "domain": "katana-exit-1",
+        "host_id": "katana"
+      },
+      "notes": "NAT'd on katana's virbr0: reachable from katana itself (runs are launched ON katana via vm-lab-launch-on-host), not from the Mac directly",
+      "mesh_ip": "100.64.0.5",
+      "exit_capable": true,
+      "relay_capable": false
+    }
+  ]
+}

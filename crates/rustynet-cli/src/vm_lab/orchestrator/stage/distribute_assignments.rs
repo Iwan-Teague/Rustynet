@@ -1,0 +1,963 @@
+#![allow(dead_code)]
+use rustynet_control::roles::role_capability_csv;
+
+use crate::vm_lab::orchestrator::context::OrchestrationContext;
+use crate::vm_lab::orchestrator::error::{BundleKind, StageOutcome};
+use crate::vm_lab::orchestrator::role::NodeRole;
+use crate::vm_lab::orchestrator::stage::{OrchestrationStage, StageFanout, StageId};
+
+pub struct DistributeAssignmentsStage {
+    max_parallel_node_workers: usize,
+    shutdown_flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl DistributeAssignmentsStage {
+    pub fn new(
+        max_parallel_node_workers: usize,
+        shutdown_flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Self {
+        Self {
+            max_parallel_node_workers: max_parallel_node_workers.max(1),
+            shutdown_flag,
+        }
+    }
+}
+
+impl OrchestrationStage for DistributeAssignmentsStage {
+    fn id(&self) -> StageId {
+        StageId::DistributeAssignments
+    }
+    fn name(&self) -> &str {
+        "distribute_assignments"
+    }
+    fn dependencies(&self) -> &[StageId] {
+        &[StageId::DistributeMembership]
+    }
+    fn applies_to_roles(&self) -> &[NodeRole] {
+        &[]
+    }
+    fn fanout(&self) -> StageFanout {
+        StageFanout::Once
+    }
+
+    fn execute(&self, ctx: &mut OrchestrationContext) -> StageOutcome {
+        distribute_bundle_kind(
+            ctx,
+            BundleKind::Assignment,
+            "rn-assignment",
+            "assignment",
+            self.max_parallel_node_workers,
+            &self.shutdown_flag,
+        )
+    }
+}
+
+/// Build the env file content for bundle issuance.
+pub(crate) fn build_bundle_env(
+    ctx: &OrchestrationContext,
+    kind: &BundleKind,
+) -> Result<String, String> {
+    // NODES_SPEC: node_id|endpoint|public_key_hex|capabilities;...
+    // Capabilities are derived from the node role + platform so the
+    // e2e-assignment-issue command can validate exit_server on the exit node.
+    let mut nodes_parts = Vec::new();
+    for a in &ctx.assignments {
+        let node_id = ctx
+            .node_ids
+            .get(&a.alias)
+            .ok_or_else(|| format!("no node_id for '{}'", a.alias))?;
+        let pubkey = ctx
+            .collected_pubkeys
+            .get(&a.alias)
+            .ok_or_else(|| format!("no pubkey for '{}'", a.alias))?;
+        let endpoint = ctx
+            .endpoints
+            .get(&a.alias)
+            .cloned()
+            .unwrap_or_else(|| "0.0.0.0:51820".to_owned());
+        let platform = ctx
+            .adapters
+            .get(&a.alias)
+            .map(|adapter| adapter.platform())
+            .ok_or_else(|| {
+                format!(
+                    "'{}': no adapter registered; platform unknown; \
+                     refusing to assume Linux",
+                    a.alias
+                )
+            })?;
+        let capabilities = a.role.product_capabilities_for_platform(&platform)?;
+        let caps_csv = role_capability_csv(&capabilities);
+        // WindowsTrafficTestMatrixLiveDiagnosis_2026-09-05.md §11.3: temporary
+        // diagnostic, paired with the one in collect_pubkeys.rs, to compare
+        // exactly what value this stage reads from ctx.collected_pubkeys
+        // against what collect_pubkeys itself inserted. Remove once the
+        // stale-key mechanism is confirmed and fixed.
+        eprintln!(
+            "distribute_assignments: {} ({node_id}) pubkey_hex={} kind={kind:?}",
+            a.alias, pubkey.0
+        );
+        nodes_parts.push(format!("{node_id}|{endpoint}|{}|{caps_csv}", pubkey.0));
+    }
+    let nodes_spec = nodes_parts.join(";");
+
+    // ALLOW_SPEC: full mesh (every pair bidirectionally)
+    let mut allow_parts = Vec::new();
+    for src in &ctx.assignments {
+        let src_id = ctx
+            .node_ids
+            .get(&src.alias)
+            .ok_or_else(|| format!("no node_id for '{}'", src.alias))?;
+        for dst in &ctx.assignments {
+            if dst.alias == src.alias {
+                continue;
+            }
+            let dst_id = ctx
+                .node_ids
+                .get(&dst.alias)
+                .ok_or_else(|| format!("no node_id for '{}'", dst.alias))?;
+            allow_parts.push(format!("{src_id}|{dst_id}"));
+        }
+    }
+    let allow_spec = allow_parts.join(";");
+
+    let mut lines = vec![
+        format!("NODES_SPEC={nodes_spec}"),
+        format!("ALLOW_SPEC={allow_spec}"),
+    ];
+
+    if matches!(kind, BundleKind::Traversal) {
+        // Lab pipeline: use a 24-hour TTL so the traversal bundle remains valid through
+        // the full pipeline and the reconcile loop.  Production nodes receive fresh
+        // traversal bundles from the assignment-refresh timer; the lab distributes once.
+        lines.push("TRAVERSAL_TTL_SECS=86400".to_owned());
+
+        // SRFLX_SPEC (cross-NAT, --lab-stun-servers): the server-reflexive
+        // endpoint `collect_pubkeys` recorded per node becomes a second,
+        // lower-priority candidate in the signed traversal bundle
+        // (`ops_e2e.rs` parses `node_id|ip:port;...`). Emitted ONLY for the
+        // traversal bundle, ONLY for nodes that reported one, and never when a
+        // node's reflexive equals its host endpoint (the issuer drops such
+        // duplicates; skipping them here keeps the spec honest). Absent
+        // entirely when no node has a reflexive endpoint, so the flag-off path
+        // is byte-identical to the pre-feature env.
+        let mut srflx_parts = Vec::new();
+        for a in &ctx.assignments {
+            let Some(reflexive) = ctx.reflexive_endpoints.get(&a.alias) else {
+                continue;
+            };
+            if ctx
+                .endpoints
+                .get(&a.alias)
+                .is_some_and(|host_endpoint| host_endpoint == reflexive)
+            {
+                continue;
+            }
+            let node_id = ctx
+                .node_ids
+                .get(&a.alias)
+                .ok_or_else(|| format!("no node_id for '{}'", a.alias))?;
+            srflx_parts.push(format!("{node_id}|{reflexive}"));
+        }
+        if !srflx_parts.is_empty() {
+            lines.push(format!("SRFLX_SPEC={}", srflx_parts.join(";")));
+        }
+    }
+
+    if matches!(kind, BundleKind::Assignment) {
+        // Lab pipeline: use a 24-hour TTL so the bundle remains valid through
+        // enforce_baseline_runtime even when the pipeline takes several minutes.
+        // Production nodes refresh assignments via the assignment-refresh timer and
+        // never rely on a single long-lived bundle.
+        lines.push("BUNDLE_TTL_SECS=86400".to_owned());
+        let exit_node_id = ctx
+            .assignments
+            .iter()
+            .find(|a| a.role == NodeRole::Exit)
+            .and_then(|a| ctx.node_ids.get(&a.alias))
+            .ok_or_else(|| "no exit node_id".to_owned())?
+            .clone();
+        let assignment_parts: Vec<String> = ctx
+            .assignments
+            .iter()
+            .map(|a| {
+                ctx.node_ids
+                    .get(&a.alias)
+                    .map(|nid| {
+                        // The exit node itself gets `-` (no exit assignment);
+                        // client nodes get assigned to the exit node. A
+                        // blind_exit node is exit-family (it holds ExitServer
+                        // itself), so like the plain exit it must not be
+                        // assigned to consume the primary exit's traffic.
+                        let exit_part = if matches!(a.role, NodeRole::Exit | NodeRole::BlindExit) {
+                            "-"
+                        } else {
+                            exit_node_id.as_str()
+                        };
+                        format!("{nid}|{exit_part}")
+                    })
+                    .ok_or_else(|| format!("no node_id for '{}'", a.alias))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        lines.push(format!("ASSIGNMENTS_SPEC={}", assignment_parts.join(";")));
+    }
+
+    Ok(lines.join("\n") + "\n")
+}
+
+/// Shared bundle distribution logic used by Assignment, Traversal, and `DnsZone` stages.
+/// Bundle file naming, shared by EVERY caller of [`distribute_bundle_kind`].
+///
+/// The minter writes `<prefix>-<node_id>.<ext>` into the issue directory and
+/// the distributor looks the same name up, so a caller that spells either half
+/// differently gets `bundle not found` for every node. That is not
+/// hypothetical: `refresh_signed_bundles` shipped with `"dns_zone"` where the
+/// setup stage uses `"dns-zone"`, and the whole stage failed the first time it
+/// ran live (run `live-lab-linux-relay-fwd10-20260907-180632`), taking the
+/// relay forwarding proof down with it as a dependency. Neither the stage's
+/// own unit tests nor two reviews caught it, because each compared the code to
+/// its intent rather than to the sibling caller. Constants remove the class:
+/// there is now one spelling and the compiler enforces it.
+pub(crate) const TRAVERSAL_BUNDLE_FILE_PREFIX: &str = "rn-traversal";
+pub(crate) const TRAVERSAL_BUNDLE_FILE_EXT: &str = "traversal";
+pub(crate) const DNS_ZONE_BUNDLE_FILE_PREFIX: &str = "rn-dns-zone";
+pub(crate) const DNS_ZONE_BUNDLE_FILE_EXT: &str = "dns-zone";
+
+pub(crate) fn distribute_bundle_kind(
+    ctx: &mut OrchestrationContext,
+    kind: BundleKind,
+    file_prefix: &str,
+    file_ext: &str,
+    max_parallel_node_workers: usize,
+    shutdown_flag: &std::sync::atomic::AtomicBool,
+) -> StageOutcome {
+    distribute_bundle_kind_inner(
+        ctx,
+        kind,
+        file_prefix,
+        file_ext,
+        max_parallel_node_workers,
+        shutdown_flag,
+        None,
+        super::bundle_evidence::BundleWitnessScope::Setup,
+    )
+}
+
+/// `refresh_signed_bundles` variant of [`distribute_bundle_kind`]: the same
+/// full-fleet distribution, but the witness lands under the refresh stage's
+/// own path so the runner's clear-at-start of THIS stage's witness cannot
+/// erase the Setup-phase `distribute_traversal` / `distribute_dns_zone`
+/// records (and a failed refresh leaves those records intact and the run
+/// sealable).
+pub(crate) fn distribute_bundle_kind_for_refresh(
+    ctx: &mut OrchestrationContext,
+    kind: BundleKind,
+    file_prefix: &str,
+    file_ext: &str,
+    max_parallel_node_workers: usize,
+    shutdown_flag: &std::sync::atomic::AtomicBool,
+) -> StageOutcome {
+    distribute_bundle_kind_inner(
+        ctx,
+        kind,
+        file_prefix,
+        file_ext,
+        max_parallel_node_workers,
+        shutdown_flag,
+        None,
+        super::bundle_evidence::BundleWitnessScope::Refresh,
+    )
+}
+
+/// Scope-limited variant of [`distribute_bundle_kind`]: identical issue +
+/// verifier-key barrier + signed-bundle install, but the verifier key and the
+/// signed bundle are distributed ONLY to `scope_alias`. Used by the macOS
+/// reboot-recovery cell, which must hand the rebooted node a FRESH traversal
+/// and dns_zone generation after the daemon comes back live (the M1 startup
+/// guard restores the pre-protection DNS baseline by design, so the loopback
+/// pins only return once the daemon re-applies its generation from valid,
+/// non-expired signed state) — the other nodes already hold the setup-stage
+/// bundles and must not be disturbed mid-run.
+pub(crate) fn distribute_bundle_kind_scoped(
+    ctx: &mut OrchestrationContext,
+    kind: BundleKind,
+    file_prefix: &str,
+    file_ext: &str,
+    max_parallel_node_workers: usize,
+    shutdown_flag: &std::sync::atomic::AtomicBool,
+    scope_alias: &str,
+) -> StageOutcome {
+    distribute_bundle_kind_inner(
+        ctx,
+        kind,
+        file_prefix,
+        file_ext,
+        max_parallel_node_workers,
+        shutdown_flag,
+        Some(scope_alias),
+        super::bundle_evidence::BundleWitnessScope::Scoped { alias: scope_alias },
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn distribute_bundle_kind_inner(
+    ctx: &mut OrchestrationContext,
+    kind: BundleKind,
+    file_prefix: &str,
+    file_ext: &str,
+    max_parallel_node_workers: usize,
+    shutdown_flag: &std::sync::atomic::AtomicBool,
+    scope_alias: Option<&str>,
+    witness_scope: super::bundle_evidence::BundleWitnessScope<'_>,
+) -> StageOutcome {
+    let exit_alias = match ctx.assignments.iter().find(|a| a.role == NodeRole::Exit) {
+        Some(a) => a.alias.clone(),
+        None => return StageOutcome::Failed("no Exit node in assignments".to_owned()),
+    };
+
+    let env_content = match build_bundle_env(ctx, &kind) {
+        Ok(c) => c,
+        Err(e) => return StageOutcome::Failed(format!("build env: {e}")),
+    };
+
+    let tmp_dir = {
+        let mut p = std::env::temp_dir();
+        p.push(format!("rn_bundles_{}_{}", std::process::id(), kind));
+        if let Err(e) = std::fs::create_dir_all(&p) {
+            return StageOutcome::Failed(format!("create tmp bundle dir: {e}"));
+        }
+        p
+    };
+
+    // Issue bundles (exit adapter only — no ctx mutation needed after)
+    {
+        let exit_adapter = match ctx.adapters.get(exit_alias.as_str()) {
+            Some(a) => a,
+            None => {
+                let _ = std::fs::remove_dir_all(&tmp_dir);
+                return StageOutcome::Failed(format!("no adapter for exit '{exit_alias}'"));
+            }
+        };
+        if let Err(e) = exit_adapter.issue_bundles_to_dir(kind.clone(), &env_content, &tmp_dir) {
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+            return StageOutcome::Failed(format!("issue {kind} bundles: {e}"));
+        }
+    }
+
+    // Collect alias→node_id mapping (no mutation). When scoped, only the
+    // target alias is distributed to — issuance still covers the full mesh
+    // (the bundle content is mesh-wide), only the install is scoped.
+    let aliases: Vec<(String, String)> = ctx
+        .assignments
+        .iter()
+        .filter(|a| scope_alias.is_none_or(|scope| a.alias == scope))
+        .filter_map(|a| {
+            ctx.node_ids
+                .get(&a.alias)
+                .map(|nid| (a.alias.clone(), nid.clone()))
+        })
+        .collect();
+    if let Some(scope) = scope_alias {
+        if aliases.is_empty() {
+            return StageOutcome::Failed(format!(
+                "scoped bundle distribution found no node_id for scope alias '{scope}'"
+            ));
+        }
+    }
+
+    // Verify and distribute the verifier key to every in-scope node before
+    // ANY signed bundle is installed (in scoped mode the scope is just the
+    // scoped alias — e.g. the single rebooted node during a redistribution).
+    // A daemon must never observe a new bundle without
+    // its matching verifier. Missing/malformed issuer output fails closed.
+    let pub_key_path = tmp_dir.join(format!("rn-{kind}.pub"));
+    if let Err(err) =
+        crate::vm_lab::orchestrator::adapter::verifier_key::validated_verifier_key_sha256(
+            &pub_key_path,
+        )
+    {
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        return StageOutcome::Failed(format!("issued {kind} verifier key invalid: {err}"));
+    }
+    // QH-83 F1b: every successful per-alias install records its witness
+    // entry (minted file name + host-side digest + remote install
+    // destination) so the pass verdict carries a durable per-alias record.
+    let witness: std::sync::Mutex<Vec<super::bundle_evidence::BundleWitnessEntry>> =
+        std::sync::Mutex::new(Vec::new());
+    let errors = run_verifier_barrier(
+        &aliases,
+        max_parallel_node_workers,
+        shutdown_flag,
+        |(alias, _)| {
+            match ctx.adapters.get(alias.as_str()) {
+                Some(adapter) => adapter
+                    .distribute_verifier_key(kind.clone(), &pub_key_path)
+                    .map_err(|e| e.to_string()),
+                None => Err(format!("no adapter for '{alias}'")),
+            }
+            .map_err(|err| format!("{alias}: distribute verifier key: {err}"))
+        },
+        |(alias, node_id)| {
+            let fname = format!("{file_prefix}-{node_id}.{file_ext}");
+            let bundle_path = tmp_dir.join(&fname);
+            let r = if !bundle_path.exists() {
+                Err(format!("bundle not found: {fname}"))
+            } else {
+                match ctx.adapters.get(alias.as_str()) {
+                    Some(adapter) => adapter
+                        .distribute_signed_bundle(kind.clone(), &bundle_path)
+                        .map_err(|e| e.to_string()),
+                    None => Err(format!("no adapter for '{alias}'")),
+                }
+            };
+            if let Err(err) = r {
+                return Err(format!("{alias}: {err}"));
+            }
+            record_bundle_witness_entry(ctx, &kind, alias, node_id, &fname, &bundle_path, &witness)
+        },
+    );
+
+    let witness_entries = match witness.into_inner() {
+        Ok(entries) => entries,
+        Err(_) => {
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+            return StageOutcome::Failed(format!(
+                "{kind} bundle witness collector poisoned; refusing to pass unwitnessed"
+            ));
+        }
+    };
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    if errors.is_empty() {
+        // QH-83 F1b: the pass witness is written on EVERY pass path and a
+        // write failure fails the stage — an unwitnessed distribution pass
+        // must not stand (the runner demotes it via the File declaration).
+        match super::bundle_evidence::write_bundle_evidence(
+            &ctx.report_dir,
+            &kind,
+            witness_scope,
+            &witness_entries,
+        ) {
+            Ok(()) => StageOutcome::Passed,
+            Err(err) => StageOutcome::Failed(format!("{kind} bundle evidence write failed: {err}")),
+        }
+    } else {
+        StageOutcome::Failed(errors.join("; "))
+    }
+}
+
+/// Build one per-alias witness record for a bundle that was just installed:
+/// the host-side digest of the exact distributed bytes (the same digest the
+/// adapter's install script re-verified on the guest) and the remote
+/// install destination from the adapter's own path table. Any failure here
+/// fails the distribution rather than passing unwitnessed.
+fn record_bundle_witness_entry(
+    ctx: &OrchestrationContext,
+    kind: &BundleKind,
+    alias: &str,
+    node_id: &str,
+    fname: &str,
+    bundle_path: &std::path::Path,
+    witness: &std::sync::Mutex<Vec<super::bundle_evidence::BundleWitnessEntry>>,
+) -> Result<(), String> {
+    let sha256 =
+        crate::vm_lab::orchestrator::adapter::verifier_key::sha256_hex_of_file(bundle_path)
+            .map_err(|err| format!("{alias}: bundle digest for witness: {err}"))?;
+    let platform = match ctx.adapters.get(alias) {
+        Some(adapter) => adapter.platform(),
+        None => return Err(format!("no adapter for '{alias}'")),
+    };
+    let install_dst = super::bundle_evidence::bundle_install_dst_for_platform(platform, kind)
+        .map_err(|err| format!("{alias}: {err}"))?;
+    let mut entries = witness
+        .lock()
+        .map_err(|_| format!("{alias}: bundle witness collector poisoned"))?;
+    entries.push(super::bundle_evidence::BundleWitnessEntry {
+        alias: alias.to_owned(),
+        node_id: node_id.to_owned(),
+        file: fname.to_owned(),
+        sha256,
+        install_dst,
+    });
+    Ok(())
+}
+
+/// Execute a strict two-phase barrier: every verifier precondition must pass
+/// before any signed bundle install is admitted.
+fn run_verifier_barrier<T, V, D>(
+    items: &[T],
+    max_parallel_node_workers: usize,
+    shutdown_flag: &std::sync::atomic::AtomicBool,
+    verify: V,
+    distribute: D,
+) -> Vec<String>
+where
+    T: Sync,
+    V: Fn(&T) -> Result<(), String> + Sync,
+    D: Fn(&T) -> Result<(), String> + Sync,
+{
+    let verifier_errors: Vec<String> =
+        crate::vm_lab::orchestrator::parallel::bounded_parallel_map_cancellable(
+            items,
+            max_parallel_node_workers,
+            shutdown_flag,
+            verify,
+            |_| Err("cancelled before verifier work was admitted".to_owned()),
+        )
+        .into_iter()
+        .filter_map(Result::err)
+        .collect();
+    if !verifier_errors.is_empty() {
+        return verifier_errors;
+    }
+    crate::vm_lab::orchestrator::parallel::bounded_parallel_map_cancellable(
+        items,
+        max_parallel_node_workers,
+        shutdown_flag,
+        distribute,
+        |_| Err("cancelled before bundle work was admitted".to_owned()),
+    )
+    .into_iter()
+    .filter_map(Result::err)
+    .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::vm_lab::VmGuestPlatform;
+    use crate::vm_lab::orchestrator::adapter::node_adapter::NodeAdapter;
+    use crate::vm_lab::orchestrator::error::{
+        AdapterError, GossipIdentity, InstallReport, MembershipOwnerKey, MembershipSnapshot,
+        NodeId, NodeMembershipPeer, TrafficTestResult, TunnelsList, ValidatorReport,
+        WireguardPublicKey,
+    };
+    use crate::vm_lab::orchestrator::role_assignment::NodeRoleAssignment;
+    use crate::vm_lab::orchestrator::source_archive::SourceArchive;
+    use std::collections::HashMap;
+    use std::path::Path;
+    use std::sync::{Arc, Mutex};
+
+    /// Minimal adapter double (same pattern as `mesh_status_validation`):
+    /// only `platform`/`alias` matter for `build_bundle_env`; everything
+    /// else is `unimplemented!()` so an unexpected call fails loudly.
+    #[derive(Debug)]
+    struct FakePlatformAdapter {
+        alias: &'static str,
+        platform: VmGuestPlatform,
+    }
+
+    impl NodeAdapter for FakePlatformAdapter {
+        fn platform(&self) -> VmGuestPlatform {
+            self.platform
+        }
+        fn alias(&self) -> &str {
+            self.alias
+        }
+        fn collect_artifacts(&self, _dst: &Path) -> Result<(), AdapterError> {
+            unimplemented!()
+        }
+        fn start_daemon(&self) -> Result<(), AdapterError> {
+            unimplemented!()
+        }
+        fn stop_daemon(&self) -> Result<(), AdapterError> {
+            unimplemented!()
+        }
+        fn restart_daemon(&self) -> Result<(), AdapterError> {
+            unimplemented!()
+        }
+        fn uninstall_daemon(&self) -> Result<(), AdapterError> {
+            unimplemented!()
+        }
+        fn issue_membership_owner_key(&self) -> Result<MembershipOwnerKey, AdapterError> {
+            unimplemented!()
+        }
+        fn collect_wireguard_public_key(&self) -> Result<WireguardPublicKey, AdapterError> {
+            unimplemented!()
+        }
+        fn collect_gossip_identity(&self) -> Result<GossipIdentity, AdapterError> {
+            unimplemented!()
+        }
+        fn collect_node_id(&self) -> Result<NodeId, AdapterError> {
+            unimplemented!()
+        }
+        fn run_validator(
+            &self,
+            _op: crate::vm_lab::DaemonProbeOp,
+            _extra_args: &[String],
+        ) -> Result<ValidatorReport, AdapterError> {
+            unimplemented!()
+        }
+        fn ping_mesh_peer(&self, _peer_mesh_ip: &str) -> Result<TrafficTestResult, AdapterError> {
+            unimplemented!()
+        }
+        fn probe_denied_peer(&self, _denied_ip: &str) -> Result<TrafficTestResult, AdapterError> {
+            unimplemented!()
+        }
+        fn collect_active_tunnels(&self) -> Result<TunnelsList, AdapterError> {
+            unimplemented!()
+        }
+        fn cleanup_runtime_state(&self) -> Result<(), AdapterError> {
+            unimplemented!()
+        }
+        fn check_ssh_reachable(&self) -> Result<(), AdapterError> {
+            unimplemented!()
+        }
+        fn endpoint(&self) -> String {
+            unimplemented!()
+        }
+        fn collect_mesh_ip(&self) -> Result<String, AdapterError> {
+            unimplemented!()
+        }
+        fn install_daemon(
+            &self,
+            _source: &SourceArchive,
+            _ctx: &OrchestrationContext,
+        ) -> Result<InstallReport, AdapterError> {
+            unimplemented!()
+        }
+        fn init_membership_snapshot(
+            &self,
+            _owner_key: &MembershipOwnerKey,
+            _peers: &[NodeMembershipPeer],
+        ) -> Result<MembershipSnapshot, AdapterError> {
+            unimplemented!()
+        }
+        fn distribute_signed_bundle(
+            &self,
+            _kind: BundleKind,
+            _bundle_path: &Path,
+        ) -> Result<(), AdapterError> {
+            unimplemented!()
+        }
+        fn distribute_verifier_key(
+            &self,
+            _kind: BundleKind,
+            _pub_key_path: &Path,
+        ) -> Result<(), AdapterError> {
+            unimplemented!()
+        }
+        fn issue_bundles_to_dir(
+            &self,
+            _kind: BundleKind,
+            _env_content: &str,
+            _local_out_dir: &Path,
+        ) -> Result<(), AdapterError> {
+            unimplemented!()
+        }
+    }
+
+    fn make_two_node_ctx() -> OrchestrationContext {
+        let mut ctx = OrchestrationContext {
+            assignments: vec![
+                NodeRoleAssignment {
+                    alias: "exit-1".to_owned(),
+                    role: NodeRole::Exit,
+                },
+                NodeRoleAssignment {
+                    alias: "client-1".to_owned(),
+                    role: NodeRole::Client,
+                },
+            ],
+            adapters: HashMap::new(),
+            source_archive: None,
+            report_dir: std::env::temp_dir(),
+            stage_outcomes: HashMap::new(),
+            collected_pubkeys: HashMap::new(),
+            collected_gossip_identities: HashMap::new(),
+            network_id: "net".to_owned(),
+            node_ids: HashMap::new(),
+            ssh_allow_cidrs: String::new(),
+            membership_snapshot: Some(vec![1, 2, 3]),
+            mesh_ips: HashMap::new(),
+            endpoints: HashMap::new(),
+            reflexive_endpoints: HashMap::new(),
+            lab_stun_servers: Vec::new(),
+            linux_backend: None,
+            orchestrator_dialect: None,
+            substrate: None,
+            substrate_record: None,
+            inventory_path: None,
+            macos_anchor_validators_elected: false,
+            macos_role_transition_elected: false,
+            macos_reboot_recovery_elected: false,
+            relay_forwarding_validation_elected: false,
+        };
+        ctx.node_ids
+            .insert("exit-1".to_owned(), "exit-node-id-abc".to_owned());
+        ctx.node_ids
+            .insert("client-1".to_owned(), "client-node-id-xyz".to_owned());
+        ctx.collected_pubkeys
+            .insert("exit-1".to_owned(), WireguardPublicKey("a".repeat(64)));
+        ctx.collected_pubkeys
+            .insert("client-1".to_owned(), WireguardPublicKey("b".repeat(64)));
+        ctx.endpoints
+            .insert("exit-1".to_owned(), "10.0.0.1:51820".to_owned());
+        ctx.endpoints
+            .insert("client-1".to_owned(), "10.0.0.2:51820".to_owned());
+        // The platform must come from the live adapter record, not a silent
+        // Linux default; the base fixture therefore registers one per node.
+        ctx.adapters.insert(
+            "exit-1".to_owned(),
+            Box::new(FakePlatformAdapter {
+                alias: "exit-1",
+                platform: VmGuestPlatform::Linux,
+            }),
+        );
+        ctx.adapters.insert(
+            "client-1".to_owned(),
+            Box::new(FakePlatformAdapter {
+                alias: "client-1",
+                platform: VmGuestPlatform::Linux,
+            }),
+        );
+        ctx
+    }
+
+    /// Platform-branching audit R7: capabilities are minted per platform, so
+    /// with no adapter registered the platform is UNKNOWN and the bundle env
+    /// must not be built on a silent Linux assumption. If the fix reverts to
+    /// `unwrap_or(VmGuestPlatform::Linux)` this test observes `Ok` and fails.
+    #[test]
+    fn build_bundle_env_fails_closed_without_a_registered_adapter() {
+        let mut ctx = make_two_node_ctx();
+        ctx.adapters.remove("exit-1");
+        let err = match build_bundle_env(&ctx, &BundleKind::Traversal) {
+            Ok(_) => panic!("missing adapter must fail closed, not default to Linux"),
+            Err(err) => err,
+        };
+        assert!(
+            err.contains("no adapter registered"),
+            "error must name the missing platform, got: {err}"
+        );
+        assert!(
+            err.contains("exit-1"),
+            "error must name the alias, got: {err}"
+        );
+    }
+
+    #[test]
+    fn build_bundle_env_produces_correct_keys() {
+        let ctx = make_two_node_ctx();
+        let env = build_bundle_env(&ctx, &BundleKind::Assignment).unwrap();
+        assert!(env.contains("NODES_SPEC="), "must have NODES_SPEC");
+        assert!(env.contains("ALLOW_SPEC="), "must have ALLOW_SPEC");
+        assert!(
+            env.contains("ASSIGNMENTS_SPEC="),
+            "must have ASSIGNMENTS_SPEC"
+        );
+        assert!(
+            env.contains("exit-node-id-abc"),
+            "must contain exit node id"
+        );
+        assert!(
+            env.contains("client-node-id-xyz"),
+            "must contain client node id"
+        );
+    }
+
+    // ── SRFLX_SPEC (cross-NAT, --lab-stun-servers) ─────────────────────────
+
+    #[test]
+    fn traversal_env_emits_srflx_spec_only_for_nodes_with_a_reflexive_endpoint() {
+        let mut ctx = make_two_node_ctx();
+        ctx.reflexive_endpoints
+            .insert("client-1".to_owned(), "203.0.113.7:41338".to_owned());
+        let env = build_bundle_env(&ctx, &BundleKind::Traversal).unwrap();
+        let line = env
+            .lines()
+            .find(|l| l.starts_with("SRFLX_SPEC="))
+            .expect("traversal env must carry SRFLX_SPEC when a node has a reflexive");
+        assert_eq!(line, "SRFLX_SPEC=client-node-id-xyz|203.0.113.7:41338");
+        // The exit (no reflexive) is absent from the spec, and the host
+        // endpoints in NODES_SPEC are untouched.
+        assert!(!line.contains("exit-node-id-abc"));
+        assert!(env.contains("exit-node-id-abc|10.0.0.1:51820|"));
+    }
+
+    #[test]
+    fn traversal_env_joins_multiple_srflx_entries_in_assignment_order() {
+        let mut ctx = make_two_node_ctx();
+        ctx.reflexive_endpoints
+            .insert("exit-1".to_owned(), "198.51.100.3:15782".to_owned());
+        ctx.reflexive_endpoints
+            .insert("client-1".to_owned(), "203.0.113.7:41338".to_owned());
+        let env = build_bundle_env(&ctx, &BundleKind::Traversal).unwrap();
+        let line = env
+            .lines()
+            .find(|l| l.starts_with("SRFLX_SPEC="))
+            .expect("SRFLX_SPEC present");
+        assert_eq!(
+            line,
+            "SRFLX_SPEC=exit-node-id-abc|198.51.100.3:15782;client-node-id-xyz|203.0.113.7:41338"
+        );
+    }
+
+    #[test]
+    fn traversal_env_skips_a_reflexive_equal_to_the_host_endpoint_and_omits_an_empty_spec() {
+        let mut ctx = make_two_node_ctx();
+        // Same-LAN node: its "reflexive" is just its host endpoint — the
+        // issuer would drop the duplicate anyway; the spec stays honest.
+        ctx.reflexive_endpoints
+            .insert("client-1".to_owned(), "10.0.0.2:51820".to_owned());
+        let env = build_bundle_env(&ctx, &BundleKind::Traversal).unwrap();
+        assert!(
+            !env.contains("SRFLX_SPEC="),
+            "a reflexive equal to the host endpoint must not produce a spec: {env}"
+        );
+        // Flag-off path: no reflexive endpoints at all → byte-identical env.
+        let ctx = make_two_node_ctx();
+        let env = build_bundle_env(&ctx, &BundleKind::Traversal).unwrap();
+        assert!(!env.contains("SRFLX_SPEC="), "{env}");
+    }
+
+    #[test]
+    fn only_the_traversal_bundle_carries_srflx_spec() {
+        let mut ctx = make_two_node_ctx();
+        ctx.reflexive_endpoints
+            .insert("client-1".to_owned(), "203.0.113.7:41338".to_owned());
+        for kind in [BundleKind::Assignment, BundleKind::DnsZone] {
+            let env = build_bundle_env(&ctx, &kind).unwrap();
+            assert!(
+                !env.contains("SRFLX_SPEC="),
+                "{kind:?} must never carry SRFLX_SPEC: {env}"
+            );
+        }
+    }
+
+    #[test]
+    fn traversal_env_always_pins_the_traversal_ttl_explicitly() {
+        // TraversalBundleFreshnessPlan_2026-09-07: the TTL must be set
+        // explicitly on EVERY traversal mint. The local issuer
+        // (issue_traversal_bundles_locally) hard-errors when the var is
+        // absent, so this pin guarantees the orchestrator never trips it.
+        let ctx = make_two_node_ctx();
+        let env = build_bundle_env(&ctx, &BundleKind::Traversal).unwrap();
+        let line = env
+            .lines()
+            .find(|l| l.starts_with("TRAVERSAL_TTL_SECS="))
+            .expect("TRAVERSAL_TTL_SECS must be present in every traversal env");
+        assert_eq!(line, "TRAVERSAL_TTL_SECS=86400");
+    }
+
+    #[test]
+    fn build_bundle_env_traversal_has_no_assignments_spec() {
+        let ctx = make_two_node_ctx();
+        let env = build_bundle_env(&ctx, &BundleKind::Traversal).unwrap();
+        assert!(
+            !env.contains("ASSIGNMENTS_SPEC"),
+            "traversal env must not have ASSIGNMENTS_SPEC"
+        );
+    }
+
+    #[test]
+    fn no_exit_node_fails() {
+        let mut ctx = OrchestrationContext {
+            assignments: vec![],
+            adapters: HashMap::new(),
+            source_archive: None,
+            report_dir: std::env::temp_dir(),
+            stage_outcomes: HashMap::new(),
+            collected_pubkeys: HashMap::new(),
+            collected_gossip_identities: HashMap::new(),
+            network_id: "net".to_owned(),
+            node_ids: HashMap::new(),
+            ssh_allow_cidrs: String::new(),
+            membership_snapshot: None,
+            mesh_ips: HashMap::new(),
+            endpoints: HashMap::new(),
+            reflexive_endpoints: HashMap::new(),
+            lab_stun_servers: Vec::new(),
+            linux_backend: None,
+            orchestrator_dialect: None,
+            substrate: None,
+            substrate_record: None,
+            inventory_path: None,
+            macos_anchor_validators_elected: false,
+            macos_role_transition_elected: false,
+            macos_reboot_recovery_elected: false,
+            relay_forwarding_validation_elected: false,
+        };
+        assert!(matches!(
+            DistributeAssignmentsStage::new(
+                1,
+                std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            )
+            .execute(&mut ctx),
+            StageOutcome::Failed(_)
+        ));
+    }
+
+    #[test]
+    fn verifier_failure_prevents_every_bundle_install() {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let verify_calls = Arc::clone(&calls);
+        let bundle_calls = Arc::clone(&calls);
+        let errors = run_verifier_barrier(
+            &["a", "b"],
+            2,
+            &std::sync::atomic::AtomicBool::new(false),
+            move |alias| {
+                verify_calls
+                    .lock()
+                    .expect("calls")
+                    .push(format!("key:{alias}"));
+                if *alias == "b" {
+                    Err("fingerprint mismatch".to_owned())
+                } else {
+                    Ok(())
+                }
+            },
+            move |alias| {
+                bundle_calls
+                    .lock()
+                    .expect("calls")
+                    .push(format!("bundle:{alias}"));
+                Ok(())
+            },
+        );
+        assert_eq!(errors, vec!["fingerprint mismatch"]);
+        assert!(
+            calls
+                .lock()
+                .expect("calls")
+                .iter()
+                .all(|call| call.starts_with("key:"))
+        );
+    }
+
+    #[test]
+    fn every_verifier_completes_before_first_bundle_install() {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let verify_calls = Arc::clone(&calls);
+        let bundle_calls = Arc::clone(&calls);
+        let errors = run_verifier_barrier(
+            &["a", "b", "c"],
+            3,
+            &std::sync::atomic::AtomicBool::new(false),
+            move |alias| {
+                verify_calls
+                    .lock()
+                    .expect("calls")
+                    .push(format!("key:{alias}"));
+                Ok(())
+            },
+            move |alias| {
+                bundle_calls
+                    .lock()
+                    .expect("calls")
+                    .push(format!("bundle:{alias}"));
+                Ok(())
+            },
+        );
+        assert!(errors.is_empty());
+        let calls = calls.lock().expect("calls");
+        let first_bundle = calls
+            .iter()
+            .position(|call| call.starts_with("bundle:"))
+            .expect("bundle calls");
+        assert_eq!(
+            first_bundle, 3,
+            "all three verifier calls must precede bundles"
+        );
+    }
+}

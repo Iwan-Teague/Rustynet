@@ -1,0 +1,399 @@
+timestamp_utc,git_commit,git_dirty,stage,scope,duration_secs,outcome
+2026-05-31T19:00:39Z,66d4fb5,clean,fmt,workspace,1,pass
+2026-05-31T19:00:51Z,66d4fb5,clean,check,workspace,11,pass
+2026-05-31T19:11:13Z,66d4fb5,clean,clippy,workspace,621,pass
+2026-05-31T19:34:08Z,66d4fb5,clean,test,workspace,1375,fail
+2026-05-31T21:12:15Z,54dde93,dirty,fmt,workspace,1,pass
+2026-05-31T21:18:29Z,54dde93,dirty,check,workspace,374,fail
+2026-05-31T21:21:58Z,295d780,dirty,fmt,workspace,1,pass
+2026-05-31T21:30:29Z,295d780,dirty,check,workspace,510,pass
+2026-05-31T21:31:39Z,295d780,dirty,clippy,workspace,70,fail
+2026-05-31T21:39:34Z,ce879b3,dirty,fmt,workspace,1,pass
+2026-05-31T21:48:52Z,ce879b3,dirty,check,workspace,558,pass
+2026-05-31T21:56:57Z,ce879b3,dirty,clippy,workspace,485,pass
+2026-05-31T22:01:14Z,ce879b3,dirty,test,workspace,256,fail
+2026-05-31T22:34:12Z,1b93a7b,dirty,fmt,workspace,1,pass
+2026-05-31T22:46:19Z,1b93a7b,dirty,check,workspace,727,pass
+2026-05-31T22:58:08Z,1b93a7b,dirty,clippy,workspace,708,pass
+2026-05-31T23:58:11Z,1b93a7b,dirty,test,workspace,3603,timeout
+2026-06-01T00:23:37Z,1b93a7b,dirty,fmt,workspace,1,pass
+2026-06-01T00:23:47Z,1b93a7b,dirty,check,workspace,9,pass
+2026-06-01T00:23:59Z,1b93a7b,dirty,clippy,workspace,11,pass
+2026-06-01T00:54:52Z,1b93a7b,dirty,test,workspace,1853,pass
+2026-06-01T01:51:13Z,225d161,dirty,fmt,workspace,1,pass
+2026-06-01T01:59:50Z,225d161,dirty,check,workspace,517,pass
+2026-06-01T02:09:20Z,225d161,dirty,clippy,workspace,569,pass
+2026-06-01T02:58:45Z,225d161,dirty,test,workspace,2964,pass
+2026-06-01T03:23:11Z,a1e2a95,dirty,fmt,workspace,1,pass
+2026-06-01T03:31:53Z,a1e2a95,dirty,check,workspace,521,pass
+2026-06-01T03:41:09Z,a1e2a95,dirty,clippy,workspace,556,pass
+2026-06-01T04:29:22Z,a1e2a95,dirty,test,workspace,2892,pass
+2026-06-01T10:07:44Z,e01dd64,dirty,fmt,workspace,1,pass
+2026-06-01T10:15:27Z,e01dd64,dirty,check,workspace,463,pass
+2026-06-01T10:25:00Z,e01dd64,dirty,clippy,workspace,572,pass
+2026-06-01T11:13:37Z,e01dd64,dirty,test,workspace,2917,pass
+2026-06-01T11:33:46Z,8013272,dirty,fmt,workspace,1,pass
+2026-06-01T11:44:03Z,8013272,dirty,check,workspace,616,pass
+2026-06-01T11:54:17Z,8013272,dirty,clippy,workspace,614,pass
+2026-06-01T12:47:34Z,8013272,dirty,test,workspace,3196,pass
+2026-06-01T14:50:30Z,de1047f,dirty,fmt,workspace,1,pass
+2026-06-01T15:01:18Z,de1047f,dirty,check,workspace,647,pass
+2026-06-01T15:10:45Z,de1047f,dirty,clippy,workspace,567,pass
+2026-06-01T16:17:58Z,de1047f,dirty,test,workspace,4032,pass
+2026-06-01T19:19:45Z,4393133,dirty,fmt,-p rustynet-cli,1,fail
+2026-06-01T19:19:56Z,4393133,dirty,fmt,-p rustynet-cli,1,pass
+2026-06-01T19:28:16Z,4393133,dirty,check,-p rustynet-cli,499,pass
+2026-06-01T19:38:04Z,4393133,dirty,clippy,-p rustynet-cli,587,pass
+2026-06-01T19:53:29Z,231aa7f,clean,fmt,workspace,1,pass
+2026-06-01T20:03:55Z,231aa7f,clean,check,workspace,626,pass
+2026-06-01T20:15:00Z,231aa7f,clean,clippy,workspace,665,pass
+2026-06-01T21:20:13Z,231aa7f,clean,test,workspace,3912,pass
+2026-06-01T23:00:49Z,b065e2d,dirty,fmt,workspace,1,pass
+2026-06-01T23:01:06Z,b065e2d,dirty,check,workspace,17,pass
+2026-06-01T23:13:25Z,b065e2d,dirty,clippy,workspace,738,pass
+2026-06-01T23:23:13Z,b065e2d,dirty,test,workspace,588,fail
+2026-06-02T09:09:41Z,4199ad8,dirty,fmt,workspace,1,pass
+2026-06-02T09:18:54Z,4199ad8,dirty,check,workspace,552,pass
+2026-06-02T09:28:25Z,4199ad8,dirty,clippy,workspace,571,pass
+2026-06-02T10:30:27Z,4199ad8,dirty,test,workspace,3721,fail
+2026-06-03T15:04:10Z,9e32f3f,clean,fmt,workspace,1,pass
+2026-06-09T22:43:24Z,699892a,dirty,fmt,-p rustynet-cli,1,fail
+2026-06-09T22:43:33Z,699892a,dirty,fmt,-p rustynet-cli,1,pass
+2026-06-09T22:43:47Z,699892a,dirty,check,-p rustynet-cli,13,fail
+2026-06-09T22:44:48Z,699892a,dirty,fmt,-p rustynet-cli,1,fail
+2026-06-09T22:44:56Z,699892a,dirty,fmt,-p rustynet-cli,1,pass
+2026-06-09T22:45:09Z,699892a,dirty,check,-p rustynet-cli,13,pass
+2026-06-09T22:45:23Z,699892a,dirty,clippy,-p rustynet-cli,13,fail
+2026-06-09T22:46:03Z,699892a,dirty,fmt,-p rustynet-cli,1,pass
+2026-06-09T22:46:14Z,699892a,dirty,check,-p rustynet-cli,11,pass
+2026-06-09T22:46:27Z,699892a,dirty,clippy,-p rustynet-cli,13,pass
+2026-06-10T01:18:38Z,699892a,dirty,fmt,-p rustynet-cli,1,pass
+2026-06-10T01:18:50Z,699892a,dirty,check,-p rustynet-cli,11,pass
+2026-06-10T01:19:03Z,699892a,dirty,clippy,-p rustynet-cli,13,pass
+2026-06-10T04:18:48Z,699892a,dirty,fmt,-p rustynet-cli,1,pass
+2026-06-10T04:19:00Z,699892a,dirty,check,-p rustynet-cli,11,pass
+2026-06-10T04:19:13Z,699892a,dirty,clippy,-p rustynet-cli,13,pass
+2026-06-10T05:34:45Z,699892a,dirty,fmt,-p rustynet-cli,1,pass
+2026-06-10T05:34:57Z,699892a,dirty,check,-p rustynet-cli,11,pass
+2026-06-10T05:35:11Z,699892a,dirty,clippy,-p rustynet-cli,14,pass
+2026-06-10T06:11:11Z,699892a,dirty,fmt,-p rustynet-cli,1,pass
+2026-06-10T06:11:24Z,699892a,dirty,check,-p rustynet-cli,13,fail
+2026-06-10T06:12:17Z,699892a,dirty,fmt,-p rustynet-cli,1,pass
+2026-06-10T06:12:30Z,699892a,dirty,check,-p rustynet-cli,13,pass
+2026-06-10T06:12:47Z,699892a,dirty,clippy,-p rustynet-cli,16,pass
+2026-06-10T06:45:31Z,699892a,dirty,fmt,-p rustynet-cli,1,pass
+2026-06-10T06:45:43Z,699892a,dirty,check,-p rustynet-cli,12,pass
+2026-06-10T06:45:57Z,699892a,dirty,clippy,-p rustynet-cli,13,pass
+2026-06-10T07:18:39Z,699892a,dirty,fmt,-p rustynet-cli,1,pass
+2026-06-10T07:18:51Z,699892a,dirty,check,-p rustynet-cli,12,pass
+2026-06-10T07:19:05Z,699892a,dirty,clippy,-p rustynet-cli,13,pass
+2026-06-10T07:53:51Z,699892a,dirty,fmt,-p rustynet-cli,1,pass
+2026-06-10T07:54:00Z,699892a,dirty,check,-p rustynet-cli,8,pass
+2026-06-10T07:54:09Z,699892a,dirty,clippy,-p rustynet-cli,8,pass
+2026-06-10T08:23:00Z,699892a,dirty,fmt,-p rustynet-cli,1,pass
+2026-06-10T08:23:09Z,699892a,dirty,check,-p rustynet-cli,8,pass
+2026-06-10T08:23:18Z,699892a,dirty,clippy,-p rustynet-cli,9,fail
+2026-06-10T08:24:59Z,699892a,dirty,fmt,-p rustynet-cli,1,pass
+2026-06-10T08:24:59Z,699892a,dirty,check,-p rustynet-cli,0,pass
+2026-06-10T08:25:07Z,699892a,dirty,clippy,-p rustynet-cli,8,fail
+2026-06-10T08:25:09Z,699892a,dirty,fmt,-p rustynet-cli,1,pass
+2026-06-10T08:25:10Z,699892a,dirty,check,-p rustynet-cli,0,pass
+2026-06-10T08:25:19Z,699892a,dirty,clippy,-p rustynet-cli,8,fail
+2026-06-10T08:35:15Z,699892a,dirty,fmt,-p rustynet-cli,1,pass
+2026-06-10T08:35:23Z,699892a,dirty,check,-p rustynet-cli,8,pass
+2026-06-10T08:36:34Z,699892a,dirty,clippy,-p rustynet-cli,71,pass
+2026-06-10T09:07:36Z,699892a,dirty,fmt,-p rustynet-cli,1,pass
+2026-06-10T09:07:47Z,699892a,dirty,check,-p rustynet-cli,11,pass
+2026-06-10T09:08:00Z,699892a,dirty,clippy,-p rustynet-cli,13,pass
+2026-06-10T09:08:03Z,699892a,dirty,fmt,-p rustynet-mcp,1,pass
+2026-06-10T09:08:54Z,699892a,dirty,check,-p rustynet-mcp,51,pass
+2026-06-10T09:09:31Z,699892a,dirty,clippy,-p rustynet-mcp,36,pass
+2026-06-10T12:56:41Z,699892a,dirty,fmt,-p rustynet-cli,1,pass
+2026-06-10T12:56:52Z,699892a,dirty,check,-p rustynet-cli,11,pass
+2026-06-10T12:57:06Z,699892a,dirty,clippy,-p rustynet-cli,13,pass
+2026-06-10T13:04:45Z,699892a,dirty,fmt,-p rustynet-cli,1,pass
+2026-06-10T13:04:54Z,699892a,dirty,check,-p rustynet-cli,8,pass
+2026-06-10T13:05:03Z,699892a,dirty,clippy,-p rustynet-cli,8,pass
+2026-06-11T21:52:19Z,6864859,dirty,fmt,workspace,1,fail
+2026-06-11T22:15:53Z,4f9683e,dirty,fmt,workspace,2,pass
+2026-06-27T20:41:23Z,7774d3f,dirty,fmt,-p rustynet-cli,3,pass
+2026-06-27T20:41:24Z,7774d3f,dirty,check,-p rustynet-cli,0,pass
+2026-06-27T20:41:39Z,7774d3f,dirty,clippy,-p rustynet-cli,14,fail
+2026-06-27T20:42:53Z,3d2c752,dirty,fmt,-p rustynet-cli,3,pass
+2026-06-27T20:43:16Z,3d2c752,dirty,check,-p rustynet-cli,23,pass
+2026-06-27T20:43:59Z,3d2c752,dirty,clippy,-p rustynet-cli,42,pass
+2026-06-28T12:18:31Z,f0c9bf9,dirty,fmt,-p rustynet-cli,2,pass
+2026-06-28T12:18:37Z,f0c9bf9,dirty,check,-p rustynet-cli,5,pass
+2026-06-28T12:18:44Z,f0c9bf9,dirty,clippy,-p rustynet-cli,7,pass
+2026-06-28T13:33:33Z,d74fc10,dirty,fmt,-p rustynet-cli,2,pass
+2026-06-28T13:33:36Z,d74fc10,dirty,check,-p rustynet-cli,2,pass
+2026-06-28T13:33:42Z,d74fc10,dirty,clippy,-p rustynet-cli,5,pass
+2026-06-28T13:34:25Z,4027ed7,dirty,fmt,-p rustynet-cli,2,pass
+2026-06-28T13:34:29Z,4027ed7,dirty,check,-p rustynet-cli,3,pass
+2026-06-28T13:34:36Z,4027ed7,dirty,clippy,-p rustynet-cli,7,pass
+2026-06-28T14:19:11Z,886cf2b,dirty,fmt,-p rustynet-cli,2,pass
+2026-06-28T14:19:15Z,886cf2b,dirty,check,-p rustynet-cli,3,pass
+2026-06-28T14:19:22Z,886cf2b,dirty,clippy,-p rustynet-cli,6,pass
+2026-06-28T15:04:38Z,7a1b333,dirty,fmt,-p rustynet-cli,2,pass
+2026-06-28T15:04:41Z,7a1b333,dirty,check,-p rustynet-cli,2,pass
+2026-06-28T15:04:46Z,7a1b333,dirty,clippy,-p rustynet-cli,5,pass
+2026-06-28T15:50:43Z,2d9d2bc,dirty,fmt,-p rustynet-cli,2,pass
+2026-06-28T15:50:43Z,2d9d2bc,dirty,check,-p rustynet-cli,0,pass
+2026-06-28T15:50:50Z,2d9d2bc,dirty,clippy,-p rustynet-cli,6,pass
+2026-06-28T16:34:58Z,2c44f45,dirty,fmt,-p rustynet-cli,2,pass
+2026-06-28T16:35:02Z,2c44f45,dirty,check,-p rustynet-cli,4,pass
+2026-06-28T16:35:09Z,2c44f45,dirty,clippy,-p rustynet-cli,6,pass
+2026-06-28T18:23:59Z,d034166,dirty,fmt,-p rustynet-cli,2,pass
+2026-06-28T18:24:04Z,d034166,dirty,check,-p rustynet-cli,5,fail
+2026-06-28T18:24:30Z,d034166,dirty,fmt,-p rustynet-cli,1,pass
+2026-06-28T18:24:35Z,d034166,dirty,check,-p rustynet-cli,4,pass
+2026-06-28T18:24:42Z,d034166,dirty,clippy,-p rustynet-cli,7,pass
+2026-06-28T18:27:31Z,d034166,dirty,test,-p rustynet-cli,168,pass
+2026-06-29T18:04:14Z,51252d0,dirty,fmt,-p rustynet-cli,1,pass
+2026-06-29T18:04:24Z,51252d0,dirty,check,-p rustynet-cli,10,pass
+2026-06-29T18:04:37Z,51252d0,dirty,clippy,-p rustynet-cli,12,pass
+2026-06-29T23:05:01Z,a041cff,dirty,fmt,-p rustynet-cli,2,pass
+2026-06-29T23:05:09Z,a041cff,dirty,check,-p rustynet-cli,8,pass
+2026-06-29T23:05:22Z,a041cff,dirty,clippy,-p rustynet-cli,12,pass
+2026-07-01T18:32:27Z,c36a921,dirty,fmt,workspace,5,pass
+2026-07-01T18:33:02Z,c36a921,dirty,check,workspace,35,pass
+2026-07-01T18:33:19Z,c36a921,dirty,clippy,workspace,17,fail
+2026-07-02T13:29:31Z,cf49392,dirty,fmt,-p rustynetd,1,pass
+2026-07-02T13:29:34Z,cf49392,dirty,check,-p rustynetd,3,pass
+2026-07-02T13:29:39Z,cf49392,dirty,clippy,-p rustynetd,4,pass
+2026-07-02T13:39:23Z,536944c,dirty,fmt,-p rustynetd,1,fail
+2026-07-02T13:40:04Z,536944c,dirty,fmt,-p rustynetd,1,pass
+2026-07-02T13:40:08Z,536944c,dirty,check,-p rustynetd,3,pass
+2026-07-02T13:40:13Z,536944c,dirty,clippy,-p rustynetd,5,pass
+2026-07-02T13:44:37Z,0edc50c,dirty,fmt,-p rustynetd,2,pass
+2026-07-02T13:44:40Z,0edc50c,dirty,check,-p rustynetd,3,pass
+2026-07-02T13:44:45Z,0edc50c,dirty,clippy,-p rustynetd,4,pass
+2026-07-02T14:05:07Z,d79430a,dirty,fmt,-p rustynetd,2,pass
+2026-07-02T14:05:12Z,d79430a,dirty,check,-p rustynetd,4,pass
+2026-07-02T14:05:18Z,d79430a,dirty,clippy,-p rustynetd,6,pass
+2026-07-02T14:11:11Z,290800e,dirty,fmt,-p rustynetd,2,pass
+2026-07-02T14:11:14Z,290800e,dirty,check,-p rustynetd,3,pass
+2026-07-02T14:11:18Z,290800e,dirty,clippy,-p rustynetd,4,pass
+2026-07-02T14:24:12Z,dca13a0,dirty,fmt,-p rustynetd,2,pass
+2026-07-02T14:24:23Z,dca13a0,dirty,check,-p rustynetd,11,fail
+2026-07-02T14:31:27Z,92bb366,dirty,fmt,-p rustynetd,2,pass
+2026-07-02T14:31:32Z,92bb366,dirty,check,-p rustynetd,5,pass
+2026-07-02T14:31:40Z,92bb366,dirty,clippy,-p rustynetd,7,pass
+2026-07-02T14:52:18Z,6a8efe1,dirty,fmt,-p rustynetd,2,pass
+2026-07-02T14:52:27Z,6a8efe1,dirty,check,-p rustynetd,8,pass
+2026-07-02T14:52:37Z,6a8efe1,dirty,clippy,-p rustynetd,10,pass
+2026-07-02T15:00:26Z,d07e291,dirty,fmt,-p rustynetd,2,pass
+2026-07-02T15:00:30Z,d07e291,dirty,check,-p rustynetd,4,pass
+2026-07-02T15:00:37Z,d07e291,dirty,clippy,-p rustynetd,6,pass
+2026-07-02T15:05:57Z,e04437e,dirty,fmt,-p rustynetd,2,pass
+2026-07-02T15:06:02Z,e04437e,dirty,check,-p rustynetd,4,pass
+2026-07-02T15:06:09Z,e04437e,dirty,clippy,-p rustynetd,6,pass
+2026-07-02T15:06:11Z,e04437e,dirty,fmt,-p rustynet-cli,2,pass
+2026-07-02T15:06:35Z,e04437e,dirty,check,-p rustynet-cli,24,pass
+2026-07-02T15:07:10Z,e04437e,dirty,clippy,-p rustynet-cli,34,fail
+2026-07-02T15:07:54Z,e04437e,dirty,fmt,-p rustynet-cli,2,pass
+2026-07-02T15:07:54Z,e04437e,dirty,check,-p rustynet-cli,0,pass
+2026-07-02T15:08:07Z,e04437e,dirty,clippy,-p rustynet-cli,12,fail
+2026-07-02T15:10:13Z,e04437e,dirty,fmt,-p rustynet-cli,2,pass
+2026-07-02T15:10:17Z,e04437e,dirty,check,-p rustynet-cli,3,pass
+2026-07-02T15:10:29Z,e04437e,dirty,clippy,-p rustynet-cli,12,pass
+2026-07-02T15:12:17Z,c53c8e8,dirty,fmt,-p rustynetd,2,pass
+2026-07-02T15:12:21Z,c53c8e8,dirty,check,-p rustynetd,4,pass
+2026-07-02T15:12:27Z,c53c8e8,dirty,clippy,-p rustynetd,5,pass
+2026-07-02T15:18:11Z,adb4aa8,dirty,fmt,-p rustynet-cli,3,pass
+2026-07-02T15:18:45Z,adb4aa8,dirty,check,-p rustynet-cli,33,pass
+2026-07-02T15:19:24Z,adb4aa8,dirty,clippy,-p rustynet-cli,39,pass
+2026-07-02T15:24:19Z,179bcf1,dirty,fmt,-p rustynet-advisor,4,pass
+2026-07-02T15:24:20Z,179bcf1,dirty,check,-p rustynet-advisor,1,pass
+2026-07-02T15:24:21Z,179bcf1,dirty,clippy,-p rustynet-advisor,0,pass
+2026-07-02T15:24:26Z,179bcf1,dirty,fmt,-p rustynet-cli,4,pass
+2026-07-02T15:25:10Z,179bcf1,dirty,check,-p rustynet-cli,43,pass
+2026-07-02T15:26:04Z,179bcf1,dirty,clippy,-p rustynet-cli,54,pass
+2026-07-02T19:37:24Z,6ac65c1,dirty,fmt,-p rustynet-cli -p rustynet-lab-monitor,2,fail
+2026-07-02T19:37:35Z,6ac65c1,dirty,fmt,-p rustynet-cli -p rustynet-lab-monitor,1,pass
+2026-07-02T19:37:35Z,6ac65c1,dirty,check,-p rustynet-cli -p rustynet-lab-monitor,0,fail
+2026-07-02T19:37:41Z,6ac65c1,dirty,fmt,workspace,2,pass
+2026-07-02T19:38:09Z,6ac65c1,dirty,check,workspace,27,pass
+2026-07-02T19:38:30Z,6ac65c1,dirty,clippy,workspace,20,fail
+2026-07-02T19:38:42Z,6ac65c1,dirty,fmt,workspace,1,pass
+2026-07-02T19:38:46Z,6ac65c1,dirty,check,workspace,3,pass
+2026-07-02T19:39:02Z,6ac65c1,dirty,clippy,workspace,16,fail
+2026-07-02T19:40:30Z,6ac65c1,dirty,fmt,workspace,2,pass
+2026-07-02T19:40:33Z,6ac65c1,dirty,check,workspace,3,pass
+2026-07-02T19:40:40Z,6ac65c1,dirty,clippy,workspace,6,pass
+2026-07-02T20:07:36Z,01ccd5f,dirty,fmt,workspace,2,fail
+2026-07-02T20:11:42Z,01ccd5f,dirty,fmt,workspace,2,pass
+2026-07-02T20:11:49Z,01ccd5f,dirty,check,workspace,6,pass
+2026-07-02T20:11:57Z,01ccd5f,dirty,clippy,workspace,8,pass
+2026-07-04T11:45:27Z,cf8d40d,dirty,fmt,-p rustynet-cli,2,fail
+2026-07-04T11:45:39Z,cf8d40d,dirty,fmt,-p rustynet-cli,2,pass
+2026-07-04T11:45:52Z,cf8d40d,dirty,check,-p rustynet-cli,12,pass
+2026-07-04T11:45:58Z,cf8d40d,dirty,clippy,-p rustynet-cli,5,fail
+2026-07-04T11:46:22Z,cf8d40d,dirty,fmt,-p rustynet-cli,2,pass
+2026-07-04T11:46:26Z,cf8d40d,dirty,check,-p rustynet-cli,4,pass
+2026-07-04T11:46:42Z,cf8d40d,dirty,clippy,-p rustynet-cli,16,pass
+2026-07-04T11:49:04Z,cf8d40d,dirty,fmt,workspace,2,pass
+2026-07-04T11:49:28Z,cf8d40d,dirty,check,workspace,24,pass
+2026-07-04T11:49:51Z,cf8d40d,dirty,clippy,workspace,23,pass
+2026-07-04T12:48:44Z,c51f00a,dirty,fmt,workspace,2,fail
+2026-07-04T12:48:54Z,c51f00a,dirty,fmt,workspace,2,pass
+2026-07-04T12:49:03Z,c51f00a,dirty,check,workspace,8,pass
+2026-07-04T12:49:14Z,c51f00a,dirty,clippy,workspace,10,pass
+2026-07-04T15:40:58Z,9c91a9f,clean,fmt,--workspace,2,pass
+2026-07-04T15:40:58Z,9c91a9f,clean,check,--workspace,0,fail
+2026-07-04T16:12:57Z,9c91a9f,dirty,fmt,workspace,2,pass
+2026-07-04T16:13:36Z,9c91a9f,dirty,check,workspace,39,pass
+2026-07-04T16:14:14Z,9c91a9f,dirty,clippy,workspace,38,pass
+2026-07-04T16:17:48Z,9c91a9f,dirty,test,workspace,213,pass
+2026-07-06T09:26:30Z,51f1ed6,dirty,fmt,workspace,1,fail
+2026-07-06T09:26:39Z,51f1ed6,dirty,fmt,workspace,1,pass
+2026-07-06T09:26:56Z,51f1ed6,dirty,check,workspace,16,pass
+2026-07-06T09:27:13Z,51f1ed6,dirty,clippy,workspace,17,pass
+2026-07-06T09:39:12Z,692d176,dirty,fmt,-p rustynet-cli,2,pass
+2026-07-06T09:39:22Z,692d176,dirty,check,-p rustynet-cli,9,pass
+2026-07-06T09:39:30Z,692d176,dirty,clippy,-p rustynet-cli,8,fail
+2026-07-06T09:39:41Z,692d176,dirty,fmt,-p rustynet-cli -p rustynet-mcp,2,pass
+2026-07-06T09:39:48Z,692d176,dirty,check,-p rustynet-cli -p rustynet-mcp,6,pass
+2026-07-06T09:39:55Z,692d176,dirty,clippy,-p rustynet-cli -p rustynet-mcp,7,pass
+2026-07-06T10:02:05Z,8d87345,dirty,fmt,-p rustynet-cli -p rustynet-mcp,1,fail
+2026-07-06T10:02:19Z,8d87345,dirty,fmt,-p rustynet-cli -p rustynet-mcp,1,pass
+2026-07-06T10:02:22Z,8d87345,dirty,check,-p rustynet-cli -p rustynet-mcp,3,fail
+2026-07-06T10:02:58Z,8d87345,dirty,fmt,-p rustynet-cli -p rustynet-mcp,2,pass
+2026-07-06T10:03:01Z,8d87345,dirty,check,-p rustynet-cli -p rustynet-mcp,3,fail
+2026-07-06T10:03:33Z,8d87345,dirty,fmt,-p rustynet-cli -p rustynet-mcp,1,fail
+2026-07-06T10:03:54Z,8d87345,dirty,fmt,-p rustynet-cli -p rustynet-mcp,1,pass
+2026-07-06T10:03:57Z,8d87345,dirty,check,-p rustynet-cli -p rustynet-mcp,2,fail
+2026-07-06T10:06:07Z,8d87345,dirty,fmt,-p rustynet-cli -p rustynet-mcp,1,fail
+2026-07-06T10:06:18Z,8d87345,dirty,fmt,-p rustynet-cli -p rustynet-mcp,1,pass
+2026-07-06T10:06:22Z,8d87345,dirty,check,-p rustynet-cli -p rustynet-mcp,4,pass
+2026-07-06T10:06:28Z,8d87345,dirty,clippy,-p rustynet-cli -p rustynet-mcp,6,fail
+2026-07-06T10:06:40Z,6908f20,dirty,fmt,-p rustynet-cli -p rustynet-mcp,1,pass
+2026-07-06T10:06:42Z,6908f20,dirty,check,-p rustynet-cli -p rustynet-mcp,2,pass
+2026-07-06T10:06:48Z,6908f20,dirty,clippy,-p rustynet-cli -p rustynet-mcp,6,pass
+2026-07-06T10:09:12Z,6908f20,dirty,test,-p rustynet-cli -p rustynet-mcp,143,fail
+2026-07-06T10:57:26Z,a1f4347,dirty,fmt,-p rustynet-cli,1,pass
+2026-07-06T10:57:30Z,a1f4347,dirty,check,-p rustynet-cli,3,fail
+2026-07-06T10:58:25Z,a1f4347,dirty,fmt,-p rustynet-cli,2,pass
+2026-07-06T10:58:27Z,a1f4347,dirty,check,-p rustynet-cli,2,pass
+2026-07-06T10:58:34Z,a1f4347,dirty,clippy,-p rustynet-cli,6,pass
+2026-07-06T11:09:52Z,a7a02cf,dirty,fmt,-p rustynet-cli,2,fail
+2026-07-06T11:10:03Z,a7a02cf,dirty,fmt,-p rustynet-cli,2,pass
+2026-07-06T11:10:06Z,a7a02cf,dirty,check,-p rustynet-cli,3,pass
+2026-07-06T11:10:12Z,a7a02cf,dirty,clippy,-p rustynet-cli,5,fail
+2026-07-06T11:10:23Z,a7a02cf,dirty,fmt,-p rustynet-cli,1,pass
+2026-07-06T11:10:26Z,a7a02cf,dirty,check,-p rustynet-cli,2,pass
+2026-07-06T11:10:31Z,a7a02cf,dirty,clippy,-p rustynet-cli,5,pass
+2026-07-06T11:11:41Z,a7a02cf,dirty,test,-p rustynet-cli,70,fail
+2026-07-06T11:19:37Z,edc55a1,dirty,fmt,-p rustynet-cli -p rustynet-mcp,2,fail
+2026-07-06T11:19:51Z,edc55a1,dirty,fmt,-p rustynet-cli -p rustynet-mcp,1,pass
+2026-07-06T11:19:57Z,edc55a1,dirty,check,-p rustynet-cli -p rustynet-mcp,5,fail
+2026-07-06T11:21:18Z,edc55a1,dirty,fmt,-p rustynet-cli -p rustynet-mcp,1,pass
+2026-07-06T11:21:23Z,edc55a1,dirty,check,-p rustynet-cli -p rustynet-mcp,4,pass
+2026-07-06T11:21:29Z,edc55a1,dirty,clippy,-p rustynet-cli -p rustynet-mcp,6,pass
+2026-07-06T11:23:02Z,edc55a1,dirty,test,-p rustynet-cli -p rustynet-mcp,92,fail
+2026-07-06T11:28:15Z,69d6f62,dirty,fmt,-p rustynet-cli -p rustynet-mcp,2,fail
+2026-07-06T11:28:27Z,69d6f62,dirty,fmt,-p rustynet-cli -p rustynet-mcp,1,pass
+2026-07-06T11:28:32Z,69d6f62,dirty,check,-p rustynet-cli -p rustynet-mcp,5,pass
+2026-07-06T11:28:38Z,69d6f62,dirty,clippy,-p rustynet-cli -p rustynet-mcp,5,pass
+2026-07-06T11:29:48Z,69d6f62,dirty,test,-p rustynet-cli -p rustynet-mcp,69,fail
+2026-07-06T11:34:04Z,0b10eb3,dirty,fmt,-p rustynet-cli -p rustynet-mcp,1,pass
+2026-07-06T11:34:09Z,0b10eb3,dirty,check,-p rustynet-cli -p rustynet-mcp,4,pass
+2026-07-06T11:34:15Z,0b10eb3,dirty,clippy,-p rustynet-cli -p rustynet-mcp,5,pass
+2026-07-06T11:45:23Z,62ae49d,dirty,fmt,-p rustynet-cli,1,fail
+2026-07-06T13:56:34Z,cac0830,dirty,fmt,-p rustynet-cli -p rustynet-lab-monitor -p rustynet-mcp,2,pass
+2026-07-06T13:56:34Z,cac0830,dirty,check,-p rustynet-cli -p rustynet-lab-monitor -p rustynet-mcp,0,fail
+2026-07-06T13:56:43Z,cac0830,dirty,fmt,-p rustynet-cli,2,pass
+2026-07-06T13:56:54Z,cac0830,dirty,check,-p rustynet-cli,10,pass
+2026-07-06T13:57:05Z,cac0830,dirty,clippy,-p rustynet-cli,11,pass
+2026-07-07T14:58:16Z,acf8995,dirty,fmt,-p rustynet-cli,4,pass
+2026-07-07T14:58:23Z,acf8995,dirty,check,-p rustynet-cli,7,pass
+2026-07-07T14:59:09Z,acf8995,dirty,clippy,-p rustynet-cli,45,fail
+2026-07-07T14:59:27Z,acf8995,dirty,fmt,-p rustynet-cli,2,pass
+2026-07-07T14:59:31Z,acf8995,dirty,check,-p rustynet-cli,3,pass
+2026-07-07T14:59:49Z,acf8995,dirty,clippy,-p rustynet-cli,17,pass
+2026-07-07T15:03:23Z,acf8995,dirty,test,-p rustynet-cli,214,pass
+2026-07-07T15:19:56Z,acf8995,dirty,fmt,-p rustynet-cli,2,pass
+2026-07-07T15:20:00Z,acf8995,dirty,check,-p rustynet-cli,4,pass
+2026-07-07T15:20:06Z,acf8995,dirty,clippy,-p rustynet-cli,6,pass
+2026-07-07T15:21:49Z,acf8995,dirty,test,-p rustynet-cli,102,pass
+2026-07-09T19:13:20Z,0de968b,clean,fmt,workspace,2,pass
+2026-07-09T19:13:55Z,0de968b,clean,check,workspace,35,pass
+2026-07-09T19:14:35Z,0de968b,clean,clippy,workspace,40,pass
+2026-07-10T00:16:58Z,fe9772b,dirty,fmt,workspace,3,pass
+2026-07-10T00:17:08Z,fe9772b,dirty,check,workspace,10,pass
+2026-07-10T00:17:17Z,fe9772b,dirty,clippy,workspace,8,pass
+2026-07-10T00:44:11Z,b775156,dirty,fmt,workspace,3,pass
+2026-07-10T00:44:19Z,b775156,dirty,check,workspace,8,pass
+2026-07-10T00:44:27Z,b775156,dirty,clippy,workspace,7,pass
+2026-07-11T08:53:43Z,b775156,dirty,fmt,workspace,2,pass
+2026-07-11T08:53:52Z,b775156,dirty,check,workspace,9,pass
+2026-07-11T08:53:55Z,b775156,dirty,clippy,workspace,2,pass
+2026-07-11T08:57:37Z,b775156,dirty,test,workspace,221,fail
+2026-07-15T09:36:23Z,b9f9c55,dirty,fmt,-p rustynetd,3,fail
+2026-07-15T09:36:56Z,b9f9c55,dirty,fmt,-p rustynetd,3,fail
+2026-07-15T09:38:07Z,b9f9c55,dirty,fmt,-p rustynetd,2,pass
+2026-07-15T09:38:17Z,b9f9c55,dirty,check,-p rustynetd,9,fail
+2026-07-15T09:38:49Z,b9f9c55,dirty,fmt,-p rustynetd,2,fail
+2026-07-15T09:39:22Z,b9f9c55,dirty,fmt,-p rustynetd,2,pass
+2026-07-15T09:39:28Z,b9f9c55,dirty,check,-p rustynetd,6,pass
+2026-07-15T09:39:30Z,b9f9c55,dirty,clippy,-p rustynetd,1,fail
+2026-07-15T09:39:57Z,b9f9c55,dirty,fmt,-p rustynetd,2,pass
+2026-07-15T09:40:00Z,b9f9c55,dirty,check,-p rustynetd,2,pass
+2026-07-15T09:40:07Z,b9f9c55,dirty,clippy,-p rustynetd,7,fail
+2026-07-15T09:40:42Z,b9f9c55,dirty,fmt,-p rustynetd,2,pass
+2026-07-15T09:40:45Z,b9f9c55,dirty,check,-p rustynetd,3,pass
+2026-07-15T09:40:54Z,b9f9c55,dirty,clippy,-p rustynetd,9,pass
+2026-07-15T09:41:55Z,b9f9c55,dirty,test,-p rustynetd,60,pass
+2026-07-15T09:41:58Z,b9f9c55,dirty,fmt,workspace,2,pass
+2026-07-15T09:42:30Z,b9f9c55,dirty,check,workspace,31,pass
+2026-07-15T09:43:11Z,b9f9c55,dirty,clippy,workspace,41,pass
+2026-07-15T09:43:16Z,b9f9c55,dirty,fmt,-p rustynetd,4,pass
+2026-07-15T09:44:19Z,b9f9c55,dirty,check,-p rustynetd,62,pass
+2026-07-15T09:44:19Z,b9f9c55,dirty,clippy,-p rustynetd,0,pass
+2026-07-15T09:44:54Z,b9f9c55,dirty,test,-p rustynetd,34,pass
+2026-07-15T12:23:23Z,d303a7c,dirty,fmt,workspace,2,fail
+2026-07-15T12:23:35Z,d303a7c,dirty,fmt,workspace,2,pass
+2026-07-15T12:23:44Z,d303a7c,dirty,check,workspace,9,pass
+2026-07-15T12:23:51Z,d303a7c,dirty,clippy,workspace,7,pass
+2026-07-20T12:20:53Z,537e190,dirty,fmt,-p rustynet-cli,2,fail
+2026-07-20T12:23:43Z,537e190,dirty,fmt,-p rustynet-cli,2,fail
+2026-07-20T12:24:09Z,537e190,dirty,fmt,-p rustynet-cli,2,fail
+2026-07-20T12:24:58Z,537e190,dirty,fmt,-p rustynet-cli,3,pass
+2026-07-20T12:25:11Z,537e190,dirty,check,-p rustynet-cli,12,pass
+2026-07-20T12:25:50Z,537e190,dirty,clippy,-p rustynet-cli,39,pass
+2026-07-20T13:05:55Z,537e190,dirty,fmt,-p rustynet-cli,2,pass
+2026-07-20T13:06:04Z,537e190,dirty,check,-p rustynet-cli,9,pass
+2026-07-20T13:06:16Z,537e190,dirty,clippy,-p rustynet-cli,12,pass
+2026-07-20T13:08:58Z,537e190,dirty,test,-p rustynet-cli,161,pass
+2026-07-20T13:30:37Z,537e190,dirty,fmt,-p rustynet-cli,2,pass
+2026-07-20T13:30:39Z,537e190,dirty,check,-p rustynet-cli,1,pass
+2026-07-20T13:30:39Z,537e190,dirty,clippy,-p rustynet-cli,0,fail
+2026-07-20T13:30:54Z,537e190,dirty,fmt,-p rustynet-cli,2,pass
+2026-07-20T13:30:55Z,537e190,dirty,check,-p rustynet-cli,0,pass
+2026-07-20T13:30:56Z,537e190,dirty,clippy,-p rustynet-cli,0,pass
+2026-07-20T13:32:58Z,537e190,dirty,test,-p rustynet-cli,121,pass
+2026-07-20T13:59:06Z,537e190,dirty,fmt,-p rustynet-cli,2,pass
+2026-07-20T13:59:08Z,537e190,dirty,check,-p rustynet-cli,1,pass
+2026-07-20T13:59:09Z,537e190,dirty,clippy,-p rustynet-cli,1,pass
+2026-07-20T14:01:09Z,537e190,dirty,test,-p rustynet-cli,120,pass
+2026-08-07T20:45:21Z,adeea15e,dirty,fmt,workspace,2,pass
+2026-08-07T20:46:00Z,adeea15e,dirty,clippy,workspace,38,pass
+2026-08-07T20:49:02Z,adeea15e,dirty,test,workspace,181,pass
+2026-08-08T02:37:30Z,a696992e,clean,fmt,workspace,2,pass
+2026-08-08T02:37:55Z,a696992e,clean,clippy,workspace,25,pass
+2026-08-08T02:40:46Z,a696992e,clean,test,workspace,170,pass
+2026-08-09T10:57:28Z,3ebb575f,clean,fmt,workspace,2,pass
+2026-08-09T10:57:54Z,3ebb575f,clean,clippy,workspace,25,pass
+2026-08-09T11:01:19Z,3ebb575f,clean,test,workspace,204,pass
+2026-08-10T11:20:57Z,42f24586,clean,fmt,workspace,2,pass
+2026-08-10T11:21:23Z,42f24586,clean,clippy,workspace,26,pass
+2026-08-10T11:24:51Z,42f24586,clean,test,workspace,207,pass
+2026-08-10T12:46:32Z,571b3036,clean,fmt,workspace,3,pass
+2026-08-10T12:47:00Z,571b3036,clean,clippy,workspace,28,pass
+2026-08-10T12:50:45Z,571b3036,clean,test,workspace,224,pass
+2026-08-26T18:00:50Z,4a05355a,dirty,fmt,-p rustynet-backend-wireguard,2,pass
+2026-08-26T18:00:51Z,4a05355a,dirty,clippy,-p rustynet-backend-wireguard,1,pass
+2026-08-27T12:54:29Z,cf85d7d9,clean,fmt,-p rustynet-cli,3,pass
+2026-08-27T12:55:06Z,cf85d7d9,clean,clippy,-p rustynet-cli,36,pass
+2026-08-27T12:55:59Z,4b1d9467,dirty,fmt,-p rustynet-cli,3,pass
+2026-08-27T12:56:27Z,4b1d9467,dirty,clippy,-p rustynet-cli,27,pass
