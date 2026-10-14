@@ -1,3 +1,13 @@
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::indexing_slicing
+    )
+)]
+
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::fs;
@@ -9,7 +19,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use base64::prelude::*;
 use boringtun::noise::{Packet, Tunn, TunnResult};
 use boringtun::x25519::{PublicKey, StaticSecret};
-use rustynet_backend_api::{BackendError, NodeId, PeerConfig, SocketEndpoint};
+use rustynet_backend_api::{BackendError, NodeId, PeerConfig, PresharedKey, SocketEndpoint};
 use zeroize::{Zeroize, Zeroizing};
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -86,6 +96,65 @@ pub(crate) enum ConfigurePeerDisposition {
     Unchanged,
 }
 
+/// F9 (D3 seams plan §7 S5): how a peer's preshared keying changed at the
+/// re-key a `Replaced` rebuild forces. A hardened rollout flips peers to PSK
+/// keying one at a time; until both ends of a pair agree, exactly that pair's
+/// handshakes fail while the rest of the mesh keeps working. Classified
+/// HERE — at the same place peer material is compared — so the condition is
+/// attributable to the pair ("preshared keying changed; handshakes with a
+/// counterpart that did not adopt the same key will fail") instead of
+/// reading as an unexplained mesh outage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PresharedKeyRekeyChange {
+    /// `None` → `Some`: the hardened keying was adopted for this peer.
+    Adopted,
+    /// `Some` → `None`: the keying was REMOVED. The counterpart may still
+    /// hold the old key, so this is the loudest shape — a silent classical
+    /// downgrade of a hardened pair is exactly what the plan forbids
+    /// (§4.3), so it is classified distinctly rather than merged with a
+    /// generic rebuild.
+    Removed,
+    /// `Some` → a different `Some`: keying rotated (or mismatched with the
+    /// counterpart's key until both sides agree).
+    Rotated,
+}
+
+impl fmt::Display for PresharedKeyRekeyChange {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Adopted => write!(f, "adopted"),
+            Self::Removed => write!(f, "REMOVED"),
+            Self::Rotated => write!(f, "rotated"),
+        }
+    }
+}
+
+/// One classified PSK re-key: which peer, what changed, and the loud,
+/// operator-facing sentence that names the pair-scoped condition. Recorded
+/// only when the preshared key actually changed — an ordinary rebuild
+/// (public key or routing change) records nothing here, so the
+/// classification stays distinct from generic re-configure noise.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PresharedKeyRekeyClassification {
+    pub(crate) node_id: NodeId,
+    pub(crate) change: PresharedKeyRekeyChange,
+}
+
+impl PresharedKeyRekeyClassification {
+    /// The loud error-grade surfacing text. Names the peer and the keying
+    /// condition; never contains key material (there is none here — only
+    /// the change shape).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn message(&self) -> String {
+        format!(
+            "peer {}: preshared keying {} at re-key — tunnel rebuilt, re-handshake \
+             required; until the counterpart carries the SAME preshared key this \
+             peer's handshakes will fail (PSK/profile mismatch, not a mesh outage)",
+            self.node_id, self.change
+        )
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) struct EngineStats {
     pub(crate) bytes_tx: u64,
@@ -141,6 +210,10 @@ pub(crate) struct UserspaceEngine {
     /// down the engine's single worker thread and every live session).
     receiver_index_divergence_drops: u64,
     path_quality: BTreeMap<NodeId, PeerPathQuality>,
+    /// F9: latest PSK re-key classification per peer (latest wins; the
+    /// condition is per-peer and current, not a history). Empty unless a
+    /// re-configure actually changed a peer's preshared keying.
+    preshared_key_rekey_classifications: BTreeMap<NodeId, PresharedKeyRekeyChange>,
     recorded_peer_ciphertext_ingress: Vec<RecordedPeerCiphertextIngress>,
     recorded_tunnel_plaintext_packets: Vec<RecordedTunnelPlaintextPacket>,
     // Long-lived per-engine scratch buffers reused across every packet instead
@@ -161,6 +234,10 @@ struct PeerEngineState {
     peer_static_public: PublicKey,
     endpoint: SocketAddr,
     allowed_ips: Vec<AllowedIpNetwork>,
+    /// The preshared keying this peer's live `Tunn` was built with. Peer
+    /// material: re-configuration compares it exactly (below) so a change
+    /// re-keys instead of silently keeping a mismatched session.
+    preshared_key: Option<PresharedKey>,
     tunnel: Tunn,
     /// Local session index handed to `Tunn::new` (boringtun stores it as
     /// `index << 8`). Inbound handshake responses, cookie replies, and data
@@ -322,18 +399,43 @@ impl UserspaceEngine {
                 decoded_private_key.len()
             )));
         }
+        let mut private_key_bytes = Zeroizing::new([0u8; 32]);
+        private_key_bytes.copy_from_slice(&decoded_private_key);
+        drop(decoded_private_key);
+        let source = path.display().to_string();
+        Self::from_validated_private_key(&private_key_bytes, &source)
+    }
+
+    /// Bytes entry point for 32-byte static key material that is already in
+    /// memory and never touches disk. It runs the same refusal and key
+    /// derivation as [`Self::from_private_key_file`], both through
+    /// [`Self::from_validated_private_key`], so the two cannot diverge. The
+    /// owned `Zeroizing` argument is borrowed, not moved, so the one buffer is
+    /// wiped in place when this function returns.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn from_private_key_bytes(
+        private_key: Zeroizing<[u8; 32]>,
+    ) -> Result<Self, BackendError> {
+        Self::from_validated_private_key(&private_key, "in-memory key bytes")
+    }
+
+    /// Shared tail of both constructors. `source` is a plain label naming
+    /// where the key came from; it appears only in the refusal message, and
+    /// the key bytes are never formatted.
+    fn from_validated_private_key(
+        private_key: &Zeroizing<[u8; 32]>,
+        source: &str,
+    ) -> Result<Self, BackendError> {
         // CRY-06 convention (mirrors rustynet-crypto's WeakMaterial rejects):
         // an all-zero static private key is a publicly derivable identity that
         // a blank or corrupted key file would mint. Refuse it instead of
         // bringing up a tunnel an attacker can impersonate.
-        if decoded_private_key.iter().all(|&byte| byte == 0) {
+        if private_key.iter().all(|&byte| byte == 0) {
             return Err(BackendError::internal(format!(
-                "userspace-shared private key is degenerate (all zeros) for {}; refusing to load weak key material",
-                path.display()
+                "userspace-shared private key is degenerate (all zeros) for {source}; refusing to load weak key material"
             )));
         }
-        let mut private_key_bytes: [u8; 32] = [0u8; 32];
-        private_key_bytes.copy_from_slice(&decoded_private_key);
+        let mut private_key_bytes: [u8; 32] = **private_key;
 
         let local_static_private = StaticSecret::from(private_key_bytes);
         private_key_bytes.zeroize();
@@ -348,10 +450,28 @@ impl UserspaceEngine {
             receiver_index: HashMap::new(),
             receiver_index_divergence_drops: 0,
             path_quality: BTreeMap::new(),
+            preshared_key_rekey_classifications: BTreeMap::new(),
             recorded_peer_ciphertext_ingress: Vec::new(),
             recorded_tunnel_plaintext_packets: Vec::new(),
             decrypt_scratch: vec![0u8; MAX_DECRYPTED_PACKET_BYTES],
-            decrypt_follow_up_scratch: vec![0u8; MAX_DECRYPTED_PACKET_BYTES],
+            // WG-02: the follow-up drain buffer must be sized for the
+            // CIPHERTEXT it carries, not for a decrypted payload. boringtun's
+            // mandatory drain loop (`Tunn::send_queued_packet`, reached here via
+            // `decapsulate(None, &[], follow_up_scratch)`) re-ENCAPSULATES each
+            // queued OUTBOUND plaintext packet, and
+            // `Session::format_packet_data` panics with "The destination buffer
+            // is too small" unless `dst.len() >= src.len() + DATA_OVERHEAD_SZ`
+            // (32). Those queued packets are exactly the ones the outbound path
+            // accepted, which is bounded by MAX_ENCRYPTED_PACKET_BYTES, not by
+            // MAX_DECRYPTED_PACKET_BYTES: at 65 535 the drain buffer is 32 bytes
+            // short for any queued packet of >= 65 504 bytes and the panic kills
+            // the engine's single worker thread. Sizing it as the encrypt bound
+            // (what `encrypt_scratch` already does at the outbound entry point)
+            // restores the invariant both halves share. `decrypt_scratch` stays
+            // at MAX_DECRYPTED_PACKET_BYTES: it receives ciphertext, and
+            // `Session::parse_packet` bounds a plaintext frame by what it
+            // actually decrypted, not by the maximum UDP datagram.
+            decrypt_follow_up_scratch: vec![0u8; MAX_ENCRYPTED_PACKET_BYTES],
             encrypt_scratch: vec![0u8; MAX_ENCRYPTED_PACKET_BYTES],
         })
     }
@@ -374,8 +494,15 @@ impl UserspaceEngine {
         // it matches, rebuilding would produce a session equivalent to the one
         // already running — at the cost of discarding its handshake state and,
         // via the runtime's `Replaced` arm, its handshake telemetry. Comparison
-        // is exact rather than approximate: a difference in ANY of the three
+        // is exact rather than approximate: a difference in ANY of the four
         // falls through to the rebuild path below.
+        //
+        // The preshared key is peer material exactly like the static public
+        // key (D3 seams plan §4.8): a change of it means the live session was
+        // built with different keying than the caller just asked for, so it
+        // must classify as `Replaced` — full rebuild, re-handshake — never
+        // `Unchanged`/`EndpointMoved`, which would silently keep a session
+        // that can no longer handshake with the re-keyed counterpart.
         //
         // Note the allowed-IP comparison is ORDER-SENSITIVE, deliberately. The
         // stored form is the parsed sequence, and treating a reordering as
@@ -385,6 +512,7 @@ impl UserspaceEngine {
         if let Some(existing) = self.peer_states.get(&peer.node_id)
             && existing.peer_static_public == peer_static_public
             && existing.allowed_ips == allowed_ips
+            && existing.preshared_key == peer.preshared_key
         {
             if existing.endpoint == endpoint {
                 return Ok(ConfigurePeerDisposition::Unchanged);
@@ -399,10 +527,35 @@ impl UserspaceEngine {
         }
 
         let tunnel_index = self.allocate_tunnel_index()?;
+        // F9: if this rebuild changes an existing peer's preshared keying,
+        // classify it loudly BEFORE building — the classification names the
+        // pair-scoped condition the forced re-key implies (see the type's
+        // doc). An `Added` peer or a rebuild with unchanged keying records
+        // nothing: the classification is distinct from generic rebuilds.
+        let psk_classification = self
+            .peer_states
+            .get(&peer.node_id)
+            .filter(|existing| existing.preshared_key != peer.preshared_key)
+            .map(|existing| {
+                let change = match (&existing.preshared_key, &peer.preshared_key) {
+                    (None, Some(_)) => PresharedKeyRekeyChange::Adopted,
+                    (Some(_), None) => PresharedKeyRekeyChange::Removed,
+                    (Some(_), Some(_)) => PresharedKeyRekeyChange::Rotated,
+                    (None, None) => unreachable!("filtered on keying difference"),
+                };
+                PresharedKeyRekeyClassification {
+                    node_id: peer.node_id.clone(),
+                    change,
+                }
+            });
         let tunnel = Tunn::new(
             self.local_static_private.clone(),
             peer_static_public,
-            None,
+            // D3 seams plan §4.8: the PSK slot passes through to the tunnel
+            // exactly as configured. `None` (today's default everywhere)
+            // builds today's tunnel byte-for-byte; `Some` mixes the key
+            // into the Noise-IKpsk2 handshake per the WireGuard spec.
+            peer.preshared_key.as_ref().map(|key| *key.expose_bytes()),
             // Persistent keepalive, from the peer's own configuration.
             //
             // This argument was hardcoded `None`, so the userspace engine
@@ -457,10 +610,18 @@ impl UserspaceEngine {
                 peer_static_public,
                 endpoint,
                 allowed_ips,
+                preshared_key: peer.preshared_key.clone(),
                 tunnel,
                 tunnel_index,
             },
         );
+        // Record the F9 classification only AFTER every fallible step has
+        // succeeded, so a refused configure never leaves a classified
+        // condition nothing actually caused.
+        if let Some(classification) = psk_classification {
+            self.preshared_key_rekey_classifications
+                .insert(classification.node_id.clone(), classification.change);
+        }
         if let Some((previous_endpoint, _)) = previous {
             self.unlink_endpoint(previous_endpoint, &peer.node_id);
         }
@@ -602,6 +763,8 @@ impl UserspaceEngine {
 
     pub(crate) fn remove_peer(&mut self, node_id: &NodeId) -> bool {
         self.path_quality.remove(node_id);
+        // A removed peer has no live keying condition to classify.
+        self.preshared_key_rekey_classifications.remove(node_id);
         let removed = match self.peer_states.remove(node_id) {
             Some(removed_state) => {
                 // Retire the peer's receiver-index entry beside its endpoint
@@ -779,9 +942,17 @@ impl UserspaceEngine {
             encrypt_scratch,
             ..
         } = self;
-        let peer_state = peer_states
-            .get_mut(&node_id)
-            .expect("selected peer state should exist");
+        // The destination selection above can only return a `NodeId` with
+        // live state in `peer_states`, so this guard never fires on any
+        // reachable path — but the packet path must never panic (a panic
+        // kills the engine's single worker thread), so like the inbound
+        // dispatch below it fails closed with an error instead of
+        // `expect` (AQ-08 step 4).
+        let Some(peer_state) = peer_states.get_mut(&node_id) else {
+            return Err(BackendError::internal(
+                "selected peer state missing after destination selection",
+            ));
+        };
         // Reuse the long-lived scratch buffer; grow only if a packet ever needs
         // more than the standard ceiling (it cannot on this path — the TUN/UDP
         // read buffers cap at 65 535 — but the resize preserves byte-identical
@@ -848,6 +1019,24 @@ impl UserspaceEngine {
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn recorded_peer_ciphertext_ingress(&self) -> &[RecordedPeerCiphertextIngress] {
         &self.recorded_peer_ciphertext_ingress
+    }
+
+    /// F9 (plan §4.8): the PSK re-key classifications recorded so far, one
+    /// entry per peer whose keying changed at its most recent rebuild.
+    /// Reconstructed from the change map so callers get the full
+    /// `PresharedKeyRekeyClassification` (peer + change shape + loud
+    /// message). Presence in this map is the distinct, pair-scoped signal —
+    /// an ordinary rebuild records nothing here.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn preshared_key_rekey_classifications(
+        &self,
+    ) -> impl Iterator<Item = PresharedKeyRekeyClassification> + '_ {
+        self.preshared_key_rekey_classifications
+            .iter()
+            .map(|(node_id, change)| PresharedKeyRekeyClassification {
+                node_id: node_id.clone(),
+                change: *change,
+            })
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
@@ -951,7 +1140,12 @@ impl UserspaceEngine {
     /// boundaries only (never between the ordered mutation steps, where the
     /// invariant is legitimately mid-flight) and after every mutation in the
     /// random-mutation fuzz test.
+    // AQ-08 step 4: this debug/test-only checker's entire contract is to
+    // abort loudly on receiver-index corruption — its `assert_eq!`s abort
+    // the same way — so the one explicit `panic!` shares that stated
+    // invariant and the allow is item-scoped.
     #[cfg(any(test, debug_assertions))]
+    #[allow(clippy::panic)]
     fn verify_receiver_index_consistent(&self) {
         assert_eq!(
             self.receiver_index.len(),
@@ -1303,6 +1497,10 @@ impl fmt::Debug for UserspaceEngine {
                 "recorded_tunnel_plaintext_packets_count",
                 &self.recorded_tunnel_plaintext_packets.len(),
             )
+            .field(
+                "preshared_key_rekey_classification_count",
+                &self.preshared_key_rekey_classifications.len(),
+            )
             .finish()
     }
 }
@@ -1313,12 +1511,37 @@ impl fmt::Debug for PeerEngineState {
             .field("peer_static_public", &"[REDACTED]")
             .field("endpoint", &self.endpoint)
             .field("allowed_ips", &self.allowed_ips)
+            // Presence-only (plan §4.7): the PSK bytes themselves stay in the
+            // zeroizing wrapper and are never printed.
+            .field("has_preshared_key", &self.preshared_key.is_some())
             .finish()
     }
 }
 
 #[cfg(test)]
 mod tests {
+
+    /// Serializes the tests that drive the engine's tunnel timers: boringtun's
+    /// `mock-instant` clock is a process-global `AtomicU64`, and with cargo's
+    /// default parallel test threads one test's `advance_engine_clock` could
+    /// otherwise land inside another test's establish-to-tick window and fire
+    /// that test's rekey or keepalive branches early (a 121s rekey advance
+    /// landing inside the 1.1s keepalive window of
+    /// `shared_scratch_roundtrips_...` turns its expected 32-byte keepalive
+    /// into a 148-byte handshake initiation). Every boringtun timer decision
+    /// is a relative duration, so while the lease is held a test sees only its
+    /// own advances and stays deterministic.
+    static MOCK_CLOCK_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// RAII lease on [`MOCK_CLOCK_TEST_LOCK`], taken as the first statement of
+    /// each clock-driving test. Poisoning is collapsed so a panicking test
+    /// cannot cascade lock failures into its successors.
+    fn mock_clock_test_lease() -> std::sync::MutexGuard<'static, ()> {
+        MOCK_CLOCK_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     use super::{AllowedIpNetwork, UserspaceEngine};
     use base64::Engine as _;
     use base64::prelude::BASE64_STANDARD;
@@ -1329,6 +1552,7 @@ mod tests {
     fn peer_path_quality_hysteresis_and_rfc6298_tracking() {
         use super::PeerPathQuality;
         use rustynet_backend_api::PathHealth;
+        let _mock_clock_guard = mock_clock_test_lease();
 
         let mut quality = PeerPathQuality::default();
         assert_eq!(quality.health(), PathHealth::Unknown, "zero evidence");
@@ -1365,6 +1589,7 @@ mod tests {
     fn inbound_dispatch_uses_receiver_index_independent_of_source_address() {
         use rustynet_backend_api::{NodeId, PeerConfig, SocketEndpoint};
         use std::net::SocketAddr;
+        let _mock_clock_guard = mock_clock_test_lease();
 
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("wg.key");
@@ -1383,6 +1608,7 @@ mod tests {
                     public_key: [pubkey; 32],
                     allowed_ips: vec![format!("100.64.{last_octet}.0/24")],
                     persistent_keepalive_secs: None,
+                    preshared_key: None,
                 })
                 .expect("peer configures");
             node_id
@@ -1445,6 +1671,7 @@ mod tests {
     #[test]
     fn outbound_peer_selection_prefers_longest_prefix_over_exit_default_route() {
         use rustynet_backend_api::{NodeId, PeerConfig, SocketEndpoint};
+        let _mock_clock_guard = mock_clock_test_lease();
 
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("wg.key");
@@ -1466,6 +1693,7 @@ mod tests {
                 public_key: [0x11; 32],
                 allowed_ips: vec!["100.80.169.183/32".to_owned(), "0.0.0.0/0".to_owned()],
                 persistent_keepalive_secs: None,
+                preshared_key: None,
             })
             .expect("exit configures");
         let peer = NodeId::new("zzz-peer").expect("node id");
@@ -1479,6 +1707,7 @@ mod tests {
                 public_key: [0x22; 32],
                 allowed_ips: vec!["100.123.159.114/32".to_owned()],
                 persistent_keepalive_secs: None,
+                preshared_key: None,
             })
             .expect("peer configures");
 
@@ -1504,6 +1733,7 @@ mod tests {
     #[test]
     fn peer_path_quality_accessor_dedupes_by_handshake_advance() {
         use rustynet_backend_api::{NodeId, PathHealth, PeerConfig, SocketEndpoint};
+        let _mock_clock_guard = mock_clock_test_lease();
 
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("wg.key");
@@ -1520,6 +1750,7 @@ mod tests {
                 public_key: [0x22; 32],
                 allowed_ips: vec!["100.64.8.0/24".to_owned()],
                 persistent_keepalive_secs: None,
+                preshared_key: None,
             })
             .expect("peer configures");
 
@@ -1578,6 +1809,7 @@ mod tests {
     #[test]
     fn reconfiguring_an_identical_peer_is_unchanged_and_keeps_the_session() {
         use rustynet_backend_api::{PeerConfig, SocketEndpoint};
+        let _mock_clock_guard = mock_clock_test_lease();
         let mut engine = fresh_engine(7);
         let node_id = NodeId::new("peer-a").expect("node id");
         let config = PeerConfig {
@@ -1589,6 +1821,7 @@ mod tests {
             public_key: [3u8; 32],
             allowed_ips: vec!["100.64.0.2/32".to_owned()],
             persistent_keepalive_secs: Some(25),
+            preshared_key: None,
         };
 
         assert_eq!(
@@ -1630,6 +1863,7 @@ mod tests {
     #[test]
     fn peer_config_carries_its_keepalive_into_the_engine() {
         use rustynet_backend_api::{PeerConfig, SocketEndpoint};
+        let _mock_clock_guard = mock_clock_test_lease();
         let mut engine = fresh_engine(13);
         let config = PeerConfig {
             node_id: NodeId::new("peer-ka").expect("node id"),
@@ -1640,6 +1874,7 @@ mod tests {
             public_key: [6u8; 32],
             allowed_ips: vec!["100.64.0.6/32".to_owned()],
             persistent_keepalive_secs: Some(25),
+            preshared_key: None,
         };
         assert_eq!(
             engine.configure_peer(&config).expect("configure"),
@@ -1662,6 +1897,7 @@ mod tests {
     #[test]
     fn endpoint_only_change_moves_the_peer_and_keeps_its_session() {
         use rustynet_backend_api::{PeerConfig, SocketEndpoint};
+        let _mock_clock_guard = mock_clock_test_lease();
         let mut engine = fresh_engine(11);
         let node_id = NodeId::new("peer-roam").expect("node id");
         let at = |port: u16| PeerConfig {
@@ -1673,6 +1909,7 @@ mod tests {
             public_key: [5u8; 32],
             allowed_ips: vec!["100.64.0.5/32".to_owned()],
             persistent_keepalive_secs: None,
+            preshared_key: None,
         };
 
         assert_eq!(
@@ -1705,6 +1942,7 @@ mod tests {
     #[test]
     fn changed_peer_material_still_reports_replaced() {
         use rustynet_backend_api::{PeerConfig, SocketEndpoint};
+        let _mock_clock_guard = mock_clock_test_lease();
         let base = |pubkey: u8, port: u16, cidr: &str| PeerConfig {
             node_id: NodeId::new("peer-b").expect("node id"),
             endpoint: SocketEndpoint {
@@ -1714,6 +1952,7 @@ mod tests {
             public_key: [pubkey; 32],
             allowed_ips: vec![cidr.to_owned()],
             persistent_keepalive_secs: None,
+            preshared_key: None,
         };
 
         for (label, changed) in [
@@ -1731,6 +1970,564 @@ mod tests {
                 engine.configure_peer(&changed).expect("second configure"),
                 super::ConfigurePeerDisposition::Replaced,
                 "a changed {label} must rebuild the session"
+            );
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // S5 (plan §4.7/§4.8): the preshared-key slot.
+    // ------------------------------------------------------------------
+
+    fn peer_config_with_psk(
+        node_id: &NodeId,
+        psk: Option<rustynet_backend_api::PresharedKey>,
+    ) -> rustynet_backend_api::PeerConfig {
+        rustynet_backend_api::PeerConfig {
+            node_id: node_id.clone(),
+            endpoint: rustynet_backend_api::SocketEndpoint {
+                addr: "203.0.113.8".parse().expect("ip"),
+                port: 51820,
+            },
+            public_key: [4; 32],
+            allowed_ips: vec!["100.64.0.3/32".to_owned()],
+            persistent_keepalive_secs: None,
+            preshared_key: psk,
+        }
+    }
+
+    /// PSK is peer material exactly like the static public key (plan §4.8):
+    /// ANY change must classify the configure as a full `Replaced` rebuild —
+    /// never `Unchanged` and never `EndpointMoved` — while an identical PSK
+    /// (with everything else identical) stays `Unchanged`.
+    #[test]
+    fn preshared_key_change_classifies_as_replaced_not_unchanged_or_moved() {
+        use rustynet_backend_api::PresharedKey;
+        let _mock_clock_guard = mock_clock_test_lease();
+        let node_id = NodeId::new("peer-psk").expect("node id");
+
+        // Fresh peer with a PSK: plain Added (nothing to classify yet).
+        let mut engine = fresh_engine(6);
+        assert_eq!(
+            engine
+                .configure_peer(&peer_config_with_psk(
+                    &node_id,
+                    Some(PresharedKey::new(zeroize::Zeroizing::new([0xA5; 32])))
+                ))
+                .expect("first configure"),
+            super::ConfigurePeerDisposition::Added
+        );
+
+        // Identical keying: Unchanged — no rebuild for a no-op re-configure.
+        assert_eq!(
+            engine
+                .configure_peer(&peer_config_with_psk(
+                    &node_id,
+                    Some(PresharedKey::new(zeroize::Zeroizing::new([0xA5; 32])))
+                ))
+                .expect("no-op configure"),
+            super::ConfigurePeerDisposition::Unchanged,
+            "the same PSK with the same peer material must not rebuild"
+        );
+
+        // Some → a different Some: Replaced (rotation), not Unchanged/Moved.
+        assert_eq!(
+            engine
+                .configure_peer(&peer_config_with_psk(
+                    &node_id,
+                    Some(PresharedKey::new(zeroize::Zeroizing::new([0x3C; 32])))
+                ))
+                .expect("rotation configure"),
+            super::ConfigurePeerDisposition::Replaced,
+            "a rotated PSK is peer-material change and must rebuild"
+        );
+
+        // Some → None on an EXISTING peer: Replaced (removal), never a
+        // silent classical downgrade (plan §4.3).
+        assert_eq!(
+            engine
+                .configure_peer(&peer_config_with_psk(&node_id, None))
+                .expect("removal configure"),
+            super::ConfigurePeerDisposition::Replaced,
+            "dropping the PSK must rebuild, never fall through as Unchanged"
+        );
+
+        // None → Some on an EXISTING peer: Replaced (adoption).
+        assert_eq!(
+            engine
+                .configure_peer(&peer_config_with_psk(
+                    &node_id,
+                    Some(PresharedKey::new(zeroize::Zeroizing::new([0x11; 32])))
+                ))
+                .expect("adoption configure"),
+            super::ConfigurePeerDisposition::Replaced,
+            "adopting a PSK on an existing peer must rebuild"
+        );
+    }
+
+    /// REVIEW WITNESS (rustynet-r-aq35-s5-review): with the production value
+    /// (`None` everywhere) the engine's decisions are exactly the pre-S5
+    /// dispositions, and an all-`None` workload never records a PSK re-key
+    /// classification — S5 must be inert unless a PSK actually changes.
+    #[test]
+    fn psk_none_workload_keeps_pre_s5_dispositions_and_classifies_nothing() {
+        let _mock_clock_guard = mock_clock_test_lease();
+        let node_id = NodeId::new("peer-none").expect("node id");
+        let mut engine = fresh_engine(6);
+
+        // None-only workload walks the exact pre-S5 disposition sequence.
+        assert_eq!(
+            engine
+                .configure_peer(&peer_config_with_psk(&node_id, None))
+                .expect("first configure"),
+            super::ConfigurePeerDisposition::Added
+        );
+        assert_eq!(
+            engine
+                .configure_peer(&peer_config_with_psk(&node_id, None))
+                .expect("no-op configure"),
+            super::ConfigurePeerDisposition::Unchanged
+        );
+
+        // Endpoint-only move: EndpointMoved, no rebuild, no classification.
+        let mut moved = peer_config_with_psk(&node_id, None);
+        moved.endpoint.port = 51821;
+        assert_eq!(
+            engine.configure_peer(&moved).expect("endpoint move"),
+            super::ConfigurePeerDisposition::EndpointMoved
+        );
+        assert_eq!(
+            engine.preshared_key_rekey_classifications().count(),
+            0,
+            "an all-None workload must never record a PSK classification"
+        );
+
+        // Peer-material change (public key) with keying still None: Replaced,
+        // and STILL no classification — an ordinary rebuild is not a PSK event.
+        let mut rekeyed = peer_config_with_psk(&node_id, None);
+        rekeyed.public_key = [5; 32];
+        assert_eq!(
+            engine.configure_peer(&rekeyed).expect("pubkey rebuild"),
+            super::ConfigurePeerDisposition::Replaced
+        );
+        assert_eq!(
+            engine.preshared_key_rekey_classifications().count(),
+            0,
+            "a None-keyed rebuild must not be classified as a PSK re-key"
+        );
+
+        // Removal drops the peer cleanly.
+        assert!(engine.remove_peer(&node_id));
+        assert_eq!(
+            engine.preshared_key_rekey_classifications().count(),
+            0,
+            "removal must leave no classification behind"
+        );
+    }
+
+    /// F9: every PSK-keying rebuild records a loud, pair-scoped
+    /// classification naming the peer; an ordinary (public-key-only) rebuild
+    /// records NONE, so the hardened-rollout signal stays distinct from
+    /// generic re-configure noise.
+    #[test]
+    fn preshared_key_rebuild_records_loud_classification() {
+        use super::PresharedKeyRekeyChange;
+        use rustynet_backend_api::PresharedKey;
+        let _mock_clock_guard = mock_clock_test_lease();
+
+        let mut engine = fresh_engine(7);
+        let node_id = NodeId::new("peer-f9").expect("node id");
+
+        // None → Some: Adopted.
+        engine
+            .configure_peer(&peer_config_with_psk(&node_id, None))
+            .expect("baseline configure");
+        assert!(
+            engine
+                .preshared_key_rekey_classifications()
+                .next()
+                .is_none(),
+            "the plain Added must record no PSK classification"
+        );
+        engine
+            .configure_peer(&peer_config_with_psk(
+                &node_id,
+                Some(PresharedKey::new(zeroize::Zeroizing::new([0xA5; 32]))),
+            ))
+            .expect("adopt configure");
+        let adopted: Vec<_> = engine
+            .preshared_key_rekey_classifications()
+            .map(|classification| {
+                (
+                    classification.node_id.clone(),
+                    classification.change,
+                    classification.message(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            adopted,
+            vec![(
+                node_id.clone(),
+                PresharedKeyRekeyChange::Adopted,
+                format!(
+                    "peer {node_id}: preshared keying adopted at re-key — tunnel rebuilt, \
+                     re-handshake required; until the counterpart carries the SAME preshared \
+                     key this peer's handshakes will fail (PSK/profile mismatch, not a mesh \
+                     outage)"
+                )
+            )],
+            "adoption must be classified loudly, naming the peer"
+        );
+
+        // Some → different Some: Rotated (map entry replaced, still one).
+        engine
+            .configure_peer(&peer_config_with_psk(
+                &node_id,
+                Some(PresharedKey::new(zeroize::Zeroizing::new([0x3C; 32]))),
+            ))
+            .expect("rotate configure");
+        let rotated: Vec<_> = engine
+            .preshared_key_rekey_classifications()
+            .map(|classification| (classification.node_id.clone(), classification.change))
+            .collect();
+        assert_eq!(
+            rotated,
+            vec![(node_id.clone(), PresharedKeyRekeyChange::Rotated)],
+            "rotation replaces the earlier classification (latest wins)"
+        );
+
+        // Some → None: Removed — the loudest shape (plan §4.3).
+        engine
+            .configure_peer(&peer_config_with_psk(&node_id, None))
+            .expect("remove configure");
+        let removed: Vec<_> = engine
+            .preshared_key_rekey_classifications()
+            .map(|classification| (classification.node_id.clone(), classification.change))
+            .collect();
+        assert_eq!(
+            removed,
+            vec![(node_id.clone(), PresharedKeyRekeyChange::Removed)],
+            "PSK removal is classified distinctly (no silent downgrade)"
+        );
+        assert!(
+            engine
+                .preshared_key_rekey_classifications()
+                .all(|classification| classification.message().contains("REMOVED")),
+            "the Removed message must surface the removal loudly"
+        );
+
+        // Distinctness: a public-key-only rebuild records NO classification.
+        let mut engine = fresh_engine(7);
+        engine
+            .configure_peer(&peer_config_with_psk(
+                &node_id,
+                Some(PresharedKey::new(zeroize::Zeroizing::new([0xA5; 32]))),
+            ))
+            .expect("baseline configure");
+        // Drop the keying: a Removed classification is recorded (the loud
+        // no-silent-downgrade signal).
+        engine
+            .configure_peer(&peer_config_with_psk(&node_id, None))
+            .expect("remove configure");
+        assert_eq!(
+            engine.preshared_key_rekey_classifications().count(),
+            1,
+            "fixture sanity: the removal above is classified"
+        );
+        let mut pubkey_only = peer_config_with_psk(&node_id, None);
+        pubkey_only.public_key = [9; 32];
+        assert_eq!(
+            engine
+                .configure_peer(&pubkey_only)
+                .expect("rekey configure"),
+            super::ConfigurePeerDisposition::Replaced,
+            "a public-key change still rebuilds"
+        );
+        let after: Vec<_> = engine
+            .preshared_key_rekey_classifications()
+            .map(|classification| classification.change)
+            .collect();
+        assert_eq!(
+            after,
+            vec![PresharedKeyRekeyChange::Removed],
+            "a rebuild WITHOUT keying change must not raise the PSK signal \
+             (the earlier Removed classification simply persists)"
+        );
+    }
+
+    /// The redaction contract (plan §4.7): `PresharedKey`'s Debug (and the
+    /// Debug of every struct holding one) must never expose the bytes in any
+    /// common encoding — hex (either case), decimal array, or base64 — while
+    /// still identifying the type. The engine's peer state Debug carries
+    /// presence only.
+    #[test]
+    fn preshared_key_debug_redacts_every_encoding() {
+        use rustynet_backend_api::{PeerConfig, PresharedKey, SocketEndpoint};
+        let _mock_clock_guard = mock_clock_test_lease();
+
+        let bytes: [u8; 32] = core::array::from_fn(|i| (i as u8).wrapping_mul(13).wrapping_add(7));
+        let psk = PresharedKey::new(zeroize::Zeroizing::new(bytes));
+
+        let hex_lower: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+        let hex_upper: String = bytes.iter().map(|b| format!("{b:02X}")).collect();
+        let decimal_commas = bytes
+            .iter()
+            .map(|b| b.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        let decimal_spaces = bytes
+            .iter()
+            .map(|b| b.to_string())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let decimal_debug = bytes
+            .iter()
+            .map(|b| b.to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let base64 = BASE64_STANDARD.encode(bytes);
+        let encodings: [(&str, &String); 6] = [
+            ("lowercase hex", &hex_lower),
+            ("uppercase hex", &hex_upper),
+            ("decimal comma-joined", &decimal_commas),
+            ("decimal space-joined", &decimal_spaces),
+            ("decimal debug-joined", &decimal_debug),
+            ("base64", &base64),
+        ];
+
+        let psk_debug = format!("{psk:?}");
+        assert!(
+            psk_debug.contains("PresharedKey"),
+            "Debug must still name the type, got {psk_debug:?}"
+        );
+        let config_debug = format!(
+            "{:?}",
+            PeerConfig {
+                node_id: NodeId::new("peer-redact").expect("node id"),
+                endpoint: SocketEndpoint {
+                    addr: "203.0.113.8".parse().expect("ip"),
+                    port: 51820,
+                },
+                public_key: [4; 32],
+                allowed_ips: vec!["100.64.0.3/32".to_owned()],
+                persistent_keepalive_secs: None,
+                preshared_key: Some(psk),
+            }
+        );
+        for (label, encoding) in encodings {
+            assert!(
+                !psk_debug.contains(encoding.as_str()),
+                "PresharedKey Debug leaked the {label} encoding"
+            );
+            assert!(
+                !config_debug.contains(encoding.as_str()),
+                "PeerConfig Debug leaked the PSK {label} encoding"
+            );
+        }
+        // Sanity for the negative control: the hex encoding genuinely
+        // matches the bytes used here.
+        assert_eq!(hex_lower.len(), 64);
+        assert_ne!(
+            hex_lower.to_uppercase(),
+            hex_lower,
+            "fixture needs mixed case to tell the two hex encodings apart"
+        );
+    }
+
+    /// Engine peer-state Debug carries PRESENCE only (`has_preshared_key`),
+    /// never the bytes, and the default configure path is None.
+    #[test]
+    fn engine_peer_state_debug_reports_psk_presence_only() {
+        let _mock_clock_guard = mock_clock_test_lease();
+        let mut engine = fresh_engine(5);
+        let node_id = NodeId::new("peer-presence").expect("node id");
+        engine
+            .configure_peer(&peer_config_with_psk(&node_id, None))
+            .expect("default configure");
+        let state_debug = format!("{:?}", engine.peer_states.get(&node_id).expect("state"));
+        assert!(
+            state_debug.contains("has_preshared_key: false"),
+            "None-configured peer must report absence, got {state_debug:?}"
+        );
+
+        let psk_bytes: [u8; 32] = core::array::from_fn(|i| (i as u8) | 0x80);
+        engine
+            .configure_peer(&peer_config_with_psk(
+                &node_id,
+                Some(rustynet_backend_api::PresharedKey::new(
+                    zeroize::Zeroizing::new(psk_bytes),
+                )),
+            ))
+            .expect("psk configure");
+        let state_debug = format!("{:?}", engine.peer_states.get(&node_id).expect("state"));
+        assert!(
+            state_debug.contains("has_preshared_key: true"),
+            "PSK-configured peer must report presence, got {state_debug:?}"
+        );
+        let hex_lower: String = psk_bytes.iter().map(|b| format!("{b:02x}")).collect();
+        let base64 = BASE64_STANDARD.encode(psk_bytes);
+        assert!(
+            !state_debug.contains(hex_lower.as_str()) && !state_debug.contains(base64.as_str()),
+            "state Debug must not leak the bytes in hex or base64"
+        );
+    }
+
+    fn psk_peer_config_real_key(
+        node_id: &NodeId,
+        peer_public_bytes: [u8; 32],
+        psk: Option<rustynet_backend_api::PresharedKey>,
+    ) -> rustynet_backend_api::PeerConfig {
+        rustynet_backend_api::PeerConfig {
+            node_id: node_id.clone(),
+            endpoint: rustynet_backend_api::SocketEndpoint {
+                addr: "203.0.113.80".parse().expect("ip"),
+                port: 51820,
+            },
+            public_key: peer_public_bytes,
+            allowed_ips: vec!["100.64.8.0/24".to_owned()],
+            persistent_keepalive_secs: Some(1),
+            preshared_key: psk,
+        }
+    }
+
+    /// Plan §8(b) first S5 proof: the configured PSK actually reaches
+    /// `Tunn::new`, and boringtun mixes it into the handshake per the
+    /// WireGuard spec — a counterpart carrying the SAME key completes the
+    /// full three-message handshake and a data frame round-trip; a
+    /// counterpart WITHOUT it (profile mismatch) fails at msg2, exactly the
+    /// pair-scoped condition F9 classifies.
+    #[test]
+    fn preshared_key_reaches_tunnel_construction_and_gates_handshake() {
+        use boringtun::noise::{Tunn, TunnResult};
+        use boringtun::x25519::{PublicKey, StaticSecret};
+        let _mock_clock_guard = mock_clock_test_lease();
+
+        let psk: [u8; 32] = core::array::from_fn(|i| (i as u8).wrapping_mul(29).wrapping_add(11));
+
+        let engine_secret = StaticSecret::from([9u8; 32]);
+        let engine_public = PublicKey::from(&engine_secret);
+        let peer_public_bytes = *PublicKey::from(&StaticSecret::from([0x55; 32])).as_bytes();
+
+        let endpoint = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 80)), 51820);
+        let node_id = NodeId::new("peer-x").expect("node id");
+
+        // Matching counterpart: handshake completes, data frame round-trips.
+        {
+            let mut engine = fresh_engine(9);
+            engine
+                .configure_peer(&psk_peer_config_real_key(
+                    &node_id,
+                    peer_public_bytes,
+                    Some(rustynet_backend_api::PresharedKey::new(
+                        zeroize::Zeroizing::new(psk),
+                    )),
+                ))
+                .expect("peer configures");
+            let mut counterpart = Tunn::new(
+                StaticSecret::from([0x55; 32]),
+                engine_public,
+                Some(psk),
+                None,
+                0,
+                None,
+            );
+            let mut sink = RecordingSink::default();
+
+            engine
+                .initiate_handshake(&node_id, 1, false, &mut sink)
+                .expect("initiation never errors");
+            let initiation = pop_ciphertext(&mut sink, "handshake initiation");
+            assert_eq!(initiation.len(), 148, "msg1 is a fixed-size message");
+
+            let mut counterpart_buf = vec![0u8; 65_567];
+            let response: Vec<u8> =
+                match counterpart.decapsulate(None, &initiation, &mut counterpart_buf) {
+                    TunnResult::WriteToNetwork(packet) => packet.to_vec(),
+                    other => panic!("matching PSK must complete msg2, got {other:?}"),
+                };
+
+            let observed = engine
+                .process_inbound_ciphertext(endpoint, remote_addr(), &response, 1, &mut sink)
+                .expect("msg2 never errors");
+            let (observed_peer, _at) =
+                observed.expect("msg2 completes the session; the handshake timestamps");
+            assert_eq!(observed_peer, node_id);
+            let ack = pop_ciphertext(&mut sink, "post-handshake empty transport packet");
+            assert_eq!(ack.len(), 32);
+            match counterpart.decapsulate(None, &ack, &mut counterpart_buf) {
+                TunnResult::Done => {}
+                other => panic!("counterpart must accept the ack, got {other:?}"),
+            }
+
+            // One real data frame round-trips under the PSK session.
+            let plaintext = ipv4_packet_for_peer(37);
+            engine
+                .inject_plaintext_packet(&plaintext, 1, &mut sink)
+                .expect("frame never errors");
+            let ciphertext = pop_ciphertext(&mut sink, "data frame");
+            let decrypted = match counterpart.decapsulate(None, &ciphertext, &mut counterpart_buf) {
+                TunnResult::WriteToTunnelV4(packet, _) => packet.to_vec(),
+                other => panic!("counterpart must decrypt the frame, got {other:?}"),
+            };
+            assert_eq!(decrypted, plaintext, "PSK session must round-trip data");
+        }
+
+        // Mismatched counterpart (no PSK): the responder still answers msg1
+        // (the PSK enters at the response stage), but msg2 is sealed under
+        // ITS keying (no PSK), so the ENGINE's decapsulate — which derives
+        // the symmetric keys WITH the configured PSK — must fail closed:
+        // no completed handshake, no ack emission. This is the spec's PSK
+        // mixing doing its job (plan §8(b)) and exactly the pair-scoped
+        // condition F9 classifies.
+        {
+            let mut engine = fresh_engine(9);
+            engine
+                .configure_peer(&psk_peer_config_real_key(
+                    &node_id,
+                    peer_public_bytes,
+                    Some(rustynet_backend_api::PresharedKey::new(
+                        zeroize::Zeroizing::new(psk),
+                    )),
+                ))
+                .expect("peer configures");
+            let mut counterpart = Tunn::new(
+                StaticSecret::from([0x55; 32]),
+                engine_public,
+                None,
+                None,
+                0,
+                None,
+            );
+            let mut sink = RecordingSink::default();
+
+            engine
+                .initiate_handshake(&node_id, 1, false, &mut sink)
+                .expect("initiation never errors");
+            let initiation = pop_ciphertext(&mut sink, "handshake initiation");
+
+            let mut counterpart_buf = vec![0u8; 65_567];
+            let response: Vec<u8> =
+                match counterpart.decapsulate(None, &initiation, &mut counterpart_buf) {
+                    TunnResult::WriteToNetwork(packet) => packet.to_vec(),
+                    other => panic!("counterpart answers msg1 regardless, got {other:?}"),
+                };
+            assert_eq!(
+                response.len(),
+                92,
+                "msg2 is the fixed 92-byte handshake response"
+            );
+
+            let observed = engine
+                .process_inbound_ciphertext(endpoint, remote_addr(), &response, 1, &mut sink)
+                .expect("a mismatched msg2 must fail closed inside the engine, never error out");
+            assert!(
+                observed.is_none(),
+                "a PSK-vs-None mismatch must NOT complete a handshake, got {observed:?}"
+            );
+            assert!(
+                sink.events.is_empty(),
+                "no session means no ack/keepalive emission, got {:?}",
+                sink.events
             );
         }
     }
@@ -1754,6 +2551,7 @@ mod tests {
                 public_key: [pubkey; 32],
                 allowed_ips: vec![allowed_ip.to_owned()],
                 persistent_keepalive_secs: None,
+                preshared_key: None,
             })
             .expect("peer configures");
         node_id
@@ -1771,6 +2569,7 @@ mod tests {
 
     #[test]
     fn duplicate_endpoint_resolves_to_lowest_node_id_insertion_order_high_then_low() {
+        let _mock_clock_guard = mock_clock_test_lease();
         let shared_endpoint: SocketAddr =
             SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 50)), 51820);
         let mut engine = fresh_engine(11);
@@ -1803,6 +2602,7 @@ mod tests {
 
     #[test]
     fn duplicate_endpoint_resolves_to_lowest_node_id_insertion_order_low_then_high() {
+        let _mock_clock_guard = mock_clock_test_lease();
         let shared_endpoint: SocketAddr =
             SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 51)), 51820);
         let mut engine = fresh_engine(12);
@@ -1834,6 +2634,7 @@ mod tests {
 
     #[test]
     fn duplicate_endpoint_removal_of_winner_promotes_next_lowest_node_id() {
+        let _mock_clock_guard = mock_clock_test_lease();
         let shared_endpoint: SocketAddr =
             SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 52)), 51820);
         let mut engine = fresh_engine(13);
@@ -1906,6 +2707,7 @@ mod tests {
 
     #[test]
     fn update_peer_endpoint_moves_peer_between_reverse_index_entries() {
+        let _mock_clock_guard = mock_clock_test_lease();
         let endpoint_1: SocketAddr =
             SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 60)), 51820);
         let endpoint_2: SocketAddr =
@@ -1944,6 +2746,7 @@ mod tests {
 
     #[test]
     fn reconfiguring_existing_peer_at_new_endpoint_unlinks_the_old_endpoint() {
+        let _mock_clock_guard = mock_clock_test_lease();
         let endpoint_1: SocketAddr =
             SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 70)), 51820);
         let endpoint_2: SocketAddr =
@@ -1976,6 +2779,7 @@ mod tests {
     // `reject_round_trip_target` check and inbound dispatch both stand on.
     #[test]
     fn endpoint_index_agrees_with_linear_scan_reference_under_random_mutations() {
+        let _mock_clock_guard = mock_clock_test_lease();
         let mut engine = fresh_engine(0x5E);
 
         // Deterministic xorshift64* PRNG: no external rand dependency, and a
@@ -2094,6 +2898,7 @@ mod tests {
     #[test]
     fn stale_receiver_index_after_rebuild_is_not_attributed() {
         use rustynet_backend_api::{PeerConfig, SocketEndpoint};
+        let _mock_clock_guard = mock_clock_test_lease();
         let mut engine = fresh_engine(0x61);
         let node_id = NodeId::new("peer-rebuild").expect("node id");
         let config = |pubkey: u8| PeerConfig {
@@ -2105,6 +2910,7 @@ mod tests {
             public_key: [pubkey; 32],
             allowed_ips: vec!["100.64.50.0/24".to_owned()],
             persistent_keepalive_secs: None,
+            preshared_key: None,
         };
         let data_packet = |tunnel_index: u32| {
             let mut pkt = vec![4u8, 0, 0, 0];
@@ -2180,6 +2986,7 @@ mod tests {
 
     #[test]
     fn removed_peer_receiver_index_entry_is_gone() {
+        let _mock_clock_guard = mock_clock_test_lease();
         let mut engine = fresh_engine(0x62);
         let node_id = configure_peer_at(
             &mut engine,
@@ -2224,6 +3031,7 @@ mod tests {
 
     #[test]
     fn duplicate_tunnel_index_collision_refusal_is_a_clean_no_op() {
+        let _mock_clock_guard = mock_clock_test_lease();
         let mut engine = fresh_engine(0x63);
         let peer_a = configure_peer_at(
             &mut engine,
@@ -2296,6 +3104,7 @@ mod tests {
     // assertion — because a panic kills the engine's worker thread.
     #[test]
     fn receiver_index_dispatch_never_panics_on_divergence() {
+        let _mock_clock_guard = mock_clock_test_lease();
         let mut engine = fresh_engine(0x65);
         let node_id = configure_peer_at(
             &mut engine,
@@ -2366,6 +3175,7 @@ mod tests {
 
     #[test]
     fn receiver_index_agrees_with_peer_states_under_random_mutations() {
+        let _mock_clock_guard = mock_clock_test_lease();
         let mut engine = fresh_engine(0x66);
 
         // Same deterministic xorshift64* PRNG as the endpoint-index fuzz: a
@@ -2473,6 +3283,7 @@ mod tests {
 
     #[test]
     fn allowed_ip_parse_accepts_and_masks_ipv4_network() {
+        let _mock_clock_guard = mock_clock_test_lease();
         // Host bits below the prefix must be masked off: 100.64.5.5/10 is the
         // 100.64.0.0/10 network.
         let net = AllowedIpNetwork::parse("100.64.5.5/10").expect("valid v4 CIDR");
@@ -2484,6 +3295,7 @@ mod tests {
 
     #[test]
     fn allowed_ip_parse_accepts_host_routes_and_ipv6() {
+        let _mock_clock_guard = mock_clock_test_lease();
         AllowedIpNetwork::parse("10.0.0.1/32").expect("v4 host route");
         AllowedIpNetwork::parse("2001:db8::1/128").expect("v6 host route");
         let v6 = AllowedIpNetwork::parse("2001:db8::/32").expect("valid v6 CIDR");
@@ -2502,16 +3314,19 @@ mod tests {
 
     #[test]
     fn allowed_ip_parse_rejects_missing_prefix_separator() {
+        let _mock_clock_guard = mock_clock_test_lease();
         assert_parse_rejects("100.64.0.0", "must be valid CIDR strings");
     }
 
     #[test]
     fn allowed_ip_parse_rejects_invalid_network_address() {
+        let _mock_clock_guard = mock_clock_test_lease();
         assert_parse_rejects("not-an-ip/24", "invalid network address");
     }
 
     #[test]
     fn allowed_ip_parse_rejects_non_numeric_prefix() {
+        let _mock_clock_guard = mock_clock_test_lease();
         assert_parse_rejects("10.0.0.0/ab", "invalid prefix length");
         // Out of u8 range also fails the numeric parse, not the bound check.
         assert_parse_rejects("10.0.0.0/256", "invalid prefix length");
@@ -2519,11 +3334,13 @@ mod tests {
 
     #[test]
     fn allowed_ip_parse_rejects_oversized_ipv4_prefix() {
+        let _mock_clock_guard = mock_clock_test_lease();
         assert_parse_rejects("10.0.0.0/33", "IPv4 prefix length must be <= 32");
     }
 
     #[test]
     fn allowed_ip_parse_rejects_oversized_ipv6_prefix() {
+        let _mock_clock_guard = mock_clock_test_lease();
         assert_parse_rejects("2001:db8::/129", "IPv6 prefix length must be <= 128");
     }
 
@@ -2531,6 +3348,7 @@ mod tests {
 
     #[test]
     fn from_private_key_file_loads_valid_32_byte_key() {
+        let _mock_clock_guard = mock_clock_test_lease();
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("wg.key");
         std::fs::write(&path, BASE64_STANDARD.encode([7u8; 32])).expect("write key");
@@ -2539,6 +3357,7 @@ mod tests {
 
     #[test]
     fn from_private_key_file_tolerates_trailing_whitespace() {
+        let _mock_clock_guard = mock_clock_test_lease();
         // Keys are commonly written with a trailing newline; it must be trimmed.
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("wg.key");
@@ -2549,6 +3368,7 @@ mod tests {
 
     #[test]
     fn from_private_key_file_rejects_missing_file() {
+        let _mock_clock_guard = mock_clock_test_lease();
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("absent.key");
         let err = UserspaceEngine::from_private_key_file(&path).expect_err("missing file");
@@ -2558,6 +3378,7 @@ mod tests {
 
     #[test]
     fn from_private_key_file_rejects_invalid_base64() {
+        let _mock_clock_guard = mock_clock_test_lease();
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("wg.key");
         std::fs::write(&path, "!!! not base64 !!!").expect("write");
@@ -2572,6 +3393,7 @@ mod tests {
 
     #[test]
     fn from_private_key_file_rejects_wrong_key_length() {
+        let _mock_clock_guard = mock_clock_test_lease();
         // A well-formed base64 blob that decodes to 16 bytes, not 32.
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("wg.key");
@@ -2583,6 +3405,132 @@ mod tests {
             "got {:?}",
             err.message
         );
+    }
+
+    // ---- from_private_key_bytes: parity, known answer, redaction ----
+
+    /// Decodes a 64-character lowercase hex string into 32 bytes (test-only).
+    fn hex32(hex: &str) -> [u8; 32] {
+        let mut out = [0u8; 32];
+        for (slot, pair) in out.iter_mut().zip(hex.as_bytes().chunks(2)) {
+            let pair = std::str::from_utf8(pair).expect("ascii hex");
+            *slot = u8::from_str_radix(pair, 16).expect("hex byte");
+        }
+        out
+    }
+
+    /// RFC 7748 section 6.1, Alice: private scalar and X25519(a, 9) public key.
+    const RFC7748_ALICE_PRIVATE_HEX: &str =
+        "77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a";
+    const RFC7748_ALICE_PUBLIC_HEX: &str =
+        "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a";
+
+    #[test]
+    fn from_private_key_bytes_matches_rfc7748_known_answer_for_both_constructors() {
+        let _mock_clock_guard = mock_clock_test_lease();
+        let secret = zeroize::Zeroizing::new(hex32(RFC7748_ALICE_PRIVATE_HEX));
+        let expected = boringtun::x25519::PublicKey::from(hex32(RFC7748_ALICE_PUBLIC_HEX));
+        let from_bytes = UserspaceEngine::from_private_key_bytes(zeroize::Zeroizing::new(*secret))
+            .expect("bytes key must load");
+        assert_eq!(
+            from_bytes.local_static_public, expected,
+            "bytes constructor must derive the RFC 7748 Alice public key"
+        );
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("alice.key");
+        std::fs::write(&path, BASE64_STANDARD.encode(*secret)).expect("write key");
+        let from_file = UserspaceEngine::from_private_key_file(&path).expect("file key");
+        assert_eq!(
+            from_file.local_static_public, expected,
+            "file constructor must derive the RFC 7748 Alice public key"
+        );
+    }
+
+    #[test]
+    fn from_private_key_bytes_derives_same_public_key_as_file_loader() {
+        let _mock_clock_guard = mock_clock_test_lease();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("wg-parity.key");
+        let secrets: [[u8; 32]; 2] = [[0x42u8; 32], std::array::from_fn(|i| (i as u8) + 1)];
+        for secret in secrets {
+            std::fs::write(&path, BASE64_STANDARD.encode(secret)).expect("write key");
+            let from_file = UserspaceEngine::from_private_key_file(&path).expect("file key");
+            let from_bytes =
+                UserspaceEngine::from_private_key_bytes(zeroize::Zeroizing::new(secret))
+                    .expect("bytes key must load");
+            assert_eq!(
+                from_bytes.local_static_public, from_file.local_static_public,
+                "bytes and file constructors must derive the same public key"
+            );
+        }
+    }
+
+    #[test]
+    fn from_private_key_bytes_rejects_all_zero_secret_like_file_loader() {
+        let _mock_clock_guard = mock_clock_test_lease();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("zero.key");
+        std::fs::write(&path, BASE64_STANDARD.encode([0u8; 32])).expect("write key");
+        let file_err =
+            UserspaceEngine::from_private_key_file(&path).expect_err("all-zero file key");
+        let bytes_err = UserspaceEngine::from_private_key_bytes(zeroize::Zeroizing::new([0u8; 32]))
+            .expect_err("all-zero bytes key");
+        assert_eq!(file_err.kind, BackendErrorKind::Internal);
+        assert_eq!(
+            bytes_err.kind, file_err.kind,
+            "both constructors must refuse with the same error variant"
+        );
+        assert!(
+            file_err.message.contains("degenerate (all zeros)"),
+            "got {:?}",
+            file_err.message
+        );
+        assert!(
+            bytes_err.message.contains("degenerate (all zeros)"),
+            "got {:?}",
+            bytes_err.message
+        );
+    }
+
+    #[test]
+    fn from_private_key_bytes_engine_debug_does_not_expose_secret() {
+        let _mock_clock_guard = mock_clock_test_lease();
+        let secret: [u8; 32] = std::array::from_fn(|i| 0xA0 ^ (i as u8));
+        let built = UserspaceEngine::from_private_key_bytes(zeroize::Zeroizing::new(secret))
+            .expect("bytes key must load");
+        let rendered = format!("{built:?}");
+        let secret_hex: String = secret.iter().map(|byte| format!("{byte:02x}")).collect();
+        let public_hex: String = built
+            .local_static_public
+            .as_bytes()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        let secret_hex_upper = secret_hex.to_uppercase();
+        let secret_b64 = BASE64_STANDARD.encode(secret);
+        let secret_b64_url = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(secret);
+        // Decimal array form: the Debug of a [u8; 32] renders "[160, 161, ...".
+        let decimal_prefix = format!("{}, {}, {}, {}", secret[0], secret[1], secret[2], secret[3]);
+        let hex_prefix = &secret_hex[..8];
+        let hex_suffix = &secret_hex[secret_hex.len() - 8..];
+        let checks: [(&str, &str); 9] = [
+            ("full hex", &secret_hex),
+            ("uppercase hex", &secret_hex_upper),
+            ("hex prefix window", hex_prefix),
+            ("hex suffix window", hex_suffix),
+            ("decimal array prefix", &decimal_prefix),
+            ("base64 padded", &secret_b64),
+            ("base64 url-safe unpadded", &secret_b64_url),
+            ("base64 prefix window", &secret_b64[..8]),
+            ("public key hex", &public_hex),
+        ];
+        for (label, needle) in checks {
+            assert!(
+                !rendered.contains(needle),
+                "Debug must not render the secret or public key ({label}), got {rendered:?}"
+            );
+        }
+        assert!(rendered.contains("[REDACTED]"), "got {rendered:?}");
     }
 
     // --- EngineIoSink dispatch tests (P1 follow-up to commit 049ed1e5) ---
@@ -2642,6 +3590,7 @@ mod tests {
     fn dispatch_sends_outbound_ciphertext_immediately_and_returns_no_plaintext() {
         use boringtun::noise::TunnResult;
         use boringtun::noise::errors::WireGuardError;
+        let _mock_clock_guard = mock_clock_test_lease();
 
         let node_id = NodeId::new("sender").expect("node id");
         let mut recorded = Vec::new();
@@ -2696,6 +3645,7 @@ mod tests {
     #[test]
     fn dispatch_returns_borrowed_inbound_plaintext_without_touching_sink() {
         use boringtun::noise::TunnResult;
+        let _mock_clock_guard = mock_clock_test_lease();
 
         let node_id = NodeId::new("sender").expect("node id");
         let mut recorded = Vec::new();
@@ -2751,6 +3701,7 @@ mod tests {
     #[test]
     fn drive_inbound_result_flushes_deferred_plaintext_after_the_follow_up_drain() {
         use boringtun::noise::TunnResult;
+        let _mock_clock_guard = mock_clock_test_lease();
 
         let endpoint = remote_addr();
         let mut engine = fresh_engine(3);
@@ -2800,6 +3751,7 @@ mod tests {
     fn drive_inbound_result_with_initial_err_emits_nothing_and_stays_ok() {
         use boringtun::noise::TunnResult;
         use boringtun::noise::errors::WireGuardError;
+        let _mock_clock_guard = mock_clock_test_lease();
 
         let endpoint = remote_addr();
         let mut engine = fresh_engine(4);
@@ -2835,6 +3787,7 @@ mod tests {
     /// stale bytes from the previous writer's message.
     #[test]
     fn initiate_handshake_reuses_engine_scratch_with_byte_identical_output() {
+        let _mock_clock_guard = mock_clock_test_lease();
         let endpoint_x = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 80)), 51820);
         let endpoint_y = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 81)), 51820);
         let mut engine = fresh_engine(9);
@@ -2951,19 +3904,14 @@ mod tests {
         packet
     }
 
-    /// Advance the clock boringtun's timers read. With the forwarded
-    /// `boringtun-mock-instant` feature (always on under the workspace gate)
-    /// that is the mock clock, which a sleep can never move; otherwise it is
-    /// wall time.
+    /// Advance the clock boringtun's timers read. Every build of this
+    /// module is a test build, and test builds always have boringtun's
+    /// `mock-instant` feature on (dev-dependency unification; the workspace
+    /// gate reaches the same state with `--all-features`), so this moves the
+    /// frozen mock clock — which no real sleep could move — and never
+    /// blocks.
     fn advance_engine_clock(by: std::time::Duration) {
-        #[cfg(feature = "boringtun-mock-instant")]
-        {
-            boringtun::mock_instant::MockClock::advance(by);
-        }
-        #[cfg(not(feature = "boringtun-mock-instant"))]
-        {
-            std::thread::sleep(by);
-        }
+        boringtun::mock_instant::MockClock::advance(by);
     }
 
     /// Pops a single ciphertext event, returning its payload.
@@ -2989,6 +3937,7 @@ mod tests {
     fn shared_scratch_roundtrips_handshake_then_variable_length_frames() {
         use boringtun::noise::{Tunn, TunnResult};
         use boringtun::x25519::{PublicKey, StaticSecret};
+        let _mock_clock_guard = mock_clock_test_lease();
 
         // The engine's static key is `[seed; 32]` (see `fresh_engine`); derive
         // its public key and build a real counterpart tunnel around a peer key
@@ -3011,6 +3960,7 @@ mod tests {
                 public_key: peer_public_bytes,
                 allowed_ips: vec!["100.64.8.0/24".to_owned()],
                 persistent_keepalive_secs: Some(1),
+                preshared_key: None,
             })
             .expect("peer configures");
         let mut counterpart = Tunn::new(peer_secret, engine_public, None, None, 0, None);
@@ -3137,5 +4087,675 @@ mod tests {
             TunnResult::Done => {}
             other => panic!("counterpart must accept the keepalive, got {other:?}"),
         }
+    }
+
+    /// WG-02 witness: a maximum-size inner frame handed to the engine while no
+    /// session exists is QUEUED by boringtun, and the mandatory follow-up drain
+    /// inside `process_inbound_ciphertext` re-encapsulates it the moment the
+    /// handshake completes. `Tunn::send_queued_packet` therefore feeds an
+    /// OUTBOUND plaintext frame to `Session::format_packet_data`, whose
+    /// destination buffer must be at least `src.len() + 32` bytes. The drain
+    /// buffer was sized `MAX_DECRYPTED_PACKET_BYTES` (65 535) — exactly 32 bytes
+    /// short of the 65 535-byte frame the TUN read path can deliver — so
+    /// `format_packet_data` hit `panic!("The destination buffer is too small")`
+    /// on the engine's single worker thread and took the whole dataplane down.
+    ///
+    /// The frame length is the ceiling on purpose: `RECV_SCRATCH_BYTES` is
+    /// 65 535, so this is the largest frame any real TUN read can produce, and
+    /// 65 535 + 32 lands exactly on `MAX_ENCRYPTED_PACKET_BYTES` — the fix has
+    /// zero slack, so a future regression that shrinks the drain buffer fails
+    /// here rather than in the field.
+    #[test]
+    fn follow_up_drain_encapsulates_a_max_size_queued_frame_without_panicking() {
+        use boringtun::noise::{Tunn, TunnResult};
+        use boringtun::x25519::{PublicKey, StaticSecret};
+        let _mock_clock_guard = mock_clock_test_lease();
+
+        let engine_secret = StaticSecret::from([11u8; 32]);
+        let engine_public = PublicKey::from(&engine_secret);
+        let peer_secret = StaticSecret::from([0x5A; 32]);
+        let peer_public_bytes = *PublicKey::from(&peer_secret).as_bytes();
+
+        let endpoint = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 81)), 51820);
+        let mut engine = fresh_engine(11);
+        let node_id = NodeId::new("peer-max").expect("node id");
+        engine
+            .configure_peer(&rustynet_backend_api::PeerConfig {
+                node_id: node_id.clone(),
+                endpoint: rustynet_backend_api::SocketEndpoint {
+                    addr: endpoint.ip(),
+                    port: endpoint.port(),
+                },
+                public_key: peer_public_bytes,
+                allowed_ips: vec!["100.64.8.0/24".to_owned()],
+                persistent_keepalive_secs: Some(1),
+                preshared_key: None,
+            })
+            .expect("peer configures");
+        let mut counterpart = Tunn::new(peer_secret, engine_public, None, None, 0, None);
+        let mut sink = RecordingSink::default();
+
+        // (1) A full-size inner frame arrives from the TUN while the tunnel has
+        // no session: boringtun queues it verbatim and answers the call with
+        // the handshake initiation instead of a transport packet.
+        let queued_frame = ipv4_packet_for_peer(super::MAX_DECRYPTED_PACKET_BYTES - 20);
+        assert_eq!(
+            queued_frame.len(),
+            super::MAX_DECRYPTED_PACKET_BYTES,
+            "witness frame must be exactly the largest the TUN read path delivers"
+        );
+        engine
+            .inject_plaintext_packet(&queued_frame, 1, &mut sink)
+            .expect("queueing the frame never errors");
+        let initiation = pop_ciphertext(&mut sink, "handshake initiation");
+        assert_eq!(
+            initiation.len(),
+            148,
+            "no session yet: a handshake, not a frame"
+        );
+
+        // (2) The counterpart answers, so the handshake response reaches an
+        // engine that is still holding the max-size frame in its outbound queue.
+        let mut counterpart_buf = vec![0u8; super::MAX_ENCRYPTED_PACKET_BYTES];
+        let response: Vec<u8> =
+            match counterpart.decapsulate(None, &initiation, &mut counterpart_buf) {
+                TunnResult::WriteToNetwork(packet) => packet.to_vec(),
+                other => panic!("counterpart must answer the initiation, got {other:?}"),
+            };
+
+        // This is the call that panicked before the fix: it drives the
+        // follow-up drain, which re-encapsulates `queued_frame` into
+        // `decrypt_follow_up_scratch`.
+        let observed = engine
+            .process_inbound_ciphertext(endpoint, remote_addr(), &response, 1, &mut sink)
+            .expect("completing the handshake and draining the queued frame never errors");
+        let (observed_peer, _observed_at) =
+            observed.expect("msg2 completes the session; the handshake timestamps");
+        assert_eq!(
+            observed_peer, node_id,
+            "the completed handshake is peer-max's"
+        );
+
+        // (3) The drain must have produced a REAL transport packet carrying the
+        // queued frame — not a dropped frame and not a panic.
+        let drained = pop_ciphertext(&mut sink, "drained queued frame");
+        assert_eq!(
+            drained.len(),
+            queued_frame.len() + 32,
+            "the drained queued frame must re-encapsulate at exactly plaintext+32"
+        );
+        let decrypted = match counterpart.decapsulate(None, &drained, &mut counterpart_buf) {
+            TunnResult::WriteToTunnelV4(packet, _) => packet.to_vec(),
+            other => panic!("counterpart must decrypt the drained frame, got {other:?}"),
+        };
+        assert_eq!(
+            decrypted, queued_frame,
+            "the queued max-size frame must survive the drain byte-identical"
+        );
+        // The session's empty transport ack is the only other thing the
+        // handshake response produced; nothing else may be emitted.
+        let ack = pop_ciphertext(&mut sink, "post-handshake empty transport packet");
+        assert_eq!(ack.len(), 32, "the ack is a bare empty transport packet");
+        assert!(
+            sink.events.is_empty(),
+            "completing the handshake must emit exactly the ack and the one drained frame, got {:?}",
+            sink.events
+        );
+    }
+
+    /// The drain buffer's size is a safety invariant, not a tuning knob: it
+    /// must hold `MAX_ENCRYPTED_PACKET_BYTES`, because everything the outbound
+    /// path accepted (up to the TUN read ceiling) is re-encapsulated into it
+    /// once the session comes up. `decrypt_scratch` stays at the decrypted
+    /// bound and must not be "helpfully" raised or the reverse — both are
+    /// asserted here so neither can drift on its own.
+    #[test]
+    fn follow_up_drain_scratch_holds_the_encrypt_ceiling_not_the_decrypt_one() {
+        let engine = fresh_engine(12);
+        assert_eq!(
+            engine.decrypt_follow_up_scratch.len(),
+            super::MAX_ENCRYPTED_PACKET_BYTES,
+            "drain buffer must be sized for ciphertext (queued frames are re-encapsulated)"
+        );
+        assert!(
+            engine.decrypt_follow_up_scratch.len() > super::MAX_DECRYPTED_PACKET_BYTES,
+            "the defect is exactly the gap between the two ceilings"
+        );
+        assert_eq!(
+            engine.decrypt_scratch.len(),
+            super::MAX_DECRYPTED_PACKET_BYTES,
+            "inbound decapsulation buffer stays at the decrypted ceiling"
+        );
+        assert_eq!(
+            engine.encrypt_scratch.len(),
+            super::MAX_ENCRYPTED_PACKET_BYTES,
+            "outbound encapsulation buffer stays at the encrypted ceiling"
+        );
+    }
+
+    /// The sender index of a handshake message: bytes 4..8, little endian
+    /// (boringtun handshake.rs writes `sender_index.copy_from_slice(
+    /// &local_index.to_le_bytes())` for both initiation and response, and a
+    /// response's sender index is the responder's session index).
+    fn handshake_sender_index(payload: &[u8]) -> u32 {
+        u32::from_le_bytes([payload[4], payload[5], payload[6], payload[7]])
+    }
+
+    /// The receiver index of a transport (data) packet: bytes 4..8, little
+    /// endian. Despite the field's name, boringtun's sender writes the
+    /// COUNTERPART's session index there — `format_packet_data` puts
+    /// `self.sending_index` (the index the peer assigned to the shared
+    /// session) in the receiver-index slot, and the receiving peer drops any
+    /// data packet whose receiver index is not its own session index. So a
+    /// data frame names exactly one session on the receiving side, and after
+    /// a rekey a frame must name the NEW session, never the old one.
+    fn data_receiver_index(payload: &[u8]) -> u32 {
+        u32::from_le_bytes([payload[4], payload[5], payload[6], payload[7]])
+    }
+
+    /// The transport counter word of a data packet: bytes 8..16, little
+    /// endian — `format_packet_data` writes message type (4), receiver
+    /// index (4), then the counter (8) before the payload (boringtun
+    /// session.rs). The counter is `sending_key_counter.fetch_add(1)`, so
+    /// it observes the value BEFORE the increment: a fresh keypair's first
+    /// sealed frame carries counter 0 (`Session::new` seeds
+    /// `sending_key_counter` at 0), and every later frame counts up from
+    /// there.
+    fn data_counter_word(payload: &[u8]) -> u64 {
+        u64::from_le_bytes([
+            payload[8],
+            payload[9],
+            payload[10],
+            payload[11],
+            payload[12],
+            payload[13],
+            payload[14],
+            payload[15],
+        ])
+    }
+
+    /// Engine + a real boringtun counterpart with one completed, engine-
+    /// initiated session. This is the fixture for the AUDIT-025 rekey
+    /// regression tests: the engine is the initiator (only the initiator
+    /// rekeys after `REKEY_AFTER_TIME`), and the counterpart is a plain
+    /// `Tunn`, so the rekey handshake and the post-rekey traffic are proven
+    /// against unmodified boringtun, not against the engine's own view.
+    struct RekeyFixture {
+        endpoint: SocketAddr,
+        node_id: NodeId,
+        engine: UserspaceEngine,
+        counterpart: boringtun::noise::Tunn,
+        sink: RecordingSink,
+        counterpart_buf: Vec<u8>,
+    }
+
+    impl RekeyFixture {
+        fn new() -> Self {
+            use boringtun::x25519::{PublicKey, StaticSecret};
+
+            // Same shape as `shared_scratch_roundtrips_...`: the engine's
+            // static key is `[seed; 32]` (see `fresh_engine`); the
+            // counterpart holds the matching secret for the configured peer
+            // public key, so the three-message handshake completes for real.
+            let engine_secret = StaticSecret::from([9u8; 32]);
+            let engine_public = PublicKey::from(&engine_secret);
+            let peer_secret = StaticSecret::from([0x66; 32]);
+            let peer_public_bytes = *PublicKey::from(&peer_secret).as_bytes();
+
+            let endpoint = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 90)), 51820);
+            let mut engine = fresh_engine(9);
+            let node_id = NodeId::new("peer-x").expect("node id");
+            engine
+                .configure_peer(&rustynet_backend_api::PeerConfig {
+                    node_id: node_id.clone(),
+                    endpoint: rustynet_backend_api::SocketEndpoint {
+                        addr: endpoint.ip(),
+                        port: endpoint.port(),
+                    },
+                    public_key: peer_public_bytes,
+                    allowed_ips: vec!["100.64.8.0/24".to_owned()],
+                    // No persistent keepalive: the rekey tests must see the
+                    // timer tick produce a handshake initiation, not a
+                    // keepalive, and nothing else.
+                    persistent_keepalive_secs: None,
+                    preshared_key: None,
+                })
+                .expect("peer configures");
+            let counterpart =
+                boringtun::noise::Tunn::new(peer_secret, engine_public, None, None, 0, None);
+            Self {
+                endpoint,
+                node_id,
+                engine,
+                counterpart,
+                sink: RecordingSink::default(),
+                counterpart_buf: vec![0u8; 65_567],
+            }
+        }
+
+        /// Runs one full three-message handshake to completion: the engine
+        /// initiates, the counterpart responds, and the engine processes the
+        /// response (plus the post-handshake empty transport packet). Returns
+        /// `(engine_sender_index, counterpart_session_index)`: the engine's
+        /// sender index from its initiation, and the counterpart's session
+        /// index from the response's sender-index field, which is the value
+        /// the engine will put in every data frame's receiver-index slot.
+        fn establish_session(&mut self, transport_generation: u64) -> (u32, u32) {
+            use boringtun::noise::TunnResult;
+
+            let observed = self
+                .engine
+                .initiate_handshake(&self.node_id, transport_generation, false, &mut self.sink)
+                .expect("initiation never errors");
+            assert_eq!(
+                observed, None,
+                "an initiation starts but does not complete a handshake"
+            );
+            let initiation = pop_ciphertext(&mut self.sink, "handshake initiation");
+            assert_eq!(initiation.len(), 148, "msg1 is a fixed-size message");
+
+            let response: Vec<u8> =
+                match self
+                    .counterpart
+                    .decapsulate(None, &initiation, &mut self.counterpart_buf)
+                {
+                    TunnResult::WriteToNetwork(packet) => packet.to_vec(),
+                    other => panic!("counterpart must answer the initiation, got {other:?}"),
+                };
+            assert_eq!(
+                response.len(),
+                92,
+                "msg2 is a fixed-size message (HANDSHAKE_RESP_SZ)"
+            );
+            let (observed_peer, _observed_at) = self
+                .engine
+                .process_inbound_ciphertext(
+                    self.endpoint,
+                    remote_addr(),
+                    &response,
+                    transport_generation,
+                    &mut self.sink,
+                )
+                .expect("msg2 never errors")
+                .expect("msg2 completes the session; the handshake timestamps");
+            assert_eq!(
+                observed_peer, self.node_id,
+                "the completed handshake is peer-x's"
+            );
+            let ack = pop_ciphertext(&mut self.sink, "post-handshake empty transport packet");
+            assert_eq!(ack.len(), 32, "the ack is a bare empty transport packet");
+            assert_eq!(
+                data_counter_word(&ack),
+                0,
+                "the fresh keypair's first outbound frame is the handshake-completion \
+                 keepalive and must carry counter 0 (session.rs seeds the counter at 0)"
+            );
+            match self
+                .counterpart
+                .decapsulate(None, &ack, &mut self.counterpart_buf)
+            {
+                TunnResult::Done => {}
+                other => panic!("counterpart must accept the ack, got {other:?}"),
+            }
+            assert!(
+                self.sink.events.is_empty(),
+                "a completed handshake must leave no events, got {:?}",
+                self.sink.events
+            );
+            (
+                handshake_sender_index(&initiation),
+                handshake_sender_index(&response),
+            )
+        }
+
+        /// One runtime-style timer tick at the CURRENT mock instant, with no
+        /// clock movement of its own. This must interleave with
+        /// `advance_engine_clock`: boringtun stamps every timer from
+        /// `timers[TimeCurrent]`, and that field is refreshed ONLY inside
+        /// `update_timers` (boringtun timers.rs). Without a tick between the
+        /// clock advance and the data send, `data_packet_sent` would still
+        /// carry the stale establishment instant and the strict
+        /// `session_established < data_packet_sent` ordering in the rekey
+        /// condition could never hold.
+        fn tick_timers(&mut self, transport_generation: u64) {
+            // The tick's return reports the session's LAST completed
+            // handshake (a live session always reports it — see the
+            // keepalive note in `shared_scratch_roundtrips_...`), not this
+            // tick's emission, so only the sink events matter here.
+            let _ = self
+                .engine
+                .update_peer_timers(transport_generation, &mut self.sink)
+                .expect("timer tick never errors");
+            assert!(
+                self.sink.events.is_empty(),
+                "a mid-session tick must emit nothing (no keepalive is configured), got {:?}",
+                self.sink.events
+            );
+        }
+
+        /// Injects one frame into the engine and returns (plaintext,
+        /// ciphertext). Sending data is a precondition of the rekey:
+        /// boringtun's on-send rekey fires only when a data packet was sent
+        /// after the session was established (boringtun timers.rs,
+        /// `session_established < data_packet_sent`).
+        fn send_frame(
+            &mut self,
+            payload_len: usize,
+            transport_generation: u64,
+        ) -> (Vec<u8>, Vec<u8>) {
+            let plaintext = ipv4_packet_for_peer(payload_len);
+            self.engine
+                .inject_plaintext_packet(&plaintext, transport_generation, &mut self.sink)
+                .expect("frame with a matching allowed_ip never errors");
+            let ciphertext = pop_ciphertext(&mut self.sink, "data frame");
+            (plaintext, ciphertext)
+        }
+
+        /// Decrypts a frame on the counterpart, proving that ciphertext was
+        /// sealed with a session key the counterpart actually shares.
+        fn counterpart_decrypts_frame(&mut self, ciphertext: &[u8]) -> Vec<u8> {
+            use boringtun::noise::TunnResult;
+
+            match self
+                .counterpart
+                .decapsulate(None, ciphertext, &mut self.counterpart_buf)
+            {
+                TunnResult::WriteToTunnelV4(packet, _) => packet.to_vec(),
+                other => panic!("counterpart must decrypt the frame, got {other:?}"),
+            }
+        }
+
+        /// Sends one data frame FROM the counterpart TO the engine and
+        /// returns the plaintext. The engine's authenticated receipt of this
+        /// frame is the load-bearing step of the REKEY_AFTER_TIME witness:
+        /// boringtun stamps `TimeLastPacketReceived` (the authenticated
+        /// inbound marker) with the current `TimeCurrent` and CLEARS
+        /// `want_handshake` on receipt (timers.rs `timer_tick`), which kills
+        /// the KEEPALIVE+REKEY_TIMEOUT initiation branch for every later
+        /// tick of this helper (`data_packet_sent > aut_packet_received` is
+        /// false — both carry the same +1s stamp — and the flag is clear).
+        fn counterpart_sends_frame_to_engine(
+            &mut self,
+            payload_len: usize,
+            transport_generation: u64,
+        ) -> Vec<u8> {
+            use boringtun::noise::TunnResult;
+
+            let plaintext = ipv4_packet_for_peer(payload_len);
+            let outbound = match self
+                .counterpart
+                .encapsulate(&plaintext, &mut self.counterpart_buf)
+            {
+                TunnResult::WriteToNetwork(packet) => packet.to_vec(),
+                other => panic!("counterpart must seal the return frame, got {other:?}"),
+            };
+            let (observed_peer, _observed_at) = self
+                .engine
+                .process_inbound_ciphertext(
+                    self.endpoint,
+                    remote_addr(),
+                    &outbound,
+                    transport_generation,
+                    &mut self.sink,
+                )
+                .expect("return frame never errors")
+                .expect("the return frame names the live peer-x session");
+            assert_eq!(observed_peer, self.node_id, "the return frame is peer-x's");
+            match self.sink.events.pop() {
+                Some(SinkEvent::Plaintext(decrypted)) => assert_eq!(
+                    decrypted, plaintext,
+                    "the engine must surface the counterpart's frame byte-identically"
+                ),
+                other => panic!("engine must surface the decrypted return frame, got {other:?}"),
+            }
+            assert!(
+                self.sink.events.is_empty(),
+                "receiving the return frame must emit nothing else, got {:?}",
+                self.sink.events
+            );
+            plaintext
+        }
+
+        /// Ages the session past `REKEY_AFTER_TIME` (boringtun timers.rs:19,
+        /// 120s) and walks the rekey handshake to completion: the +122s tick
+        /// must emit a NEW handshake initiation (fresh sender index = fresh
+        /// ephemeral keypair), the counterpart must answer it, and the
+        /// engine must complete the second session. Returns
+        /// `(engine_sender_index, counterpart_session_index)` for the NEW
+        /// session, with the same meaning as `establish_session`.
+        ///
+        /// The tick is a REKEY_AFTER_TIME (on-send) witness BY CONSTRUCTION,
+        /// not just a "some timer rekeyed" witness. The caller has already
+        /// carried one frame each way: the engine sent at the +1s stamp
+        /// (`data_packet_sent` = 1s, `want_handshake` set) and this helper
+        /// first has the COUNTERPART return a frame, so the engine's
+        /// `aut_packet_received` (= `TimeLastPacketReceived`) moves to the
+        /// same +1s stamp and `want_handshake` is cleared (timers.rs
+        /// `timer_tick`). At both ticks below the KEEPALIVE+REKEY_TIMEOUT
+        /// branch (timers.rs, `data_packet_sent > aut_packet_received && …
+        /// && want_handshake`) is dead twice over (the strict > is false and
+        /// the flag is clear), the on-receive branch needs 165s
+        /// (REJECT_AFTER_TIME - KEEPALIVE_TIMEOUT - REKEY_TIMEOUT), and no
+        /// persistent keepalive is configured — so the initiation this
+        /// helper asserts can ONLY come from the on-send branch
+        /// (`session_established < data_packet_sent && now -
+        /// session_established >= REKEY_AFTER_TIME`). Mutating that
+        /// condition — the threshold or the strict ordering — makes both
+        /// ticks emit nothing and the assertions below fail loudly.
+        ///
+        /// This is also the behavioural witness for the AUDIT-025 fix chain
+        /// runtime.rs `poll_peer_timers` → engine.rs `update_peer_timers` →
+        /// `Tunn::update_timers`: with that chain cut (e.g. an early return
+        /// in `update_peer_timers`, recorded in the patch report) both ticks
+        /// emit nothing and the `pop_ciphertext` below fails loudly.
+        fn age_past_rekey_after_time_and_rekey(&mut self, old_sender_index: u32) -> (u32, u32) {
+            use boringtun::noise::TunnResult;
+
+            // Return traffic: clears `want_handshake` and moves the engine's
+            // authenticated-inbound stamp to the +1s mark (see doc above).
+            self.counterpart_sends_frame_to_engine(48, 1);
+
+            // Negative control at +100s past establishment, below
+            // REKEY_AFTER_TIME: a healthy session must tick to NOTHING (no
+            // initiation, no keepalive — none is configured). Whatever fires
+            // here would poison the +122s initiation as a witness.
+            advance_engine_clock(std::time::Duration::from_secs(99));
+            self.tick_timers(1);
+
+            // +22s more: 122s past establishment — past REKEY_AFTER_TIME
+            // (120s), below every other threshold (165s on-receive, 540s
+            // expiry). Only the on-send branch can fire now.
+            advance_engine_clock(std::time::Duration::from_secs(22));
+            // The tick's return reports the session's LAST completed
+            // handshake (the live session-1 — see `tick_timers`), not this
+            // tick's emission; the rekey initiation itself is the single
+            // ciphertext event popped below.
+            let _ = self
+                .engine
+                .update_peer_timers(1, &mut self.sink)
+                .expect("timer tick never errors");
+            let initiation = pop_ciphertext(&mut self.sink, "rekey handshake initiation");
+            assert_eq!(
+                initiation.len(),
+                148,
+                "the rekey initiation is a fixed-size handshake message"
+            );
+            assert_eq!(
+                initiation[0], 1u8,
+                "the rekey message carries the handshake-initiation type byte"
+            );
+            assert_ne!(
+                handshake_sender_index(&initiation),
+                old_sender_index,
+                "the rekey must negotiate a NEW keypair (fresh sender index)"
+            );
+
+            let response: Vec<u8> =
+                match self
+                    .counterpart
+                    .decapsulate(None, &initiation, &mut self.counterpart_buf)
+                {
+                    TunnResult::WriteToNetwork(packet) => packet.to_vec(),
+                    other => panic!("counterpart must answer the rekey initiation, got {other:?}"),
+                };
+            assert_eq!(
+                response.len(),
+                92,
+                "the rekey response is a fixed-size message (HANDSHAKE_RESP_SZ)"
+            );
+            let (observed_peer, _observed_at) = self
+                .engine
+                .process_inbound_ciphertext(
+                    self.endpoint,
+                    remote_addr(),
+                    &response,
+                    1,
+                    &mut self.sink,
+                )
+                .expect("rekey response never errors")
+                .expect("the rekey response completes the new session");
+            assert_eq!(
+                observed_peer, self.node_id,
+                "the rekeyed session is peer-x's"
+            );
+            let ack = pop_ciphertext(&mut self.sink, "post-rekey empty transport packet");
+            assert_eq!(ack.len(), 32, "the ack is a bare empty transport packet");
+            assert_eq!(
+                data_counter_word(&ack),
+                0,
+                "the NEW keypair's counter must start over at 0: its first outbound \
+                 frame is the handshake-completion keepalive (session.rs seeds every \
+                 fresh keypair's counter at 0 — nothing may carry the old counter over)"
+            );
+            match self
+                .counterpart
+                .decapsulate(None, &ack, &mut self.counterpart_buf)
+            {
+                TunnResult::Done => {}
+                other => panic!("counterpart must accept the post-rekey ack, got {other:?}"),
+            }
+            assert!(
+                self.sink.events.is_empty(),
+                "the completed rekey must leave no events, got {:?}",
+                self.sink.events
+            );
+            (
+                handshake_sender_index(&initiation),
+                handshake_sender_index(&response),
+            )
+        }
+    }
+
+    /// AUDIT-025 regression, rekey initiation: after `REKEY_AFTER_TIME` on an
+    /// engine-initiated session that has carried data, `update_peer_timers`
+    /// must make the engine emit a new handshake initiation and the
+    /// counterpart must complete it (session 2 established and acknowledged).
+    /// Deterministic: boringtun runs on the mock clock under the workspace
+    /// gate (`boringtun-mock-instant`), moved by `advance_engine_clock`; no
+    /// sleeps.
+    #[test]
+    fn rekey_after_time_emits_new_initiation_and_counterpart_completes_it() {
+        let _mock_clock_guard = mock_clock_test_lease();
+        let mut fixture = RekeyFixture::new();
+        let (first_session_index, _counterpart_index_1) = fixture.establish_session(1);
+
+        // One real frame on session 1, on a later mock instant so boringtun
+        // strictly orders data_packet_sent after session_established: tick
+        // first (refreshing boringtun's TimeCurrent), then send.
+        advance_engine_clock(std::time::Duration::from_secs(1));
+        fixture.tick_timers(1);
+        let (frame, ciphertext) = fixture.send_frame(64, 1);
+        assert_eq!(
+            fixture.counterpart_decrypts_frame(&ciphertext),
+            frame,
+            "session-1 traffic must flow before the rekey"
+        );
+        assert!(
+            fixture.sink.events.is_empty(),
+            "frame send must leave no events, got {:?}",
+            fixture.sink.events
+        );
+
+        // The helper now runs the branch-faithful protocol: the
+        // counterpart returns one frame (+1s stamp, `want_handshake`
+        // cleared), the +100s tick must emit NOTHING, and the +122s tick —
+        // where only the on-send REKEY_AFTER_TIME branch can fire — must
+        // emit the rekey initiation, which the counterpart completes.
+        fixture.age_past_rekey_after_time_and_rekey(first_session_index);
+    }
+
+    /// AUDIT-025 regression, keypair replacement: the rekey must REPLACE the
+    /// established session, not merely add traffic. Data frames address the
+    /// session via the transport receiver-index field, which carries the
+    /// counterpart's session index; after the new handshake completes, the
+    /// engine's subsequent frames must name the NEW session's index (never
+    /// the old one) and the counterpart must still decrypt them
+    /// byte-identically — traffic keeps flowing across the rekey.
+    #[test]
+    fn rekeyed_session_replaces_keypair_and_traffic_still_flows() {
+        let _mock_clock_guard = mock_clock_test_lease();
+        let mut fixture = RekeyFixture::new();
+        let (first_session_index, counterpart_index_1) = fixture.establish_session(1);
+
+        advance_engine_clock(std::time::Duration::from_secs(1));
+        fixture.tick_timers(1);
+        let (_frame_1, ciphertext_1) = fixture.send_frame(64, 1);
+        assert_eq!(
+            data_counter_word(&ciphertext_1),
+            1,
+            "the OLD keypair's counter must be > 0 before the rekey (exact value 1: \
+             the handshake-completion keepalive consumed counter 0 — boringtun \
+             formats it with `format_packet_data(&[])` on response receipt — and \
+             this frame fetched counter 1)"
+        );
+        assert_eq!(
+            data_receiver_index(&ciphertext_1),
+            counterpart_index_1,
+            "session-1 frames must address the counterpart's session-1 index: \
+             a transport packet's receiver-index field names the RECEIVING \
+             peer's session (boringtun writes its sending-side view of the \
+             peer's index there)"
+        );
+
+        let (_, counterpart_index_2) =
+            fixture.age_past_rekey_after_time_and_rekey(first_session_index);
+        assert_ne!(
+            counterpart_index_2, counterpart_index_1,
+            "the rekey must mint a NEW session index on the counterpart too"
+        );
+
+        // Post-rekey traffic is sealed with the NEW session and still
+        // decrypts on the counterpart (which moved to the rekeyed session
+        // when it processed initiation/response).
+        let (frame_2, ciphertext_2) = fixture.send_frame(80, 1);
+        assert_eq!(
+            data_counter_word(&ciphertext_2),
+            1,
+            "the FIRST data frame under the NEW keypair must carry counter 1: the \
+             counter RESTARTED for the new keypair (its completion keepalive \
+             consumed counter 0, asserted in the rekey helper) instead of carrying \
+             the old keypair's count over — a rekey must mint a keypair whose \
+             counter space starts at 0"
+        );
+        assert_eq!(
+            data_receiver_index(&ciphertext_2),
+            counterpart_index_2,
+            "post-rekey frames must address the counterpart's NEW session index"
+        );
+        assert_ne!(
+            data_receiver_index(&ciphertext_2),
+            counterpart_index_1,
+            "the old session's index must not be reused for post-rekey traffic"
+        );
+        assert_eq!(
+            fixture.counterpart_decrypts_frame(&ciphertext_2),
+            frame_2,
+            "traffic must still flow on the rekeyed session"
+        );
+        assert!(
+            fixture.sink.events.is_empty(),
+            "post-rekey frame send must leave no events, got {:?}",
+            fixture.sink.events
+        );
     }
 }

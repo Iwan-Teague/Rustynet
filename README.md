@@ -15,15 +15,25 @@
 Rule (charter security bar E8), quoted as written: "Relays/anchors/**rendezvous**:
 no per-flow logs; bounded counters only; retention stated in README"
 (`charter/security-bar/T2-security-bar.md:82`).
-Status: **not yet fully met**; this section states what an operator of the
-`rustynet-relay` binary could be compelled to produce today (audited
-2026-09-22, action-queue AQ-112).
+Status: the **anchor** half is met as of the 2026-09-25 remediation
+(action-queue AQ-44 — the anchor serve loops now keep bounded counters and
+identity-free failure lines only; anchor subsection below); the **relay**
+half is **not yet fully met** — the `rustynet-relay` per-flow stderr lines
+below are still per-flow — and this section states what an operator of that
+binary could be compelled to produce today (first audited 2026-09-22,
+action-queue AQ-112).
 
-**Scope, stated plainly.** This section covers the `rustynet-relay` binary
-only: the default relay listener and the opt-in blind v2 listener. E8 also
-names **anchors** and **rendezvous**. The anchor role is implemented outside
-this binary and is *not assessed* by this section — E8's anchor half remains open, and
-nothing below may be read as clearing it.
+**Scope, stated plainly.** This section covers two surfaces. First, the
+`rustynet-relay` binary: the default relay listener and the opt-in blind v2
+listener. Second, the anchor control plane, which — correcting the earlier
+claim that the anchor role was implemented outside any audited binary — is
+implemented inside `rustynetd` itself: a bundle-pull listener
+(`crates/rustynetd/src/daemon.rs:1858`) and an enrollment-consume listener
+(`daemon.rs:1982`), each bound only when explicitly configured and
+loopback-only unless its matching `--*-allow-lan` flag is set. It is
+assessed in its own bullet below. E8 also names **rendezvous**; no such
+component ships in either binary today, and nothing below may be read as
+clearing that open half.
 
 An operator could be compelled to produce:
 
@@ -47,44 +57,44 @@ An operator could be compelled to produce:
 - **stderr log lines that carry identifiers or source addresses.** The relay
  writes per-flow lines to stderr unconditionally: `session established:
  <first 4 bytes of the session id> -> port N from <ip:port>`
- (`crates/rustynet-relay/src/main.rs:1057`), `session rejected from
- <ip:port>: <reason>` (`main.rs:994`, `main.rs:1072`), and blind-listener
- admission outcomes with the source address (`main.rs:939`). The startup
+ (`crates/rustynet-relay/src/main.rs:1357`), `session rejected from
+ <ip:port>: <reason>` (`main.rs:1288`, `main.rs:1372`), and blind-listener
+ admission outcomes with the source address (`main.rs:1121`). The startup
  line names the bind address and the first 4 bytes of the relay id
- (`main.rs:750`), the pre-auth notice lines are rate-limited per source but
- still name the address (`main.rs:1492`, `main.rs:1523`). Two rejection
+ (`main.rs:891`), the pre-auth notice lines are rate-limited per source but
+ still name the address (`main.rs:1845`, `main.rs:1876`). Two rejection
  paths carry token identifiers too: a wrong-scope token logs the token's
- scope string (`transport.rs:781-783`; the scope is part of the signed
- token payload, `crates/rustynet-control/src/lib.rs:1760`, expected value
- `forward_ciphertext_only`, `lib.rs:1723`), and a per-node capacity
- rejection logs the hello's node id (`transport.rs:821-823`) — reached only
+ scope string (`transport.rs:1675-1677`; the scope is part of the signed
+ token payload, `crates/rustynet-control/src/lib.rs:1779`, expected value
+ `forward_ciphertext_only`, `lib.rs:1736`), and a per-node capacity
+ rejection logs the hello's node id (`transport.rs:1715-1717`) — reached only
  after signature and binding checks, so it names a token-valid member node.
  One operational warning prints the configured replay-store path
- (`transport.rs:1395-1398`). What happens to stderr — journald, launchd,
+ (`transport.rs:2290-2293`). What happens to stderr — journald, launchd,
  the Windows service log — is decided by whoever runs the process, and
  those lines live as long as that log does.
  **The complete stderr write-site inventory of this binary, as of commit
- e9e9e2b03e42607355bc71cf7b9ba971b02a7a63.** Every site in production code, enumerated —
- identifier-bearing: `transport.rs:781, 821`, `main.rs:750, 939, 994,
- 1057, 1072, 1492, 1523`; store/operational (the third carries the
- replay-store path, `transport.rs:1395`): `transport.rs:606, 1079, 1395`; identifier-free
- per-event lines (rejection reasons and lifecycle — still a per-flow
- frequency signal, see side channels below): `transport.rs:484, 600, 616,
- 674, 681, 690, 698, 726, 740, 746, 757, 768, 775, 793`,
- `main.rs:671, 675, 681, 799, 825, 830, 835, 1654, 1703, 3126, 6206`,
- plus `crates/rustynet-relay/src/blind_relay_listener.rs:1083`;
- CLI/build output, not daemon logging: the `--help` usage text
- (`main.rs:2858`) and the no-daemon-feature gate message (`main.rs:6213`).
- Counted: 19 sites in `transport.rs` — every `eprintln!` in that file,
- whose test module starts at `:1671`, so all 19 are production (the file
+ 1f2b190be00d799274d157442b69b1bdf84e799c.** Every site in production code, enumerated —
+ identifier-bearing (per-flow source addresses, session-id fragments,
+ token scope strings, node ids): `main.rs: 896, 1151, 1291, 1305, 1318, 1387, 1402, 1875, 1906`, `transport.rs: 1675, 1715`;
+ store/operational (config clamps, socket-buffer settings and replay-store
+ upkeep; the last transport entry carries the replay-store path): `transport.rs: 1126, 1974, 2290`, `blind_relay_listener.rs: 1140`, `main.rs: 637, 785`;
+ identifier-free per-event lines (rejection reasons and lifecycle — still a per-flow
+ frequency signal, see side channels below): `main.rs: 816, 820, 826, 945, 973, 978, 983, 2043, 2098, 3553, 7508`, `transport.rs: 1325, 1425, 1431, 1441, 1529, 1535, 1551, 1575, 1584, 1592, 1620, 1634, 1640, 1651, 1662, 1669, 1687`;
+ CLI/build output, not daemon logging: `main.rs: 3270, 3283, 7515`.
+ Counted: 22 sites in `transport.rs` — every `eprintln!` in that file,
+ whose test module starts at `:2568`, so all 22 are production (the file
  itself warns that earlier `#[cfg(test)]` attributes sit on production
- helpers, `transport.rs:3512-3513`) — plus 20 in `main.rs` (18 logging
- sites above plus usage and gate) and 1 in
- `blind_relay_listener.rs`: **40 sites, complete for commit e9e9e2b03e42607355bc71cf7b9ba971b02a7a63.** "Complete" is now a machine claim rather than a promise: `tooling/check_stderr_inventory.sh` re-derives this set on every run and fails on drift in either direction. What it covers, stated so the word is not read wider than it is earned — `eprintln!` and `eprint!` in the relay crate outside `#[cfg(test)]` modules, plus a zero-tolerance check on `io::stderr` and `dbg!`, plus a requirement that the linked first-party lib code carry no `eprintln!` at all. It does NOT see a write made through `libc::write(2, ..)`, a raw fd 2, `panic!`, or a `tracing` sink configured to stderr; those are different mechanisms and are out of this inventory's scope by construction, not by oversight. One-shot subcommands print JSON reports to
- stdout, not stderr: `hello-limiter-audit` (`main.rs:2914-2927`) and
- `windows-service-hardening-check` (`main.rs:2931-2940`). New logging
+ helpers, `transport.rs:5090-5095`) — plus 25 in `main.rs` (20 logging
+ sites above, 2 socket-buffer operational warnings, 1 flag warning, the
+ usage text and the feature gate) and 1 in
+ `blind_relay_listener.rs` (whose test module starts at `:1437`): **48 sites, complete for commit a143fbf62e81dc214ceff95e0993ff8da76d7dd5.** The previous audit (commit 80ed3efc6b9452836309218a20009d0691dcf082, 49 sites) still counted the `--no-relay-accept-v1` "not wired" warning, which the `relay_accept_v1` dispatch wiring removed (it was main.rs:3247 there). "Complete" is now a machine claim rather than a promise: `tooling/check_stderr_inventory.sh` re-derives this set on every run and fails on drift in either direction. What it covers, stated so the word is not read wider than it is earned — `eprintln!` and `eprint!` in the relay crate outside `#[cfg(test)]` modules, plus a zero-tolerance check on `io::stderr` and `dbg!`, plus a requirement that the linked first-party lib code carry no `eprintln!` at all. It does NOT see a write made through `libc::write(2, ..)`, a raw fd 2, `panic!`, or a `tracing` sink configured to stderr; those are different mechanisms and are out of this inventory's scope by construction, not by oversight. One-shot subcommands print JSON reports to
+ stdout, not stderr: `hello-limiter-audit` (`main.rs:3341-3355`) and
+ `windows-service-hardening-check` (`main.rs:3357-3372`). New logging
  code added after the audited commit is a gap until the inventory is
- re-run; do not extend this list by hand. Re-count with
+ re-run; do not extend this list by hand. This 2026-09-26 revision is
+ that re-run, not a hand extension: every line, count and category above
+ was re-derived by the gate at the pinned commit. Re-count with
  `tooling/check_stderr_inventory.sh` (witness:
  `tooling/test_check_stderr_inventory.sh`).
 - **The blind replay store (blind v2 listener only).** A mode-0600 file of
@@ -97,6 +107,62 @@ An operator could be compelled to produce:
  who. Its doc comment says it mirrors the v1 store's discipline — that is
  the durability discipline the default path's store (first bullet) already
  has, not a difference from it.
+- **The anchor control plane in `rustynetd` — per-flow logging removed
+ (AQ-44, 2026-09-25).** Both anchor listeners — bundle-pull
+ (`crates/rustynetd/src/daemon.rs:1858`) and enrollment-consume
+ (`daemon.rs:1982`) — keep bounded aggregate counters instead of per-flow
+ lines: one process-wide `AnchorServeCounters` of six static-named `u64`s
+ (`daemon.rs:1626-1641`: TLS-handshake failures, served flows and
+ rejected/refused requests per listener), incremented by the serve loops
+ (`daemon.rs:1900-1944`, `daemon.rs:2151-2197`) and never persisted.
+ Success flows log NOTHING. The only remaining per-flow-adjacent lines are
+ four fixed-vocabulary failure lines that name neither the peer address
+ nor any client identifier — no IP, no token thumbprint (the thumbprint
+ type and its derivation were deleted outright), no enrollee node-id
+ prefix (`daemon.rs:1916`, `daemon.rs:1935`, `daemon.rs:2169`,
+ `daemon.rs:2186`). A capturing-logger test drives all six counter paths
+ over real loopback sockets and asserts the log stream stays identity-free
+ (`crates/rustynetd/src/daemon.rs:20561`,
+ `anchor_serve_loops_count_flows_and_log_no_peer_identity`). What a
+ compulsion of a running anchor can still reach:
+  - the **consumed-token ledger** (`--enrollment-ledger`): keyless random
+    16-byte token ids plus expiry only
+    (`crates/rustynetd/src/enrollment_token.rs:359-364`), written behind
+    an exclusive advisory lock (`daemon.rs:9947-9951`) into a 0600
+    size-capped spool file (~20k live entries,
+    `enrollment_token.rs:466-469`); expired entries are pruned on every
+    redemption (`enrollment_token.rs:472`), with the honest caveat that
+    legacy v1 entries carry no expiry and are never pruned
+    (`enrollment_token.rs:379-384`). Evidentiary content: "some enrollment
+    token was consumed near time T" — and nothing about who.
+  - the **gossip watermark spool** (`--gossip-watermark` /
+    `RUSTYNET_GOSSIP_WATERMARK`, `daemon.rs:391`, `daemon.rs:2554-2556`):
+    a 0600, 256 KiB-capped file (`crates/rustynetd/src/gossip_runtime.rs:81`,
+    `gossip_runtime.rs:1262-1272`) persisting `GossipWatermark`
+    (`gossip_runtime.rs:136-141`) — the daemon's own sequence counter plus
+    a **durable, deliberately never-pruned per-source
+    highest-accepted-sequence map** (`SeenSequenceState`,
+    `crates/rustynetd/src/peer_gossip.rs:309-313`). That map is the list
+    of gossip source node ids this host has ever accepted a bundle from —
+    a durable record of who the host has HEARD. It is retained on purpose:
+    it is the anti-replay watermark, and pruning it on peer removal would
+    let revoked peers replay old bundles (`gossip_runtime.rs:364-370`).
+    This is the anchor/daemon half's largest standing disclosure and it is
+    bounded only by the number of distinct sources, not by a constant.
+  - the anchor **TLS identity**: a self-signed ECDSA P-256 certificate
+    generated on first boot and shared by both listeners
+    (`crates/rustynetd/src/anchor_tls.rs:7`, loaded at
+    `daemon.rs:1758`), TLS 1.3-only whenever a listener is exposed beyond
+    loopback (`daemon.rs:1651-1660`). The certificate is host-stable and
+    linkable across connections by design (clients pin it) — but it
+    identifies the ANCHOR, never a client.
+  - in-RAM gossip tables that die with the process: rate-limit windows,
+    per-peer routing entries, and counters keyed only by static error
+    names "so we never persist or log PII"
+    (`gossip_runtime.rs:250-257`) — plus the same OS-level swap /
+    core-dump caveat the relay's RAM bullet states above: the program
+    writes none of it to disk, and "not written by the application" is
+    the strongest sentence the code supports here.
 - **Timing and volume side channels — these survive perfect content
  minimisation.** Beyond the replay stores' insertion stamps (bullets one
  and three) and the establishment / last-packet times each live session
@@ -165,9 +231,10 @@ An operator genuinely cannot produce, because it is never retained:
 
 What would have to change for the answer to be "nothing useful": the per-flow
 stderr lines would have to become counters (no addresses, no session-id
-fragments, no node ids, no scope strings). That change is tracked in the
-action queue; until it lands, treat a relay's service-manager log as
-sensitive material and rotate or shred it accordingly.
+fragments, no node ids, no scope strings). On the anchor side of E8 that
+change has landed (AQ-44 — see the anchor bullet above); on the relay side it
+is tracked in the action queue; until it lands, treat a relay's
+service-manager log as sensitive material and rotate or shred it accordingly.
 
 ## Current Focus
 
@@ -413,6 +480,45 @@ Current VM-lab Windows truth on this branch:
   exists; the single-node live smokes above are iteration evidence, not a
   release-gate fresh-install proof, and a multi-node Windows mesh (N4) is still
   pending.
+
+## Release verification key
+
+Release artifacts (source archives, prebuilt binaries) are published as a
+signed aggregate manifest and verified against a pinned Ed25519 verifier key
+before anything is extracted or executed (AQ-11). The pinned key is the
+project's published release PUBLIC key, generated by the owner and accepted
+as the embedded default by owner decision OI-47 (2026-09-25) and rotated by
+its amendment of 2026-09-30 (no official build had been signed):
+
+```text
+7bb5f1629b7b9eb48bdb94633d092e796a2a8ba69903cc3e432e1a33c05016fe
+```
+
+- **Purpose:** default Ed25519 verifier pin for `ops verify-release-manifest`;
+  embedded in `scripts/bootstrap/macos/Bootstrap-RustyNetMacos.sh`,
+  `scripts/bootstrap/macos/Verify-RustyNetRelease.sh`, and
+  `scripts/e2e/rn_bootstrap_macos.sh`. An explicit
+  `--pinned-key-hex`/`--pinned-key-file` (or the `RUSTYNET_RELEASE_PINNED_*`
+  environment variables) always overrides the embedded default.
+- **Provenance:** owner-generated (seed created 2026-09-28); adopted by the
+  OI-47 amendment of 2026-09-30, replacing the 2026-09-25 key. Only the PUBLIC half is
+  published here; the private signing seed is held by the owner and never
+  enters this repository.
+
+To verify a release manifest by hand:
+
+```bash
+rustynet ops verify-release-manifest \
+  --pinned-verifier-key-hex 7bb5f1629b7b9eb48bdb94633d092e796a2a8ba69903cc3e432e1a33c05016fe \
+  --manifest <release-manifest.json> \
+  --artifacts-dir <dir-containing-artifacts> \
+  --require-artifact <filename>
+```
+
+Verification is strict: the manifest's Ed25519 signature is checked against
+the pinned key first, then every listed artifact is re-hashed and compared
+against the manifest's sha256 + size. Any mismatch exits non-zero before the
+caller extracts or executes the payload.
 
 ## Release Readiness
 
@@ -871,3 +977,35 @@ Optional output override:
 
 The repo also seeds `artifacts/perf/phase1/source/performance_samples.ndjson`
 for first-run CI/bootstrap; refresh this with current measured samples before release evidence sign-off.
+
+## Working in the suite
+
+Rustynet is developed **in the rustysuite checkout**, at `projects/rustynet`
+(an in-tree project, not a submodule). The old standalone checkout at
+`~/Desktop/Rustynet` was retired on 2026-10-01; its GitHub copy is an outdated
+mirror.
+
+- **Toolchain.** `rust-toolchain.toml` pins 1.88.0. Put the pinned toolchain's
+  `bin` first on `PATH` when running clippy (`rustup run` alone can still pick a
+  newer Homebrew clippy), and check `cargo clippy --version`.
+- **Gates.** Landings run the full gate set (fmt, clippy, windows clippy,
+  nextest `--workspace --all-targets --all-features`, the fuzz, boundary and
+  drift gates, and the Linux secrets leg) before a gated commit from the suite
+  root (`tooling/run-gates.sh`).
+- **MCP servers** (repo context, gate runner, lab state, AI sub-agent): build
+  and install with `scripts/mcp/install.sh --release`; the binaries go to the
+  gitignored `./bin` and bake this checkout's path in. Register them for this
+  project only (Claude Code local scope), pointing at `projects/rustynet/bin/`;
+  reconnect after every reinstall. A `-dirty` suffix in the reported server
+  version means it was built from a modified tree.
+- **The Azure lab VM is off unless it is doing rustysuite work** (owner rule,
+  2026-10-01; it runs on student credit). `scripts/lab/azure_vm_up.sh [hours]`
+  starts it under a lease, `scripts/lab/azure_vm_down.sh` deallocates it
+  (deallocated is the state that stops billing), and an hourly LaunchAgent
+  (`scripts/lab/install_azure_vm_guard.sh`) deallocates it whenever it is running
+  with no lease and no live-lab run naming `azure-vm-1` on the lab host. Witness
+  tests: `scripts/lab/test_azure_vm_guard.sh`. Log: `~/rustysuite-fleet/state/azure-guard.log`.
+- **Live labs** run from the suite root through the `--node` orchestrator
+  (`rustynet-cli ops vm-lab-orchestrate-live-lab`). The Mac host's ledgers are
+  written under `projects/rustynet/documents/operations/` (inventory
+  `repo_dir`).
