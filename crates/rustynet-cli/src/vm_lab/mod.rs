@@ -4940,12 +4940,14 @@ pub struct VmLabRecoverHostVmsConfig {
     pub json: bool,
 }
 
-/// Owner decision E4 (2026-11-05): the gaming VM must never be powered on,
-/// off or restarted on ANY power path. `windows-x86-1` is named exactly and
-/// every guest whose name starts with "windows" is also protected
-/// (case-insensitive), so a renamed or re-cased Windows guest cannot slip past.
+/// Owner decision E4 (2026-11-05, narrowed the same evening: "Narrow to exact"):
+/// the gaming VM must never be powered on, off or restarted on ANY power path.
+/// Only the guest named exactly `windows-x86-1` (ASCII case-insensitive) is
+/// protected; `windows-utm-1`, the Windows lab guest, and every other guest
+/// stay reachable. The id/UUID and plain-name checks below still apply, so the
+/// protected guest cannot be addressed by a domain id or UUID either.
 fn power_path_guest_is_protected(name: &str) -> bool {
-    name.eq_ignore_ascii_case("windows-x86-1") || name.to_ascii_lowercase().starts_with("windows")
+    name.eq_ignore_ascii_case("windows-x86-1")
 }
 
 /// virsh (and utmctl) can resolve a guest argument by numeric id or UUID, so a
@@ -5020,8 +5022,8 @@ fn ensure_guest_not_protected_for_power(
         return Err(format!(
             "{command} refused (owner decision E4): {what} {token:?} is protected \
              (owner decision E4: protected guest, refused on every power path) — \
-             windows-x86-1 and every guest whose name starts with \"windows\" is \
-             never powered on, off or restarted (--force does not override)"
+             windows-x86-1 is never powered on, off or restarted (--force does \
+             not override)"
         ));
     }
     Ok(())
@@ -5097,8 +5099,8 @@ fn validate_recover_host_vms_domains(host_id: &str, domains: &[String]) -> Resul
         if recover_domain_is_protected(domain) {
             return Err(format!(
                 "vm-lab-recover-host-vms refused (owner decision E4): domain {domain:?} \
-                 is protected — windows-x86-1 and every domain whose name starts with \
-                 \"windows\" is never destroyed or restarted (--force does not override)"
+                 is protected — windows-x86-1 is never destroyed or restarted \
+                 (--force does not override)"
             ));
         }
     }
@@ -59635,7 +59637,10 @@ case "$1" in
     ;;
   domstate)
     [ "${VIRSH_STUB_DOMSTATE_FAIL:-0}" = "1" ] && exit 1
-    eval "echo \${VIRSH_STUB_STATE_${2}:-running}"
+    # Domain names may carry hyphens (windows-utm-1): map every non-alphanumeric
+    # to '_' so the per-domain state override variable name stays a valid identifier.
+    sname="$(printf '%s' "$2" | tr -c 'A-Za-z0-9' '_')"
+    eval "echo \${VIRSH_STUB_STATE_${sname}:-running}"
     exit 0
     ;;
   domifaddr)
@@ -59716,12 +59721,12 @@ exit 0
         let dir = stub_dir("recover-e4-skip");
         // Explicit targets: protected names are skipped, a plain one is reset.
         let (ok, stdout, stderr) = run_script(
-            &render_recover(true, "Windows11 windows-x86-1 d1"),
+            &render_recover(true, "Windows-X86-1 windows-x86-1 windows-utm-1 d1"),
             &dir,
             &[],
         );
         assert!(ok, "stderr: {stderr}\nstdout: {stdout}");
-        for name in ["Windows11", "windows-x86-1"] {
+        for name in ["Windows-X86-1", "windows-x86-1"] {
             assert!(
                 stdout.contains(&format!("{name}: skipped (owner decision E4")),
                 "{name} must be reported as skipped: {stdout}"
@@ -59732,6 +59737,8 @@ exit 0
             );
         }
         assert!(stdout.contains("d1: RESET"), "{stdout}");
+        // Owner decision "Narrow to exact": the Windows lab guest is not skipped.
+        assert!(stdout.contains("windows-utm-1: RESET"), "{stdout}");
         // An empty target list falls back to every domain on the host: the
         // protected ones (any case) are still skipped, the plain one is reset.
         let (ok, stdout, stderr) = run_script(
@@ -61783,15 +61790,24 @@ mod recover_guard_e4_tests {
     }
 
     #[test]
-    fn differently_cased_windows_prefix_is_refused() {
-        for alias in ["Windows-Server-2022", "WINDOWS-11-LAB"] {
-            let err = validated(&[alias])
-                .expect_err("windows-prefixed alias must be refused case-insensitively");
+    fn differently_cased_gaming_vm_is_refused_but_other_windows_guests_are_not() {
+        for alias in ["Windows-X86-1", "WINDOWS-X86-1"] {
+            let err =
+                validated(&[alias]).expect_err("the gaming VM must be refused case-insensitively");
             assert!(err.contains("vm-lab-recover-host-vms refused"), "{err}");
             assert!(
                 err.contains("owner decision E4") && err.contains(alias),
                 "{alias} must be refused case-insensitively, got: {err}"
             );
+        }
+        // Owner decision "Narrow to exact" (2026-11-05): other Windows guests are not protected.
+        for alias in [
+            "windows-utm-1",
+            "Windows-Server-2022",
+            "windows-x86-10",
+            "windows-x86-1b",
+        ] {
+            validated(&[alias]).expect("only the exact gaming VM name is protected on power paths");
         }
     }
 
@@ -61979,20 +61995,26 @@ mod power_guard_e4_tests {
 
     #[test]
     fn protection_rule_edge_cases() {
-        for protected in [
-            "windows-x86-1",
-            "WINDOWS-X86-1",
-            "Windows-X86-1",
-            "windows10",
-            "Windows 11",
-            "WINDOWS-11-LAB",
-        ] {
+        for protected in ["windows-x86-1", "WINDOWS-X86-1", "Windows-X86-1"] {
             assert!(
                 power_path_guest_is_protected(protected),
                 "{protected:?} must be protected"
             );
         }
-        for open in ["linux-x86-client-1", "fedora-x86-1", "winx-1", ""] {
+        // Owner decision "Narrow to exact" (2026-11-05): only the gaming VM's own name is protected.
+        for open in [
+            "linux-x86-client-1",
+            "fedora-x86-1",
+            "winx-1",
+            "",
+            "windows10",
+            "Windows 11",
+            "WINDOWS-11-LAB",
+            "windows-utm-1",
+            "Windows11",
+            "windows-x86-10",
+            "windows-x86-1b",
+        ] {
             assert!(
                 !power_path_guest_is_protected(open),
                 "{open:?} must not be protected"
@@ -62039,10 +62061,10 @@ mod power_guard_e4_tests {
                 "{err}"
             );
             assert!(err.contains("windows-x86-1"), "{err}");
-            let err = validated_aliases(command, &["linux-x86-client-1", "WINDOWS-11"])
+            let err = validated_aliases(command, &["linux-x86-client-1", "WINDOWS-X86-1"])
                 .expect_err("one protected alias among valid names must refuse the whole list");
             assert!(err.contains("owner decision E4"), "{err}");
-            assert!(err.contains("WINDOWS-11"), "{err}");
+            assert!(err.contains("WINDOWS-X86-1"), "{err}");
         }
     }
 
@@ -62220,15 +62242,27 @@ mod power_guard_e4_tests {
         let err = transition_local_utm_vm_with_process_probe(
             Path::new(NO_SUCH_TOOL),
             Path::new(NO_SUCH_TOOL),
-            "Windows11",
-            Path::new("/e4-no-such-dir/Windows11.utm"),
+            "Windows-X86-1",
+            Path::new("/e4-no-such-dir/Windows-X86-1.utm"),
             "stop",
             false,
             Duration::from_secs(1),
         )
         .expect_err("protected utm_name must refuse at the transition seam (E4)");
         assert!(err.contains("owner decision E4"), "{err}");
-        assert!(err.contains("Windows11"), "{err}");
+        assert!(err.contains("Windows-X86-1"), "{err}");
+        // Owner decision "Narrow to exact": the Windows lab guest passes the guard.
+        let err = transition_local_utm_vm_with_process_probe(
+            Path::new(NO_SUCH_TOOL),
+            Path::new(NO_SUCH_TOOL),
+            "Windows11",
+            Path::new("/e4-no-such-dir/Windows11.utm"),
+            "stop",
+            false,
+            Duration::from_secs(1),
+        )
+        .expect_err("the missing tool must fail the call");
+        assert!(!err.contains("owner decision E4"), "{err}");
     }
 
     #[test]
@@ -62300,10 +62334,16 @@ mod power_guard_e4_tests {
             std::env::temp_dir(),
         );
         let err = port
-            .stop_vm("Windows11")
+            .stop_vm("Windows-X86-1")
             .expect_err("protected utm_name must refuse at the port (E4)");
         assert!(err.contains("owner decision E4"), "{err}");
-        assert!(err.contains("Windows11"), "{err}");
+        assert!(err.contains("Windows-X86-1"), "{err}");
+        // Owner decision "Narrow to exact": the Windows lab guest is not protected, so the
+        // call gets past the guard and fails on the missing tool instead.
+        let err = port
+            .stop_vm("Windows11")
+            .expect_err("the missing tool must fail the call");
+        assert!(!err.contains("owner decision E4"), "{err}");
         let err = port
             .start_vm("windows-x86-1")
             .expect_err("protected utm_name must refuse at the port (E4)");
@@ -62527,8 +62567,12 @@ mod power_guard_e4_tests {
             "the bounce loop must report protected guests as skipped: {script}"
         );
         assert!(
-            script.contains("windows-x86-1|windows*"),
-            "the skip case must match windows-x86-1 exactly and every windows* name: {script}"
+            script.contains("    windows-x86-1)\n"),
+            "the skip case must match windows-x86-1 exactly: {script}"
+        );
+        assert!(
+            !script.contains("windows*"),
+            "the skip case must not be a windows* prefix rule (owner: narrow to exact): {script}"
         );
         // The skip arm must come before the destroy/start calls in the loop.
         let skip_at = script

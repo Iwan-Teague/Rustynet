@@ -4141,12 +4141,13 @@ fn arg_bool(args: Option<&Value>, key: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// Owner decision E4 (2026-11-05): the gaming VM must never be powered on,
-/// off or restarted on ANY power path. `windows-x86-1` is named exactly and
-/// every guest whose name starts with "windows" is also protected
-/// (case-insensitive), so a renamed or re-cased Windows guest cannot slip past.
+/// Owner decision E4 (2026-11-05, narrowed the same evening: "Narrow to exact"):
+/// the gaming VM must never be powered on, off or restarted on ANY power path.
+/// Only the guest named exactly `windows-x86-1` (ASCII case-insensitive) is
+/// protected; `windows-utm-1`, the Windows lab guest, and every other guest
+/// stay reachable. The id/UUID and plain-name checks still apply.
 fn power_path_guest_is_protected(name: &str) -> bool {
-    name.eq_ignore_ascii_case("windows-x86-1") || name.to_ascii_lowercase().starts_with("windows")
+    name.eq_ignore_ascii_case("windows-x86-1")
 }
 
 /// virsh (and utmctl) can resolve a guest argument by numeric id or UUID, so a
@@ -4226,8 +4227,8 @@ fn validate_recover_stuck_vms_remote_domains(host: &str, domains: &[String]) -> 
         if recover_domain_is_protected(domain) {
             return Err(format!(
                 "recover_stuck_vms refused (owner decision E4): alias {domain:?} is \
-                 protected — windows-x86-1 and every domain whose name starts with \
-                 \"windows\" is never destroyed or restarted (force does not override)"
+                 protected — windows-x86-1 is never destroyed or restarted \
+                 (force does not override)"
             ));
         }
     }
@@ -4260,8 +4261,8 @@ fn validate_power_path_aliases(command: &str, aliases: &[String]) -> Result<(), 
             return Err(format!(
                 "{command} refused (owner decision E4): alias {alias:?} is protected \
                  (owner decision E4: protected guest, refused on every power path) — \
-                 windows-x86-1 and every guest whose name starts with \"windows\" is \
-                 never powered on, off or restarted (force does not override)"
+                 windows-x86-1 is never powered on, off or restarted (force does \
+                 not override)"
             ));
         }
     }
@@ -12151,7 +12152,7 @@ mod recover_guard_e4_tests {
 
     #[test]
     fn differently_cased_windows_alias_is_refused() {
-        for alias in ["Windows-Server-2022", "WINDOWS-11-LAB"] {
+        for alias in ["Windows-X86-1", "WINDOWS-X86-1"] {
             let text = refused_text(json!({
                 "host": "ubuntu-kvm-1",
                 "aliases": [alias],
@@ -12168,7 +12169,7 @@ mod recover_guard_e4_tests {
         for aliases in [
             json!([]),
             json!(["windows-x86-1"]),
-            json!(["Windows-Server-2022"]),
+            json!(["Windows-X86-1"]),
         ] {
             let text = refused_text(json!({
                 "host": "ubuntu-kvm-1",
@@ -12317,7 +12318,7 @@ mod power_guard_e4_tests {
 
     #[test]
     fn power_off_vm_refuses_cased_and_prefixed_windows_guests() {
-        for alias in ["WINDOWS-X86-1", "Windows-Server-2022"] {
+        for alias in ["WINDOWS-X86-1", "Windows-X86-1"] {
             let text = refused_text("power_off_vm", json!({"aliases": [alias], "force": true}));
             assert!(text.contains("owner decision E4"), "{text}");
             assert!(text.contains(alias), "{text}");
@@ -12329,10 +12330,10 @@ mod power_guard_e4_tests {
     fn restart_vm_refuses_a_mixed_list_and_id_tokens() {
         let text = refused_text(
             "restart_vm",
-            json!({"aliases": ["linux-x86-exit-1", "WINDOWS-11"]}),
+            json!({"aliases": ["linux-x86-exit-1", "WINDOWS-X86-1"]}),
         );
         assert!(text.contains("owner decision E4"), "{text}");
-        assert!(text.contains("WINDOWS-11"), "{text}");
+        assert!(text.contains("WINDOWS-X86-1"), "{text}");
         let text = refused_text("restart_vm", json!({"aliases": ["linux-x86-exit-1", "42"]}));
         assert!(text.contains("numeric id or a UUID"), "{text}");
         let text = refused_text(
@@ -12390,8 +12391,10 @@ mod power_guard_e4_tests {
         let err = validate_power_path_aliases("power_on_vm", &owned(&["--all"]))
             .expect_err("the validator is strict: --all is not a plain guest name");
         assert!(err.contains("not a plain guest name"), "{err}");
+        // Owner decision "Narrow to exact" (2026-11-05): the Windows lab guest is accepted.
+        validate_power_path_aliases("power_on_vm", &owned(&["windows-utm-1", "Windows11"]))
+            .expect("only the exact gaming VM name is protected on power paths");
         for refused in [
-            "Windows11",
             "windows-x86-1",
             "WINDOWS-X86-1",
             "1",

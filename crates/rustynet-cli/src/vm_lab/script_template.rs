@@ -990,7 +990,7 @@ for d in $TARGETS; do
   # resumed or started here, even when the list fell back to every host domain.
   dl="$(printf '%s' "$d" | tr '[:upper:]' '[:lower:]')"
   case "$dl" in
-    windows-x86-1|windows*)
+    windows-x86-1)
       echo "  $d: skipped (owner decision E4: protected guest)"
       continue
       ;;
@@ -1126,8 +1126,8 @@ echo "DISK-END"
 ///   and restart every guest. The restart (guests must re-lease) only happens on an
 ///   actual change.
 /// - **E4-protected guests skipped.** Owner decision E4: the bounce loop must never
-///   destroy or start `windows-x86-1` or any guest whose name starts with "windows"
-///   (case-insensitive) — those domains are reported as skipped instead.
+///   destroy or start `windows-x86-1` (case-insensitive; other guests, including
+///   `windows-utm-1`, are not protected) — that domain is reported as skipped instead.
 const HOST_RENUMBER_NET_SCRIPT: ScriptTemplate = ScriptTemplate(
     r#"#!/bin/bash
 set -uo pipefail
@@ -1166,7 +1166,7 @@ rm -f "$TMP"
 for d in $(virsh -c qemu:///system list --name --all | grep -v '^$'); do
   dl="$(printf '%s' "$d" | tr '[:upper:]' '[:lower:]')"
   case "$dl" in
-    windows-x86-1|windows*)
+    windows-x86-1)
       echo "  skipped (owner decision E4): $d is protected"
       continue
       ;;
