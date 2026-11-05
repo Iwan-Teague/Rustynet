@@ -5037,6 +5037,32 @@ fn validate_power_path_vm_aliases(command: &str, aliases: &[String]) -> Result<(
     Ok(())
 }
 
+/// Owner decision E4, in-guest scope (2026-11-05): the gaming VM, named exactly
+/// (ASCII case-insensitive), is never the target of an in-guest ssh command:
+/// `vm-lab-exec`, `vm-lab-restart --service`, repo sync and every other path
+/// that resolves remote targets through `resolve_remote_targets`. Unlike the
+/// power paths this is NOT a prefix rule: `windows-utm-1`, the Windows lab
+/// guest, stays reachable. The owner picked the narrower rule for in-guest
+/// paths.
+const IN_GUEST_PROTECTED_GUEST: &str = "windows-x86-1";
+
+fn in_guest_host_is_protected(host: &str) -> bool {
+    host.trim().eq_ignore_ascii_case(IN_GUEST_PROTECTED_GUEST)
+}
+
+/// `token` is an inventory alias, a bare host name or a `user@host` ssh target.
+fn ensure_in_guest_target_not_protected(what: &str, token: &str) -> Result<(), String> {
+    let host = token.rsplit('@').next().unwrap_or(token);
+    if in_guest_host_is_protected(host) {
+        return Err(format!(
+            "in-guest command refused (owner decision E4): {what} {token:?} is the \
+             protected gaming VM {IN_GUEST_PROTECTED_GUEST} — no command, service \
+             restart or file sync is run inside it (force does not override)"
+        ));
+    }
+    Ok(())
+}
+
 /// Owner decision E4 guard for `vm-lab-recover-host-vms`: the alias list must
 /// be explicit (an empty list falls back to EVERY libvirt domain on the host,
 /// protected guests included) and must exclude protected guests. `--force`
@@ -33226,12 +33252,21 @@ fn resolve_remote_targets(
     select_all: bool,
     raw_targets: &[String],
 ) -> Result<Vec<RemoteTarget>, String> {
+    // Owner decision E4 (in-guest scope): refuse the gaming VM by name before
+    // the inventory is read or any ssh target is built.
+    for alias in aliases {
+        ensure_in_guest_target_not_protected("alias", alias)?;
+    }
+    for raw_target in raw_targets {
+        ensure_in_guest_target_not_protected("target", raw_target)?;
+    }
     let mut resolved = Vec::new();
     let mut seen = HashSet::new();
 
     if select_all || !aliases.is_empty() {
         let inventory = load_inventory(inventory_path)?;
         for entry in select_inventory_entries(&inventory, aliases, select_all)? {
+            ensure_in_guest_target_not_protected("inventory entry", &entry.alias)?;
             let key = format!(
                 "{}|{}",
                 entry.ssh_user.as_deref().unwrap_or(""),
@@ -33239,6 +33274,37 @@ fn resolve_remote_targets(
             );
             if seen.insert(key) {
                 resolved.push(remote_target_from_inventory_entry(&entry, None)?);
+            }
+        }
+    }
+
+    // A raw ssh target that names the gaming VM's inventory address is the same
+    // guest. Best effort: it needs a readable inventory, and a changed DHCP
+    // address is only caught while the inventory still lists the old one.
+    if !raw_targets.is_empty()
+        && let Ok(inventory) = load_inventory(inventory_path)
+    {
+        let protected_hosts: Vec<&str> = inventory
+            .iter()
+            .filter(|entry| in_guest_host_is_protected(&entry.alias))
+            .flat_map(|entry| {
+                [
+                    Some(entry.ssh_target.as_str()),
+                    entry.last_known_ip.as_deref(),
+                ]
+            })
+            .flatten()
+            .map(|target| target.rsplit('@').next().unwrap_or(target))
+            .collect();
+        for raw_target in raw_targets {
+            let host = raw_target.rsplit('@').next().unwrap_or(raw_target);
+            if protected_hosts.contains(&host) {
+                return Err(format!(
+                    "in-guest command refused (owner decision E4): target {raw_target:?} is \
+                     the address of the protected gaming VM {IN_GUEST_PROTECTED_GUEST} — no \
+                     command, service restart or file sync is run inside it (force does not \
+                     override)"
+                ));
             }
         }
     }
@@ -62228,6 +62294,111 @@ mod power_guard_e4_tests {
             .start_vm("windows-x86-1")
             .expect_err("protected utm_name must refuse at the port (E4)");
         assert!(err.contains("owner decision E4"), "{err}");
+    }
+
+    fn in_guest_inventory() -> std::path::PathBuf {
+        let dir = unique_temp_dir("inguest");
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let path = dir.join("vm_lab_inventory.json");
+        let inventory = r#"{"version":1,"entries":[
+            {"alias":"linux-x86-client-1","ssh_target":"10.250.0.9","ssh_user":"debian","platform":"linux","include_in_all":true},
+            {"alias":"windows-utm-1","ssh_target":"10.250.0.12","ssh_user":"windows","platform":"windows","include_in_all":false},
+            {"alias":"windows-x86-1","ssh_target":"10.250.0.11","ssh_user":"labadmin","platform":"windows","last_known_ip":"10.250.0.111","include_in_all":true}
+        ]}"#;
+        std::fs::write(&path, inventory).expect("write temp inventory");
+        path
+    }
+
+    #[test]
+    fn in_guest_resolve_refuses_only_the_gaming_vm_and_checks_before_the_inventory() {
+        let owned =
+            |names: &[&str]| -> Vec<String> { names.iter().map(|n| (*n).to_owned()).collect() };
+        let inventory = in_guest_inventory();
+        let cases: [(Vec<String>, bool, Vec<String>); 7] = [
+            (owned(&["windows-x86-1"]), false, Vec::new()),
+            (owned(&["WINDOWS-X86-1"]), false, Vec::new()),
+            (
+                owned(&["linux-x86-client-1", "windows-x86-1"]),
+                false,
+                Vec::new(),
+            ),
+            (Vec::new(), true, Vec::new()),
+            (Vec::new(), false, owned(&["labadmin@windows-x86-1"])),
+            (Vec::new(), false, owned(&["labadmin@10.250.0.11"])),
+            (Vec::new(), false, owned(&["10.250.0.111"])),
+        ];
+        for (aliases, select_all, raw) in &cases {
+            let err = resolve_remote_targets(&inventory, aliases, *select_all, raw).expect_err(
+                &format!("{aliases:?} all={select_all} {raw:?} must be refused"),
+            );
+            assert!(err.contains("owner decision E4"), "{err}");
+            assert!(err.contains("windows-x86-1"), "{err}");
+        }
+        // Narrow rule: the Windows lab guest and plain guests stay reachable.
+        let ok = resolve_remote_targets(
+            &inventory,
+            &owned(&["windows-utm-1", "linux-x86-client-1"]),
+            false,
+            &owned(&["root@10.250.0.77"]),
+        )
+        .expect("windows-utm-1 is not the gaming VM");
+        assert_eq!(ok.len(), 3);
+        // The name check runs before the inventory is read.
+        let err = resolve_remote_targets(
+            Path::new("/e4-no-such-dir/inventory.json"),
+            &owned(&["windows-x86-1"]),
+            false,
+            &[],
+        )
+        .expect_err("refused before any inventory read");
+        assert!(err.contains("owner decision E4"), "{err}");
+        cleanup(&inventory);
+    }
+
+    #[test]
+    fn exec_and_restart_service_refuse_the_gaming_vm_before_any_ssh() {
+        let inventory = in_guest_inventory();
+        let err = execute_ops_vm_lab_run(
+            VmLabExecConfig {
+                inventory_path: inventory.clone(),
+                vm_aliases: vec!["windows-x86-1".to_owned()],
+                raw_targets: Vec::new(),
+                select_all: false,
+                workdir: "/".to_owned(),
+                program: "shutdown".to_owned(),
+                argv: vec!["/r".to_owned()],
+                ssh_user: None,
+                ssh_identity_file: None,
+                known_hosts_path: None,
+                sudo: false,
+                timeout_secs: 5,
+            },
+            "ran",
+        )
+        .expect_err("vm-lab-exec must refuse the gaming VM (E4)");
+        assert!(err.contains("in-guest command refused"), "{err}");
+        assert!(err.contains("owner decision E4"), "{err}");
+        let err = execute_ops_vm_lab_restart(VmLabRestartConfig {
+            inventory_path: inventory.clone(),
+            vm_aliases: vec!["windows-x86-1".to_owned()],
+            raw_targets: Vec::new(),
+            select_all: false,
+            utmctl_path: PathBuf::from(NO_SUCH_TOOL),
+            service: Some("rustynetd".to_owned()),
+            wait_ready: false,
+            ssh_port: 22,
+            ready_timeout_secs: 5,
+            ssh_user: None,
+            ssh_identity_file: None,
+            known_hosts_path: None,
+            timeout_secs: 5,
+            json_output: false,
+            report_dir: None,
+        })
+        .expect_err("vm-lab-restart --service must refuse the gaming VM (E4)");
+        assert!(err.contains("in-guest command refused"), "{err}");
+        assert!(err.contains("owner decision E4"), "{err}");
+        cleanup(&inventory);
     }
 
     #[test]

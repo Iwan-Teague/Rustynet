@@ -4268,6 +4268,24 @@ fn validate_power_path_aliases(command: &str, aliases: &[String]) -> Result<(), 
     Ok(())
 }
 
+/// Owner decision E4, in-guest scope (2026-11-05): the gaming VM `windows-x86-1`,
+/// named exactly (ASCII case-insensitive), is never the target of an in-guest
+/// recovery command. Unlike the power paths this is NOT a prefix rule:
+/// `windows-utm-1`, the Windows lab guest, stays reachable. The owner picked
+/// the narrower rule for in-guest paths.
+fn validate_in_guest_aliases(command: &str, aliases: &[String]) -> Result<(), String> {
+    for alias in aliases {
+        if alias.trim().eq_ignore_ascii_case("windows-x86-1") {
+            return Err(format!(
+                "{command} refused (owner decision E4): alias {alias:?} is the protected \
+                 gaming VM windows-x86-1 — no in-guest recovery command (firewall or \
+                 service changes) is run inside it (force does not override)"
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Auto-synthesize a full `nodes` (`alias:role`) topology from role-platform
 /// selectors + inventory, so `start_live_lab_run` routes through the Rust
 /// `--node` engine instead of the legacy bash arm whenever a selector is used
@@ -6000,6 +6018,12 @@ impl McpServer for LabStateServer {
                     }
                 } else {
                     let aliases = string_array(args, "aliases");
+                    // Owner decision E4 (in-guest scope): the local recovery
+                    // script runs firewall and service commands inside each
+                    // named guest, so the gaming VM is refused here.
+                    if let Err(err) = validate_in_guest_aliases("recover_stuck_vms", &aliases) {
+                        return tool_error(&err);
+                    }
                     let refs: Vec<&str> = aliases.iter().map(|s| s.as_str()).collect();
                     self.run_shell_script(
                         "scripts/vm_lab/probe_and_recover_local_utm.sh",
@@ -12325,6 +12349,31 @@ mod power_guard_e4_tests {
             json!({"host": "ubuntu-kvm-1", "name": "windows-x86-1", "image": "debian-13.qcow2"}),
         );
         assert!(text.contains("owner decision E4"), "{text}");
+        assert!(text.contains("windows-x86-1"), "{text}");
+    }
+
+    #[test]
+    fn in_guest_alias_rule_is_exactly_the_gaming_vm_and_guards_the_local_recover_arm() {
+        let owned =
+            |names: &[&str]| -> Vec<String> { names.iter().map(|n| (*n).to_owned()).collect() };
+        for refused in ["windows-x86-1", "WINDOWS-X86-1", " windows-x86-1"] {
+            let err = validate_in_guest_aliases("recover_stuck_vms", &owned(&[refused]))
+                .expect_err("the gaming VM must be refused");
+            assert!(err.contains("owner decision E4"), "{refused:?}: {err}");
+        }
+        for ok in [
+            "windows-utm-1",
+            "Windows11",
+            "windows-x86-10",
+            "linux-x86-client-1",
+        ] {
+            assert!(
+                validate_in_guest_aliases("recover_stuck_vms", &owned(&[ok])).is_ok(),
+                "{ok:?} is not the gaming VM and stays reachable in-guest"
+            );
+        }
+        // End to end: the LOCAL arm (no host) refuses before the script is run.
+        let text = refused_text("recover_stuck_vms", json!({"aliases": ["windows-x86-1"]}));
         assert!(text.contains("windows-x86-1"), "{text}");
     }
 
