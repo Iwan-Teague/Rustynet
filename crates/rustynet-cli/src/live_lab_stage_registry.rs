@@ -894,6 +894,17 @@ pub const STAGES: &[StageSpec] = &[
         platform_rule: PlatformRule::AllPlatforms,
         ..DEFAULT_SPEC
     },
+    // Peer-direct invariant (2026-10-16): with an exit in use, traffic from
+    // the client to ANOTHER mesh node must never reach the exit. Only the
+    // Rust `--node` plan dispatches it (state_machine_only); per-stage rows
+    // land in the node stage-results ledger (no aggregate CSV column).
+    StageSpec {
+        name: "peer_direct_not_via_exit_validation",
+        state_machine_only: true,
+        group: StageGroup::Live,
+        platform_rule: PlatformRule::AllPlatforms,
+        ..DEFAULT_SPEC
+    },
     StageSpec {
         name: "exit_egress_leak_witness",
         state_machine_only: true,
@@ -2251,6 +2262,36 @@ pub const STAGES: &[StageSpec] = &[
         enable: EnableRule::NegativeControlSuite,
         ..DEFAULT_SPEC
     },
+    // QH-87 (2026-09-11): live rogue-anchor-bundle attack. Mints four
+    // forgeries (wrong pinned key, tampered state + genuine attestation,
+    // epoch regression vs the persisted watermark, stale attestation) with
+    // throwaway keys through the REAL rustynet-control mint path, serves
+    // each from a stage-run loopback listener, and drives the real
+    // `rustynet anchor pull-bundle` CLI: every forgery must be rejected
+    // BEFORE any byte reaches the output path, and the genuine control
+    // bundle must still be accepted end-to-end.
+    StageSpec {
+        name: "negative_control_rogue_anchor_bundle",
+        group: StageGroup::NegativeControl,
+        platform_rule: PlatformRule::AllPlatforms,
+        enable: EnableRule::NegativeControlSuite,
+        ..DEFAULT_SPEC
+    },
+    // QH-88 (2026-09-14): live wire-forgery attack. Mints chain-correct
+    // forged membership updates under a throwaway attacker key (correct
+    // network id / prev state root / epoch chain, read from the target's
+    // persisted snapshot), a superseded replay of the same, and a
+    // candidate-format gossip bundle under an unknown key; delivers them
+    // over the mesh UDP gossip socket AND the local IPC verbs. Every
+    // forgery must be rejected by name, both nodes' on-disk membership
+    // state must stay byte-identical, and safe mode must never flap.
+    StageSpec {
+        name: "negative_control_wire_forgery",
+        group: StageGroup::NegativeControl,
+        platform_rule: PlatformRule::AllPlatforms,
+        enable: EnableRule::NegativeControlSuite,
+        ..DEFAULT_SPEC
+    },
     // ── HP-3 disruptive relay-forwarding proof (opt-in) ─────────────────
     // Folds into the same evidence column as the bash-dialect
     // `validate_linux_relay_forwards_frame` (`linux_relay_forwards_frame`);
@@ -3210,7 +3251,11 @@ mod tests {
             // +1 on 2026-09-07 (bundle freshness): refresh_signed_bundles,
             // the HP-3 prerequisite re-mint stage
             // (TraversalBundleFreshnessPlan_2026-09-07.md).
-            ("t1_role", 25),
+            // +1 on 2026-10-16: peer_direct_not_via_exit_validation — the
+            // exit role's peer-direct invariant (mesh peers stay
+            // peer-to-peer under an active exit; live proof:
+            // notes/PROOF-peer-direct-routing-2026-10-16.md).
+            ("t1_role", 26),
             // +1 on 2026-09-02 (C7): validate_macos_reboot_recovery joins
             // T2Resilience as the macOS reboot-with-protection live stage
             // (MacosDnsBackupRebootSurvivalPlan_2026-09-02.md).
@@ -3221,8 +3266,10 @@ mod tests {
             // (signed-bundle rejection, planted residue, wrong-node
             // substitution, daemon-killed-mid-stage), +1 on 2026-09-11
             // (QH-89): negative_control_enrollment_token_replay, +1 on
-            // 2026-09-11 (QH-90): negative_control_killswitch_bypass.
-            ("t5_negative_control", 6),
+            // 2026-09-11 (QH-90): negative_control_killswitch_bypass, +1 on
+            // 2026-09-11 (QH-87): negative_control_rogue_anchor_bundle, +1
+            // on 2026-09-14 (QH-88): negative_control_wire_forgery.
+            ("t5_negative_control", 8),
         ]
         .into_iter()
         .collect();
@@ -3244,8 +3291,8 @@ mod tests {
                 .iter()
                 .filter(|s| s.tier() == Tier::T5NegativeControl)
                 .count(),
-            6,
-            "the six T5 negative-control stages must all be tiered T5NegativeControl"
+            8,
+            "the eight T5 negative-control stages must all be tiered T5NegativeControl"
         );
     }
 

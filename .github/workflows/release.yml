@@ -39,8 +39,52 @@ permissions:
   contents: write # release upload
 
 jobs:
+  # DA-39/DA-40 / V20: a tag must not publish unless the release-readiness gate
+  # (phase5 + phase10 + readiness docs, ReleaseReadinessGuardrails.md) ran on
+  # this commit and every step recorded executed_passed. `build` needs this job
+  # and `manifest` needs `build`, so a failure here stops the binaries, the
+  # signed manifest and the GitHub Release upload for a pushed tag. The gate has
+  # no unsigned/skip fallback: the script exits non-zero on any missing, stale
+  # or failed input (including the commit-bound fresh-install and cross-network
+  # evidence under artifacts/, which is gitignored and so must be present on
+  # the runner; until it is, a tag push fails here by design).
+  # Manual workflow_dispatch runs are dry-runs that never publish, so the job
+  # may fail there without blocking the mechanics check; the failure is still
+  # shown on the run. The pushed-tag path is hard-fail.
+  # Guarded by the `release_workflow_wires_the_readiness_gate` test in
+  # crates/rustynet-cli/src/bin/release_readiness_gates.rs.
+  release_gates:
+    name: release readiness gates
+    runs-on: ubuntu-latest
+    continue-on-error: ${{ github.event_name == 'workflow_dispatch' }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+
+      - name: Bootstrap CI tools
+        run: |
+          RUSTYNET_CI_BOOTSTRAP_SYSTEM=0 ./scripts/ci/bootstrap_ci_tools.sh
+
+      - name: Release readiness gates
+        run: |
+          ./scripts/ci/release_readiness_gates.sh
+
+      - name: Upload readiness reports
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-readiness-reports
+          path: |
+            artifacts/release/phase5_gate_report.json
+            artifacts/release/phase5_readiness_bundle.json
+          if-no-files-found: warn
+          retention-days: 30
+
   build:
     name: build ${{ matrix.target }}
+    needs: release_gates
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -50,8 +94,12 @@ jobs:
           # Native ARM Linux runner (free for public repos). If unavailable in
           # your plan, swap for a cross-compile leg on ubuntu-latest.
           - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu, ext: "", family: linux }
-          - { os: macos-14, target: aarch64-apple-darwin, ext: "", family: macos }
-          - { os: macos-13, target: x86_64-apple-darwin, ext: "", family: macos }
+          # macos-14 is retired by GitHub (brownout failures since 2026-07,
+          # fully unsupported 2026-11-02); macos-15 is the free arm64 label.
+          - { os: macos-15, target: aarch64-apple-darwin, ext: "", family: macos }
+          # macos-13 was retired by GitHub (2025); macos-15-intel is the free
+          # x86_64 (Intel) runner label, so the x86_64-apple-darwin leg runs.
+          - { os: macos-15-intel, target: x86_64-apple-darwin, ext: "", family: macos }
           - { os: windows-2022, target: x86_64-pc-windows-msvc, ext: ".exe", family: windows }
     defaults:
       run:
@@ -69,9 +117,23 @@ jobs:
         run: |
           set -euxo pipefail
           T="${{ matrix.target }}"
+          # rustynetd and rustynet-relay are the portable shipping binaries
+          # (PlatformSupportMatrix.md: rustynetd exposes the reviewed Windows
+          # service/config host surface and rustynet-relay carries its SCM host;
+          # both are built by cross-platform-ci.yml's Windows leg).
           cargo build --release --locked --target "$T" -p rustynetd
-          cargo build --release --locked --target "$T" -p rustynet-cli --bin rustynet-cli
           cargo build --release --locked --target "$T" -p rustynet-relay --features daemon
+          # rustynet-cli is Unix-only by design: unconditional `nix` and
+          # `std::os::unix` imports (crates/rustynet-cli/Cargo.toml:117,
+          # crates/rustynet-cli/src/main.rs:102-104,117). Building it on the
+          # Windows leg failed the build job, which skipped `manifest`
+          # (`needs: build`) and so produced no release at all for a v*.*.*
+          # tag. It ships only where it compiles.
+          if [ "${{ matrix.family }}" != "windows" ]; then
+            cargo build --release --locked --target "$T" -p rustynet-cli --bin rustynet-cli
+          else
+            echo "windows leg: skipping rustynet-cli (Unix-only crate; not a Windows artifact)"
+          fi
 
       - name: Stage binaries as <name>-<target>[.exe]
         run: |
@@ -81,9 +143,14 @@ jobs:
           BIN="target/$T/release"
           mkdir -p dist
           cp "$BIN/rustynetd$X"      "dist/rustynetd-$T$X"
-          # rustynet-cli ships as `rustynet`.
-          cp "$BIN/rustynet-cli$X"   "dist/rustynet-$T$X"
           cp "$BIN/rustynet-relay$X" "dist/rustynet-relay-$T$X"
+          # rustynet-cli ships as `rustynet` on the platforms where it builds;
+          # the Windows leg has no such artifact (see the build step above).
+          if [ "${{ matrix.family }}" != "windows" ]; then
+            cp "$BIN/rustynet-cli$X" "dist/rustynet-$T$X"
+          else
+            echo "windows leg: no rustynet-cli artifact to stage"
+          fi
           ls -la dist
 
       # --- Optional per-OS code signing (layered on top of the manifest) ---
@@ -135,8 +202,21 @@ jobs:
           # Ad-hoc signature (`-s -`) has no trust chain but proves the signing
           # step and satisfies local codesign checks. Swap for a Developer-ID
           # identity + notarytool staple once the Apple cert is provisioned.
-          for f in dist/*-"${{ matrix.target }}"; do
-            codesign --force --timestamp=none --sign - "$f" || true
+          #
+          # This step is NOT optional (ad-hoc signing needs no secret), so a
+          # signing failure must fail the job: a macOS artifact that could not
+          # be signed or whose signature does not verify must never reach the
+          # manifest. No `|| true`, and an empty glob is an error, not a no-op.
+          shopt -s nullglob
+          files=(dist/*-"${{ matrix.target }}")
+          shopt -u nullglob
+          if [ "${#files[@]}" -eq 0 ]; then
+            echo "::error::no binaries under dist/ matched *-${{ matrix.target }}; nothing to codesign"
+            exit 1
+          fi
+          for f in "${files[@]}"; do
+            codesign --force --timestamp=none --sign - "$f"
+            codesign --verify --strict --verbose=2 "$f"
           done
 
       - name: Linux GPG detached signatures (if key secret present)

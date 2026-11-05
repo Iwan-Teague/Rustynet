@@ -434,19 +434,37 @@ enum PinAuthorityAction {
 
 /// D12.b — advanced capability mutation surface. The wizard never
 /// surfaces these; they exist for power users who need non-preset
-/// compositions. Today (pre-D11.a) the mutation verbs return a
-/// clean blocked-by-capability-schema error.
+/// compositions. The mutation verbs mint an UNSIGNED
+/// `SetNodeCapabilities` proposal (same path as
+/// `membership propose-set-capabilities`); the record still needs the
+/// normal `membership sign-update` quorum and `apply-update` step, so
+/// nothing changes on the mesh until the approvers sign it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum CapabilityCommand {
     /// `rustynet capability list` — print effective capabilities
     /// derived from current preset. Read-only; available to all
     /// primary roles.
     List,
-    /// `rustynet capability add <flag>` — emit signed-membership
-    /// update record adding the capability. Admin-only.
-    Add(rustynet_control::role_presets::Capability),
-    /// `rustynet capability remove <flag>` — counterpart to Add.
-    Remove(rustynet_control::role_presets::Capability),
+    /// `rustynet capability add|remove <flag> --node <id> --output <path>`
+    /// — mint the proposal that adds or strips the capability on a node.
+    Mutate(Box<CapabilityMutationConfig>),
+}
+
+/// Parsed shape of `capability add|remove`. Mirrors
+/// [`RolePinAuthorityConfig`]: membership paths plus proposal metadata;
+/// the legality logic lives in the pure planner
+/// [`plan_capability_mutation`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CapabilityMutationConfig {
+    paths: MembershipPaths,
+    output_path: PathBuf,
+    node_id: String,
+    capability: rustynet_control::role_presets::Capability,
+    kind: rustynet_control::role_audit::CapabilityMutationKind,
+    update_id: String,
+    reason_code: String,
+    policy_context: Option<String>,
+    expires_in_secs: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -653,6 +671,10 @@ pub struct AdmitConfig {
     /// (partially-signed) update is written to `output_path` and
     /// the operator runs additional `membership sign-update` steps.
     pub apply: bool,
+    /// ENR-06: `blind_exit` is irreversible once admitted (the membership
+    /// reducer refuses to un-set it), so a `--roles` set that maps to it is
+    /// refused unless the operator passes `--confirm-irreversible`.
+    pub confirm_irreversible: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1794,6 +1816,9 @@ struct ProposalConfig {
     reason_code: String,
     policy_context: Option<String>,
     expires_in_secs: u64,
+    /// ENR-06 / X102: `--confirm-irreversible` acknowledges that a proposal
+    /// which introduces `blind_exit` can never be undone. Refused without it.
+    confirm_irreversible: bool,
 }
 
 fn main() {
@@ -2099,16 +2124,17 @@ fn parse_command(args: &[String]) -> CliCommand {
         [cmd, subcmd] if cmd == "capability" && subcmd == "list" => {
             CliCommand::Capability(CapabilityCommand::List)
         }
-        [cmd, subcmd, flag] if cmd == "capability" && subcmd == "add" => {
-            match role_cli::parse_capability_arg(flag) {
-                Ok(cap) => CliCommand::Capability(CapabilityCommand::Add(cap)),
-                Err(err) => CliCommand::UsageError(err.user_message()),
-            }
-        }
-        [cmd, subcmd, flag] if cmd == "capability" && subcmd == "remove" => {
-            match role_cli::parse_capability_arg(flag) {
-                Ok(cap) => CliCommand::Capability(CapabilityCommand::Remove(cap)),
-                Err(err) => CliCommand::UsageError(err.user_message()),
+        [cmd, subcmd, flag, rest @ ..]
+            if cmd == "capability" && (subcmd == "add" || subcmd == "remove") =>
+        {
+            let kind = if subcmd == "add" {
+                rustynet_control::role_audit::CapabilityMutationKind::Add
+            } else {
+                rustynet_control::role_audit::CapabilityMutationKind::Remove
+            };
+            match parse_capability_mutation_command(kind, flag, rest) {
+                Ok(config) => CliCommand::Capability(CapabilityCommand::Mutate(Box::new(config))),
+                Err(err) => CliCommand::UsageError(err),
             }
         }
         [cmd, subcmd, peer, rest @ ..] if cmd == "llm" && subcmd == "allow" => {
@@ -3048,10 +3074,6 @@ fn parse_ops_command(args: &[String]) -> Result<OpsCommand, String> {
                     )?,
                     elapsed_secs: parse_u64("--elapsed-secs")?,
                     required_soak_duration_secs: parse_u64("--required-soak-duration-secs")?,
-                    allowed_failing_samples: parse_u64("--allowed-failing-samples")?,
-                    allowed_max_consecutive_failures: parse_u64(
-                        "--allowed-max-consecutive-failures",
-                    )?,
                     direct_remote_exit_ready: parser.required("--direct-remote-exit-ready")?,
                     post_soak_bypass_ready: parser.required("--post-soak-bypass-ready")?,
                     no_plaintext_passphrase_files: parser
@@ -6491,6 +6513,30 @@ fn parse_role_pin_authority_command(args: &[String]) -> Result<RolePinAuthorityC
     })
 }
 
+fn parse_capability_mutation_command(
+    kind: rustynet_control::role_audit::CapabilityMutationKind,
+    flag: &str,
+    args: &[String],
+) -> Result<CapabilityMutationConfig, String> {
+    let capability = role_cli::parse_capability_arg(flag).map_err(|err| err.user_message())?;
+    let parser = OptionParser::parse(args)?;
+    Ok(CapabilityMutationConfig {
+        paths: parser.membership_paths(),
+        output_path: parser.required_path("--output")?,
+        node_id: parser.required("--node")?,
+        capability,
+        kind,
+        update_id: parser
+            .value("--update-id")
+            .unwrap_or_else(generate_update_id),
+        reason_code: parser
+            .value("--reason")
+            .unwrap_or_else(|| "capability_mutation".to_owned()),
+        policy_context: parser.value("--policy-context"),
+        expires_in_secs: parser.parse_u64_or_default("--expires-in", 300)?,
+    })
+}
+
 fn parse_assignment_command(args: &[String]) -> Result<AssignmentCommand, String> {
     if args.is_empty() {
         return Err("assignment subcommand is required".to_owned());
@@ -6688,6 +6734,7 @@ fn parse_enrollment_command(args: &[String]) -> Result<EnrollmentCliCommand, Str
                 rustynet_control::enrollment::DEFAULT_ADMIT_UPDATE_TTL_SECS,
             )?;
             let apply = parser.has_flag("--apply");
+            let confirm_irreversible = parser.has_flag("--confirm-irreversible");
             Ok(EnrollmentCliCommand::Admit(Box::new(AdmitConfig {
                 token,
                 pubkey_b64,
@@ -6706,6 +6753,7 @@ fn parse_enrollment_command(args: &[String]) -> Result<EnrollmentCliCommand, Str
                 reason_code,
                 ttl_secs,
                 apply,
+                confirm_irreversible,
             })))
         }
         "migrate-secret" => {
@@ -6836,7 +6884,13 @@ fn proposal_config(
     operation: MembershipOperation,
     target: String,
 ) -> Result<ProposalConfig, String> {
+    // Fail at parse time, before any state is loaded or output is written;
+    // `execute` re-checks the same predicate for callers that build a
+    // `ProposalConfig` without going through this parser.
+    let confirm_irreversible = parser.has_flag("--confirm-irreversible");
+    require_blind_exit_confirmation_for_proposal(&operation, confirm_irreversible)?;
     Ok(ProposalConfig {
+        confirm_irreversible,
         paths,
         output_path: parser.required_path("--output")?,
         operation,
@@ -8060,6 +8114,11 @@ fn execute_membership(command: MembershipCommand) -> Result<String, String> {
             ))
         }
         MembershipCommand::Propose { config } => {
+            // X102: before the membership state is read or anything is written.
+            require_blind_exit_confirmation_for_proposal(
+                &config.operation,
+                config.confirm_irreversible,
+            )?;
             let (_, _, state) = load_current_membership_state(&config.paths, unix_now())?;
             let prev_root = state.state_root_hex().map_err(|err| err.to_string())?;
             let mut candidate = state.clone();
@@ -8540,9 +8599,89 @@ fn consume_enrollment_token_locked(
     Ok(())
 }
 
+/// ENR-06: refuse an admit whose `--roles` set maps to `BlindExit` unless the
+/// operator explicitly confirmed it is irreversible.
+///
+/// `blind_exit` can never be un-set once it is in the signed membership state
+/// (RT-2 / SecurityMinimumBar section 6.D.2). That immutability guard in the
+/// reducer is correct and deliberate and is NOT touched here; the protection
+/// belongs at the enrollment boundary, where a `--roles blind_exit` typo
+/// (instead of `exit_server`) would otherwise permanently brand a node. Tokens
+/// are matched through the canonical [`RoleCapability::parse`], so every
+/// spelling it accepts (`blind_exit`, `blind-exit`) is covered; unparsable
+/// tokens are left for the record builder to reject as unknown roles.
+fn require_blind_exit_confirmation(config: &AdmitConfig) -> Result<(), String> {
+    if config.confirm_irreversible {
+        return Ok(());
+    }
+    let requests_blind_exit = config
+        .roles
+        .iter()
+        .any(|role| matches!(RoleCapability::parse(role), Ok(RoleCapability::BlindExit)));
+    if requests_blind_exit {
+        return Err(
+            "enrollment admit refused: --roles maps to blind_exit, which is IRREVERSIBLE \
+             (a blind_exit node can never be returned to another role); no token was spent. \
+             If blind_exit is really intended, repeat the command with --confirm-irreversible; \
+             if you meant a normal exit node, use --roles exit_server"
+                .to_owned(),
+        );
+    }
+    Ok(())
+}
+
+/// X102: `true` when a membership proposal would put `blind_exit` into signed
+/// state: an `AddNode` or `SetNodeCapabilities` whose capability set holds
+/// `BlindExit`, or an `AddNode` whose `--roles` tokens map to it through the
+/// canonical [`RoleCapability::parse`] (stricter than needed: those are ACL
+/// tags, but a `blind_exit` tag is far more likely a typo than a tag). The
+/// match is exhaustive on purpose so a new operation must decide its answer.
+fn membership_operation_requests_blind_exit(operation: &MembershipOperation) -> bool {
+    match operation {
+        MembershipOperation::AddNode(node) => {
+            rustynet_control::roles::capabilities_request_blind_exit(&node.capabilities)
+                || node.roles.iter().any(|role| {
+                    matches!(RoleCapability::parse(role), Ok(RoleCapability::BlindExit))
+                })
+        }
+        MembershipOperation::SetNodeCapabilities { capabilities, .. } => {
+            rustynet_control::roles::capabilities_request_blind_exit(capabilities)
+        }
+        MembershipOperation::RemoveNode { .. }
+        | MembershipOperation::RevokeNode { .. }
+        | MembershipOperation::RestoreNode { .. }
+        | MembershipOperation::RotateNodeKey { .. }
+        | MembershipOperation::RotateApprover(_)
+        | MembershipOperation::SetQuorum { .. }
+        | MembershipOperation::PruneTombstones { .. } => false,
+    }
+}
+
+/// X102: extend the ENR-06 `--confirm-irreversible` guard from
+/// `enrollment admit` to every membership proposal that can introduce
+/// `blind_exit` (`propose-add`, `propose-set-capabilities`, and the generic
+/// `propose --operation add-node|set-node-capabilities`). The reducer
+/// immutability guard is untouched; this is the operator-typo guard.
+fn require_blind_exit_confirmation_for_proposal(
+    operation: &MembershipOperation,
+    confirmed: bool,
+) -> Result<(), String> {
+    if confirmed || !membership_operation_requests_blind_exit(operation) {
+        return Ok(());
+    }
+    Err(format!(
+        "membership {} refused: the request maps to blind_exit, which is IRREVERSIBLE \
+         (a blind_exit node can never be returned to another role); nothing was written. \
+         If blind_exit is really intended, repeat the command with --confirm-irreversible; \
+         if you meant a normal exit node, use exit_server",
+        operation.operation_name_for_cli()
+    ))
+}
+
 fn execute_enrollment_admit(config: AdmitConfig) -> Result<String, String> {
-    use rustynet_control::enrollment::{EnrolleeAdmitContext, build_add_node_record_for_enrollee};
     use rustynet_control::membership::validate_membership_payload_field;
+    // Before anything is decoded, resolved from the keystore or spent.
+    require_blind_exit_confirmation(&config)?;
     let now_unix = unix_now();
     // Decode the enrollee pubkey early so a malformed input fails
     // before we burn a token.
@@ -8567,16 +8706,98 @@ fn execute_enrollment_admit(config: AdmitConfig) -> Result<String, String> {
     validate_membership_payload_field("node owner", &config.owner)
         .map_err(|err| format!("enrollee owner rejected: {err}"))?;
 
-    // Step 1 — verify + consume the token + persist ledger under the ledger
-    // lock so concurrent admits cannot double-spend a single-use token
-    // (RSA-0023). AQ-68: the secret is resolved through the OS-keystore
-    // custody path; plaintext at rest is refused without the env opt-in.
+    // AQ-68: the secret is resolved through the OS-keystore custody path;
+    // plaintext at rest is refused without the env opt-in. Resolving it spends
+    // nothing, so it can safely come first.
     let secret = rustynetd::enrollment_secret_custody::resolve_enrollment_secret_platform(
         &config.secret_path,
     )?;
-    consume_enrollment_token_locked(&config.ledger_path, &config.token, &secret)?;
+    // The ONE point that spends the single-use token: verify + consume +
+    // persist the ledger under the exclusive ledger lock so concurrent admits
+    // cannot double-spend it (RSA-0023). It is injected so the pipeline below
+    // can place it as late as possible and a test can pin where it sits.
+    let ledger_path = config.ledger_path.clone();
+    let token = config.token.clone();
+    execute_enrollment_admit_with(config, pubkey_hex, now_unix, move || {
+        consume_enrollment_token_locked(&ledger_path, &token, &secret)
+    })
+}
 
-    // Step 2 — load current membership state.
+/// Probe that `--output` can be written BEFORE a single-use enrollment token is
+/// spent (ENR-04). The output file is the signed membership update, i.e. the
+/// admission credential itself, so it must not be written before the token is
+/// authenticated; an empty file is written instead, and it is removed again on
+/// any early exit so a failed admit leaves no stray artifact. If the file
+/// already existed it is left exactly as it was.
+struct AdmitOutputProbe {
+    path: PathBuf,
+    remove_on_drop: bool,
+}
+
+impl AdmitOutputProbe {
+    fn create(path: &Path) -> Result<Self, String> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent).map_err(|err| format!("create parent failed: {err}"))?;
+            }
+        }
+        let existed = fs::symlink_metadata(path).is_ok();
+        fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)
+            .map_err(|err| {
+                format!(
+                    "admit output path is not writable ({}); no token was spent: {err}",
+                    path.display()
+                )
+            })?;
+        Ok(Self {
+            path: path.to_path_buf(),
+            remove_on_drop: !existed,
+        })
+    }
+
+    /// The real output has been written; keep the file.
+    fn keep(&mut self) {
+        self.remove_on_drop = false;
+    }
+}
+
+impl Drop for AdmitOutputProbe {
+    fn drop(&mut self) {
+        if self.remove_on_drop {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// The admit pipeline, with the token spend injected (ENR-04).
+///
+/// A single-use token is consumed durably, so every step that can fail locally
+/// runs BEFORE it: membership state load, duplicate-id check, record build,
+/// signing-key load and the signatures themselves, and the output-path probe.
+/// Only then is the token spent, and only after that is the signed update
+/// released to `--output`. A failure before the spend therefore costs the
+/// enrollee nothing; previously a duplicate node id, a wrong signing
+/// passphrase, an unloadable snapshot or an unwritable `--output` burned the
+/// token with nothing issued, and it had to be re-delivered out of band.
+fn execute_enrollment_admit_with(
+    config: AdmitConfig,
+    pubkey_hex: String,
+    now_unix: u64,
+    consume_token: impl FnOnce() -> Result<(), String>,
+) -> Result<String, String> {
+    use rustynet_control::enrollment::{EnrolleeAdmitContext, build_add_node_record_for_enrollee};
+
+    // Re-checked here, in the pipeline every admit goes through (including the
+    // injected-consume test seam), so the guard cannot be bypassed by a caller
+    // that skips `execute_enrollment_admit`.
+    require_blind_exit_confirmation(&config)?;
+    let mut output_probe = AdmitOutputProbe::create(&config.output_path)?;
+
+    // Step 1 — load current membership state (read-only).
     let paths = MembershipPaths {
         snapshot_path: config.snapshot_path.clone(),
         log_path: config.log_path.clone(),
@@ -8591,7 +8812,7 @@ fn execute_enrollment_admit(config: AdmitConfig) -> Result<String, String> {
         ));
     }
 
-    // Step 3 — build the AddNode record.
+    // Step 2b — build the AddNode record.
     let ctx = EnrolleeAdmitContext {
         node_id: config.node_id.clone(),
         node_pubkey_hex: pubkey_hex,
@@ -8606,7 +8827,8 @@ fn execute_enrollment_admit(config: AdmitConfig) -> Result<String, String> {
     let record = build_add_node_record_for_enrollee(&state, ctx)
         .map_err(|err| format!("admit record build failed: {err}"))?;
 
-    // Step 4 — sign the record under the operator's approver key.
+    // Step 3 — sign the record under the operator's approver key. Everything
+    // is kept in memory; nothing is released until the token has been spent.
     let signing_key = load_signing_key(
         &config.signing_key_path,
         &config.signing_key_passphrase_path,
@@ -8630,11 +8852,17 @@ fn execute_enrollment_admit(config: AdmitConfig) -> Result<String, String> {
         approver_signatures: vec![signature],
     };
 
+    let envelope = encode_signed_update(&signed).map_err(|err| err.to_string())?;
+
+    // Step 4 — spend the single-use token. Last gate: the signed update is
+    // the admission credential and has not been released yet.
+    consume_token()?;
+
     // Step 5 — write the signed update to the operator's output
     // path so further co-signing (when quorum > 1) can chain via
     // `membership sign-update --merge-from`.
-    let envelope = encode_signed_update(&signed).map_err(|err| err.to_string())?;
     write_text_file(&config.output_path, &envelope)?;
+    output_probe.keep();
 
     if !config.apply {
         return Ok(format!(
@@ -21432,40 +21660,312 @@ fn execute_capability(cmd: CapabilityCommand) -> Result<String, String> {
                 Ok(out)
             }
         }
-        CapabilityCommand::Add(cap) | CapabilityCommand::Remove(cap) => {
-            // Today (pre-D11.a), capability mutation requires the
-            // membership-bundle node_capabilities schema. Refuse
-            // cleanly with a pointer to the design doc — this is
-            // the same dependency-blocked path the planner uses
-            // for relay/anchor presets. The audit entry records
-            // the attempt so an operator-visible event exists for
-            // every mutation attempt, even the blocked ones.
-            use rustynet_control::role_audit::{
-                CapabilityMutationKind, RoleTransitionEvent, RoleTransitionOutcome,
-            };
-            let (target_cap, mutation_kind) = match cmd {
-                CapabilityCommand::Add(c) => (c, CapabilityMutationKind::Add),
-                CapabilityCommand::Remove(c) => (c, CapabilityMutationKind::Remove),
-                CapabilityCommand::List => unreachable!(),
-            };
-            // Always Blocked pre-D11.a: no capability mutation is applied, so
-            // the audit append is best-effort (no mutation to mask).
+        CapabilityCommand::Mutate(config) => execute_capability_mutation(*config),
+    }
+}
+
+/// Refusal from [`plan_capability_mutation`] / the reducer preview, carrying
+/// the stable audit category alongside the operator-facing message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CapabilityPlanError {
+    category: &'static str,
+    message: String,
+}
+
+impl CapabilityPlanError {
+    fn new(category: &'static str, message: String) -> Self {
+        Self { category, message }
+    }
+}
+
+/// Pure planner for `capability add|remove`: computes the node's new
+/// canonical signed capability set from the current signed membership
+/// state. Refuses (never guesses) when the capability has no membership wire
+/// token, the node is missing or not Active, or the op would be a no-op.
+/// Combination legality (blind_exit immutability, blind_relay design-only
+/// hold, anchor/relay/service invariants) is NOT re-implemented here: it is
+/// enforced by the membership reducer, which
+/// [`build_capability_mutation_record`] runs via `preview_next_state`.
+fn plan_capability_mutation(
+    state: &MembershipState,
+    node_id: &str,
+    capability: rustynet_control::role_presets::Capability,
+    kind: rustynet_control::role_audit::CapabilityMutationKind,
+) -> Result<Vec<RoleCapability>, CapabilityPlanError> {
+    use rustynet_control::role_audit::CapabilityMutationKind;
+
+    let wire = capability.to_role_capability().ok_or_else(|| {
+        CapabilityPlanError::new(
+            "capability_not_in_membership_schema",
+            format!(
+                "capability {capability} has no membership-bundle wire token yet, so it cannot be \
+                 added or removed through a signed SetNodeCapabilities record"
+            ),
+        )
+    })?;
+    let node = state
+        .nodes
+        .iter()
+        .find(|node| node.node_id == node_id)
+        .ok_or_else(|| {
+            CapabilityPlanError::new(
+                "node_not_found",
+                format!("membership node {node_id} not found"),
+            )
+        })?;
+    if node.status != MembershipNodeStatus::Active {
+        return Err(CapabilityPlanError::new(
+            "node_not_active",
+            format!(
+                "refusing to change capabilities of {node_id}: node status is {:?} (must be Active)",
+                node.status
+            ),
+        ));
+    }
+    let held = node.capabilities.contains(&wire);
+    let mut capabilities = node.capabilities.clone();
+    match kind {
+        CapabilityMutationKind::Add => {
+            if held {
+                return Err(CapabilityPlanError::new(
+                    "no_change",
+                    format!("node {node_id} already holds {capability}"),
+                ));
+            }
+            capabilities.push(wire);
+        }
+        CapabilityMutationKind::Remove => {
+            if !held {
+                return Err(CapabilityPlanError::new(
+                    "no_change",
+                    format!("node {node_id} does not hold {capability}; nothing to remove"),
+                ));
+            }
+            capabilities.retain(|existing| *existing != wire);
+        }
+    }
+    Ok(rustynet_control::roles::canonicalize_role_capabilities(
+        capabilities,
+    ))
+}
+
+/// Build the unsigned `SetNodeCapabilities` update record for a capability
+/// mutation. The timestamp fed to `preview_next_state` equals the record's
+/// `created_at_unix` (RSA-0009) so `new_state_root` reproduces at apply time.
+fn build_capability_mutation_record(
+    state: &MembershipState,
+    config: &CapabilityMutationConfig,
+    created_at_unix: u64,
+) -> Result<MembershipUpdateRecord, CapabilityPlanError> {
+    let capabilities =
+        plan_capability_mutation(state, &config.node_id, config.capability, config.kind)?;
+    let operation = MembershipOperation::SetNodeCapabilities {
+        node_id: config.node_id.clone(),
+        capabilities,
+    };
+    let reducer_refusal = |err: String| {
+        CapabilityPlanError::new(
+            "reducer_refused",
+            format!("membership reducer refused: {err}"),
+        )
+    };
+    let prev_root = state
+        .state_root_hex()
+        .map_err(|err| reducer_refusal(err.to_string()))?;
+    let candidate =
+        rustynet_control::membership::preview_next_state(state, &operation, created_at_unix)
+            .map_err(|err| reducer_refusal(err.to_string()))?;
+    let new_root = candidate
+        .state_root_hex()
+        .map_err(|err| reducer_refusal(err.to_string()))?;
+    let expires_at_unix = created_at_unix.saturating_add(config.expires_in_secs);
+    if expires_at_unix <= created_at_unix {
+        return Err(CapabilityPlanError::new(
+            "invalid_expiry",
+            "invalid expiry window: --expires-in must be > 0".to_owned(),
+        ));
+    }
+    Ok(MembershipUpdateRecord {
+        network_id: state.network_id.clone(),
+        update_id: config.update_id.clone(),
+        operation,
+        target: config.node_id.clone(),
+        prev_state_root: prev_root,
+        new_state_root: new_root,
+        epoch_prev: state.epoch,
+        epoch_new: state.epoch.saturating_add(1),
+        created_at_unix,
+        expires_at_unix,
+        reason_code: config.reason_code.clone(),
+        policy_context: config.policy_context.clone(),
+    })
+}
+
+/// Refuse an `--output` that already exists in any form (file, directory,
+/// symlink -- including a dangling one). `symlink_metadata` does not follow
+/// the final component, so a planted symlink is detected, not traversed.
+fn reject_existing_output(output: &Path) -> Result<(), String> {
+    match fs::symlink_metadata(output) {
+        Ok(_) => Err(format!(
+            "refusing to write the proposal: --output {} already exists (remove it or pick a new path; symlinks are never followed)",
+            output.display()
+        )),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(format!(
+            "cannot inspect --output {}: {err}",
+            output.display()
+        )),
+    }
+}
+
+/// Write `payload` to a fresh sibling temp file of `output`. `create_new`
+/// (O_EXCL) fails on anything already at the temp path and never follows a
+/// symlink there.
+fn stage_new_output_file(output: &Path, payload: &str) -> Result<PathBuf, String> {
+    use std::io::Write;
+
+    let parent = match output.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    fs::create_dir_all(parent).map_err(|err| format!("create parent failed: {err}"))?;
+    let file_name = output
+        .file_name()
+        .ok_or_else(|| format!("--output {} has no file name", output.display()))?
+        .to_string_lossy()
+        .into_owned();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos())
+        .unwrap_or(0);
+    let staged = parent.join(format!(".{file_name}.tmp-{}-{nanos}", std::process::id()));
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&staged)
+        .map_err(|err| format!("create staged proposal failed: {err}"))?;
+    if let Err(err) = file
+        .write_all(payload.as_bytes())
+        .and_then(|()| file.sync_all())
+    {
+        let _ = fs::remove_file(&staged);
+        return Err(format!("write staged proposal failed: {err}"));
+    }
+    Ok(staged)
+}
+
+/// Move the staged file to its final name without ever replacing anything:
+/// `hard_link` fails if `output` exists (including a symlink planted since the
+/// pre-check), unlike `rename`, which silently overwrites. The staged name is
+/// removed afterwards.
+fn publish_staged_output(staged: &Path, output: &Path) -> Result<(), String> {
+    fs::hard_link(staged, output).map_err(|err| {
+        format!(
+            "publish proposal failed (--output {} must not already exist): {err}",
+            output.display()
+        )
+    })?;
+    fs::remove_file(staged).map_err(|err| format!("remove staged proposal failed: {err}"))
+}
+
+/// Audit-injectable core of `capability add|remove`: plans, mints and writes
+/// the proposal, and records the attempt in the role-transition audit chain.
+///
+/// Audit semantics: a refusal logs `Blocked` with the refusal category
+/// (best-effort, nothing was minted). A minted proposal logs `Succeeded` with
+/// category `proposal_minted` -- the mutation itself only takes effect once
+/// the quorum signs and applies the record. Capability changes are a
+/// `SignedMembership` transition, so an un-writable audit log fails closed:
+/// the proposal is staged in a temp file and only published after the audit
+/// record is durable, so on that failure nothing is left behind (RSA-0014).
+fn mint_capability_mutation(
+    state: &MembershipState,
+    config: &CapabilityMutationConfig,
+    created_at_unix: u64,
+    audit: &dyn Fn(&rustynet_control::role_audit::RoleTransitionEvent) -> Result<(), String>,
+) -> Result<String, String> {
+    use rustynet_control::role_audit::{RoleTransitionEvent, RoleTransitionOutcome};
+
+    let event = |outcome, error_category| RoleTransitionEvent::CapabilityMutation {
+        capability: config.capability,
+        mutation: config.kind,
+        outcome,
+        error_category,
+    };
+    let record = match build_capability_mutation_record(state, config, created_at_unix) {
+        Ok(record) => record,
+        Err(refusal) => {
+            if let Err(audit_err) = audit(&event(
+                RoleTransitionOutcome::Blocked,
+                Some(refusal.category),
+            )) {
+                eprintln!("[warn] {audit_err}");
+            }
+            return Err(refusal.message);
+        }
+    };
+    let payload = encode_update_record(&record).map_err(|err| err.to_string())?;
+    // Never overwrite or follow anything already at --output (a symlink there
+    // could redirect the write); refusing is audited like any other refusal.
+    if let Err(message) = reject_existing_output(&config.output_path) {
+        if let Err(audit_err) = audit(&event(
+            RoleTransitionOutcome::Blocked,
+            Some("output_path_exists"),
+        )) {
+            eprintln!("[warn] {audit_err}");
+        }
+        return Err(message);
+    }
+    // Stage in a sibling temp file, audit, and only then publish under the
+    // final name: the proposal is never visible at --output without a durable
+    // audit record, and every failure path deletes the temp file.
+    let staged = stage_new_output_file(&config.output_path, &payload)?;
+    let audit_result = audit(&event(
+        RoleTransitionOutcome::Succeeded,
+        Some("proposal_minted"),
+    ));
+    let published = finalize_role_audit(
+        &rustynet_control::role_presets::TransitionKind::SignedMembership,
+        audit_result,
+    )
+    .and_then(|()| publish_staged_output(&staged, &config.output_path));
+    if let Err(err) = published {
+        let _ = fs::remove_file(&staged);
+        return Err(err);
+    }
+    Ok(format!(
+        "capability {} proposal written: {} node={} capability={} epoch_new={}\n\
+         next: co-sign with `rustynet membership sign-update` and apply with \
+         `rustynet membership apply-update`; nothing changes until the quorum applies it",
+        config.kind.as_str(),
+        config.output_path.display(),
+        config.node_id,
+        config.capability,
+        record.epoch_new
+    ))
+}
+
+fn execute_capability_mutation(config: CapabilityMutationConfig) -> Result<String, String> {
+    use rustynet_control::role_audit::{RoleTransitionEvent, RoleTransitionOutcome};
+
+    let created_at_unix = unix_now();
+    let state = match load_current_membership_state(&config.paths, created_at_unix) {
+        Ok((_, _, state)) => state,
+        Err(err) => {
+            // Signed membership state missing/invalid: fail closed, and leave
+            // an operator-visible record of the blocked attempt.
             if let Err(audit_err) = emit_role_audit(&RoleTransitionEvent::CapabilityMutation {
-                capability: target_cap,
-                mutation: mutation_kind,
+                capability: config.capability,
+                mutation: config.kind,
                 outcome: RoleTransitionOutcome::Blocked,
-                error_category: Some("blocked_by_capability_schema"),
+                error_category: Some("membership_state_unavailable"),
             }) {
                 eprintln!("[warn] {audit_err}");
             }
-            let _ = cap; // Capability type used for typed parse.
-            Err(format!(
-                "capability mutation for {target_cap} requires the D11.a capability schema (membership-bundle node_capabilities field). \
-                 That schema is queued; this verb will activate when D11.a lands. \
-                 See documents/operations/active/RustynetDataplaneExecutionPlan_2026-05-18.md (D11.a)."
-            ))
+            return Err(err);
         }
-    }
+    };
+    mint_capability_mutation(&state, &config, created_at_unix, &emit_role_audit)
 }
 
 fn execute_connectivity_test() -> Result<String, String> {
@@ -21667,6 +22167,8 @@ fn help_text() -> String {
         "  role [show|set <admin|client|blind_exit>]",
         "  role pin-port-mapping-authority [--node <id> | --clear [--node <id>]] --output <path> [--reason <code>] [--policy-context <ctx>] [--expires-in <secs>] [--update-id <id>] [--snapshot <path>] [--log <path>]",
         "  role recommend [--role anchor|relay|exit] [--snapshot <path>] [--log <path>]",
+        "  capability list",
+        "  capability <add|remove> <flag> --node <id> --output <path> [--reason <code>] [--policy-context <ctx>] [--expires-in <secs>] [--update-id <id>] [--snapshot <path>] [--log <path>]",
         "  llm allow <node:id|group:name> [--models a,b] [--quota <tokens>] [--rate <req/min>] | --unrestricted",
         "      A granted peer without a scope line is denied every model; --unrestricted is the only path to unrestricted access.",
         "  llm deny <node:id|group:name>",
@@ -21677,7 +22179,7 @@ fn help_text() -> String {
         "  metrics",
         "  dns-test [<domain>]",
         "  state refresh",
-        "  install [--role node|relay|exit|anchor] [--dry-run] [--unattended] [--from-dir <abs> | --build-from-source] [--owner-key-file <abs>] [--owner-key-thumbprint <hex>] [--uninstall]",
+        "  install [--role node|relay|exit|anchor] [--dry-run] [--unattended] [--from-dir <abs> | --build-from-source] [--owner-key-file <abs>] [--owner-key-thumbprint <hex>] [--uninstall [--delete-owner-key --confirm-owner-key-deletion DELETE-OWNER-KEY]]",
         "  operator menu",
         "  exit-node select <node>",
         "  exit-node off",
@@ -21697,13 +22199,13 @@ fn help_text() -> String {
         "    allow_specs format: source_node_id|destination_node_id;...",
         "  membership status [--snapshot <path>] [--log <path>]",
         "  membership list [--snapshot <path>] [--log <path>]",
-        "  membership propose --operation <add-node|remove-node|revoke-node|restore-node|rotate-node-key|set-node-capabilities|set-quorum|rotate-approver> --output <path> [operation flags] [--reason <code>] [--policy-context <ctx>] [--expires-in <secs>] [--update-id <id>] [--snapshot <path>] [--log <path>]",
-        "  membership propose-add --node-id <id> --node-pubkey <hex> --owner <owner> --output <path> [--roles <csv>] [--capabilities <csv>] [--reason <code>] [--policy-context <ctx>] [--expires-in <secs>] [--update-id <id>] [--snapshot <path>] [--log <path>]",
+        "  membership propose --operation <add-node|remove-node|revoke-node|restore-node|rotate-node-key|set-node-capabilities|set-quorum|rotate-approver> --output <path> [operation flags] [--confirm-irreversible] [--reason <code>] [--policy-context <ctx>] [--expires-in <secs>] [--update-id <id>] [--snapshot <path>] [--log <path>]",
+        "  membership propose-add --node-id <id> --node-pubkey <hex> --owner <owner> --output <path> [--roles <csv>] [--capabilities <csv>] [--confirm-irreversible] [--reason <code>] [--policy-context <ctx>] [--expires-in <secs>] [--update-id <id>] [--snapshot <path>] [--log <path>]",
         "  membership propose-remove --node-id <id> --output <path> [--reason <code>] [--expires-in <secs>] [--snapshot <path>] [--log <path>]",
         "  membership propose-revoke --node-id <id> --output <path> [--reason <code>] [--expires-in <secs>] [--snapshot <path>] [--log <path>]",
         "  membership propose-restore --node-id <id> --output <path> [--reason <code>] [--expires-in <secs>] [--snapshot <path>] [--log <path>]",
         "  membership propose-rotate-key --node-id <id> --new-pubkey <hex> --output <path> [--reason <code>] [--expires-in <secs>] [--snapshot <path>] [--log <path>]",
-        "  membership propose-set-capabilities --node-id <id> --capabilities <csv> --output <path> [--reason <code>] [--expires-in <secs>] [--snapshot <path>] [--log <path>]",
+        "  membership propose-set-capabilities --node-id <id> --capabilities <csv> --output <path> [--confirm-irreversible] [--reason <code>] [--expires-in <secs>] [--snapshot <path>] [--log <path>]",
         "  membership propose-set-quorum --threshold <n> --output <path> [--reason <code>] [--expires-in <secs>] [--snapshot <path>] [--log <path>]",
         "  membership propose-prune-tombstones --older-than-unix <unix> --output <path> [--reason <code>] [--expires-in <secs>] [--snapshot <path>] [--log <path>]  (owner-signed only)",
         "  membership propose-rotate-approver --approver-id <id> --approver-pubkey <hex> --role <owner|guardian> --status <active|revoked> --output <path> [--reason <code>] [--expires-in <secs>] [--snapshot <path>] [--log <path>]",
@@ -21792,7 +22294,7 @@ fn help_text() -> String {
         "  ops classify-cross-network-topology --ip-a <ip> --ip-b <ip> [--ipv4-prefix <n>] [--ipv6-prefix <n>]",
         "  ops choose-cross-network-roam-alias --exit-ip <ip> [--used-ip <ip>]... [--ipv4-prefix <n>] [--ipv6-prefix <n>]",
         "  ops validate-ipv4-address --ip <ipv4>",
-        "  ops write-cross-network-soak-monitor-summary --path <path> --samples <n> --failing-samples <n> --max-consecutive-failures-observed <n> --elapsed-secs <n> --required-soak-duration-secs <n> --allowed-failing-samples <n> --allowed-max-consecutive-failures <n> --direct-remote-exit-ready <pass|fail> --post-soak-bypass-ready <pass|fail> --no-plaintext-passphrase-files <pass|fail> --direct-samples <n> --relay-samples <n> --fail-closed-samples <n> --other-path-samples <n> --path-transition-count <n> --status-mismatch-samples <n> --route-mismatch-samples <n> --endpoint-mismatch-samples <n> --dns-alarm-bad-samples <n> --transport-identity-failures <n> --endpoint-change-events-start <n> --endpoint-change-events-end <n> --endpoint-change-events-delta <n> --first-non-direct-reason <text> --last-path-mode <text> --last-path-reason <text> --first-failure-reason <text> --long-soak-stable <pass|fail>",
+        "  ops write-cross-network-soak-monitor-summary --path <path> --samples <n> --failing-samples <n> --max-consecutive-failures-observed <n> --elapsed-secs <n> --required-soak-duration-secs <n> --direct-remote-exit-ready <pass|fail> --post-soak-bypass-ready <pass|fail> --no-plaintext-passphrase-files <pass|fail> --direct-samples <n> --relay-samples <n> --fail-closed-samples <n> --other-path-samples <n> --path-transition-count <n> --status-mismatch-samples <n> --route-mismatch-samples <n> --endpoint-mismatch-samples <n> --dns-alarm-bad-samples <n> --transport-identity-failures <n> --endpoint-change-events-start <n> --endpoint-change-events-end <n> --endpoint-change-events-delta <n> --first-non-direct-reason <text> --last-path-mode <text> --last-path-reason <text> --first-failure-reason <text> --long-soak-stable <pass|fail>",
         "  ops check-local-file-mode --path <path> --policy <owner-only|no-group-world-write> [--label <text>]",
         "  ops redact-forensics-text",
         "  ops write-cross-network-forensics-manifest --stage <name> --collected-at-utc <utc> --stage-dir <path> --output <path>",
@@ -21835,7 +22337,7 @@ fn help_text() -> String {
         "  ops vm-lab-fetch-host-artifact --host <host_id> --path <host-relative path> [--out <local path>] [--max-bytes <n>] [--inventory <path>] [--ssh-identity-file <path>] [--known-hosts-file <path>] [--timeout-secs <secs>]",
         "  ops vm-lab-renumber-guest-network --host <host_id> [--dry-run] [--inventory <path>] [--ssh-identity-file <path>] [--known-hosts-file <path>] [--timeout-secs <secs>] [--format table|json]",
         "  ops vm-lab-host-disk-status --host <host_id> [--pool <path>] [--inventory <path>] [--ssh-identity-file <path>] [--known-hosts-file <path>] [--timeout-secs <secs>] [--format table|json]",
-        "  ops vm-lab-recover-host-vms --host <host_id> [--vm <domain>]... [--vms <a,b>] [--force] [--inventory <path>] [--ssh-identity-file <path>] [--known-hosts-file <path>] [--timeout-secs <secs>] [--format table|json]",
+        "  ops vm-lab-recover-host-vms --host <host_id> --vm <domain>... [--vms <a,b>] [--force] [--inventory <path>] [--ssh-identity-file <path>] [--known-hosts-file <path>] [--timeout-secs <secs>] [--format table|json]   (owner decision E4: an explicit --vm list is required — an empty list is refused; the gaming VM windows-x86-1 (exact name, case-insensitive) is protected and never destroyed/restarted, other guests including windows-utm-1 are not, --force does not override)",
         "  ops vm-lab-host-net-status [--host <host_id>] [--inventory <path>] [--ssh-identity-file <path>] [--timeout-secs <secs>] [--format table|json]",
         "  ops vm-lab-provision-toolchain [--inventory <path>] [--vm <alias>]... [--vms <a,b>] [--all] [--verify-only] [--ssh-identity-file <path>] [--timeout-secs <secs>] [--format table|json]",
         "  ops vm-lab-fetch-image --host <host_id> --name <file> --url <https://...> [--sha256 <hex>] [--pool <path>] [--inventory <path>] [--timeout-secs <secs>]",
@@ -23547,6 +24049,583 @@ mod anchor_bundle_pull_counter_tests {
 }
 
 #[cfg(test)]
+mod capability_mutation_tests {
+    use super::{
+        CapabilityCommand, CapabilityMutationConfig, CliCommand, build_capability_mutation_record,
+        mint_capability_mutation, parse_command, plan_capability_mutation,
+    };
+    use rustynet_control::membership::{
+        MembershipApprover, MembershipApproverRole, MembershipApproverStatus, MembershipNode,
+        MembershipNodeStatus, MembershipOperation, MembershipState, decode_update_record,
+    };
+    use rustynet_control::role_audit::{
+        CapabilityMutationKind, RoleTransitionEvent, RoleTransitionOutcome,
+    };
+    use rustynet_control::role_presets::Capability;
+    use rustynet_control::roles::RoleCapability;
+    use std::cell::RefCell;
+    use std::path::PathBuf;
+
+    fn node(
+        node_id: &str,
+        status: MembershipNodeStatus,
+        capabilities: Vec<RoleCapability>,
+    ) -> MembershipNode {
+        MembershipNode {
+            node_id: node_id.to_owned(),
+            node_pubkey_hex: "00".repeat(32),
+            owner: "ops".to_owned(),
+            status,
+            roles: vec!["tag:members".to_owned()],
+            capabilities,
+            joined_at_unix: 100,
+            updated_at_unix: 100,
+        }
+    }
+
+    fn state(nodes: Vec<MembershipNode>) -> MembershipState {
+        MembershipState {
+            schema_version: 1,
+            network_id: "net-test".to_owned(),
+            epoch: 7,
+            nodes,
+            // The reducer rejects approver-less state, so the fixture needs a
+            // real active owner for the legality checks to be what refuses.
+            approver_set: vec![MembershipApprover {
+                approver_id: "owner-1".to_owned(),
+                approver_pubkey_hex: "01".repeat(32),
+                role: MembershipApproverRole::Owner,
+                status: MembershipApproverStatus::Active,
+                created_at_unix: 100,
+            }],
+            quorum_threshold: 1,
+            metadata_hash: None,
+            tombstones: Vec::new(),
+        }
+    }
+
+    fn client_state() -> MembershipState {
+        state(vec![node(
+            "node-a",
+            MembershipNodeStatus::Active,
+            vec![RoleCapability::Client],
+        )])
+    }
+
+    fn scratch_dir(tag: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "rustynet-capmut-{tag}-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("scratch dir");
+        dir
+    }
+
+    fn config(
+        kind: CapabilityMutationKind,
+        capability: Capability,
+        node_id: &str,
+        output_path: PathBuf,
+    ) -> CapabilityMutationConfig {
+        let args = [
+            "--node".to_owned(),
+            node_id.to_owned(),
+            "--output".to_owned(),
+            output_path.display().to_string(),
+            "--update-id".to_owned(),
+            "upd-1".to_owned(),
+        ];
+        super::parse_capability_mutation_command(kind, capability.as_str(), &args)
+            .expect("config parses")
+    }
+
+    fn strings(parts: &[&str]) -> Vec<String> {
+        parts.iter().map(|part| (*part).to_owned()).collect()
+    }
+
+    // ----- parsing -----
+
+    #[test]
+    fn parse_add_and_remove_produce_mutation_config() {
+        let add = parse_command(&strings(&[
+            "capability",
+            "add",
+            "serves_exit",
+            "--node",
+            "node-a",
+            "--output",
+            "/tmp/cap.record",
+        ]));
+        match add {
+            CliCommand::Capability(CapabilityCommand::Mutate(config)) => {
+                assert_eq!(config.kind, CapabilityMutationKind::Add);
+                assert_eq!(config.capability, Capability::ServesExit);
+                assert_eq!(config.node_id, "node-a");
+                assert_eq!(config.output_path, PathBuf::from("/tmp/cap.record"));
+                assert_eq!(config.reason_code, "capability_mutation");
+                assert_eq!(config.expires_in_secs, 300);
+            }
+            other => panic!("expected mutate command, got {other:?}"),
+        }
+        let remove = parse_command(&strings(&[
+            "capability",
+            "remove",
+            "anchor.bundle_pull",
+            "--node",
+            "node-a",
+            "--output",
+            "/tmp/cap.record",
+            "--expires-in",
+            "60",
+        ]));
+        match remove {
+            CliCommand::Capability(CapabilityCommand::Mutate(config)) => {
+                assert_eq!(config.kind, CapabilityMutationKind::Remove);
+                assert_eq!(config.capability, Capability::AnchorBundlePull);
+                assert_eq!(config.expires_in_secs, 60);
+            }
+            other => panic!("expected mutate command, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parse_refuses_missing_node_missing_output_unknown_flag_and_bare_form() {
+        let cases: [&[&str]; 4] = [
+            // missing --node
+            &["capability", "add", "serves_exit", "--output", "/tmp/x"],
+            // missing --output
+            &["capability", "add", "serves_exit", "--node", "node-a"],
+            // unknown capability
+            &[
+                "capability",
+                "add",
+                "not_a_cap",
+                "--node",
+                "node-a",
+                "--output",
+                "/tmp/x",
+            ],
+            // legacy bare form with no target node: must not silently succeed
+            &["capability", "remove", "serves_exit"],
+        ];
+        for case in cases {
+            let parsed = parse_command(&strings(case));
+            assert!(
+                matches!(parsed, CliCommand::UsageError(_)),
+                "{case:?} must be a usage error, got {parsed:?}"
+            );
+        }
+    }
+
+    // ----- planner -----
+
+    #[test]
+    fn plan_add_merges_into_existing_set_canonically() {
+        let caps = plan_capability_mutation(
+            &client_state(),
+            "node-a",
+            Capability::ServesExit,
+            CapabilityMutationKind::Add,
+        )
+        .expect("add plan");
+        assert_eq!(
+            caps,
+            vec![RoleCapability::Client, RoleCapability::ExitServer]
+        );
+    }
+
+    #[test]
+    fn plan_remove_strips_only_the_target_capability() {
+        let state = state(vec![node(
+            "node-a",
+            MembershipNodeStatus::Active,
+            vec![RoleCapability::Client, RoleCapability::ExitServer],
+        )]);
+        let caps = plan_capability_mutation(
+            &state,
+            "node-a",
+            Capability::ServesExit,
+            CapabilityMutationKind::Remove,
+        )
+        .expect("remove plan");
+        assert_eq!(caps, vec![RoleCapability::Client]);
+    }
+
+    #[test]
+    fn plan_refuses_with_stable_categories() {
+        let held = state(vec![node(
+            "node-a",
+            MembershipNodeStatus::Active,
+            vec![RoleCapability::Client, RoleCapability::ExitServer],
+        )]);
+        let revoked = state(vec![node(
+            "node-r",
+            MembershipNodeStatus::Revoked,
+            vec![RoleCapability::Client],
+        )]);
+        let expect = |state: &MembershipState,
+                      node_id: &str,
+                      cap: Capability,
+                      kind: CapabilityMutationKind,
+                      category: &str| {
+            let err = plan_capability_mutation(state, node_id, cap, kind).expect_err("must refuse");
+            assert_eq!(err.category, category, "{}", err.message);
+        };
+        // serves_dns has no wire token: refuse, never silently drop.
+        expect(
+            &client_state(),
+            "node-a",
+            Capability::ServesDns,
+            CapabilityMutationKind::Add,
+            "capability_not_in_membership_schema",
+        );
+        expect(
+            &client_state(),
+            "ghost",
+            Capability::ServesExit,
+            CapabilityMutationKind::Add,
+            "node_not_found",
+        );
+        expect(
+            &revoked,
+            "node-r",
+            Capability::ServesExit,
+            CapabilityMutationKind::Add,
+            "node_not_active",
+        );
+        expect(
+            &held,
+            "node-a",
+            Capability::ServesExit,
+            CapabilityMutationKind::Add,
+            "no_change",
+        );
+        expect(
+            &client_state(),
+            "node-a",
+            Capability::ServesExit,
+            CapabilityMutationKind::Remove,
+            "no_change",
+        );
+    }
+
+    // ----- reducer-enforced refusals (negative security tests) -----
+
+    #[test]
+    fn reducer_refuses_blind_exit_blind_relay_and_orphan_dependencies() {
+        let now = 1_000;
+        let dir = scratch_dir("reducer");
+        let out = dir.join("never.record");
+
+        // blind_exit is immutable at the signed-state layer (RT-2).
+        let blind_exit = state(vec![node(
+            "node-b",
+            MembershipNodeStatus::Active,
+            vec![RoleCapability::BlindExit, RoleCapability::ExitServer],
+        )]);
+        let err = build_capability_mutation_record(
+            &blind_exit,
+            &config(
+                CapabilityMutationKind::Add,
+                Capability::ServesRelay,
+                "node-b",
+                out.clone(),
+            ),
+            now,
+        )
+        .expect_err("blind_exit node must not be mutated");
+        assert_eq!(err.category, "reducer_refused");
+        assert!(err.message.contains("immutable"), "{}", err.message);
+
+        // blind_relay is design-only pending the wire-format sign-off.
+        let err = build_capability_mutation_record(
+            &client_state(),
+            &config(
+                CapabilityMutationKind::Add,
+                Capability::BlindRelay,
+                "node-a",
+                out.clone(),
+            ),
+            now,
+        )
+        .expect_err("blind_relay must be refused");
+        assert_eq!(err.category, "reducer_refused");
+
+        // anchor.relay_colocation without relay_host breaks an invariant.
+        let err = build_capability_mutation_record(
+            &client_state(),
+            &config(
+                CapabilityMutationKind::Add,
+                Capability::AnchorRelayColocation,
+                "node-a",
+                out.clone(),
+            ),
+            now,
+        )
+        .expect_err("orphan relay_colocation must be refused");
+        assert_eq!(err.category, "reducer_refused");
+
+        // Stripping relay_host out from under relay_colocation is refused too.
+        let colocated = state(vec![node(
+            "node-c",
+            MembershipNodeStatus::Active,
+            vec![
+                RoleCapability::Anchor,
+                RoleCapability::Client,
+                RoleCapability::RelayHost,
+                RoleCapability::AnchorRelayColocation,
+            ],
+        )]);
+        let err = build_capability_mutation_record(
+            &colocated,
+            &config(
+                CapabilityMutationKind::Remove,
+                Capability::ServesRelay,
+                "node-c",
+                out,
+            ),
+            now,
+        )
+        .expect_err("removing the dependency must be refused");
+        assert_eq!(err.category, "reducer_refused");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn zero_expiry_is_refused() {
+        let dir = scratch_dir("expiry");
+        let mut cfg = config(
+            CapabilityMutationKind::Add,
+            Capability::ServesExit,
+            "node-a",
+            dir.join("x.record"),
+        );
+        cfg.expires_in_secs = 0;
+        let err = build_capability_mutation_record(&client_state(), &cfg, 1_000)
+            .expect_err("zero expiry");
+        assert_eq!(err.category, "invalid_expiry");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ----- mint: file + audit behaviour -----
+
+    #[test]
+    fn mint_writes_unsigned_proposal_that_reproduces_the_new_state_root() {
+        let dir = scratch_dir("mint");
+        let out = dir.join("cap.record");
+        let cfg = config(
+            CapabilityMutationKind::Add,
+            Capability::ServesExit,
+            "node-a",
+            out.clone(),
+        );
+        let state = client_state();
+        let events = RefCell::new(Vec::new());
+        let summary = mint_capability_mutation(&state, &cfg, 2_000, &|event| {
+            events.borrow_mut().push(event.clone());
+            Ok(())
+        })
+        .expect("mint succeeds");
+        assert!(summary.contains("nothing changes until the quorum applies"));
+
+        let body = std::fs::read_to_string(&out).expect("proposal file");
+        let record = decode_update_record(&body).expect("record decodes");
+        assert_eq!(record.target, "node-a");
+        assert_eq!(record.epoch_prev, 7);
+        assert_eq!(record.epoch_new, 8);
+        assert_eq!(record.created_at_unix, 2_000);
+        match &record.operation {
+            MembershipOperation::SetNodeCapabilities {
+                node_id,
+                capabilities,
+            } => {
+                assert_eq!(node_id, "node-a");
+                assert_eq!(
+                    capabilities,
+                    &vec![RoleCapability::Client, RoleCapability::ExitServer]
+                );
+            }
+            other => panic!("expected SetNodeCapabilities, got {other:?}"),
+        }
+        // new_state_root must reproduce from the same op + timestamp (RSA-0009).
+        let preview = rustynet_control::membership::preview_next_state(
+            &state,
+            &record.operation,
+            record.created_at_unix,
+        )
+        .expect("preview");
+        assert_eq!(
+            record.new_state_root,
+            preview.state_root_hex().expect("root")
+        );
+        assert_eq!(
+            events.into_inner(),
+            vec![RoleTransitionEvent::CapabilityMutation {
+                capability: Capability::ServesExit,
+                mutation: CapabilityMutationKind::Add,
+                outcome: RoleTransitionOutcome::Succeeded,
+                error_category: Some("proposal_minted"),
+            }]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn refused_mint_writes_nothing_and_audits_blocked() {
+        let dir = scratch_dir("refuse");
+        let out = dir.join("cap.record");
+        let cfg = config(
+            CapabilityMutationKind::Add,
+            Capability::ServesExit,
+            "ghost-node",
+            out.clone(),
+        );
+        let events = RefCell::new(Vec::new());
+        let err = mint_capability_mutation(&client_state(), &cfg, 2_000, &|event| {
+            events.borrow_mut().push(event.clone());
+            Ok(())
+        })
+        .expect_err("unknown node refused");
+        assert!(err.contains("not found"), "{err}");
+        assert!(!out.exists(), "no proposal may be written on refusal");
+        assert_eq!(
+            events.into_inner(),
+            vec![RoleTransitionEvent::CapabilityMutation {
+                capability: Capability::ServesExit,
+                mutation: CapabilityMutationKind::Add,
+                outcome: RoleTransitionOutcome::Blocked,
+                error_category: Some("node_not_found"),
+            }]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unwritable_audit_log_fails_closed_and_removes_the_proposal() {
+        let dir = scratch_dir("auditfail");
+        let out = dir.join("cap.record");
+        let cfg = config(
+            CapabilityMutationKind::Add,
+            Capability::ServesExit,
+            "node-a",
+            out.clone(),
+        );
+        let err = mint_capability_mutation(&client_state(), &cfg, 2_000, &|_| {
+            Err("disk full".to_owned())
+        })
+        .expect_err("audit failure must abort a signed-membership transition");
+        assert!(err.contains("fail-closed"), "{err}");
+        assert!(
+            !out.exists(),
+            "proposal must not survive without a durable audit record"
+        );
+        assert_eq!(
+            dir_entry_count(&dir),
+            0,
+            "no staged temp file may be left behind"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn dir_entry_count(dir: &std::path::Path) -> usize {
+        std::fs::read_dir(dir).expect("read dir").count()
+    }
+
+    #[test]
+    fn proposal_is_not_visible_at_output_until_the_audit_record_is_written() {
+        let dir = scratch_dir("order");
+        let out = dir.join("cap.record");
+        let cfg = config(
+            CapabilityMutationKind::Add,
+            Capability::ServesExit,
+            "node-a",
+            out.clone(),
+        );
+        let seen_at_audit = RefCell::new(None);
+        mint_capability_mutation(&client_state(), &cfg, 2_000, &|_| {
+            *seen_at_audit.borrow_mut() = Some(out.exists());
+            Ok(())
+        })
+        .expect("mint succeeds");
+        assert_eq!(
+            seen_at_audit.into_inner(),
+            Some(false),
+            "output must not exist while the audit append is still pending"
+        );
+        assert!(out.is_file());
+        assert_eq!(dir_entry_count(&dir), 1, "staged temp file must be gone");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn existing_output_is_refused_untouched_and_audited() {
+        let dir = scratch_dir("exists");
+        let out = dir.join("cap.record");
+        std::fs::write(&out, "precious").expect("seed existing output");
+        let cfg = config(
+            CapabilityMutationKind::Add,
+            Capability::ServesExit,
+            "node-a",
+            out.clone(),
+        );
+        let events = RefCell::new(Vec::new());
+        let err = mint_capability_mutation(&client_state(), &cfg, 2_000, &|event| {
+            events.borrow_mut().push(event.clone());
+            Ok(())
+        })
+        .expect_err("existing output must be refused");
+        assert!(err.contains("already exists"), "{err}");
+        assert_eq!(std::fs::read_to_string(&out).expect("read"), "precious");
+        assert_eq!(dir_entry_count(&dir), 1, "no temp file may be created");
+        assert_eq!(
+            events.into_inner(),
+            vec![RoleTransitionEvent::CapabilityMutation {
+                capability: Capability::ServesExit,
+                mutation: CapabilityMutationKind::Add,
+                outcome: RoleTransitionOutcome::Blocked,
+                error_category: Some("output_path_exists"),
+            }]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_output_is_refused_and_never_followed() {
+        let dir = scratch_dir("symlink");
+        let victim = dir.join("victim.txt");
+        std::fs::write(&victim, "do not touch").expect("seed victim");
+        let live_link = dir.join("live.record");
+        std::os::unix::fs::symlink(&victim, &live_link).expect("live symlink");
+        let dangling_link = dir.join("dangling.record");
+        std::os::unix::fs::symlink(dir.join("nowhere.txt"), &dangling_link)
+            .expect("dangling symlink");
+        for link in [&live_link, &dangling_link] {
+            let cfg = config(
+                CapabilityMutationKind::Add,
+                Capability::ServesExit,
+                "node-a",
+                link.clone(),
+            );
+            let err = mint_capability_mutation(&client_state(), &cfg, 2_000, &|_| Ok(()))
+                .expect_err("symlink output must be refused");
+            assert!(err.contains("already exists"), "{err}");
+        }
+        assert_eq!(
+            std::fs::read_to_string(&victim).expect("read victim"),
+            "do not touch"
+        );
+        assert!(!dir.join("nowhere.txt").exists(), "dangling target created");
+        assert_eq!(dir_entry_count(&dir), 3, "no temp file may be left behind");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
 mod pin_authority_tests {
     use super::{
         CliCommand, PinAuthorityAction, RoleCommand, parse_command, plan_pin_port_mapping_authority,
@@ -24383,6 +25462,540 @@ mod tests {
                 .expect("final ledger load")
                 .consumed_count(),
             1
+        );
+    }
+
+    /// ENR-04 fixture: a valid one-owner mesh snapshot, an encrypted signing
+    /// key, and an `AdmitConfig` that would succeed. `dir` is returned so a
+    /// test can break exactly one input.
+    struct Enr04Fixture {
+        dir: PathBuf,
+        config: super::AdmitConfig,
+    }
+
+    fn enr04_fixture(tag: &str) -> Enr04Fixture {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = a4_temp_dir(&format!("enr04-{tag}"));
+        let keys = dir.join("keys");
+        std::fs::create_dir_all(&keys).expect("keys dir");
+        std::fs::set_permissions(&keys, std::fs::Permissions::from_mode(0o700))
+            .expect("restrict keys dir");
+        let passphrase = keys.join("signing.pass");
+        std::fs::write(&passphrase, "enr04-test-passphrase-of-sufficient-length\n")
+            .expect("write passphrase");
+        std::fs::set_permissions(&passphrase, std::fs::Permissions::from_mode(0o600))
+            .expect("restrict passphrase");
+        let signing_key = keys.join("signing.key.enc");
+        super::persist_encrypted_secret_material(
+            &signing_key,
+            &[7u8; 32],
+            &passphrase,
+            "signing key",
+            false,
+        )
+        .expect("persist signing key");
+        let snapshot = dir.join("membership.snapshot");
+        rustynet_control::membership::persist_membership_snapshot(&snapshot, &a4_pull_state())
+            .expect("persist snapshot");
+        let log = dir.join("membership.log");
+        std::fs::write(
+            &log,
+            format!(
+                "version={}\n",
+                rustynet_control::membership::MEMBERSHIP_SCHEMA_VERSION
+            ),
+        )
+        .expect("empty versioned log");
+        // The real loaders refuse group/world-readable membership files.
+        for restricted in [&snapshot, &log] {
+            std::fs::set_permissions(restricted, std::fs::Permissions::from_mode(0o600))
+                .expect("restrict membership file");
+        }
+        let config = super::AdmitConfig {
+            token: "enr04-token".to_owned(),
+            pubkey_b64: String::new(),
+            node_id: "enr04-new-node".to_owned(),
+            owner: "ops".to_owned(),
+            roles: vec!["client".to_owned()],
+            secret_path: dir.join("unused.secret"),
+            ledger_path: dir.join("unused.ledger"),
+            snapshot_path: snapshot,
+            log_path: log,
+            signing_key_path: signing_key,
+            signing_key_passphrase_path: passphrase,
+            approver_id: "owner-1".to_owned(),
+            output_path: dir.join("out").join("admit.update"),
+            update_id: Some("enr04-update".to_owned()),
+            reason_code: "enrolled".to_owned(),
+            ttl_secs: 3600,
+            apply: false,
+            confirm_irreversible: false,
+        };
+        Enr04Fixture { dir, config }
+    }
+
+    fn enr04_run(
+        config: super::AdmitConfig,
+        consume: impl FnOnce() -> Result<(), String>,
+    ) -> Result<String, String> {
+        super::execute_enrollment_admit_with(config, "09".repeat(32), unix_now(), consume)
+    }
+
+    /// ENR-04: each failure the operator can cause locally must leave the
+    /// single-use token UNSPENT, because the enrollee cannot get another one
+    /// without an out-of-band re-delivery.
+    #[test]
+    fn enr04_token_is_not_spent_when_a_local_input_is_bad() {
+        use std::cell::Cell;
+
+        type Break = fn(&mut Enr04Fixture);
+        let cases: [(&str, Break, &str); 4] = [
+            (
+                "snapshot missing",
+                |f| {
+                    std::fs::remove_file(&f.config.snapshot_path).expect("remove snapshot");
+                },
+                "",
+            ),
+            (
+                "duplicate node id",
+                |f| {
+                    f.config.node_id = "anchor-a".to_owned();
+                },
+                "already contains node_id",
+            ),
+            (
+                "signing key unloadable",
+                |f| {
+                    f.config.signing_key_path = f.dir.join("keys").join("absent.key.enc");
+                },
+                "",
+            ),
+            (
+                "output parent is a file",
+                |f| {
+                    let blocker = f.dir.join("blocker");
+                    std::fs::write(&blocker, "x").expect("blocker");
+                    f.config.output_path = blocker.join("admit.update");
+                },
+                "",
+            ),
+        ];
+        for (label, break_it, want) in cases {
+            let mut fixture = enr04_fixture("bad-input");
+            break_it(&mut fixture);
+            let spent = Cell::new(0u32);
+            let result = enr04_run(fixture.config.clone(), || {
+                spent.set(spent.get() + 1);
+                Ok(())
+            });
+            let err = result.expect_err(label);
+            assert!(err.contains(want), "{label}: unexpected error {err}");
+            assert_eq!(spent.get(), 0, "{label}: the token must NOT be spent");
+            assert!(
+                !fixture.config.output_path.exists() || label == "output parent is a file",
+                "{label}: a failed admit must not leave an output artifact"
+            );
+        }
+    }
+
+    /// ENR-06: a `--roles` set that maps to `blind_exit` is irreversible, so
+    /// without `--confirm-irreversible` the admit is refused BEFORE the token
+    /// is spent and before any output artifact exists.
+    #[test]
+    fn enr06_blind_exit_admit_is_refused_without_confirmation() {
+        use std::cell::Cell;
+        for roles in [
+            vec!["blind_exit"],
+            vec!["blind-exit"],
+            vec![" blind_exit "],
+            vec!["client", "blind_exit"],
+        ] {
+            let mut fixture = enr04_fixture("enr06-refuse");
+            fixture.config.roles = roles.iter().map(|r| (*r).to_owned()).collect();
+            assert!(!fixture.config.confirm_irreversible);
+            let spent = Cell::new(0u32);
+            let err = enr04_run(fixture.config.clone(), || {
+                spent.set(spent.get() + 1);
+                Ok(())
+            })
+            .expect_err("blind_exit without confirmation must be refused");
+            assert!(
+                err.contains("IRREVERSIBLE") && err.contains("--confirm-irreversible"),
+                "{roles:?}: unexpected error {err}"
+            );
+            assert_eq!(spent.get(), 0, "{roles:?}: the token must NOT be spent");
+            assert!(
+                !fixture.config.output_path.exists(),
+                "{roles:?}: a refused admit must not leave an output artifact"
+            );
+        }
+    }
+
+    /// ENR-06: the explicit confirmation lets a blind_exit admit through, and
+    /// roles that do not map to blind_exit never need it.
+    #[test]
+    fn enr06_confirmation_unlocks_blind_exit_and_other_roles_are_unaffected() {
+        use std::cell::Cell;
+        for (roles, confirm) in [
+            (vec!["blind_exit"], true),
+            (vec!["exit_server"], false),
+            (vec!["client"], false),
+            (vec![], false),
+        ] {
+            let mut fixture = enr04_fixture("enr06-allow");
+            fixture.config.roles = roles.iter().map(|r| (*r).to_owned()).collect();
+            fixture.config.confirm_irreversible = confirm;
+            let spent = Cell::new(0u32);
+            enr04_run(fixture.config.clone(), || {
+                spent.set(spent.get() + 1);
+                Ok(())
+            })
+            .unwrap_or_else(|err| panic!("{roles:?} confirm={confirm} must be admitted: {err}"));
+            assert_eq!(spent.get(), 1, "{roles:?}: the token is spent exactly once");
+        }
+    }
+
+    /// ENR-06: `--confirm-irreversible` is a bare flag. A value glued to it
+    /// (the option parser would swallow the next token as its value) must NOT
+    /// count as confirmation.
+    #[test]
+    fn enr06_confirm_flag_parses_only_as_a_bare_flag() {
+        fn admit_args(extra: &[&str]) -> Vec<String> {
+            let mut args: Vec<String> = [
+                "admit",
+                "--token",
+                "t",
+                "--pubkey",
+                "p",
+                "--node-id",
+                "n",
+                "--owner",
+                "o",
+                "--roles",
+                "blind_exit",
+                "--secret",
+                "/s",
+                "--ledger",
+                "/l",
+                "--snapshot",
+                "/sn",
+                "--log",
+                "/lg",
+                "--signing-key",
+                "/k",
+                "--signing-key-passphrase",
+                "/kp",
+                "--approver-id",
+                "a",
+                "--output",
+                "/o",
+            ]
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect();
+            args.extend(extra.iter().map(|s| (*s).to_owned()));
+            args
+        }
+        let parse = |extra: &[&str]| match super::parse_enrollment_command(&admit_args(extra))
+            .expect("admit args parse")
+        {
+            super::EnrollmentCliCommand::Admit(config) => config.confirm_irreversible,
+            other => panic!("expected admit, got {other:?}"),
+        };
+        assert!(!parse(&[]), "absent flag is not confirmation");
+        assert!(parse(&["--confirm-irreversible"]), "bare flag confirms");
+        assert!(
+            parse(&["--confirm-irreversible", "--apply"]),
+            "bare flag before another flag confirms"
+        );
+        assert!(
+            !parse(&["--confirm-irreversible", "yes"]),
+            "a flag that swallowed a value is not a bare confirmation"
+        );
+    }
+
+    /// X102: every membership proposal that can put `blind_exit` into signed
+    /// state is refused at parse time without `--confirm-irreversible`:
+    /// `propose-add` (capabilities and roles), `propose-set-capabilities` and
+    /// the generic `propose --operation add-node|set-node-capabilities`.
+    #[test]
+    fn x102_membership_proposals_introducing_blind_exit_need_confirmation() {
+        let hex = "ab".repeat(32);
+        let strings = |items: &[&str]| -> Vec<String> {
+            items.iter().map(|item| (*item).to_owned()).collect()
+        };
+        let propose_add = |extra: &[&str]| {
+            let mut args = strings(&[
+                "membership",
+                "propose-add",
+                "--node-id",
+                "x102-node",
+                "--node-pubkey",
+                hex.as_str(),
+                "--owner",
+                "ops",
+                "--output",
+                "/nonexistent-x102/p.record",
+            ]);
+            args.extend(strings(extra));
+            args
+        };
+        let set_caps = |extra: &[&str]| {
+            let mut args = strings(&[
+                "membership",
+                "propose-set-capabilities",
+                "--node-id",
+                "x102-node",
+                "--output",
+                "/nonexistent-x102/p.record",
+            ]);
+            args.extend(strings(extra));
+            args
+        };
+        let generic_add = |extra: &[&str]| {
+            let mut args = strings(&[
+                "membership",
+                "propose",
+                "--operation",
+                "add-node",
+                "--node-id",
+                "x102-node",
+                "--node-pubkey",
+                hex.as_str(),
+                "--owner",
+                "ops",
+                "--output",
+                "/nonexistent-x102/p.record",
+            ]);
+            args.extend(strings(extra));
+            args
+        };
+        let generic_set = |extra: &[&str]| {
+            let mut args = strings(&[
+                "membership",
+                "propose",
+                "--operation",
+                "set-node-capabilities",
+                "--node-id",
+                "x102-node",
+                "--output",
+                "/nonexistent-x102/p.record",
+            ]);
+            args.extend(strings(extra));
+            args
+        };
+        let blind_caps = "client,exit_server,blind_exit";
+        let refused: Vec<(&str, Vec<String>)> = vec![
+            (
+                "propose-add --capabilities",
+                propose_add(&["--capabilities", blind_caps]),
+            ),
+            (
+                "propose-add --roles blind_exit",
+                propose_add(&["--roles", "blind_exit"]),
+            ),
+            (
+                "propose-add --roles blind-exit",
+                propose_add(&["--roles", "tag:members,blind-exit"]),
+            ),
+            (
+                "propose-set-capabilities",
+                set_caps(&["--capabilities", blind_caps]),
+            ),
+            (
+                "generic add-node",
+                generic_add(&["--capabilities", blind_caps]),
+            ),
+            (
+                "generic set-node-capabilities",
+                generic_set(&["--capabilities", blind_caps]),
+            ),
+            (
+                "flag that swallowed a value",
+                set_caps(&[
+                    "--capabilities",
+                    blind_caps,
+                    "--confirm-irreversible",
+                    "yes",
+                ]),
+            ),
+        ];
+        for (label, args) in &refused {
+            match parse_command(args) {
+                CliCommand::UsageError(message) => assert!(
+                    message.contains("IRREVERSIBLE") && message.contains("--confirm-irreversible"),
+                    "{label}: unexpected refusal text: {message}"
+                ),
+                other => panic!("{label}: must be refused without confirmation, got {other:?}"),
+            }
+        }
+
+        let confirmed: Vec<(&str, Vec<String>)> = vec![
+            (
+                "propose-add",
+                propose_add(&["--capabilities", blind_caps, "--confirm-irreversible"]),
+            ),
+            (
+                "propose-set-capabilities",
+                set_caps(&["--capabilities", blind_caps, "--confirm-irreversible"]),
+            ),
+            (
+                "generic add-node",
+                generic_add(&["--capabilities", blind_caps, "--confirm-irreversible"]),
+            ),
+            (
+                "generic set-node-capabilities",
+                generic_set(&["--capabilities", blind_caps, "--confirm-irreversible"]),
+            ),
+        ];
+        for (label, args) in &confirmed {
+            match parse_command(args) {
+                CliCommand::Membership(command) => match *command {
+                    MembershipCommand::Propose { config } => {
+                        assert!(config.confirm_irreversible, "{label}: flag must be carried")
+                    }
+                    other => panic!("{label}: expected Propose, got {other:?}"),
+                },
+                other => panic!("{label}: confirmed proposal must parse, got {other:?}"),
+            }
+        }
+
+        // Proposals that do not introduce blind_exit never need the flag.
+        for (label, args) in [
+            ("propose-add default", propose_add(&[])),
+            (
+                "propose-add exit_server",
+                propose_add(&["--capabilities", "client,exit_server"]),
+            ),
+            (
+                "propose-set-capabilities relay",
+                set_caps(&["--capabilities", "client,relay_host"]),
+            ),
+        ] {
+            assert!(
+                matches!(parse_command(&args), CliCommand::Membership(_)),
+                "{label}: must not require --confirm-irreversible"
+            );
+        }
+    }
+
+    /// X102: the executor re-checks the guard, so a `ProposalConfig` that
+    /// reaches it unconfirmed (not built by the parser) still writes nothing,
+    /// while a confirmed one mints the proposal.
+    #[test]
+    fn x102_membership_propose_executor_refuses_blind_exit_without_confirmation() {
+        let fixture = enr04_fixture("x102-exec");
+        let hex = "cd".repeat(32);
+        let mint = |confirm: bool, out: &str| {
+            let output = fixture.dir.join(out);
+            let mut args: Vec<String> = [
+                "membership",
+                "propose-add",
+                "--node-id",
+                "x102-blind",
+                "--node-pubkey",
+                hex.as_str(),
+                "--owner",
+                "ops",
+                "--capabilities",
+                "client,exit_server,blind_exit",
+                "--snapshot",
+            ]
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect();
+            args.push(fixture.config.snapshot_path.display().to_string());
+            args.push("--log".to_owned());
+            args.push(fixture.config.log_path.display().to_string());
+            args.push("--output".to_owned());
+            args.push(output.display().to_string());
+            args.push("--confirm-irreversible".to_owned());
+            let command = match parse_command(&args) {
+                CliCommand::Membership(command) => *command,
+                other => panic!("confirmed proposal must parse, got {other:?}"),
+            };
+            let mut command = command;
+            if let MembershipCommand::Propose { config } = &mut command {
+                config.confirm_irreversible = confirm;
+            }
+            (execute(CliCommand::Membership(Box::new(command))), output)
+        };
+
+        let (refused, refused_output) = mint(false, "refused.record");
+        let err = refused.expect_err("unconfirmed blind_exit proposal must be refused");
+        assert!(err.contains("IRREVERSIBLE"), "unexpected error: {err}");
+        assert!(
+            !refused_output.exists(),
+            "a refused proposal must not leave an output artifact"
+        );
+
+        let (minted, minted_output) = mint(true, "confirmed.record");
+        let message = minted.unwrap_or_else(|err| panic!("confirmed proposal must mint: {err}"));
+        assert!(message.contains("membership proposal written"), "{message}");
+        assert!(minted_output.exists(), "confirmed proposal must be written");
+    }
+
+    /// ENR-04: on the happy path the token is spent exactly once, AFTER the
+    /// signatures exist and BEFORE the signed update (the admission
+    /// credential) is released to `--output`.
+    #[test]
+    fn enr04_token_is_spent_once_after_signing_and_before_the_credential_is_released() {
+        use std::cell::Cell;
+        let fixture = enr04_fixture("order");
+        let out = fixture.config.output_path.clone();
+        let spent = Cell::new(0u32);
+        let seen_at_spend = Cell::new(None::<u64>);
+        let summary = enr04_run(fixture.config.clone(), || {
+            spent.set(spent.get() + 1);
+            seen_at_spend.set(std::fs::metadata(&out).ok().map(|m| m.len()));
+            Ok(())
+        })
+        .expect("admit succeeds");
+        assert!(
+            summary.contains("admit produced signed update"),
+            "{summary}"
+        );
+        assert_eq!(spent.get(), 1, "token spent exactly once");
+        assert_eq!(
+            seen_at_spend.get(),
+            Some(0),
+            "when the token is spent the output must be only the empty probe, \
+             not the signed credential"
+        );
+        let written = std::fs::read_to_string(&out).expect("output written after the spend");
+        assert!(!written.trim().is_empty(), "the signed update is released");
+    }
+
+    /// ENR-04: if the spend itself fails (token invalid, expired, replayed,
+    /// ledger unwritable) nothing may be released, and the probe file must go.
+    #[test]
+    fn enr04_failed_spend_releases_no_credential_and_leaves_no_output() {
+        let fixture = enr04_fixture("spend-fails");
+        let err = enr04_run(fixture.config.clone(), || {
+            Err("enrollment token rejected: replayed".to_owned())
+        })
+        .expect_err("a rejected token must fail the admit");
+        assert!(err.contains("replayed"), "{err}");
+        assert!(
+            !fixture.config.output_path.exists(),
+            "no signed update and no probe file may remain"
+        );
+    }
+
+    /// ENR-04: an output file the operator already had is never clobbered or
+    /// removed by a failed admit.
+    #[test]
+    fn enr04_failed_admit_preserves_a_preexisting_output_file() {
+        let mut fixture = enr04_fixture("preexisting");
+        fixture.config.node_id = "anchor-a".to_owned(); // duplicate -> fails before the spend
+        let out = fixture.config.output_path.clone();
+        std::fs::create_dir_all(out.parent().expect("parent")).expect("out dir");
+        std::fs::write(&out, "operator's earlier update").expect("seed output");
+        enr04_run(fixture.config.clone(), || Ok(())).expect_err("duplicate id fails");
+        assert_eq!(
+            std::fs::read_to_string(&out).expect("output still there"),
+            "operator's earlier update"
         );
     }
 
@@ -26674,10 +28287,6 @@ mod tests {
             "600".to_owned(),
             "--required-soak-duration-secs".to_owned(),
             "600".to_owned(),
-            "--allowed-failing-samples".to_owned(),
-            "2".to_owned(),
-            "--allowed-max-consecutive-failures".to_owned(),
-            "1".to_owned(),
             "--direct-remote-exit-ready".to_owned(),
             "pass".to_owned(),
             "--post-soak-bypass-ready".to_owned(),
