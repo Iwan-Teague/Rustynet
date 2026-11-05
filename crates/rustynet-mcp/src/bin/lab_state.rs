@@ -4893,7 +4893,7 @@ impl McpServer for LabStateServer {
             },
             Tool {
                 name: "recover_stuck_vms".into(),
-                description: "Recover stuck VMs. WITHOUT host: local UTM guests stuck behind a stale nftables killswitch (SSH closed but VM alive) via probe-and-recover. WITH host: a REMOTE libvirt host's stuck guests — a running-but-unleased, paused, or shut-off guest is hard-reset (destroy+start) to force a clean boot and fresh DHCP lease, while a HEALTHY running-with-IP guest is left alone (so it is a safe no-op unless something is actually stuck). Pass force to reset even healthy guests. Owner decision E4 (2026-11-05): the remote arm REQUIRES an explicit non-empty aliases list (an empty list is refused — it would cover every domain on the host) and refuses protected guests: windows-x86-1 and every domain whose name starts with \"windows\" (case-insensitive) are never destroyed or restarted; force does not override.".into(),
+                description: "Recover stuck VMs. WITHOUT host: local UTM guests stuck behind a stale nftables killswitch (SSH closed but VM alive) via probe-and-recover. WITH host: a REMOTE libvirt host's stuck guests — a running-but-unleased, paused, or shut-off guest is hard-reset (destroy+start) to force a clean boot and fresh DHCP lease, while a HEALTHY running-with-IP guest is left alone (so it is a safe no-op unless something is actually stuck). Pass force to reset even healthy guests. Owner decision E4 (2026-11-05): the remote arm REQUIRES an explicit non-empty aliases list (an empty list is refused — it would cover every domain on the host) and refuses protected guests: the gaming VM windows-x86-1 (exact name, case-insensitive) is never destroyed or restarted, other guests including windows-utm-1 are not protected; force does not override.".into(),
                 input_schema: json_schema_object(
                     json!({
                         "aliases": json_schema_array_string("Specific VMs; omit for all. Local: UTM aliases. Remote: libvirt domain names."),
@@ -12317,7 +12317,7 @@ mod power_guard_e4_tests {
     }
 
     #[test]
-    fn power_off_vm_refuses_cased_and_prefixed_windows_guests() {
+    fn power_off_vm_refuses_cased_gaming_vm_names_only() {
         for alias in ["WINDOWS-X86-1", "Windows-X86-1"] {
             let text = refused_text("power_off_vm", json!({"aliases": [alias], "force": true}));
             assert!(text.contains("owner decision E4"), "{text}");
