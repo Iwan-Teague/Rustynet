@@ -4936,10 +4936,70 @@ pub struct VmLabRecoverHostVmsConfig {
     pub json: bool,
 }
 
+/// Owner decision E4 (2026-11-05): the recovery path must never destroy or
+/// restart the gaming VM. `windows-x86-1` is named exactly and every domain
+/// whose name starts with "windows" is also protected (case-insensitive), so a
+/// renamed or re-cased Windows guest cannot slip past.
+fn recover_domain_is_protected(domain: &str) -> bool {
+    domain.eq_ignore_ascii_case("windows-x86-1")
+        || domain.to_ascii_lowercase().starts_with("windows")
+}
+
+/// virsh resolves a domain argument by name, numeric id or UUID, so a bare id or
+/// UUID could address a protected guest without ever matching the name rules
+/// above (independent review F1). Only plain domain names are accepted.
+fn recover_domain_token_is_id_or_uuid(domain: &str) -> bool {
+    let bytes = domain.as_bytes();
+    let all_digits = !bytes.is_empty() && bytes.iter().all(|b| b.is_ascii_digit());
+    let dashed_uuid = bytes.len() == 36
+        && bytes.iter().enumerate().all(|(i, b)| match i {
+            8 | 13 | 18 | 23 => *b == b'-',
+            _ => b.is_ascii_hexdigit(),
+        });
+    let raw_uuid = bytes.len() == 32 && bytes.iter().all(|b| b.is_ascii_hexdigit());
+    all_digits || dashed_uuid || raw_uuid
+}
+
+/// Owner decision E4 guard for `vm-lab-recover-host-vms`: the alias list must
+/// be explicit (an empty list falls back to EVERY libvirt domain on the host,
+/// protected guests included) and must exclude protected guests. `--force`
+/// never overrides either refusal; the caller runs this before any inventory
+/// load, script render, or SSH run.
+fn validate_recover_host_vms_domains(host_id: &str, domains: &[String]) -> Result<(), String> {
+    if domains.is_empty() {
+        return Err(format!(
+            "vm-lab-recover-host-vms refused (owner decision E4): host {host_id} needs \
+             an explicit --vm list — an empty list falls back to every libvirt domain \
+             on the host, including protected guests"
+        ));
+    }
+    for domain in domains {
+        if recover_domain_token_is_id_or_uuid(domain) {
+            return Err(format!(
+                "vm-lab-recover-host-vms refused (owner decision E4): domain {domain:?} \
+                 is a numeric id or a UUID — virsh resolves those to a domain by id, which \
+                 could address a protected guest without matching its name; pass the \
+                 domain name"
+            ));
+        }
+        if recover_domain_is_protected(domain) {
+            return Err(format!(
+                "vm-lab-recover-host-vms refused (owner decision E4): domain {domain:?} \
+                 is protected — windows-x86-1 and every domain whose name starts with \
+                 \"windows\" is never destroyed or restarted (--force does not override)"
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Recover stuck libvirt guests on a remote host.
 pub fn execute_ops_vm_lab_recover_host_vms(
     config: VmLabRecoverHostVmsConfig,
 ) -> Result<String, String> {
+    // Owner decision E4: refuse before ANY work — even the inventory load — so
+    // a bad invocation can never reach the destroy/start script.
+    validate_recover_host_vms_domains(&config.host_id, &config.domains)?;
     let inventory_path = match config.inventory_path.as_deref() {
         Some(path) => resolve_path(path)?,
         None => default_inventory_path(),
@@ -61412,5 +61472,137 @@ mod aq08_site_tests {
         .expect_err("control-char helper label must fail closed");
         assert!(err.contains("unsupported control characters"));
         assert!(err.contains("U+0007"));
+    }
+}
+
+/// Owner decision E4 (2026-11-05): `vm-lab-recover-host-vms` must never be able
+/// to destroy or restart the gaming VM. Every test here fails if the guard is
+/// removed (mutation-checked): the direct tests observe the validator, and the
+/// execute-level tests observe the refusal while the call is wired through
+/// `execute_ops_vm_lab_recover_host_vms` with a resolvable REMOTE host, so a
+/// guard removal turns the refusals into SSH attempts against a dead endpoint
+/// whose error text never mentions E4.
+#[cfg(test)]
+mod recover_guard_e4_tests {
+    use super::*;
+
+    const GUARD_HOST: &str = "guard-kvm";
+    /// Explicit lab guests that must remain accepted (requirement 4).
+    const LAB_GUESTS: [&str; 3] = ["linux-x86-client-1", "linux-x86-exit-1", "fedora-x86-1"];
+
+    fn validated(domains: &[&str]) -> Result<(), String> {
+        let owned: Vec<String> = domains.iter().map(|d| (*d).to_owned()).collect();
+        validate_recover_host_vms_domains(GUARD_HOST, &owned)
+    }
+
+    #[test]
+    fn empty_alias_list_is_refused() {
+        let err = validated(&[]).expect_err("empty alias list must be refused (E4)");
+        assert!(err.contains("vm-lab-recover-host-vms refused"), "{err}");
+        assert!(err.contains("owner decision E4"), "{err}");
+        assert!(err.contains("explicit --vm list"), "{err}");
+        assert!(err.contains(GUARD_HOST), "{err}");
+    }
+
+    #[test]
+    fn gaming_vm_exact_name_is_refused() {
+        let err = validated(&["windows-x86-1"]).expect_err("windows-x86-1 must be refused (E4)");
+        assert!(err.contains("vm-lab-recover-host-vms refused"), "{err}");
+        assert!(err.contains("owner decision E4"), "{err}");
+        assert!(err.contains("windows-x86-1"), "{err}");
+        assert!(err.contains("protected"), "{err}");
+    }
+
+    #[test]
+    fn differently_cased_windows_prefix_is_refused() {
+        for alias in ["Windows-Server-2022", "WINDOWS-11-LAB"] {
+            let err = validated(&[alias])
+                .expect_err("windows-prefixed alias must be refused case-insensitively");
+            assert!(err.contains("vm-lab-recover-host-vms refused"), "{err}");
+            assert!(
+                err.contains("owner decision E4") && err.contains(alias),
+                "{alias} must be refused case-insensitively, got: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn explicit_lab_guest_list_is_accepted() {
+        validated(&LAB_GUESTS).expect("explicit list of lab guests must be accepted");
+    }
+
+    #[test]
+    fn numeric_ids_and_uuids_are_refused() {
+        for token in [
+            "1",
+            "42",
+            "6f9619ff-8b86-d011-b42d-00c04fc964ff",
+            "6F9619FF-8B86-D011-B42D-00C04FC964FF",
+            "6f9619ff8b86d011b42d00c04fc964ff",
+        ] {
+            let err = validated(&[token]).expect_err("id or UUID token must be refused (E4)");
+            assert!(
+                err.contains("owner decision E4") && err.contains("numeric id or a UUID"),
+                "{token}: {err}"
+            );
+        }
+        let err = validated(&["linux-x86-exit-1", "42"])
+            .expect_err("one id among valid names must still refuse the whole list");
+        assert!(err.contains("numeric id or a UUID"), "{err}");
+        validated(&["fedora-x86-1", "debian-12", "a1b2c3d4"])
+            .expect("names that merely contain digits or hex characters stay accepted");
+    }
+
+    /// A temp inventory whose `guard-kvm` host resolves as a REMOTE libvirt
+    /// host, so the execute-level refusals below prove the guard sits in front
+    /// of every work step (inventory load, script render, SSH run).
+    fn remote_host_inventory() -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "e4-guard-test-{}-{}",
+            std::process::id(),
+            unix_now()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let path = dir.join("vm_lab_inventory.json");
+        std::fs::write(
+            &path,
+            r#"{"version":1,"hosts":[{"host_id":"guard-kvm","kind":"libvirt","connect_uri":"qemu+ssh://e4-no-such-user@127.0.0.1/system"}],"entries":[{"alias":"linux-x86-client-1","ssh_target":"10.250.0.9","lab_role":"client"}]}"#,
+        )
+        .expect("write temp inventory");
+        path
+    }
+
+    #[test]
+    fn execute_refuses_protected_guest_even_with_force() {
+        let path = remote_host_inventory();
+        let err = execute_ops_vm_lab_recover_host_vms(VmLabRecoverHostVmsConfig {
+            inventory_path: Some(path.clone()),
+            host_id: GUARD_HOST.to_owned(),
+            domains: vec!["windows-x86-1".to_owned()],
+            force: true,
+            ..VmLabRecoverHostVmsConfig::default()
+        })
+        .expect_err("windows-x86-1 must be refused even with force (E4)");
+        assert!(err.contains("vm-lab-recover-host-vms refused"), "{err}");
+        assert!(err.contains("owner decision E4"), "{err}");
+        assert!(err.contains("windows-x86-1"), "{err}");
+        std::fs::remove_dir_all(path.parent().expect("temp parent")).ok();
+    }
+
+    #[test]
+    fn execute_refuses_empty_alias_list() {
+        let path = remote_host_inventory();
+        let err = execute_ops_vm_lab_recover_host_vms(VmLabRecoverHostVmsConfig {
+            inventory_path: Some(path.clone()),
+            host_id: GUARD_HOST.to_owned(),
+            domains: Vec::new(),
+            force: false,
+            ..VmLabRecoverHostVmsConfig::default()
+        })
+        .expect_err("empty alias list must be refused (E4)");
+        assert!(err.contains("vm-lab-recover-host-vms refused"), "{err}");
+        assert!(err.contains("owner decision E4"), "{err}");
+        assert!(err.contains("explicit --vm list"), "{err}");
+        std::fs::remove_dir_all(path.parent().expect("temp parent")).ok();
     }
 }
