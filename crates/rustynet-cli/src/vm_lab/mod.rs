@@ -30061,6 +30061,10 @@ fn resolve_live_lab_profile_remote_target(
         return Ok(remote_target);
     }
 
+    ensure_in_guest_target_not_protected(
+        "live-lab profile target",
+        profile_target.target.as_str(),
+    )?;
     Ok(remote_target_from_raw_target(
         profile_target.role.clone(),
         profile_target.target.clone(),
@@ -33405,6 +33409,7 @@ fn resolve_role_target_from_inventory(
 
 fn resolve_role_target_from_raw(role_label: &str, raw_target: &str) -> Result<RoleTarget, String> {
     ensure_ssh_target(role_label, raw_target)?;
+    ensure_in_guest_target_not_protected(role_label, raw_target)?;
     if !raw_target.contains('@') {
         return Err(format!(
             "{role_label} raw target must include an explicit SSH user (user@host): {raw_target}"
@@ -62342,6 +62347,35 @@ mod power_guard_e4_tests {
         remote_target_from_inventory_entry(&entry_for("linux-x86-client-1"), None)
             .expect("plain guests stay reachable");
         cleanup(&inventory);
+    }
+
+    #[test]
+    fn live_lab_profile_raw_targets_refuse_the_gaming_vm_only() {
+        let profile_target = |raw: &str| LiveLabProfileTarget {
+            role: "client".to_owned(),
+            target: raw.to_owned(),
+            utm_name: None,
+        };
+        // No inventory entry matches, so these take the raw fallback arm.
+        let err =
+            resolve_live_lab_profile_remote_target(&[], &profile_target("labadmin@windows-x86-1"))
+                .expect_err("a raw profile target naming the gaming VM must be refused (E4)");
+        assert!(err.contains("owner decision E4"), "{err}");
+        let err =
+            resolve_live_lab_profile_remote_target(&[], &profile_target("labadmin@Windows-X86-1"))
+                .expect_err("host spelling must not bypass the refusal");
+        assert!(err.contains("owner decision E4"), "{err}");
+        resolve_live_lab_profile_remote_target(&[], &profile_target("labadmin@windows-utm-1"))
+            .expect("windows-utm-1 stays reachable");
+        resolve_live_lab_profile_remote_target(&[], &profile_target("debian@192.168.0.40"))
+            .expect("plain raw targets stay reachable");
+
+        // The producer side (write-live-lab-profile) refuses it too.
+        let err = resolve_role_target_from_raw("exit", "labadmin@windows-x86-1")
+            .expect_err("a raw role target naming the gaming VM must be refused (E4)");
+        assert!(err.contains("owner decision E4"), "{err}");
+        resolve_role_target_from_raw("exit", "debian@192.168.0.40")
+            .expect("plain raw role targets stay reachable");
     }
 
     #[test]
