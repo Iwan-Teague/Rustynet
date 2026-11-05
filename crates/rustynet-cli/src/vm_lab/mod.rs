@@ -24903,6 +24903,8 @@ fn amend_membership_for_windows_node(
     out_wg_pubkey_hex: &mut Option<String>,
     out_membership_path: &mut Option<PathBuf>,
 ) -> Result<String, String> {
+    // Owner decision E4: refuse before the inventory is read or anything is sent.
+    ensure_in_guest_target_not_protected("Windows alias", windows_alias)?;
     let inventory = load_inventory(inventory_path)?;
     let windows_entry = inventory
         .iter()
@@ -25016,6 +25018,8 @@ fn issue_assignment_for_windows_node(
     report_dir: &Path,
     out_assignment_path: &mut Option<PathBuf>,
 ) -> Result<String, String> {
+    // Owner decision E4: refuse before the inventory is read or anything is sent.
+    ensure_in_guest_target_not_protected("Windows alias", windows_alias)?;
     let inventory = load_inventory(inventory_path)?;
     let windows_entry = inventory
         .iter()
@@ -33443,6 +33447,11 @@ fn remote_target_from_inventory_entry(
     entry: &VmInventoryEntry,
     ssh_user_override: Option<&str>,
 ) -> Result<RemoteTarget, String> {
+    // Owner decision E4 (in-guest scope): this is the shared inventory-to-ssh
+    // builder, so every direct resolver that goes through it (live-lab profile,
+    // topology, state distribution, run-suite, the Windows helpers) inherits the
+    // exact-name refusal of the gaming VM.
+    ensure_in_guest_target_not_protected("inventory entry", entry.alias.as_str())?;
     // QH-82: fails closed when the platform cannot be inferred; callers
     // propagate the named error instead of receiving a Linux-dressed target.
     let platform_profile = entry.platform_profile()?;
@@ -62307,6 +62316,79 @@ mod power_guard_e4_tests {
         ]}"#;
         std::fs::write(&path, inventory).expect("write temp inventory");
         path
+    }
+
+    #[test]
+    fn direct_inventory_ssh_builders_refuse_the_gaming_vm_only() {
+        let inventory = in_guest_inventory();
+        let entries = load_inventory(inventory.as_path()).expect("load fixture inventory");
+        let entry_for = |alias: &str| -> VmInventoryEntry {
+            entries
+                .iter()
+                .find(|entry| entry.alias == alias)
+                .expect("fixture alias")
+                .clone()
+        };
+        let err = remote_target_from_inventory_entry(&entry_for("windows-x86-1"), None)
+            .expect_err("the shared inventory ssh builder must refuse the gaming VM (E4)");
+        assert!(err.contains("owner decision E4"), "{err}");
+        let mut cased = entry_for("windows-x86-1");
+        cased.alias = " Windows-X86-1 ".to_owned();
+        let err = remote_target_from_inventory_entry(&cased, None)
+            .expect_err("alias spelling must not bypass the refusal");
+        assert!(err.contains("owner decision E4"), "{err}");
+        remote_target_from_inventory_entry(&entry_for("windows-utm-1"), None)
+            .expect("windows-utm-1 stays reachable");
+        remote_target_from_inventory_entry(&entry_for("linux-x86-client-1"), None)
+            .expect("plain guests stay reachable");
+        cleanup(&inventory);
+    }
+
+    #[test]
+    fn windows_membership_and_assignment_helpers_refuse_the_gaming_vm_before_the_inventory() {
+        let missing = Path::new("/e4-no-such-dir/inventory.json");
+        let identity = Path::new("/e4-no-such-dir/identity");
+        let report = Path::new("/e4-no-such-dir/report");
+        let mut public_key: Option<String> = None;
+        let mut membership: Option<PathBuf> = None;
+        let err = amend_membership_for_windows_node(
+            "windows-x86-1",
+            "linux-x86-exit-1",
+            missing,
+            identity,
+            None,
+            report,
+            &mut public_key,
+            &mut membership,
+        )
+        .expect_err("membership amendment must refuse the gaming VM (E4)");
+        assert!(err.contains("owner decision E4"), "{err}");
+        let mut assignment: Option<PathBuf> = None;
+        let err = issue_assignment_for_windows_node(
+            "windows-x86-1",
+            "linux-x86-exit-1",
+            "00",
+            missing,
+            identity,
+            None,
+            report,
+            &mut assignment,
+        )
+        .expect_err("assignment issuing must refuse the gaming VM (E4)");
+        assert!(err.contains("owner decision E4"), "{err}");
+        // A different Windows alias reaches the inventory load (and fails there).
+        let err = amend_membership_for_windows_node(
+            "windows-utm-1",
+            "linux-x86-exit-1",
+            missing,
+            identity,
+            None,
+            report,
+            &mut public_key,
+            &mut membership,
+        )
+        .expect_err("a missing inventory is an error");
+        assert!(!err.contains("owner decision E4"), "{err}");
     }
 
     #[test]
