@@ -5048,8 +5048,23 @@ fn validate_power_path_vm_aliases(command: &str, aliases: &[String]) -> Result<(
 /// paths.
 const IN_GUEST_PROTECTED_GUEST: &str = "windows-x86-1";
 
+/// Same spelling rule as the exact match above, extended (F4 hardening): the
+/// host written with a trailing dot (`windows-x86-1.`, the DNS root form) or
+/// fully qualified under any domain (`windows-x86-1.lan`,
+/// `windows-x86-1.home.arpa.`) is the same guest. A longer name that merely
+/// shares the prefix (`windows-x86-10`, `windows-x86-11.lan`) or embeds it
+/// (`my-windows-x86-1`) is NOT refused.
 fn in_guest_host_is_protected(host: &str) -> bool {
-    host.trim().eq_ignore_ascii_case(IN_GUEST_PROTECTED_GUEST)
+    let host = host.trim();
+    if host.eq_ignore_ascii_case(IN_GUEST_PROTECTED_GUEST) {
+        return true;
+    }
+    host.get(IN_GUEST_PROTECTED_GUEST.len()..)
+        .is_some_and(|rest| {
+            rest.starts_with('.')
+                && host[..IN_GUEST_PROTECTED_GUEST.len()]
+                    .eq_ignore_ascii_case(IN_GUEST_PROTECTED_GUEST)
+        })
 }
 
 /// `token` is an inventory alias, a bare host name or a `user@host` ssh target.
@@ -33375,6 +33390,9 @@ fn resolve_role_target_from_inventory(
     alias: &str,
 ) -> Result<RoleTarget, String> {
     ensure_inventory_alias(alias)?;
+    // Owner decision E4 (in-guest scope), same guard as the raw arm below: a
+    // protected alias refuses before the inventory is read.
+    ensure_in_guest_target_not_protected(role_label, alias)?;
     let inventory = load_inventory(inventory_path)?;
     let entry = inventory
         .into_iter()
@@ -33459,6 +33477,12 @@ fn remote_target_from_inventory_entry(
     // topology, state distribution, run-suite, the Windows helpers) inherits the
     // exact-name refusal of the gaming VM.
     ensure_in_guest_target_not_protected("inventory entry", entry.alias.as_str())?;
+    // F4 hardening (same E4 in-guest scope): the alias guard alone let an entry
+    // with a different alias whose ssh_target (or the user@host form of it)
+    // names the protected guest through. The entry is in hand here, so the
+    // same helper and spelling rule run on its own ssh_target — no inventory
+    // read is involved and none can be skipped by an unreadable one.
+    ensure_in_guest_target_not_protected("inventory entry ssh_target", entry.ssh_target.as_str())?;
     // QH-82: fails closed when the platform cannot be inferred; callers
     // propagate the named error instead of receiving a Linux-dressed target.
     let platform_profile = entry.platform_profile()?;
@@ -62387,6 +62411,118 @@ mod power_guard_e4_tests {
         remote_target_from_inventory_entry(&entry_for("linux-x86-client-1"), None)
             .expect("plain guests stay reachable");
         cleanup(&inventory);
+    }
+
+    #[test]
+    fn in_guest_guard_refuses_trailing_dot_and_fqdn_spellings_of_the_gaming_vm() {
+        for protected in [
+            "windows-x86-1",
+            "WINDOWS-X86-1",
+            " Windows-X86-1 ",
+            "windows-x86-1.",
+            "WINDOWS-X86-1.",
+            "windows-x86-1.lan",
+            "Windows-X86-1.LAN",
+            "windows-x86-1.home.arpa.",
+            "WINDOWS-X86-1.Home.Arpa.",
+        ] {
+            assert!(
+                in_guest_host_is_protected(protected),
+                "{protected:?} is the protected guest by spelling"
+            );
+            let err = ensure_in_guest_target_not_protected("target", protected)
+                .expect_err(&format!("{protected:?} must be refused (E4)"));
+            assert!(err.contains("owner decision E4"), "{protected:?}: {err}");
+        }
+        // The user@host form checks the host after the last '@'.
+        let err = ensure_in_guest_target_not_protected("target", "labadmin@windows-x86-1.lan")
+            .expect_err("a user@FQDN token naming the gaming VM must be refused (E4)");
+        assert!(err.contains("owner decision E4"), "{err}");
+        for reachable in [
+            "windows-x86-10",
+            "windows-x86-1x",
+            "windows-x86-11.lan",
+            "my-windows-x86-1",
+            "windows-utm-1",
+        ] {
+            assert!(
+                !in_guest_host_is_protected(reachable),
+                "{reachable:?} merely shares the prefix and stays reachable"
+            );
+            assert!(
+                ensure_in_guest_target_not_protected("target", reachable).is_ok(),
+                "{reachable:?} stays reachable"
+            );
+        }
+    }
+
+    #[test]
+    fn inventory_ssh_builder_refuses_the_gaming_vm_named_in_ssh_target() {
+        let inventory = in_guest_inventory();
+        let entries = load_inventory(inventory.as_path()).expect("load fixture inventory");
+        let base = entries
+            .iter()
+            .find(|entry| entry.alias == "linux-x86-client-1")
+            .expect("fixture alias")
+            .clone();
+        // A different alias whose ssh_target names the protected guest: the
+        // entry is in hand, so the refusal needs no inventory read at all.
+        let mut by_name = base.clone();
+        by_name.alias = "lab-guest".to_owned();
+        by_name.ssh_target = "windows-x86-1".to_owned();
+        let err = remote_target_from_inventory_entry(&by_name, None)
+            .expect_err("an ssh_target naming the gaming VM must be refused (E4)");
+        assert!(err.contains("owner decision E4"), "{err}");
+        let mut by_fqdn = base.clone();
+        by_fqdn.alias = "lab-guest-fqdn".to_owned();
+        by_fqdn.ssh_target = "labadmin@windows-x86-1.home.arpa.".to_owned();
+        let err = remote_target_from_inventory_entry(&by_fqdn, None)
+            .expect_err("a user@FQDN ssh_target naming the gaming VM must be refused (E4)");
+        assert!(err.contains("owner decision E4"), "{err}");
+        // The same entry reached through resolve_remote_targets --all is
+        // refused at the builder too.
+        let dir = unique_temp_dir("sshtarget");
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let path = dir.join("vm_lab_inventory.json");
+        std::fs::write(
+            &path,
+            r#"{"version":1,"entries":[
+                {"alias":"lab-guest","ssh_target":"windows-x86-1","ssh_user":"debian","platform":"linux","include_in_all":true}
+            ]}"#,
+        )
+        .expect("write temp inventory");
+        let err = resolve_remote_targets(path.as_path(), &[], true, &[])
+            .expect_err("--all must refuse an entry whose ssh_target names the gaming VM (E4)");
+        assert!(err.contains("owner decision E4"), "{err}");
+        cleanup(&path);
+        cleanup(&inventory);
+    }
+
+    #[test]
+    fn role_target_from_inventory_refuses_protected_alias() {
+        let dir = unique_temp_dir("role");
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let path = dir.join("vm_lab_inventory.json");
+        std::fs::write(
+            &path,
+            r#"{"version":1,"entries":[
+                {"alias":"linux-x86-client-1","ssh_target":"10.250.0.9","ssh_user":"debian","platform":"linux","include_in_all":true},
+                {"alias":"windows-x86-1","ssh_target":"10.250.0.11","ssh_user":"labadmin","platform":"windows","include_in_all":false}
+            ]}"#,
+        )
+        .expect("write temp inventory");
+        let err = resolve_role_target_from_inventory(path.as_path(), "exit", "windows-x86-1")
+            .expect_err("a protected producer alias must be refused (E4)");
+        assert!(err.contains("owner decision E4"), "{err}");
+        // The refusal fires before the inventory is read: a missing inventory
+        // still yields the E4 refusal, not a read error.
+        let missing = Path::new("/e4-no-such-dir/inventory.json");
+        let err = resolve_role_target_from_inventory(missing, "exit", "Windows-X86-1.")
+            .expect_err("a protected alias refuses even without a readable inventory");
+        assert!(err.contains("owner decision E4"), "{err}");
+        resolve_role_target_from_inventory(path.as_path(), "exit", "linux-x86-client-1")
+            .expect("plain aliases keep resolving");
+        cleanup(&path);
     }
 
     #[test]
