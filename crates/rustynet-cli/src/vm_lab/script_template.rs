@@ -985,6 +985,16 @@ if [ -z "$TARGETS" ]; then
 fi
 
 for d in $TARGETS; do
+  # Owner decision E4 (defense in depth; the Rust caller already refuses an empty
+  # list and a protected name): a protected guest is never inspected, reset,
+  # resumed or started here, even when the list fell back to every host domain.
+  dl="$(printf '%s' "$d" | tr '[:upper:]' '[:lower:]')"
+  case "$dl" in
+    windows-x86-1|windows*)
+      echo "  $d: skipped (owner decision E4: protected guest)"
+      continue
+      ;;
+  esac
   # TOLERATED (visible): a named domain that is not on this host is an operator
   # listing mistake, not a recovery failure — report it and continue.
   st="$(virsh -c qemu:///system domstate "$d" 2>/dev/null)" || st=""

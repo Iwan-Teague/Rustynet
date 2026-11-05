@@ -59632,6 +59632,44 @@ exit 0
     }
 
     #[test]
+    fn recover_script_skips_protected_domains_in_the_domain_loop() {
+        let dir = stub_dir("recover-e4-skip");
+        // Explicit targets: protected names are skipped, a plain one is reset.
+        let (ok, stdout, stderr) = run_script(
+            &render_recover(true, "Windows11 windows-x86-1 d1"),
+            &dir,
+            &[],
+        );
+        assert!(ok, "stderr: {stderr}\nstdout: {stdout}");
+        for name in ["Windows11", "windows-x86-1"] {
+            assert!(
+                stdout.contains(&format!("{name}: skipped (owner decision E4")),
+                "{name} must be reported as skipped: {stdout}"
+            );
+            assert!(
+                !stdout.contains(&format!("{name}: RESET")),
+                "{name} must never be reset: {stdout}"
+            );
+        }
+        assert!(stdout.contains("d1: RESET"), "{stdout}");
+        // An empty target list falls back to every domain on the host: the
+        // protected ones (any case) are still skipped, the plain one is reset.
+        let (ok, stdout, stderr) = run_script(
+            &render_recover(true, ""),
+            &dir,
+            &[("VIRSH_STUB_DOMAINS", "WINDOWS-X86-1 d2")],
+        );
+        assert!(ok, "stderr: {stderr}\nstdout: {stdout}");
+        assert!(
+            stdout.contains("WINDOWS-X86-1: skipped (owner decision E4"),
+            "{stdout}"
+        );
+        assert!(!stdout.contains("WINDOWS-X86-1: RESET"), "{stdout}");
+        assert!(stdout.contains("d2: RESET"), "{stdout}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn recover_tolerated_missing_domain_is_visible_and_still_succeeds() {
         let dir = stub_dir("recover-notfound");
         let (ok, stdout, stderr) = run_script(
