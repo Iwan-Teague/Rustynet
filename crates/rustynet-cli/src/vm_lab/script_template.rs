@@ -1115,6 +1115,9 @@ echo "DISK-END"
 ///   matches the target — so re-running it does NOT needlessly destroy the network
 ///   and restart every guest. The restart (guests must re-lease) only happens on an
 ///   actual change.
+/// - **E4-protected guests skipped.** Owner decision E4: the bounce loop must never
+///   destroy or start `windows-x86-1` or any guest whose name starts with "windows"
+///   (case-insensitive) — those domains are reported as skipped instead.
 const HOST_RENUMBER_NET_SCRIPT: ScriptTemplate = ScriptTemplate(
     r#"#!/bin/bash
 set -uo pipefail
@@ -1147,8 +1150,17 @@ virsh -c qemu:///system net-start "$NET" || { echo "RENUMBER-ERROR: net-start fa
 virsh -c qemu:///system net-autostart "$NET" >/dev/null 2>&1 || true
 rm -f "$TMP"
 
-# Running guests must be bounced to pick up a lease on the new subnet.
+# Running guests must be bounced to pick up a lease on the new subnet — except
+# E4-protected guests (owner decision E4: protected guest, refused on every
+# power path), which are never destroyed or started here.
 for d in $(virsh -c qemu:///system list --name --all | grep -v '^$'); do
+  dl="$(printf '%s' "$d" | tr '[:upper:]' '[:lower:]')"
+  case "$dl" in
+    windows-x86-1|windows*)
+      echo "  skipped (owner decision E4): $d is protected"
+      continue
+      ;;
+  esac
   st="$(virsh -c qemu:///system domstate "$d" 2>/dev/null || echo unknown)"
   if [ "$st" = "running" ]; then
     virsh -c qemu:///system destroy "$d" >/dev/null 2>&1 || true

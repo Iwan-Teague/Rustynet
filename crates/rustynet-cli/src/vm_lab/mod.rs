@@ -4263,6 +4263,10 @@ pub fn execute_ops_vm_lab_fetch_image(config: VmLabFetchImageConfig) -> Result<S
 
 /// Capture a guest's boot console — the tool for "it will not boot and nothing says why".
 pub fn execute_ops_vm_lab_guest_console(config: VmLabGuestConsoleConfig) -> Result<String, String> {
+    // Owner decision E4: console capture force-stops and restarts the domain,
+    // so it is a power path — refuse a protected guest before the inventory
+    // load, script render, or SSH run.
+    ensure_guest_not_protected_for_power("vm-lab-guest-console", config.domain.as_str(), "domain")?;
     let inventory_path = match config.inventory_path.as_deref() {
         Some(path) => resolve_path(path)?,
         None => default_inventory_path(),
@@ -4936,20 +4940,20 @@ pub struct VmLabRecoverHostVmsConfig {
     pub json: bool,
 }
 
-/// Owner decision E4 (2026-11-05): the recovery path must never destroy or
-/// restart the gaming VM. `windows-x86-1` is named exactly and every domain
-/// whose name starts with "windows" is also protected (case-insensitive), so a
-/// renamed or re-cased Windows guest cannot slip past.
-fn recover_domain_is_protected(domain: &str) -> bool {
-    domain.eq_ignore_ascii_case("windows-x86-1")
-        || domain.to_ascii_lowercase().starts_with("windows")
+/// Owner decision E4 (2026-11-05): the gaming VM must never be powered on,
+/// off or restarted on ANY power path. `windows-x86-1` is named exactly and
+/// every guest whose name starts with "windows" is also protected
+/// (case-insensitive), so a renamed or re-cased Windows guest cannot slip past.
+fn power_path_guest_is_protected(name: &str) -> bool {
+    name.eq_ignore_ascii_case("windows-x86-1") || name.to_ascii_lowercase().starts_with("windows")
 }
 
-/// virsh resolves a domain argument by name, numeric id or UUID, so a bare id or
-/// UUID could address a protected guest without ever matching the name rules
-/// above (independent review F1). Only plain domain names are accepted.
-fn recover_domain_token_is_id_or_uuid(domain: &str) -> bool {
-    let bytes = domain.as_bytes();
+/// virsh (and utmctl) can resolve a guest argument by numeric id or UUID, so a
+/// bare id or UUID could address a protected guest without ever matching the
+/// name rules above (independent review F1). Only plain guest names are
+/// accepted on power paths.
+fn power_path_token_is_id_or_uuid(token: &str) -> bool {
+    let bytes = token.as_bytes();
     let all_digits = !bytes.is_empty() && bytes.iter().all(|b| b.is_ascii_digit());
     let dashed_uuid = bytes.len() == 36
         && bytes.iter().enumerate().all(|(i, b)| match i {
@@ -4958,6 +4962,57 @@ fn recover_domain_token_is_id_or_uuid(domain: &str) -> bool {
         });
     let raw_uuid = bytes.len() == 32 && bytes.iter().all(|b| b.is_ascii_hexdigit());
     all_digits || dashed_uuid || raw_uuid
+}
+
+/// Owner decision E4 (2026-11-05): the recovery path must never destroy or
+/// restart the gaming VM. Same protection rule as every power path.
+fn recover_domain_is_protected(domain: &str) -> bool {
+    power_path_guest_is_protected(domain)
+}
+
+/// virsh resolves a domain argument by name, numeric id or UUID — same rule as
+/// every power path.
+fn recover_domain_token_is_id_or_uuid(domain: &str) -> bool {
+    power_path_token_is_id_or_uuid(domain)
+}
+
+/// Owner decision E4 guard shared by every power path: refuse a guest token
+/// that is a numeric id / UUID (virsh and utmctl resolve those to a domain by
+/// id, which could address a protected guest without matching its name) or a
+/// protected guest name. `--force` never overrides; callers run this before
+/// any inventory load, script render, or process spawn.
+fn ensure_guest_not_protected_for_power(
+    command: &str,
+    token: &str,
+    what: &str,
+) -> Result<(), String> {
+    if power_path_token_is_id_or_uuid(token) {
+        return Err(format!(
+            "{command} refused (owner decision E4): {what} {token:?} is a numeric id \
+             or a UUID — virsh and utmctl resolve those to a domain by id, which \
+             could address a protected guest without matching its name; pass the \
+             guest name"
+        ));
+    }
+    if power_path_guest_is_protected(token) {
+        return Err(format!(
+            "{command} refused (owner decision E4): {what} {token:?} is protected \
+             (owner decision E4: protected guest, refused on every power path) — \
+             windows-x86-1 and every guest whose name starts with \"windows\" is \
+             never powered on, off or restarted (--force does not override)"
+        ));
+    }
+    Ok(())
+}
+
+/// Owner decision E4: validate an explicit --vm alias list for a power path
+/// (start/stop/restart and the MCP equivalents). Every alias must be a plain
+/// guest name; protected names refuse the whole command.
+fn validate_power_path_vm_aliases(command: &str, aliases: &[String]) -> Result<(), String> {
+    for alias in aliases {
+        ensure_guest_not_protected_for_power(command, alias, "alias")?;
+    }
+    Ok(())
 }
 
 /// Owner decision E4 guard for `vm-lab-recover-host-vms`: the alias list must
@@ -6083,6 +6138,10 @@ fn ensure_provision_pool_path(pool: &str) -> Result<(), String> {
 pub fn execute_ops_vm_lab_provision_guest(
     config: VmLabProvisionGuestConfig,
 ) -> Result<String, String> {
+    // Owner decision E4: a new or replaced guest must never take a protected
+    // name (virt-install boots it) — refuse before the inventory load, script
+    // render, or SSH run, even for --dry-run.
+    ensure_guest_not_protected_for_power("vm-lab-provision-guest", config.name.as_str(), "name")?;
     let inventory_path = match config.inventory_path.as_deref() {
         Some(path) => resolve_path(path)?,
         None => return Err("vm-lab-provision-guest requires --inventory <path>".to_owned()),
@@ -8813,11 +8872,18 @@ fn render_local_utm_discovery_summary(
 }
 
 pub fn execute_ops_vm_lab_start(config: VmLabStartConfig) -> Result<String, String> {
-    let targets = resolve_start_targets(
+    // Owner decision E4: protected guests never get powered on. Explicit
+    // protected aliases refuse the command; --all drops them and reports.
+    let (targets, skipped) = resolve_power_targets(
+        "vm-lab-start",
         config.inventory_path.as_path(),
         config.vm_aliases.as_slice(),
         config.select_all,
     )?;
+    let mut results: Vec<String> = skipped
+        .iter()
+        .map(|alias| format!("skipped (owner decision E4): {alias} is protected — not powered"))
+        .collect();
     let utmctl_path = config.utmctl_path;
     // utmctl is only required when at least one selected target is UTM-backed; a
     // libvirt-only selection is powered via virsh and needs no utmctl.
@@ -8828,7 +8894,6 @@ pub fn execute_ops_vm_lab_start(config: VmLabStartConfig) -> Result<String, Stri
         ));
     }
     let timeout = timeout_or_default(config.timeout_secs, DEFAULT_START_TIMEOUT_SECS);
-    let mut results = Vec::new();
     for target in &targets {
         match &target.controller {
             VmController::LocalUtm {
@@ -31409,11 +31474,18 @@ fn execute_vm_lab_status_for_targets(
 }
 
 pub fn execute_ops_vm_lab_stop(config: VmLabStopConfig) -> Result<String, String> {
-    let targets = resolve_start_targets(
+    // Owner decision E4: protected guests never get powered off. Explicit
+    // protected aliases refuse the command; --all drops them and reports.
+    let (targets, skipped) = resolve_power_targets(
+        "vm-lab-stop",
         config.inventory_path.as_path(),
         config.vm_aliases.as_slice(),
         config.select_all,
     )?;
+    let mut results: Vec<String> = skipped
+        .iter()
+        .map(|alias| format!("skipped (owner decision E4): {alias} is protected — not powered"))
+        .collect();
     let utmctl_path = config.utmctl_path;
     // utmctl is only required when at least one selected target is UTM-backed; a
     // libvirt-only selection is powered via virsh and needs no utmctl.
@@ -31424,7 +31496,6 @@ pub fn execute_ops_vm_lab_stop(config: VmLabStopConfig) -> Result<String, String
         ));
     }
     let timeout = timeout_or_default(config.timeout_secs, DEFAULT_START_TIMEOUT_SECS);
-    let mut results = Vec::new();
     for target in &targets {
         match &target.controller {
             VmController::LocalUtm {
@@ -31550,6 +31621,14 @@ pub fn execute_ops_vm_lab_restart(config: VmLabRestartConfig) -> Result<String, 
             };
         }
         return result;
+    }
+
+    // Owner decision E4: an explicit protected alias refuses the restart before
+    // the wait_ready pre-resolve runs any utmctl/ssh probe; the stop+start pair
+    // below re-checks through resolve_power_targets (and --all drops protected
+    // entries there).
+    if !config.select_all {
+        validate_power_path_vm_aliases("vm-lab-restart", config.vm_aliases.as_slice())?;
     }
 
     ensure_optional_local_regular_file_path(
@@ -32509,6 +32588,41 @@ fn resolve_start_targets(
         });
     }
     Ok(results)
+}
+
+/// Owner decision E4 resolution for the start/stop power paths. Explicit
+/// aliases are validated up front (a protected alias or id/UUID token refuses
+/// the whole command before any probe or spawn); `--all` resolves the
+/// inventory and then DROPS protected entries (alias or controller name),
+/// reporting them as skipped instead of powering them.
+fn resolve_power_targets(
+    command: &str,
+    inventory_path: &Path,
+    aliases: &[String],
+    select_all: bool,
+) -> Result<(Vec<StartTarget>, Vec<String>), String> {
+    if !select_all {
+        validate_power_path_vm_aliases(command, aliases)?;
+        return Ok((
+            resolve_start_targets(inventory_path, aliases, select_all)?,
+            Vec::new(),
+        ));
+    }
+    let targets = resolve_start_targets(inventory_path, aliases, select_all)?;
+    let mut kept = Vec::new();
+    let mut skipped = Vec::new();
+    for target in targets {
+        let name = target.display_name();
+        if power_path_guest_is_protected(&target.alias)
+            || power_path_guest_is_protected(name)
+            || power_path_token_is_id_or_uuid(name)
+        {
+            skipped.push(target.alias);
+        } else {
+            kept.push(target);
+        }
+    }
+    Ok((kept, skipped))
 }
 
 fn wait_for_local_utm_targets_ready(
@@ -37977,6 +38091,9 @@ fn transition_local_utm_vm_with_process_probe(
     expected_process_present: bool,
     timeout: Duration,
 ) -> Result<(), String> {
+    // Owner decision E4 (defence in depth): refuse a protected guest before
+    // ANY probe or utmctl spawn on this transition seam.
+    ensure_guest_not_protected_for_power("vm-lab power transition (utmctl)", utm_name, "utm_name")?;
     let observed = local_utm_process_present_with_probes(
         utmctl_path,
         ps_path,
@@ -38138,6 +38255,9 @@ fn transition_libvirt_vm(
     action: LibvirtPowerAction,
     timeout: Duration,
 ) -> Result<(), String> {
+    // Owner decision E4 (defence in depth): refuse a protected guest before
+    // ANY probe or virsh spawn on this transition seam.
+    ensure_guest_not_protected_for_power("vm-lab power transition (virsh)", domain, "domain")?;
     let expected_running = action.expected_running();
     let observed = libvirt_domain_running(virsh_path, connect_uri, domain, timeout)?;
     if observed == expected_running {
@@ -61604,5 +61724,416 @@ mod recover_guard_e4_tests {
         assert!(err.contains("owner decision E4"), "{err}");
         assert!(err.contains("explicit --vm list"), "{err}");
         std::fs::remove_dir_all(path.parent().expect("temp parent")).ok();
+    }
+}
+
+/// Owner decision E4 (2026-11-05): the gaming VM is protected on EVERY power
+/// path, not just recovery. These tests pin the guard on start/stop (explicit
+/// alias + --all), the restart VM path, the utmctl/virsh transition seams,
+/// guest-console (force-stops the domain), guest provisioning (a new guest
+/// must not take a protected name), the network-prepare port, and the
+/// renumber script's bounce loop.
+#[cfg(test)]
+mod power_guard_e4_tests {
+    use super::network_prepare::{LiveUtmMutationPort, NetworkMutationPort};
+    use super::*;
+    use std::path::{Path, PathBuf};
+    use std::time::Duration;
+
+    const NO_SUCH_TOOL: &str = "/e4-no-such-dir/no-such-tool";
+
+    /// Parallel tests in one process share pid + second-resolution clocks, so
+    /// every temp dir also carries a unique sequence number.
+    static INVENTORY_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+    fn unique_temp_dir(tag: &str) -> std::path::PathBuf {
+        let seq = INVENTORY_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "e4-power-guard-{tag}-{}-{}-{seq}",
+            std::process::id(),
+            unix_now()
+        ))
+    }
+
+    /// Temp inventory with two libvirt entries — `linux-x86-client-1`
+    /// (include_in_all=true) and `windows-x86-1` (include_in_all controlled by
+    /// the caller) — against an unresolvable remote URI, so a missed guard
+    /// surfaces as an SSH/virsh failure whose text never mentions E4.
+    fn power_inventory(windows_in_all: bool) -> std::path::PathBuf {
+        let dir = unique_temp_dir("both");
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let path = dir.join("vm_lab_inventory.json");
+        let inventory = format!(
+            r#"{{"version":1,"entries":[
+                {{"alias":"linux-x86-client-1","ssh_target":"10.250.0.9","lab_role":"client","platform":"linux","include_in_all":true,
+                  "controller":{{"type":"libvirt","domain":"linux-x86-client-1","connect_uri":"qemu+ssh://e4-no-such-user@127.0.0.1/system"}}}},
+                {{"alias":"windows-x86-1","ssh_target":"10.250.0.11","lab_role":"client","platform":"windows","include_in_all":{windows_in_all},
+                  "controller":{{"type":"libvirt","domain":"windows-x86-1","connect_uri":"qemu+ssh://e4-no-such-user@127.0.0.1/system"}}}}
+            ]}}"#
+        );
+        std::fs::write(&path, inventory).expect("write temp inventory");
+        path
+    }
+
+    fn cleanup(path: &Path) {
+        std::fs::remove_dir_all(path.parent().expect("temp parent")).ok();
+    }
+
+    #[test]
+    fn protection_rule_edge_cases() {
+        for protected in [
+            "windows-x86-1",
+            "WINDOWS-X86-1",
+            "Windows-X86-1",
+            "windows10",
+            "Windows 11",
+            "WINDOWS-11-LAB",
+        ] {
+            assert!(
+                power_path_guest_is_protected(protected),
+                "{protected:?} must be protected"
+            );
+        }
+        for open in ["linux-x86-client-1", "fedora-x86-1", "winx-1", ""] {
+            assert!(
+                !power_path_guest_is_protected(open),
+                "{open:?} must not be protected"
+            );
+        }
+    }
+
+    #[test]
+    fn id_and_uuid_rule_edge_cases() {
+        for token in [
+            "1",
+            "42",
+            "6f9619ff-8b86-d011-b42d-00c04fc964ff",
+            "6F9619FF-8B86-D011-B42D-00C04FC964FF",
+            "6f9619ff8b86d011b42d00c04fc964ff",
+        ] {
+            assert!(
+                power_path_token_is_id_or_uuid(token),
+                "{token:?} must be treated as id/UUID"
+            );
+        }
+        for name in ["linux-x86-exit-1", "fedora-x86-1", "a1b2c3d4", ""] {
+            assert!(
+                !power_path_token_is_id_or_uuid(name),
+                "{name:?} must not be treated as id/UUID"
+            );
+        }
+    }
+
+    fn validated_aliases(command: &str, aliases: &[&str]) -> Result<(), String> {
+        let owned: Vec<String> = aliases.iter().map(|a| (*a).to_owned()).collect();
+        validate_power_path_vm_aliases(command, &owned)
+    }
+
+    #[test]
+    fn explicit_protected_alias_refuses_the_whole_command() {
+        for command in ["vm-lab-start", "vm-lab-stop", "vm-lab-restart"] {
+            let err = validated_aliases(command, &["windows-x86-1"])
+                .expect_err("protected alias must refuse (E4)");
+            assert!(err.contains(&format!("{command} refused")), "{err}");
+            assert!(err.contains("owner decision E4"), "{err}");
+            assert!(
+                err.contains("owner decision E4: protected guest, refused on every power path"),
+                "{err}"
+            );
+            assert!(err.contains("windows-x86-1"), "{err}");
+            let err = validated_aliases(command, &["linux-x86-client-1", "WINDOWS-11"])
+                .expect_err("one protected alias among valid names must refuse the whole list");
+            assert!(err.contains("owner decision E4"), "{err}");
+            assert!(err.contains("WINDOWS-11"), "{err}");
+        }
+    }
+
+    #[test]
+    fn explicit_id_or_uuid_alias_refuses() {
+        for token in ["42", "6f9619ff-8b86-d011-b42d-00c04fc964ff"] {
+            let err = validated_aliases("vm-lab-start", &[token])
+                .expect_err("id/UUID alias must refuse (E4)");
+            assert!(err.contains("vm-lab-start refused"), "{err}");
+            assert!(err.contains("numeric id or a UUID"), "{err}");
+        }
+    }
+
+    #[test]
+    fn explicit_lab_guests_are_accepted() {
+        validated_aliases(
+            "vm-lab-start",
+            &["linux-x86-client-1", "linux-x86-exit-1", "fedora-x86-1"],
+        )
+        .expect("plain lab guest names must be accepted");
+    }
+
+    #[test]
+    fn resolve_refuses_explicit_protected_alias() {
+        let inventory = power_inventory(true);
+        let err = resolve_power_targets(
+            "vm-lab-start",
+            &inventory,
+            &["windows-x86-1".to_owned()],
+            false,
+        )
+        .expect_err("explicit protected alias must refuse (E4)");
+        assert!(err.contains("vm-lab-start refused"), "{err}");
+        assert!(err.contains("owner decision E4"), "{err}");
+        cleanup(&inventory);
+    }
+
+    #[test]
+    fn resolve_all_drops_protected_and_reports_them() {
+        let inventory = power_inventory(true);
+        let (kept, skipped) = resolve_power_targets("vm-lab-stop", &inventory, &[], true)
+            .expect("--all must resolve (dropping protected entries)");
+        assert_eq!(kept.len(), 1, "only the linux guest may be kept");
+        assert_eq!(kept[0].alias, "linux-x86-client-1");
+        assert_eq!(skipped, vec!["windows-x86-1".to_owned()]);
+        cleanup(&inventory);
+    }
+
+    #[test]
+    fn resolve_passes_non_protected_selection() {
+        let inventory = power_inventory(true);
+        let (kept, skipped) = resolve_power_targets(
+            "vm-lab-start",
+            &inventory,
+            &["linux-x86-client-1".to_owned()],
+            false,
+        )
+        .expect("a non-protected selection must resolve");
+        assert_eq!(kept.len(), 1);
+        assert!(skipped.is_empty());
+        cleanup(&inventory);
+    }
+
+    #[test]
+    fn execute_start_refuses_protected_alias_before_the_utmctl_check() {
+        let inventory = power_inventory(true);
+        // A nonexistent utmctl path proves the E4 guard runs FIRST: a missed
+        // guard would fail with "utmctl binary is not present" instead.
+        let err = execute_ops_vm_lab_start(VmLabStartConfig {
+            inventory_path: inventory.clone(),
+            vm_aliases: vec!["windows-x86-1".to_owned()],
+            select_all: false,
+            utmctl_path: PathBuf::from(NO_SUCH_TOOL),
+            timeout_secs: 5,
+        })
+        .expect_err("protected alias must refuse vm-lab-start (E4)");
+        assert!(err.contains("vm-lab-start refused"), "{err}");
+        assert!(err.contains("owner decision E4"), "{err}");
+        assert!(
+            !err.contains("utmctl"),
+            "guard must fire before the utmctl check: {err}"
+        );
+        cleanup(&inventory);
+    }
+
+    #[test]
+    fn execute_stop_refuses_protected_alias() {
+        let inventory = power_inventory(true);
+        let err = execute_ops_vm_lab_stop(VmLabStopConfig {
+            inventory_path: inventory.clone(),
+            vm_aliases: vec!["windows-x86-1".to_owned()],
+            select_all: false,
+            utmctl_path: PathBuf::from(NO_SUCH_TOOL),
+            timeout_secs: 5,
+        })
+        .expect_err("protected alias must refuse vm-lab-stop (E4)");
+        assert!(err.contains("vm-lab-stop refused"), "{err}");
+        assert!(err.contains("owner decision E4"), "{err}");
+        cleanup(&inventory);
+    }
+
+    #[test]
+    fn execute_start_all_with_only_protected_guests_reports_skips() {
+        // Only the windows entry has include_in_all=true, so --all selects
+        // exactly the protected guest: it must be dropped and reported, with
+        // nothing powered (and no utmctl needed).
+        let inventory = power_inventory_windows_only_in_all();
+        let output = execute_ops_vm_lab_start(VmLabStartConfig {
+            inventory_path: inventory.clone(),
+            vm_aliases: Vec::new(),
+            select_all: true,
+            utmctl_path: PathBuf::from(NO_SUCH_TOOL),
+            timeout_secs: 5,
+        })
+        .expect("--all with only protected guests is Ok (nothing is powered)");
+        assert!(
+            output.contains("skipped (owner decision E4): windows-x86-1 is protected"),
+            "{output}"
+        );
+        assert!(
+            !output.contains("started"),
+            "nothing may be powered: {output}"
+        );
+        cleanup(&inventory);
+    }
+
+    /// Variant where ONLY the windows entry carries include_in_all=true.
+    fn power_inventory_windows_only_in_all() -> std::path::PathBuf {
+        let dir = unique_temp_dir("wonly");
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let path = dir.join("vm_lab_inventory.json");
+        std::fs::write(
+            &path,
+            r#"{"version":1,"entries":[
+                {"alias":"linux-x86-client-1","ssh_target":"10.250.0.9","lab_role":"client","platform":"linux","include_in_all":false,
+                 "controller":{"type":"libvirt","domain":"linux-x86-client-1","connect_uri":"qemu+ssh://e4-no-such-user@127.0.0.1/system"}},
+                {"alias":"windows-x86-1","ssh_target":"10.250.0.11","lab_role":"client","platform":"windows","include_in_all":true,
+                 "controller":{"type":"libvirt","domain":"windows-x86-1","connect_uri":"qemu+ssh://e4-no-such-user@127.0.0.1/system"}}
+            ]}"#,
+        )
+        .expect("write temp inventory");
+        path
+    }
+
+    #[test]
+    fn restart_vm_path_refuses_explicit_protected_alias_before_probes() {
+        // wait_ready=true would normally run utmctl/ssh probes; the E4 guard
+        // must refuse first (no probe, no spawn).
+        let inventory = power_inventory(true);
+        let err = execute_ops_vm_lab_restart(VmLabRestartConfig {
+            inventory_path: inventory.clone(),
+            vm_aliases: vec!["windows-x86-1".to_owned()],
+            raw_targets: Vec::new(),
+            select_all: false,
+            utmctl_path: PathBuf::from(NO_SUCH_TOOL),
+            service: None,
+            wait_ready: true,
+            ssh_port: 22,
+            ready_timeout_secs: 5,
+            ssh_user: None,
+            ssh_identity_file: None,
+            known_hosts_path: None,
+            timeout_secs: 5,
+            json_output: false,
+            report_dir: None,
+        })
+        .expect_err("protected alias must refuse the restart VM path (E4)");
+        assert!(err.contains("vm-lab-restart refused"), "{err}");
+        assert!(err.contains("owner decision E4"), "{err}");
+        cleanup(&inventory);
+    }
+
+    #[test]
+    fn utm_transition_seam_refuses_protected_guest_before_probes() {
+        let err = transition_local_utm_vm_with_process_probe(
+            Path::new(NO_SUCH_TOOL),
+            Path::new(NO_SUCH_TOOL),
+            "Windows11",
+            Path::new("/e4-no-such-dir/Windows11.utm"),
+            "stop",
+            false,
+            Duration::from_secs(1),
+        )
+        .expect_err("protected utm_name must refuse at the transition seam (E4)");
+        assert!(err.contains("owner decision E4"), "{err}");
+        assert!(err.contains("Windows11"), "{err}");
+    }
+
+    #[test]
+    fn virsh_transition_seam_refuses_protected_guest_before_probes() {
+        let err = transition_libvirt_vm(
+            Path::new(NO_SUCH_TOOL),
+            "qemu+ssh://e4-no-such-user@127.0.0.1/system",
+            "windows-x86-1",
+            LibvirtPowerAction::Shutdown,
+            Duration::from_secs(1),
+        )
+        .expect_err("protected domain must refuse at the transition seam (E4)");
+        assert!(err.contains("owner decision E4"), "{err}");
+        assert!(err.contains("windows-x86-1"), "{err}");
+    }
+
+    #[test]
+    fn guest_console_refuses_protected_domain_before_inventory_load() {
+        // A missing inventory file proves the guard runs BEFORE the load: a
+        // missed guard would fail with an inventory error instead.
+        let missing = std::env::temp_dir().join("e4-no-such-inventory.json");
+        let err = execute_ops_vm_lab_guest_console(VmLabGuestConsoleConfig {
+            inventory_path: Some(missing),
+            host_id: "guard-kvm".to_owned(),
+            domain: "windows-x86-1".to_owned(),
+            ..VmLabGuestConsoleConfig::default()
+        })
+        .expect_err("protected domain must refuse guest-console (E4)");
+        assert!(err.contains("vm-lab-guest-console refused"), "{err}");
+        assert!(err.contains("owner decision E4"), "{err}");
+    }
+
+    #[test]
+    fn guest_console_passes_non_protected_domains_through_to_inventory_load() {
+        let missing = std::env::temp_dir().join("e4-no-such-inventory.json");
+        let err = execute_ops_vm_lab_guest_console(VmLabGuestConsoleConfig {
+            inventory_path: Some(missing.clone()),
+            host_id: "guard-kvm".to_owned(),
+            domain: "linux-x86-client-1".to_owned(),
+            ..VmLabGuestConsoleConfig::default()
+        })
+        .expect_err("a non-protected domain must reach the inventory load");
+        assert!(
+            !err.contains("owner decision E4"),
+            "non-protected domains must not be refused by the E4 guard: {err}"
+        );
+    }
+
+    #[test]
+    fn provision_guest_refuses_protected_name_before_inventory_load() {
+        let missing = std::env::temp_dir().join("e4-no-such-inventory.json");
+        let err = execute_ops_vm_lab_provision_guest(VmLabProvisionGuestConfig {
+            inventory_path: Some(missing),
+            host_id: "guard-kvm".to_owned(),
+            name: "windows-x86-1".to_owned(),
+            image: "debian-13.qcow2".to_owned(),
+            ..VmLabProvisionGuestConfig::default()
+        })
+        .expect_err("protected name must refuse provision-guest (E4)");
+        assert!(err.contains("vm-lab-provision-guest refused"), "{err}");
+        assert!(err.contains("owner decision E4"), "{err}");
+    }
+
+    #[test]
+    fn network_prepare_port_refuses_protected_utm_name() {
+        let mut port = LiveUtmMutationPort::new(
+            PathBuf::from(NO_SUCH_TOOL),
+            std::collections::BTreeMap::new(),
+            std::env::temp_dir(),
+        );
+        let err = port
+            .stop_vm("Windows11")
+            .expect_err("protected utm_name must refuse at the port (E4)");
+        assert!(err.contains("owner decision E4"), "{err}");
+        assert!(err.contains("Windows11"), "{err}");
+        let err = port
+            .start_vm("windows-x86-1")
+            .expect_err("protected utm_name must refuse at the port (E4)");
+        assert!(err.contains("owner decision E4"), "{err}");
+    }
+
+    #[test]
+    fn renumber_script_skips_protected_domains_in_the_bounce_loop() {
+        let script = script_template::render_host_renumber_net_script("192.168.121.")
+            .expect("a dotted-quad prefix must render");
+        let script = script.as_str();
+        assert!(
+            script.contains("skipped (owner decision E4)"),
+            "the bounce loop must report protected guests as skipped: {script}"
+        );
+        assert!(
+            script.contains("windows-x86-1|windows*"),
+            "the skip case must match windows-x86-1 exactly and every windows* name: {script}"
+        );
+        // The skip arm must come before the destroy/start calls in the loop.
+        let skip_at = script
+            .find("skipped (owner decision E4)")
+            .expect("skip marker");
+        let loop_at = script.find("for d in").expect("loop head");
+        let destroy_at = script.rfind("destroy \"$d\"").expect("destroy call");
+        assert!(
+            loop_at < skip_at && skip_at < destroy_at,
+            "skip must precede the destroy"
+        );
     }
 }

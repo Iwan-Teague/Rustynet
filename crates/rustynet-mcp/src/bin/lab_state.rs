@@ -4141,20 +4141,20 @@ fn arg_bool(args: Option<&Value>, key: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// Owner decision E4 (2026-11-05): the recovery path must never destroy or
-/// restart the gaming VM. `windows-x86-1` is named exactly and every domain
-/// whose name starts with "windows" is also protected (case-insensitive), so a
-/// renamed or re-cased Windows guest cannot slip past.
-fn recover_domain_is_protected(domain: &str) -> bool {
-    domain.eq_ignore_ascii_case("windows-x86-1")
-        || domain.to_ascii_lowercase().starts_with("windows")
+/// Owner decision E4 (2026-11-05): the gaming VM must never be powered on,
+/// off or restarted on ANY power path. `windows-x86-1` is named exactly and
+/// every guest whose name starts with "windows" is also protected
+/// (case-insensitive), so a renamed or re-cased Windows guest cannot slip past.
+fn power_path_guest_is_protected(name: &str) -> bool {
+    name.eq_ignore_ascii_case("windows-x86-1") || name.to_ascii_lowercase().starts_with("windows")
 }
 
-/// virsh resolves a domain argument by name, numeric id or UUID, so a bare id or
-/// UUID could address a protected guest without ever matching the name rules
-/// above (independent review F1). Only plain domain names are accepted.
-fn recover_domain_token_is_id_or_uuid(domain: &str) -> bool {
-    let bytes = domain.as_bytes();
+/// virsh (and utmctl) can resolve a guest argument by numeric id or UUID, so a
+/// bare id or UUID could address a protected guest without ever matching the
+/// name rules above (independent review F1). Only plain guest names are
+/// accepted on power paths.
+fn power_path_token_is_id_or_uuid(token: &str) -> bool {
+    let bytes = token.as_bytes();
     let all_digits = !bytes.is_empty() && bytes.iter().all(|b| b.is_ascii_digit());
     let dashed_uuid = bytes.len() == 36
         && bytes.iter().enumerate().all(|(i, b)| match i {
@@ -4163,6 +4163,18 @@ fn recover_domain_token_is_id_or_uuid(domain: &str) -> bool {
         });
     let raw_uuid = bytes.len() == 32 && bytes.iter().all(|b| b.is_ascii_hexdigit());
     all_digits || dashed_uuid || raw_uuid
+}
+
+/// Owner decision E4 (2026-11-05): the recovery path must never destroy or
+/// restart the gaming VM. Same protection rule as every power path.
+fn recover_domain_is_protected(domain: &str) -> bool {
+    power_path_guest_is_protected(domain)
+}
+
+/// virsh resolves a domain argument by name, numeric id or UUID — same rule as
+/// every power path.
+fn recover_domain_token_is_id_or_uuid(domain: &str) -> bool {
+    power_path_token_is_id_or_uuid(domain)
 }
 
 /// Owner decision E4 guard for the REMOTE arm of `recover_stuck_vms`: the
@@ -4193,6 +4205,32 @@ fn validate_recover_stuck_vms_remote_domains(host: &str, domains: &[String]) -> 
                 "recover_stuck_vms refused (owner decision E4): alias {domain:?} is \
                  protected — windows-x86-1 and every domain whose name starts with \
                  \"windows\" is never destroyed or restarted (force does not override)"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Owner decision E4 guard for the MCP power tools (power_on_vm, power_off_vm,
+/// restart_vm, provision_guest): every explicit alias/name must be a plain
+/// guest name; a protected name refuses the whole call BEFORE the CLI is
+/// spawned. The CLI layer enforces the same rule on its own power paths.
+fn validate_power_path_aliases(command: &str, aliases: &[String]) -> Result<(), String> {
+    for alias in aliases {
+        if power_path_token_is_id_or_uuid(alias) {
+            return Err(format!(
+                "{command} refused (owner decision E4): alias {alias:?} is a numeric id \
+                 or a UUID — virsh and utmctl resolve those to a domain by id, which \
+                 could address a protected guest without matching its name; pass the \
+                 guest name"
+            ));
+        }
+        if power_path_guest_is_protected(alias) {
+            return Err(format!(
+                "{command} refused (owner decision E4): alias {alias:?} is protected \
+                 (owner decision E4: protected guest, refused on every power path) — \
+                 windows-x86-1 and every guest whose name starts with \"windows\" is \
+                 never powered on, off or restarted (force does not override)"
             ));
         }
     }
@@ -5562,6 +5600,13 @@ impl McpServer for LabStateServer {
                 let Some(name) = arg_str(args, "name") else {
                     return tool_error("provision_guest requires `name`");
                 };
+                // Owner decision E4: a new/replaced guest must never take a
+                // protected name (virt-install boots it) — refuse even for
+                // dry_run, before the CLI is spawned.
+                if let Err(err) = validate_power_path_aliases("provision_guest", &[name.to_owned()])
+                {
+                    return tool_error(&err);
+                }
                 let Some(image) = arg_str(args, "image") else {
                     return tool_error(
                         "provision_guest requires `image` (a base image filename in the host's pool)",
@@ -5714,6 +5759,13 @@ impl McpServer for LabStateServer {
                 if aliases.is_empty() {
                     return tool_error("At least one alias is required");
                 }
+                // Owner decision E4: refuse a protected alias before the CLI
+                // (and its probes) is ever spawned.
+                if !(aliases.len() == 1 && aliases.first().is_some_and(|a| a == "--all"))
+                    && let Err(err) = validate_power_path_aliases("restart_vm", &aliases)
+                {
+                    return tool_error(&err);
+                }
                 let ssh_key = default_ssh_identity();
                 let kh = default_known_hosts();
                 let mut extra: Vec<&str> = Vec::new();
@@ -5744,6 +5796,13 @@ impl McpServer for LabStateServer {
                 if aliases.is_empty() {
                     return tool_error("At least one alias (or ['--all']) is required");
                 }
+                // Owner decision E4: refuse a protected alias before the CLI
+                // (and its probes) is ever spawned.
+                if !(aliases.len() == 1 && aliases.first().is_some_and(|a| a == "--all"))
+                    && let Err(err) = validate_power_path_aliases("power_on_vm", &aliases)
+                {
+                    return tool_error(&err);
+                }
                 let mut extra: Vec<&str> = Vec::new();
                 if let [only] = aliases.as_slice()
                     && only == "--all"
@@ -5762,6 +5821,13 @@ impl McpServer for LabStateServer {
                 let aliases = string_array(args, "aliases");
                 if aliases.is_empty() {
                     return tool_error("At least one alias (or ['--all']) is required");
+                }
+                // Owner decision E4: refuse a protected alias before the CLI
+                // (and its probes) is ever spawned; force never overrides.
+                if !(aliases.len() == 1 && aliases.first().is_some_and(|a| a == "--all"))
+                    && let Err(err) = validate_power_path_aliases("power_off_vm", &aliases)
+                {
+                    return tool_error(&err);
                 }
                 let mut extra: Vec<&str> = Vec::new();
                 if let [only] = aliases.as_slice()
@@ -12110,5 +12176,109 @@ mod recover_guard_e4_tests {
             )
             .is_ok()
         );
+    }
+}
+
+/// Owner decision E4 (2026-11-05): the power tools (`power_on_vm`,
+/// `power_off_vm`, `restart_vm`, `provision_guest`) must refuse a protected
+/// guest BEFORE the CLI is spawned — the guard text names the tool and E4. The
+/// wiring tests go through `call_tool`, so removing a guard call makes the
+/// tool fall through to `run_ops`/`run_ops_with_inventory`, whose error (a CLI
+/// spawn/inventory failure) never carries the E4 text asserted here.
+#[cfg(test)]
+mod power_guard_e4_tests {
+    use super::*;
+
+    fn refused_text(tool: &str, args: Value) -> String {
+        let result = LabStateServer {
+            repo_root: std::env::temp_dir(),
+            jobs: Mutex::new(HashMap::new()),
+            job_seq: AtomicU64::new(0),
+        }
+        .call_tool(tool, Some(args));
+        assert!(
+            result.is_error.unwrap_or(false),
+            "{tool} must refuse, got: {:?}",
+            result.content
+        );
+        let text = result.content[0].text.clone();
+        assert!(
+            text.contains(&format!("{tool} refused")),
+            "expected {tool}'s own E4 refusal, got: {text}"
+        );
+        text
+    }
+
+    #[test]
+    fn power_on_vm_refuses_the_gaming_vm() {
+        let text = refused_text("power_on_vm", json!({"aliases": ["windows-x86-1"]}));
+        assert!(text.contains("owner decision E4"), "{text}");
+        assert!(
+            text.contains("owner decision E4: protected guest, refused on every power path"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn power_off_vm_refuses_cased_and_prefixed_windows_guests() {
+        for alias in ["WINDOWS-X86-1", "Windows-Server-2022"] {
+            let text = refused_text("power_off_vm", json!({"aliases": [alias], "force": true}));
+            assert!(text.contains("owner decision E4"), "{text}");
+            assert!(text.contains(alias), "{text}");
+            assert!(text.contains("force does not override"), "{text}");
+        }
+    }
+
+    #[test]
+    fn restart_vm_refuses_a_mixed_list_and_id_tokens() {
+        let text = refused_text(
+            "restart_vm",
+            json!({"aliases": ["linux-x86-exit-1", "WINDOWS-11"]}),
+        );
+        assert!(text.contains("owner decision E4"), "{text}");
+        assert!(text.contains("WINDOWS-11"), "{text}");
+        let text = refused_text("restart_vm", json!({"aliases": ["linux-x86-exit-1", "42"]}));
+        assert!(text.contains("numeric id or a UUID"), "{text}");
+        let text = refused_text(
+            "restart_vm",
+            json!({"aliases": ["6f9619ff-8b86-d011-b42d-00c04fc964ff"]}),
+        );
+        assert!(text.contains("numeric id or a UUID"), "{text}");
+    }
+
+    #[test]
+    fn provision_guest_refuses_a_protected_name() {
+        let text = refused_text(
+            "provision_guest",
+            json!({"host": "ubuntu-kvm-1", "name": "windows-x86-1", "image": "debian-13.qcow2"}),
+        );
+        assert!(text.contains("owner decision E4"), "{text}");
+        assert!(text.contains("windows-x86-1"), "{text}");
+    }
+
+    #[test]
+    fn power_alias_validator_edge_cases() {
+        let owned =
+            |names: &[&str]| -> Vec<String> { names.iter().map(|n| (*n).to_owned()).collect() };
+        validate_power_path_aliases("power_on_vm", &owned(&["linux-x86-exit-1", "fedora-x86-1"]))
+            .expect("plain lab guest names must be accepted");
+        // "--all" as a single marker is accepted by the validator itself; the
+        // handlers route it to the CLI's --all path (which drops protected
+        // entries), and the guard skip for it is handler logic, not the
+        // validator's.
+        validate_power_path_aliases("power_on_vm", &owned(&["--all"]))
+            .expect("the bare --all marker is not a guest name");
+        for refused in [
+            "Windows11",
+            "windows-x86-1",
+            "WINDOWS-X86-1",
+            "1",
+            "6f9619ff-8b86-d011-b42d-00c04fc964ff",
+            "6f9619ff8b86d011b42d00c04fc964ff",
+        ] {
+            let err = validate_power_path_aliases("power_off_vm", &owned(&[refused]))
+                .expect_err("must be refused");
+            assert!(err.contains("owner decision E4"), "{refused}: {err}");
+        }
     }
 }
