@@ -4964,6 +4964,20 @@ fn power_path_token_is_id_or_uuid(token: &str) -> bool {
     all_digits || dashed_uuid || raw_uuid
 }
 
+/// The only guest tokens a power path accepts are plain names: `[A-Za-z0-9_-]`, not starting with `-`.
+/// virsh parses a padded, signed or empty token as a domain id (`" 1"`, `"+1"`) and a leading dash as an
+/// option, either of which could address a protected guest without matching its name (independent review
+/// of the F1 guard, findings 8 and 9). Every inventory alias and provisioned guest already fits this.
+fn power_path_token_is_plain_name(token: &str) -> bool {
+    let bytes = token.as_bytes();
+    bytes
+        .first()
+        .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+}
+
 /// Owner decision E4 (2026-11-05): the recovery path must never destroy or
 /// restart the gaming VM. Same protection rule as every power path.
 fn recover_domain_is_protected(domain: &str) -> bool {
@@ -4992,6 +5006,14 @@ fn ensure_guest_not_protected_for_power(
              or a UUID — virsh and utmctl resolve those to a domain by id, which \
              could address a protected guest without matching its name; pass the \
              guest name"
+        ));
+    }
+    if !power_path_token_is_plain_name(token) {
+        return Err(format!(
+            "{command} refused (owner decision E4): {what} {token:?} is not a plain guest \
+             name (letters, digits, '_' and '-', not starting with '-') — virsh and utmctl \
+             would parse a signed, padded or empty token as a domain id or an option, \
+             which could address a protected guest without matching its name"
         ));
     }
     if power_path_guest_is_protected(token) {
@@ -5035,6 +5057,15 @@ fn validate_recover_host_vms_domains(host_id: &str, domains: &[String]) -> Resul
                  is a numeric id or a UUID — virsh resolves those to a domain by id, which \
                  could address a protected guest without matching its name; pass the \
                  domain name"
+            ));
+        }
+        if !power_path_token_is_plain_name(domain) {
+            return Err(format!(
+                "vm-lab-recover-host-vms refused (owner decision E4): domain {domain:?} \
+                 is not a plain guest name (letters, digits, '_' and '-', not starting \
+                 with '-') — virsh would parse a signed, padded or empty token as a \
+                 domain id or an option, which could address a protected guest without \
+                 matching its name"
             ));
         }
         if recover_domain_is_protected(domain) {
@@ -61777,6 +61808,55 @@ mod power_guard_e4_tests {
 
     fn cleanup(path: &Path) {
         std::fs::remove_dir_all(path.parent().expect("temp parent")).ok();
+    }
+
+    #[test]
+    fn tokens_virsh_could_parse_as_an_id_or_option_are_refused_and_plain_names_pass() {
+        for bad in [
+            "",
+            " 1",
+            "1 ",
+            "+1",
+            "-1",
+            "-oProxyCommand=id",
+            "--all",
+            "a b",
+            "a;b",
+            "a\tb",
+            "a\nb",
+            "é",
+            "a.b",
+            "٣",
+        ] {
+            let r = ensure_guest_not_protected_for_power("vm-lab-start", bad, "alias");
+            let err = r.expect_err(&format!("{bad:?} must be refused"));
+            assert!(err.contains("owner decision E4"), "{bad:?}: {err}");
+            assert!(
+                validate_recover_host_vms_domains("h", &[bad.to_owned()]).is_err(),
+                "recover validator must refuse {bad:?}"
+            );
+        }
+        // Digits keep the id message; a plain 33/37-character near-UUID is a legal name.
+        let err = ensure_guest_not_protected_for_power("c", "0", "alias").unwrap_err();
+        assert!(err.contains("numeric id or a UUID"), "{err}");
+        for ok in [
+            "linux-x86-client-1",
+            "fedora-x86-1",
+            "a1b2c3d4",
+            "_",
+            "0x1",
+            "6f9619ff-8b86-d011-b42d-00c04fc964fff-",
+            "6f9619ff8b86d011b42d00c04fc964fff",
+        ] {
+            assert!(
+                ensure_guest_not_protected_for_power("c", ok, "alias").is_ok(),
+                "{ok:?} must pass"
+            );
+            assert!(
+                validate_recover_host_vms_domains("h", &[ok.to_owned()]).is_ok(),
+                "recover must pass {ok:?}"
+            );
+        }
     }
 
     #[test]

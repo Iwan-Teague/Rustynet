@@ -4165,6 +4165,20 @@ fn power_path_token_is_id_or_uuid(token: &str) -> bool {
     all_digits || dashed_uuid || raw_uuid
 }
 
+/// The only guest tokens a power path accepts are plain names: `[A-Za-z0-9_-]`, not starting with `-`.
+/// virsh parses a padded, signed or empty token as a domain id (`" 1"`, `"+1"`) and a leading dash as an
+/// option, either of which could address a protected guest without matching its name (independent review
+/// of the F1 guard, findings 8 and 9). Every inventory alias and provisioned guest already fits this.
+fn power_path_token_is_plain_name(token: &str) -> bool {
+    let bytes = token.as_bytes();
+    bytes
+        .first()
+        .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+}
+
 /// Owner decision E4 (2026-11-05): the recovery path must never destroy or
 /// restart the gaming VM. Same protection rule as every power path.
 fn recover_domain_is_protected(domain: &str) -> bool {
@@ -4200,6 +4214,15 @@ fn validate_recover_stuck_vms_remote_domains(host: &str, domains: &[String]) -> 
                  domain name"
             ));
         }
+        if !power_path_token_is_plain_name(domain) {
+            return Err(format!(
+                "recover_stuck_vms refused (owner decision E4): alias {domain:?} is not \
+                 a plain guest name (letters, digits, '_' and '-', not starting with \
+                 '-') — virsh would parse a signed, padded or empty token as a domain id \
+                 or an option, which could address a protected guest without matching \
+                 its name"
+            ));
+        }
         if recover_domain_is_protected(domain) {
             return Err(format!(
                 "recover_stuck_vms refused (owner decision E4): alias {domain:?} is \
@@ -4223,6 +4246,14 @@ fn validate_power_path_aliases(command: &str, aliases: &[String]) -> Result<(), 
                  or a UUID — virsh and utmctl resolve those to a domain by id, which \
                  could address a protected guest without matching its name; pass the \
                  guest name"
+            ));
+        }
+        if !power_path_token_is_plain_name(alias) {
+            return Err(format!(
+                "{command} refused (owner decision E4): alias {alias:?} is not a plain \
+                 guest name (letters, digits, '_' and '-', not starting with '-') — virsh \
+                 and utmctl would parse a signed, padded or empty token as a domain id or \
+                 an option, which could address a protected guest without matching its name"
             ));
         }
         if power_path_guest_is_protected(alias) {
@@ -12210,6 +12241,47 @@ mod power_guard_e4_tests {
     }
 
     #[test]
+    fn tokens_virsh_could_parse_as_an_id_or_option_are_refused_and_plain_names_pass() {
+        for bad in [
+            "",
+            " 1",
+            "1 ",
+            "+1",
+            "-1",
+            "-oProxyCommand=id",
+            "--all",
+            "a b",
+            "a;b",
+            "a\tb",
+            "a\nb",
+            "é",
+            "a.b",
+            "٣",
+        ] {
+            let err = validate_power_path_aliases("power_on_vm", &[bad.to_owned()])
+                .expect_err(&format!("{bad:?} must be refused"));
+            assert!(err.contains("owner decision E4"), "{bad:?}: {err}");
+            assert!(
+                validate_recover_stuck_vms_remote_domains("h", &[bad.to_owned()]).is_err(),
+                "recover validator must refuse {bad:?}"
+            );
+        }
+        for ok in [
+            "linux-x86-client-1",
+            "fedora-x86-1",
+            "a1b2c3d4",
+            "_x",
+            "0x1",
+        ] {
+            assert!(validate_power_path_aliases("power_on_vm", &[ok.to_owned()]).is_ok());
+            assert!(validate_recover_stuck_vms_remote_domains("h", &[ok.to_owned()]).is_ok());
+        }
+        // End to end through the tool: a padded id never reaches the CLI.
+        let text = refused_text("power_on_vm", json!({"aliases": [" 1"]}));
+        assert!(text.contains("not a plain guest name"), "{text}");
+    }
+
+    #[test]
     fn power_on_vm_refuses_the_gaming_vm() {
         let text = refused_text("power_on_vm", json!({"aliases": ["windows-x86-1"]}));
         assert!(text.contains("owner decision E4"), "{text}");
@@ -12262,12 +12334,13 @@ mod power_guard_e4_tests {
             |names: &[&str]| -> Vec<String> { names.iter().map(|n| (*n).to_owned()).collect() };
         validate_power_path_aliases("power_on_vm", &owned(&["linux-x86-exit-1", "fedora-x86-1"]))
             .expect("plain lab guest names must be accepted");
-        // "--all" as a single marker is accepted by the validator itself; the
-        // handlers route it to the CLI's --all path (which drops protected
-        // entries), and the guard skip for it is handler logic, not the
-        // validator's.
-        validate_power_path_aliases("power_on_vm", &owned(&["--all"]))
-            .expect("the bare --all marker is not a guest name");
+        // "--all" is not a guest name, so the validator itself refuses it (fail
+        // closed). The power_on_vm / power_off_vm / restart_vm handlers never
+        // hand the bare ["--all"] marker to the validator: they route it to the
+        // CLI's --all path, which drops protected entries and reports them.
+        let err = validate_power_path_aliases("power_on_vm", &owned(&["--all"]))
+            .expect_err("the validator is strict: --all is not a plain guest name");
+        assert!(err.contains("not a plain guest name"), "{err}");
         for refused in [
             "Windows11",
             "windows-x86-1",
