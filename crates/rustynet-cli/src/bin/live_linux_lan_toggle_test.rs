@@ -419,6 +419,7 @@ fn run() -> Result<(), String> {
             ("NODES_SPEC", &nodes_spec),
             ("ALLOW_SPEC", &allow_spec),
             ("ASSIGNMENTS_SPEC", &assignments_spec),
+            ("BUNDLE_TTL_SECS", LAN_TOGGLE_ASSIGNMENT_TTL_SECS),
         ],
     )?;
     logger.line(format!(
@@ -1746,6 +1747,17 @@ fn quote_env_value(value: &str) -> Result<String, String> {
     Ok(escaped)
 }
 
+/// katana-xnet-1217/-1218 root cause: the issuer defaults to a 300 s
+/// assignment TTL, so the toggle's one-shot mints (`rn_issue_lan.env`) and
+/// its node-local refresh env all hand out five-minute bundles. The stage
+/// disarms the refresh timer on exit, leaving the LAST mint on disk; the
+/// chaos clock attack then restarts the exit daemon more than 300 s after
+/// that mint and the startup preflight fails closed with `auto tunnel
+/// preflight failed: auto-tunnel bundle is stale` (exit 65). Pin the lab
+/// mint to a day, matching distribute_assignments (86400) and the two-hop
+/// pin of d6972962e; the daemon-side staleness check stays untouched.
+const LAN_TOGGLE_ASSIGNMENT_TTL_SECS: &str = "86400";
+
 fn write_assignment_refresh_env(
     path: &Path,
     target_node_id: &str,
@@ -1765,7 +1777,10 @@ fn write_assignment_refresh_env(
             "RUSTYNET_ASSIGNMENT_SIGNING_SECRET_PASSPHRASE_FILE",
             "/run/credentials/rustynetd-assignment-refresh.service/signing_key_passphrase",
         ),
-        ("RUSTYNET_ASSIGNMENT_TTL_SECS", "300"),
+        (
+            "RUSTYNET_ASSIGNMENT_TTL_SECS",
+            LAN_TOGGLE_ASSIGNMENT_TTL_SECS,
+        ),
         ("RUSTYNET_ASSIGNMENT_MIN_REMAINING_SECS", "180"),
     ];
     let exit_node_storage;
@@ -4769,6 +4784,48 @@ verification failed.";
                 .count(),
             2,
             "success path and Drop backstop each clear the snapshots exactly once"
+        );
+    }
+
+    /// katana-xnet-1217/-1218: the toggle's node-local refresh env must mint
+    /// a long-lived assignment bundle. A 300 s TTL (the old literal) expires
+    /// under the chaos clock attack's later daemon restart, which fails the
+    /// startup preflight fail-closed with a stale-bundle exit 65.
+    #[test]
+    fn assignment_refresh_env_pins_lab_bundle_ttl() {
+        let transport = fake_transport_ctx("w11-refresh-ttl");
+        let env_local = transport.scratch.join("assignment-refresh-exit.env");
+        crate::write_assignment_refresh_env(
+            &env_local,
+            "exit-node",
+            "nodes-spec-value",
+            "allow-spec-value",
+            None,
+        )
+        .expect("write refresh env");
+
+        let body = std::fs::read_to_string(&env_local).expect("read refresh env back");
+        assert!(
+            body.contains("RUSTYNET_ASSIGNMENT_TTL_SECS=\"86400\"\n"),
+            "refresh env must pin a day-long assignment TTL, got:\n{body}"
+        );
+    }
+
+    /// Same pin for the one-shot issue env `run()` mints from: the issuer
+    /// defaults BUNDLE_TTL_SECS to 300 s, and every refresh cycle re-mints
+    /// from THIS env — the last refresh mint is the bundle on disk when the
+    /// stage disarms the timer and returns.
+    #[test]
+    fn issue_env_pins_bundle_ttl_for_every_refresh_reissue() {
+        let source = include_str!("live_linux_lan_toggle_test.rs");
+        let run_start = source.find("\nfn run(").expect("run() must exist");
+        let issue = source[run_start..]
+            .find("let issue_env = ctx.work_dir.join(\"rn_issue_lan.env\");")
+            .expect("run() must build the one-shot issue env");
+        let window = &source[run_start + issue..run_start + issue + 600];
+        assert!(
+            window.contains("(\"BUNDLE_TTL_SECS\", LAN_TOGGLE_ASSIGNMENT_TTL_SECS)"),
+            "the one-shot issue env (and every refresh re-mint from it) must pin BUNDLE_TTL_SECS:\n{window}"
         );
     }
 }
