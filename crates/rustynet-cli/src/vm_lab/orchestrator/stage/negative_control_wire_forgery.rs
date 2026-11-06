@@ -1462,12 +1462,20 @@ awk -v s="$since" -v u="$until" '$1+0 >= s+0 && (u == "" || $1+0 <= u+0)' "$WF_F
             // and the superseded datagram's line at ...994.075, i.e. 75 ms
             // into the second the old `--until @$(date +%s)` bound could still
             // be sitting in (the script runs well under a second after it).
+            // A third line, 5.4 s after the superseded one, stands for a stray:
+            // it makes the bounded and the open-ended window distinguishable,
+            // so the intended widening is pinned rather than implied.
             let fixture = "1793943987.554224 h rustynetd[1]: gossip_recv_error reason=a\n\
-1793943994.074681 h rustynetd[1]: gossip_recv_error reason=b\n";
+1793943994.074681 h rustynetd[1]: gossip_recv_error reason=b\n\
+1793943999.500000 h rustynetd[1]: gossip_recv_error reason=c\n";
             // Forged window [t0, mid=994] holds ONLY the forged line.
             assert_eq!(run_poll_hits(fixture, "1793943987 1793943994"), "1");
-            // Superseded window [mid, open) holds the late-in-second line.
-            assert_eq!(run_poll_hits(fixture, "1793943994 \"\""), "1");
+            // A window bounded at the next whole second holds only the
+            // superseded line (the old floored bound, had it been a second later).
+            assert_eq!(run_poll_hits(fixture, "1793943994 1793943995"), "1");
+            // Superseded window [mid, open) holds the late-in-second line AND
+            // everything after it up to the end of the poll.
+            assert_eq!(run_poll_hits(fixture, "1793943994 \"\""), "2");
         }
 
         #[test]
