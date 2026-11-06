@@ -258,12 +258,23 @@ fi
     /// the line at …994.075 vs a bound of @994; the verdict label keeps the
     /// historical `[mid,now]` text). Every value arrives as an argv element;
     /// the body is a fixed literal.
+    ///
+    /// The IPC helper sets BOTH socat timeouts. `-T` is the inactivity
+    /// timeout; `-t` is the half-close grace: once stdin reaches EOF (the
+    /// helper pipes ONE request line and closes) socat waits at most `-t`
+    /// seconds, DEFAULT 0.5 s, for the peer's reply before it exits. A daemon
+    /// that takes longer than that to answer (a busy main loop draining the
+    /// just-sent gossip datagram while it verifies the forged update) produced
+    /// an EMPTY reply and a bogus WF-C inversion (katana-xnet-1233: the forged
+    /// apply returned `reply=`, the same daemon pid answered WF-D/WF-E and its
+    /// state stayed immobile). With `-t 10` the wait matches `-T 10`. An empty
+    /// reply still fails adjudication: it is never read as a rejection.
     pub(crate) const TARGET_ATTACK_SCRIPT: &str = r#"set -u
 sock="$1"; t0="$2"; snap="$3"; wm="$4"; mlog="$5"; forged_b64="$6"; superseded_b64="$7"; gossip_b64="$8"; mid="$9"
 command -v socat >/dev/null 2>&1 || { echo "wf_error_no_socat=1"; exit 3; }
 command -v sudo >/dev/null 2>&1 || { echo "wf_error_no_sudo=1"; exit 3; }
 command -v journalctl >/dev/null 2>&1 || { echo "wf_error_no_journalctl=1"; exit 3; }
-ipc() { printf '%s\n' "$2" | sudo socat -T 10 - UNIX-CONNECT:"$sock"; }
+ipc() { printf '%s\n' "$2" | sudo socat -t 10 -T 10 - UNIX-CONNECT:"$sock"; }
 echo "wf_ipc_forged=$(ipc x "membership apply $forged_b64")"
 echo "wf_ipc_superseded=$(ipc x "membership apply $superseded_b64")"
 echo "wf_ipc_gossip=$(ipc x "gossip push $gossip_b64")"
@@ -1249,6 +1260,31 @@ echo "wf_log_sha=$(hash_file "$mlog")"
 
         fn hex_encode(bytes: &[u8]) -> String {
             bytes.iter().map(|b| format!("{b:02x}")).collect()
+        }
+
+        /// katana-xnet-1233: socat's half-close grace (`-t`) defaults to 0.5 s, so
+        /// a daemon reply slower than that came back EMPTY and WF-C inverted.
+        /// Every IPC call in the attack script must wait as long as `-T`.
+        #[test]
+        fn target_attack_script_ipc_helper_waits_for_the_reply_after_stdin_eof() {
+            let helper = wire_forgery::TARGET_ATTACK_SCRIPT
+                .lines()
+                .find(|l| l.starts_with("ipc() {"))
+                .expect("the attack script defines the ipc helper");
+            assert!(
+                helper.contains("socat -t 10 -T 10 - UNIX-CONNECT:"),
+                "ipc helper must set the socat half-close grace -t as well as -T: {helper}"
+            );
+            // Every socat invocation that talks to the IPC socket goes through the
+            // helper: a bare `socat ... UNIX-CONNECT` elsewhere would bypass it.
+            let direct = wire_forgery::TARGET_ATTACK_SCRIPT
+                .lines()
+                .filter(|l| l.contains("UNIX-CONNECT"))
+                .count();
+            assert_eq!(
+                direct, 1,
+                "only the ipc helper may connect to the IPC socket"
+            );
         }
 
         #[test]
