@@ -349,6 +349,15 @@ pub fn is_floor_table(family: &str, name: &str) -> bool {
 /// reordered rule, a widened exception, a forbidden exemption, or a
 /// truncated/empty/unparseable listing — is a typed [`FloorViolation`].
 /// Never returns `Ok` on text it cannot fully walk.
+///
+/// # Caller contract
+///
+/// Callers MUST pass the output of PLAIN
+/// `nft list table inet rustynet_protected_dns` — never `nft -a list
+/// table ...`: handle annotations (`# handle N` appended to the table,
+/// chain and rule lines) are extra text this verifier does not parse, so
+/// an `nft -a` listing is REJECTED, fail closed
+/// ([`FloorViolation::TruncatedListing`]).
 pub fn assert_effective_floor(listing: &str) -> Result<(), FloorViolation> {
     let saw = |line: &str| line.trim().to_owned();
     let mut lines = listing.lines().map(str::trim).filter(|l| !l.is_empty());
@@ -435,13 +444,25 @@ pub fn assert_effective_floor(listing: &str) -> Result<(), FloorViolation> {
                 if kind != "filter" || hook != FLOOR_HOOK {
                     return Err(FloorViolation::WrongHook { saw: saw(line) });
                 }
-                let priority = priority.trim_end_matches(';');
+                // Each field carries at most ONE optional `;` terminator
+                // (the real nft print shape `priority raw;` /
+                // `priority -300;` / `policy accept;`); anything more
+                // (`;;`) is not the reviewed header text and fails the
+                // exact comparison below.
+                let priority = match priority.strip_suffix(';') {
+                    Some(stripped) => stripped,
+                    None => priority,
+                };
                 if priority != FLOOR_PRIORITY.to_string()
                     && priority != FLOOR_PRIORITY_LISTING_ALIAS
                 {
                     return Err(FloorViolation::WrongPriority { saw: saw(line) });
                 }
-                if policy.trim_end_matches(';') != FLOOR_POLICY {
+                let policy = match policy.strip_suffix(';') {
+                    Some(stripped) => stripped,
+                    None => policy,
+                };
+                if policy != FLOOR_POLICY {
                     return Err(FloorViolation::WrongPolicy { saw: saw(line) });
                 }
                 header_verified = true;
@@ -492,7 +513,10 @@ pub fn assert_effective_floor(listing: &str) -> Result<(), FloorViolation> {
         // The surplus rule is classified, not just counted: an extra
         // accept/exemption rule is named as forbidden even when the four
         // reviewed rules are all present and correct.
-        let extra = normalized.get(expected.len()).cloned().unwrap_or_default();
+        let extra = match normalized.get(expected.len()) {
+            Some(extra) => extra.clone(),
+            None => String::new(),
+        };
         return Err(match classify_rule_mismatch(&extra) {
             FloorViolation::ExtraRule { saw } => FloorViolation::ExtraRule { saw },
             specific => specific,
@@ -943,6 +967,139 @@ table inet rustynet_protected_dns {\n\
     }
 
     #[test]
+    fn repeated_chain_header_terminators_are_rejected() {
+        // At most ONE optional `;` terminator per header field is stripped,
+        // so a doubled `;;` is NOT the reviewed header text: the field keeps
+        // its leftover `;` and the exact-equality check fails. Real nft
+        // never prints this; accepting it would weaken the "exactly the
+        // reviewed header" property.
+        let cases = [
+            (
+                "type filter hook output priority -300;; policy accept;",
+                Err(FloorViolation::WrongPriority {
+                    saw: "type filter hook output priority -300;; policy accept;".into(),
+                }),
+            ),
+            (
+                "type filter hook output priority -300; policy accept;;",
+                Err(FloorViolation::WrongPolicy {
+                    saw: "type filter hook output priority -300; policy accept;;".into(),
+                }),
+            ),
+            (
+                "type filter hook output priority -300;; policy accept;;",
+                Err(FloorViolation::WrongPriority {
+                    saw: "type filter hook output priority -300;; policy accept;;".into(),
+                }),
+            ),
+        ];
+        for (header, expected) in cases {
+            let listing = good_listing().replacen(
+                "type filter hook output priority -300; policy accept;",
+                header,
+                1,
+            );
+            assert_eq!(
+                assert_effective_floor(&listing),
+                expected,
+                "doubled header terminators in {header:?} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn lookalike_identities_are_rejected_exactly() {
+        // Exact-equality pins for every identity field: a prefix-lookalike
+        // (or a superstring of the reviewed value) must stay Err, each with
+        // the named violation. Each case goes RED under the matching
+        // `==` -> `starts_with` mutant of the field's check.
+        let cases: [(&str, String, FloorViolation); 6] = [
+            (
+                // family mutant `family.starts_with("inet")` accepts this.
+                "family inet6 lookalike",
+                good_listing().replacen("table inet", "table inet6", 1),
+                FloorViolation::WrongFamily {
+                    saw: "inet6".into(),
+                },
+            ),
+            (
+                // Not `inet` and not a prefix of any accepted family.
+                "family ip6 lookalike",
+                good_listing().replacen("table inet", "table ip6", 1),
+                FloorViolation::WrongFamily { saw: "ip6".into() },
+            ),
+            (
+                // table mutant `name.starts_with(FLOOR_TABLE)` accepts this.
+                "table suffix lookalike",
+                good_listing().replacen(
+                    "table inet rustynet_protected_dns {",
+                    "table inet rustynet_protected_dns_extra {",
+                    1,
+                ),
+                FloorViolation::WrongTable {
+                    saw: "rustynet_protected_dns_extra".into(),
+                },
+            ),
+            (
+                // priority mutant `priority.starts_with("-300")` accepts this.
+                "priority -3000 superstring",
+                good_listing().replacen("priority -300;", "priority -3000;", 1),
+                FloorViolation::WrongPriority {
+                    saw: "type filter hook output priority -3000; policy accept;".into(),
+                },
+            ),
+            (
+                // Same mutant accepts this non-numeric superstring too.
+                "priority -300junk superstring",
+                good_listing().replacen("priority -300;", "priority -300junk;", 1),
+                FloorViolation::WrongPriority {
+                    saw: "type filter hook output priority -300junk; policy accept;".into(),
+                },
+            ),
+            (
+                // policy mutant `policy.starts_with("accept")` accepts this.
+                "policy acceptfoo superstring",
+                good_listing().replacen("policy accept;", "policy acceptfoo;", 1),
+                FloorViolation::WrongPolicy {
+                    saw: "type filter hook output priority -300; policy acceptfoo;".into(),
+                },
+            ),
+        ];
+        for (what, listing, expected) in cases {
+            assert_eq!(
+                assert_effective_floor(&listing),
+                Err(expected),
+                "{what} must be rejected with its named violation"
+            );
+        }
+    }
+
+    #[test]
+    fn handle_annotated_listing_is_rejected() {
+        // Callers MUST verify the output of PLAIN
+        // `nft list table inet rustynet_protected_dns`, never
+        // `nft -a list table ...`: handle annotations (`# handle N`) on the
+        // table/chain/rule lines are extra text the verifier does not
+        // parse, and the check fails CLOSED on them (TruncatedListing —
+        // the annotated table header no longer matches the four-token
+        // shape). This test pins that `nft -a` output is an Err, never an
+        // accepted floor.
+        let listing = "table inet rustynet_protected_dns { # handle 2\n\
+\tchain origin_dns { # handle 1\n\
+\t\ttype filter hook output priority -300; policy accept;\n\
+\t\toifname \"lo\" ip daddr { 127.0.0.1, 127.0.0.53, 127.0.0.54 } udp dport 53 return # handle 5\n\
+\t\toifname \"lo\" ip daddr { 127.0.0.1, 127.0.0.53, 127.0.0.54 } tcp dport 53 return # handle 6\n\
+\t\tudp dport { 53, 853 } counter packets 0 bytes 0 drop # handle 7\n\
+\t\ttcp dport { 53, 853 } counter packets 0 bytes 0 drop # handle 8\n\
+\t}\n\
+}\n";
+        assert_eq!(
+            assert_effective_floor(listing),
+            Err(FloorViolation::TruncatedListing)
+        );
+    }
+
+    #[test]
     fn missing_udp_loopback_exception_is_rejected() {
         let listing = listing_with_rules(&[
             "oifname \"lo\" ip daddr { 127.0.0.1, 127.0.0.53, 127.0.0.54 } tcp dport 53 return",
@@ -1181,6 +1338,28 @@ table inet rustynet_protected_dns {\n\
     }
 
     #[test]
+    fn forbidden_sport_rule_without_accept_verdict_is_rejected() {
+        // A `sport` rule that does NOT end in `accept` must still be named
+        // as a forbidden exemption: the sport marker alone (not the
+        // verdict) drives the classification, so removing the marker
+        // (`tokens.contains(&"sport")` -> absent) turns this Err from
+        // ForbiddenExemption into WidenedException and this test RED.
+        let listing = listing_with_rules(&[
+            "oifname \"lo\" ip daddr { 127.0.0.1, 127.0.0.53, 127.0.0.54 } udp dport 53 return",
+            "oifname \"lo\" ip daddr { 127.0.0.1, 127.0.0.53, 127.0.0.54 } tcp dport 53 return",
+            "udp dport { 53, 853 } counter packets 0 bytes 0 drop",
+            "tcp dport { 53, 853 } counter packets 0 bytes 0 drop",
+            "udp sport 5353 return",
+        ]);
+        assert_eq!(
+            assert_effective_floor(&listing),
+            Err(FloorViolation::ForbiddenExemption {
+                saw: "udp sport 5353 return".into()
+            })
+        );
+    }
+
+    #[test]
     fn forbidden_iifname_exemption_is_rejected() {
         let listing = listing_with_rules(&[
             "iifname \"eth0\" accept",
@@ -1251,8 +1430,14 @@ table inet rustynet_protected_dns {\n\
     #[test]
     fn floor_table_is_not_a_generation_prune_candidate() {
         // The ownership predicate of phase10.rs prune_owned_tables
-        // (phase10.rs:4178-4179 in LinuxCommandSystem), duplicated here so
-        // the test fails if either side drifts:
+        // (phase10.rs:4178-4179 in LinuxCommandSystem) is COPIED here
+        // verbatim purely as DOCUMENTATION of the reviewed predicate
+        // text. This test does NOT detect drift: it exercises only this
+        // local copy, so a future edit to phase10.rs or
+        // privileged_helper.rs will NOT fail this test.
+        // SLICE-2 TODO: share the predicate with phase10
+        // prune_owned_tables (one helper used by both sides) when slice 2
+        // wires the floor in, so drift becomes detectable.
         //   let is_owned = (family == "inet" && table.starts_with("rustynet_g"))
         //       || (family == "ip" && table.starts_with("rustynet_nat_g"));
         let prune_owned = |family: &str, table: &str| {
