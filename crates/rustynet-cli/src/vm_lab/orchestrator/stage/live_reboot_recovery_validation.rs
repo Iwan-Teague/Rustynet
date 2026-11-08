@@ -524,8 +524,10 @@ fn render_reboot_state(shell: &dyn RemoteShellHost, alias: &str, phase: &str) ->
 }
 
 /// Lines that may carry key material (the same needles as
-/// `node_diagnostics`): dropped wherever they appear.
-fn is_key_material_line(line: &str) -> bool {
+/// `node_diagnostics`): dropped wherever they appear. `pub(crate)` so the
+/// relay-forward evidence scrub shares this ONE needle list instead of a
+/// second list that can drift.
+pub(crate) fn is_key_material_line(line: &str) -> bool {
     let lower = line.to_ascii_lowercase();
     [
         "secret",

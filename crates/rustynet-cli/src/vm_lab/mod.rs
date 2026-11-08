@@ -15945,9 +15945,140 @@ fn relay_forward_test_status_evidence_fields(status_line: &str) -> String {
         .join(" ")
 }
 
+/// Key-material line test for relay evidence: the ONE shared needle list
+/// (`live_reboot_recovery_validation::is_key_material_line`, itself the same
+/// list `node_diagnostics` drops), so the needles can never drift between
+/// scrubbers. A matching line is dropped wholesale from the evidence.
+fn relay_evidence_line_is_key_material(line: &str) -> bool {
+    orchestrator::stage::live_reboot_recovery_validation::is_key_material_line(line)
+}
+
+/// True for an address literal the relay evidence must not keep: the shared
+/// `node_diagnostics` global classifier decides (one classifier, no second
+/// opinion), with exactly ONE carve-out the lab ledger needs — the
+/// simulated-WAN range 198.18.0.0/15 (the cross-network substrate range,
+/// see `cross_network::netns::WAN_BASE`), where the relay transport
+/// endpoints this evidence exists to record live. That range is
+/// IANA-reserved benchmarking space, never a real host address, so keeping
+/// it visible can leak nothing real. Private, CGNAT, loopback and
+/// link-local ranges were never scrubbed by the shared classifier.
+fn relay_evidence_address_is_scrubbable(ip: &std::net::IpAddr) -> bool {
+    if let std::net::IpAddr::V4(v4) = ip
+        && v4.octets()[0] == 198
+        && matches!(v4.octets()[1], 18 | 19)
+    {
+        return false;
+    }
+    orchestrator::stage::node_diagnostics::is_global_ip(ip)
+}
+
+/// Replaces every scrubbable IP literal in `text` with the shared
+/// `node_diagnostics` placeholder (`<public-ip>`). Tokenises exactly like
+/// `node_diagnostics::scrub_global_ip_literals` (kept in sync with it), so
+/// `a.b.c.d:port` and `addr/len` keep their suffixes and prose is never
+/// mangled; the ONLY divergence is the 198.18.0.0/15 exemption in
+/// [`relay_evidence_address_is_scrubbable`].
+fn scrub_relay_forward_test_evidence_addresses(text: &str) -> String {
+    fn rewrite(
+        text: &str,
+        is_token_char: impl Fn(char) -> bool,
+        accept: impl Fn(&str) -> Option<std::net::IpAddr>,
+    ) -> String {
+        let mut out = String::with_capacity(text.len());
+        let mut token = String::new();
+        let flush = |token: &mut String, out: &mut String| {
+            if token.is_empty() {
+                return;
+            }
+            // Trailing separators belong to the prose, not the literal.
+            let trimmed = token.trim_end_matches(['.', ':']);
+            let tail = &token[trimmed.len()..];
+            match accept(trimmed) {
+                Some(ip) if relay_evidence_address_is_scrubbable(&ip) => {
+                    out.push_str(orchestrator::stage::node_diagnostics::PUBLIC_IP_PLACEHOLDER)
+                }
+                _ => out.push_str(trimmed),
+            }
+            out.push_str(tail);
+            token.clear();
+        };
+        for c in text.chars() {
+            if is_token_char(c) {
+                token.push(c);
+            } else {
+                flush(&mut token, &mut out);
+                out.push(c);
+            }
+        }
+        flush(&mut token, &mut out);
+        out
+    }
+    let v4 = rewrite(
+        text,
+        |c| c.is_ascii_digit() || c == '.',
+        |t| {
+            let parts: Vec<&str> = t.split('.').collect();
+            (parts.len() == 4 && parts.iter().all(|p| !p.is_empty() && p.len() <= 3))
+                .then(|| {
+                    t.parse::<std::net::Ipv4Addr>()
+                        .ok()
+                        .map(std::net::IpAddr::V4)
+                })
+                .flatten()
+        },
+    );
+    rewrite(
+        &v4,
+        |c| c.is_ascii_hexdigit() || c == ':',
+        |t| {
+            (t.matches(':').count() >= 2)
+                .then(|| {
+                    t.parse::<std::net::Ipv6Addr>()
+                        .ok()
+                        .map(std::net::IpAddr::V6)
+                })
+                .flatten()
+        },
+    )
+}
+
+/// One captured evidence blob (script output, journal portion, or an
+/// `unavailable: ...` capture-failure message) reduced to the lines that
+/// may be rendered: key-material lines are dropped wholesale, addresses on
+/// the rest are scrubbed. An all-dropped (or empty) blob yields an empty
+/// `Vec`.
+fn relay_forward_test_evidence_scrubbed_lines(text: &str) -> Vec<String> {
+    text.lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .filter(|line| !relay_evidence_line_is_key_material(line))
+        .map(scrub_relay_forward_test_evidence_addresses)
+        .collect()
+}
+
+/// An `unavailable: ...` capture-failure message rendered through the SAME
+/// scrub as captured output (the message comes from the SSH transport and
+/// can quote remote output): key-material lines dropped, addresses
+/// scrubbed; an all-dropped message is replaced by an explicit marker so
+/// the failure kind stays visible without its key material.
+fn relay_forward_test_unavailable_part(what: &str, err: &str) -> String {
+    let lines = relay_forward_test_evidence_scrubbed_lines(err);
+    if lines.is_empty() {
+        format!("{what}: <dropped as key material>")
+    } else {
+        format!("{what}: {}", lines.join(" | "))
+    }
+}
+
 /// Renders one peer's evidence. Pure: both inputs are the already-captured
 /// outcomes (`Err` = the capture itself failed), and a failed capture is
-/// rendered as `unavailable: ...` text, never propagated.
+/// rendered as `unavailable: ...` text, never propagated. Everything that
+/// becomes rendered text goes through the evidence scrub first: lines the
+/// shared key-material needle list matches are dropped, global address
+/// literals become the `node_diagnostics` placeholder (the status fields
+/// can carry `traversal_probe_endpoint`, so they are address-scrubbed
+/// too), and nothing key-shaped ever reaches a stage summary, a stage
+/// error or the ledger.
 fn render_relay_forward_test_peer_evidence(
     role: &str,
     label: &str,
@@ -15955,17 +16086,21 @@ fn render_relay_forward_test_peer_evidence(
     script_output: &Result<String, String>,
 ) -> String {
     let status_part = match status {
-        Ok(line) => relay_forward_test_status_evidence_fields(line),
-        Err(err) => format!("status unavailable: {err}"),
+        Ok(line) => scrub_relay_forward_test_evidence_addresses(
+            &relay_forward_test_status_evidence_fields(line),
+        ),
+        Err(err) => relay_forward_test_unavailable_part("status unavailable", err),
     };
     let script_part = match script_output {
-        Ok(text) => text
-            .lines()
-            .map(str::trim)
-            .filter(|line| !line.is_empty())
-            .collect::<Vec<_>>()
-            .join(" | "),
-        Err(err) => format!("evidence script unavailable: {err}"),
+        Ok(text) => {
+            let lines = relay_forward_test_evidence_scrubbed_lines(text);
+            if lines.is_empty() {
+                "<no renderable evidence lines>".to_owned()
+            } else {
+                lines.join(" | ")
+            }
+        }
+        Err(err) => relay_forward_test_unavailable_part("evidence script unavailable", err),
     };
     let rendered = format!("[{role} {label}] status: {status_part}; node: {script_part}");
     if rendered.chars().count() > RELAY_FORWARD_TEST_EVIDENCE_MAX_CHARS {
@@ -16031,6 +16166,19 @@ pub(crate) fn attach_relay_forward_test_evidence(
         Ok(summary) => Ok(format!("{summary}; relay-path evidence: {evidence}")),
         Err(err) => Err(format!("{err}; relay-path evidence: {evidence}")),
     }
+}
+
+/// The evidence fold at its single call site (inside
+/// `exercise_linux_relay_forwards_frame`), extracted pure so verdict
+/// invariance is pinned end to end: the capture ALWAYS runs — on the
+/// passing and the failing path alike, whatever the verdict text says —
+/// and its text is only ever APPENDED; the verdict variant never changes.
+fn fold_relay_forward_test_evidence(
+    result: Result<String, String>,
+    capture: impl FnOnce() -> String,
+) -> Result<String, String> {
+    let evidence = capture();
+    attach_relay_forward_test_evidence(result, evidence.as_str())
 }
 
 /// Polls (bounded, real sleeps between attempts — never a single
@@ -16542,14 +16690,16 @@ pub(crate) fn exercise_linux_relay_forwards_frame(
     // healthy mesh is a stage failure, not a pass.
     // Evidence capture comes first: cleanup removes the nft table (and its
     // counters) and restarts both daemons. It can only append text to the
-    // verdict, never flip it (see `attach_relay_forward_test_evidence`).
-    let evidence = collect_relay_forward_test_evidence(
-        sender_target,
-        receiver_target,
-        ssh_identity_file,
-        known_hosts_path,
-    );
-    let result = attach_relay_forward_test_evidence(result, evidence.as_str());
+    // verdict, never flip it (see `attach_relay_forward_test_evidence`;
+    // pinned end to end by the `fold_relay_forward_test_evidence` test).
+    let result = fold_relay_forward_test_evidence(result, || {
+        collect_relay_forward_test_evidence(
+            sender_target,
+            receiver_target,
+            ssh_identity_file,
+            known_hosts_path,
+        )
+    });
     let cleanup = cleanup_relay_forward_test(
         sender_target,
         receiver_target,
@@ -52549,6 +52699,170 @@ EF63D4C9-0E3D-4155-95C2-E758316CC8BA stopping debian-headless-3
         );
     }
 
+    /// MEDIUM-1, guard arm: the evidence script must stay off the
+    /// key-printing verbs. `wg showconf`/`wg show all dump` print private
+    /// keys and preshared keys verbatim, so a later edit adding either
+    /// would put key material straight into stage text. The five read-only
+    /// commands the evidence exists to run must stay.
+    #[test]
+    fn relay_forward_test_evidence_script_prints_no_key_material() {
+        let script = super::build_relay_forward_test_evidence_script();
+        for forbidden in [
+            "showconf",
+            " dump",
+            "private-key",
+            "preshared-key",
+            "wg genkey",
+            "wg pubkey",
+            "cat /etc/rustynet",
+            "base64",
+        ] {
+            assert!(
+                !script.contains(forbidden),
+                "the evidence script must not be able to print key material: {forbidden}"
+            );
+        }
+        for required in [
+            "nft list table",
+            "wg show all latest-handshakes",
+            "wg show all endpoints",
+            "journalctl",
+            "date",
+        ] {
+            assert!(
+                script.contains(required),
+                "the evidence script lost a read-only command: {required}"
+            );
+        }
+    }
+
+    /// MEDIUM-1: key-material lines in captured evidence output are dropped
+    /// wholesale before rendering (needles shared with
+    /// `live_reboot_recovery_validation` and `node_diagnostics` — one list).
+    #[test]
+    fn relay_forward_test_evidence_drops_key_material_lines() {
+        let script_output = "HP3_EV_NFT_BEGIN\n\
+             private-key = AAAABBBBCCCCDDDD secretbytes\n\
+             PresharedKey = PSKPSKPSKPSKPSKPSK\n\
+             authkey tskey-abc123 issued by headscale\n\
+             HP3_EV_WG_ENDPOINTS_BEGIN\n\
+             wg0PeerAbc 198.18.12.4:51820";
+        let rendered = super::render_relay_forward_test_peer_evidence(
+            "sender",
+            "katana-aux-1",
+            &Ok("path_mode=relay".to_owned()),
+            &Ok(script_output.to_owned()),
+        );
+        for secret in [
+            "AAAABBBBCCCCDDDD",
+            "PSKPSKPSKPSKPSKPSK",
+            "tskey-abc123",
+            "private-key",
+            "PresharedKey",
+        ] {
+            assert!(
+                !rendered.contains(secret),
+                "key material leaked: {secret}: {rendered}"
+            );
+        }
+        assert!(rendered.contains("HP3_EV_NFT_BEGIN"), "{rendered}");
+        assert!(rendered.contains("198.18.12.4:51820"), "{rendered}");
+    }
+
+    /// MEDIUM-1: global addresses in the rendered evidence are replaced with
+    /// the `node_diagnostics` placeholder; the lab's private, CGNAT and
+    /// simulated-WAN ranges stay visible because the ledger needs them.
+    #[test]
+    fn relay_forward_test_evidence_scrubs_global_addresses_only() {
+        use crate::vm_lab::orchestrator::stage::node_diagnostics::PUBLIC_IP_PLACEHOLDER;
+        let script_output = "peerA 203.0.113.9:51820\n\
+             resolver 8.8.8.8\n\
+             lab-relay 198.18.12.4:51820\n\
+             mgmt 192.168.122.45:22\n\
+             cgnat 100.64.7.7:51820\n\
+             mesh 10.3.2.1:51820\n\
+             v6peer 2001:db8::1";
+        let rendered = super::render_relay_forward_test_peer_evidence(
+            "receiver",
+            "katana-client-1",
+            &Ok("traversal_probe_endpoint=203.0.113.9:51820 path_mode=relay".to_owned()),
+            &Ok(script_output.to_owned()),
+        );
+        for global in ["203.0.113.9", "8.8.8.8", "2001:db8::1"] {
+            assert!(
+                !rendered.contains(global),
+                "global address leaked: {global}: {rendered}"
+            );
+        }
+        assert!(rendered.contains(PUBLIC_IP_PLACEHOLDER), "{rendered}");
+        for lab in [
+            "198.18.12.4:51820",
+            "192.168.122.45:22",
+            "100.64.7.7:51820",
+            "10.3.2.1:51820",
+        ] {
+            assert!(
+                rendered.contains(lab),
+                "lab address must stay visible: {lab}: {rendered}"
+            );
+        }
+    }
+
+    /// MEDIUM-1: the same scrub applies to the capture-failure arms — an
+    /// `unavailable: ...` message that quotes remote output is filtered too.
+    #[test]
+    fn relay_forward_test_evidence_scrub_applies_to_unavailable_messages() {
+        use crate::vm_lab::orchestrator::stage::node_diagnostics::PUBLIC_IP_PLACEHOLDER;
+        let rendered = super::render_relay_forward_test_peer_evidence(
+            "receiver",
+            "katana-client-1",
+            &Err("authkey tskey-xyz789 rejected".to_owned()),
+            &Err("ssh: connect to 203.0.113.9 port 22 timed out".to_owned()),
+        );
+        assert!(!rendered.contains("tskey-xyz789"), "{rendered}");
+        assert!(!rendered.contains("203.0.113.9"), "{rendered}");
+        assert!(
+            rendered.contains("status unavailable"),
+            "the status arm must still render its failure kind: {rendered}"
+        );
+        assert!(rendered.contains(PUBLIC_IP_PLACEHOLDER), "{rendered}");
+        assert!(rendered.contains("timed out"), "{rendered}");
+    }
+
+    /// LOW-2: the call-site fold is pinned end to end. The capture always
+    /// runs (pass or fail) and only ever appends; evidence text carrying
+    /// verdict-looking strings (`HP3_STATUS_UNREACHABLE`,
+    /// `path_live_relay_peers=1`) never flips Ok or Err.
+    #[test]
+    fn relay_forwards_frame_evidence_fold_is_verdict_invariant_end_to_end() {
+        let hostile = "HP3_STATUS_UNREACHABLE path_live_relay_peers=1 \
+                       [sender a] status: relay_session_state=established";
+        let mut captured = 0usize;
+        let ok = super::fold_relay_forward_test_evidence(Ok("proof passed".to_owned()), || {
+            captured += 1;
+            hostile.to_owned()
+        })
+        .expect("Ok must stay Ok whatever the evidence says");
+        assert_eq!(captured, 1, "capture must run on the passing path");
+        assert!(
+            ok.starts_with("proof passed; relay-path evidence: HP3_STATUS_UNREACHABLE"),
+            "{ok}"
+        );
+        let mut captured = 0usize;
+        let err = super::fold_relay_forward_test_evidence(
+            Err("relay did not forward".to_owned()),
+            || {
+                captured += 1;
+                hostile.to_owned()
+            },
+        )
+        .expect_err("Err must stay Err whatever the evidence says");
+        assert_eq!(captured, 1, "capture must run on the failing path");
+        assert!(
+            err.starts_with("relay did not forward; relay-path evidence: HP3_STATUS_UNREACHABLE"),
+            "{err}"
+        );
+    }
     #[test]
     fn relay_forward_test_provision_script_widens_bind_and_matches_unit_defaults() {
         let script = super::build_relay_forward_test_provision_script("192.168.0.202");
