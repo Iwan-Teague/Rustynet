@@ -338,25 +338,48 @@ pub fn is_floor_table(family: &str, name: &str) -> bool {
 }
 
 /// Strict, whole-structure, fail-closed verification of the text printed by
-/// `nft list table inet rustynet_protected_dns`. `Ok(())` means the listing
-/// is EXACTLY the reviewed floor: table header, the one base chain, the
-/// reviewed `type filter hook output priority -300; policy accept;` header
-/// and the four rule groups in order — with ONLY three tolerated
-/// differences from the canonical text: numeric counter values
-/// (`counter packets N bytes M` ≡ the installed `counter`), indentation and
-/// blank lines. Anything else — wrong family/table, extra or missing chain,
-/// extra objects, wrong hook/priority/policy, a missing drop, an extra or
-/// reordered rule, a widened exception, a forbidden exemption, or a
-/// truncated/empty/unparseable listing — is a typed [`FloorViolation`].
-/// Never returns `Ok` on text it cannot fully walk.
+/// `nft list table inet rustynet_protected_dns` (see the caller
+/// contract below). `Ok(())` means the listing is EXACTLY the reviewed
+/// floor: table header, the one base chain, the reviewed
+/// `type filter hook output priority -300; policy accept;` header and the
+/// four rule groups in order — with ONLY these tolerated differences from
+/// the canonical text, each harmless on real nft output and each pinned
+/// by a test:
+///
+/// * numeric counter values (`counter packets N bytes M` ≡ the installed
+///   `counter`);
+/// * the `raw` symbolic priority alias (`priority raw;` ≡
+///   `priority -300;`, and no other symbolic name);
+/// * whitespace: leading/trailing whitespace per line, blank lines
+///   anywhere, and intra-line whitespace runs collapsed to one space
+///   (via `str::trim`/`str::split_whitespace`, so Unicode whitespace such
+///   as U+00A0 collapses too) — indentation and blank lines are this
+///   item, not a separate one;
+/// * a `{` glued to the chain name on the chain line
+///   (`chain origin_dns{` ≡ `chain origin_dns {`). A glued brace is NOT
+///   tolerated on the table header line, whose `{` must be a separate
+///   token.
+///
+/// Anything else — wrong family/table, extra or missing chain, extra
+/// objects, wrong hook/priority/policy, a missing or doubled `;`
+/// terminator on the header's priority or policy field, a missing drop,
+/// an extra or reordered rule, a widened exception, a forbidden exemption,
+/// or a truncated/empty/unparseable listing — is a typed
+/// [`FloorViolation`]. Never returns `Ok` on text it cannot fully walk.
 ///
 /// # Caller contract
 ///
-/// Callers MUST pass the output of PLAIN
-/// `nft list table inet rustynet_protected_dns` — never `nft -a list
-/// table ...`: handle annotations (`# handle N` appended to the table,
-/// chain and rule lines) are extra text this verifier does not parse, so
-/// an `nft -a` listing is REJECTED, fail closed
+/// Callers MUST pass the output of `nft list table
+/// inet rustynet_protected_dns` in nft's default numeric-port rendering
+/// (`nft -nn list table ...` prints the same text except that the priority
+/// appears as `-300` where plain nft prints the alias `raw`; both are
+/// accepted): the reviewed rules compare `dport 53` / `dport 853` by number,
+/// so a listing rendered with service names (nft's opt-in `-S` flag:
+/// `domain`, `domain-s`) does not match the reviewed text and is
+/// REJECTED, fail closed ([`FloorViolation::MissingRule`]). And never
+/// `nft -a list table ...`: handle annotations (`# handle N` appended to
+/// the table, chain and rule lines) are extra text this verifier does not
+/// parse, so an `nft -a` listing is REJECTED, fail closed
 /// ([`FloorViolation::TruncatedListing`]).
 pub fn assert_effective_floor(listing: &str) -> Result<(), FloorViolation> {
     let saw = |line: &str| line.trim().to_owned();
@@ -444,14 +467,18 @@ pub fn assert_effective_floor(listing: &str) -> Result<(), FloorViolation> {
                 if kind != "filter" || hook != FLOOR_HOOK {
                     return Err(FloorViolation::WrongHook { saw: saw(line) });
                 }
-                // Each field carries at most ONE optional `;` terminator
-                // (the real nft print shape `priority raw;` /
-                // `priority -300;` / `policy accept;`); anything more
-                // (`;;`) is not the reviewed header text and fails the
-                // exact comparison below.
+                // Each field carries EXACTLY ONE `;` terminator, glued to
+                // the value — the real nft print shape is `priority raw;`
+                // / `priority -300;` / `policy accept;`, and real nft
+                // ALWAYS prints both terminators. Zero terminators is not
+                // nft's print shape either and is rejected here; more
+                // than one (`;;`) keeps a leftover `;` after this single
+                // strip and fails the exact comparison below.
                 let priority = match priority.strip_suffix(';') {
                     Some(stripped) => stripped,
-                    None => priority,
+                    None => {
+                        return Err(FloorViolation::WrongPriority { saw: saw(line) });
+                    }
                 };
                 if priority != FLOOR_PRIORITY.to_string()
                     && priority != FLOOR_PRIORITY_LISTING_ALIAS
@@ -460,7 +487,9 @@ pub fn assert_effective_floor(listing: &str) -> Result<(), FloorViolation> {
                 }
                 let policy = match policy.strip_suffix(';') {
                     Some(stripped) => stripped,
-                    None => policy,
+                    None => {
+                        return Err(FloorViolation::WrongPolicy { saw: saw(line) });
+                    }
                 };
                 if policy != FLOOR_POLICY {
                     return Err(FloorViolation::WrongPolicy { saw: saw(line) });
@@ -790,6 +819,31 @@ table inet rustynet_protected_dns {\n\
     }
 
     #[test]
+    fn tolerated_cosmetic_differences_are_pinned() {
+        // L2 closure: the doc comment on assert_effective_floor enumerates
+        // every difference from the canonical text the verifier TOLERATES
+        // today. This test PINS that set as "tolerated, harmless on real
+        // nft output": the `raw` priority alias, per-line and intra-line
+        // whitespace runs (including the Unicode whitespace
+        // str::trim/split_whitespace accept, here U+00A0), blank lines
+        // anywhere, and a `{` glued to the chain name on the chain line.
+        // None of these widens what `Ok(())` means structurally; the test
+        // fails loudly if any tolerance is removed OR quietly widened.
+        let listing = "table inet rustynet_protected_dns {\n\
+        \tchain origin_dns{\n\
+        \t\ttype\u{00a0}filter hook output   priority raw; policy accept;\n\
+        \n\
+        \t\toifname \"lo\"  ip daddr { 127.0.0.1, 127.0.0.53, 127.0.0.54 } udp dport 53 return\n\
+        \t\toifname \"lo\" ip daddr { 127.0.0.1, 127.0.0.53, 127.0.0.54 } tcp dport 53\u{00a0}return\n\
+        \t\tudp dport { 53, 853 } counter packets 0 bytes 0 drop\n\
+        \t\ttcp dport { 53, 853 } counter drop\n\
+        \t}\n\
+        \n\
+        }\n";
+        assert_eq!(assert_effective_floor(listing), Ok(()));
+    }
+
+    #[test]
     fn empty_listing_is_rejected() {
         assert_eq!(
             assert_effective_floor(""),
@@ -1008,6 +1062,50 @@ table inet rustynet_protected_dns {\n\
     }
 
     #[test]
+    fn missing_chain_header_terminators_are_rejected() {
+        // L1 closure: real nft ALWAYS prints the `;` after the priority
+        // and after the policy. A listing without them is not nft's print
+        // shape and is rejected fail closed with the field's precise
+        // EXISTING variant — the terminator is required exactly once, not
+        // zero-or-one. (This test is RED on the zero-or-one code.)
+        let cases = [
+            (
+                "no terminator on priority",
+                "type filter hook output priority -300 policy accept;",
+                Err(FloorViolation::WrongPriority {
+                    saw: "type filter hook output priority -300 policy accept;".into(),
+                }),
+            ),
+            (
+                "no terminator on policy",
+                "type filter hook output priority -300; policy accept",
+                Err(FloorViolation::WrongPolicy {
+                    saw: "type filter hook output priority -300; policy accept".into(),
+                }),
+            ),
+            (
+                "no terminator on either field",
+                "type filter hook output priority -300 policy accept",
+                Err(FloorViolation::WrongPriority {
+                    saw: "type filter hook output priority -300 policy accept".into(),
+                }),
+            ),
+        ];
+        for (what, header, expected) in cases {
+            let listing = good_listing().replacen(
+                "type filter hook output priority -300; policy accept;",
+                header,
+                1,
+            );
+            assert_eq!(
+                assert_effective_floor(&listing),
+                expected,
+                "{what} must be rejected with its named violation"
+            );
+        }
+    }
+
+    #[test]
     fn lookalike_identities_are_rejected_exactly() {
         // Exact-equality pins for every identity field: a prefix-lookalike
         // (or a superstring of the reviewed value) must stay Err, each with
@@ -1075,6 +1173,54 @@ table inet rustynet_protected_dns {\n\
     }
 
     #[test]
+    fn chain_kind_and_hook_lookalikes_are_rejected_exactly() {
+        // M1 closure of the independent review: the CHAIN identity, the
+        // chain KIND and the HOOK are pinned by exact equality, exactly
+        // like family/table/priority/policy above. Each case goes RED
+        // under the matching `==`/`!=` -> `starts_with` mutant of its
+        // field's check; the production comparisons stay exact `==`.
+        // A chain whose name merely STARTS WITH `origin_dns` is not the
+        // reviewed chain: it surfaces as ExtraChain (the listing's only
+        // chain is not the floor's).
+        let renamed = good_listing().replacen("chain origin_dns {", "chain origin_dns2 {", 1);
+        assert_eq!(
+            assert_effective_floor(&renamed),
+            Err(FloorViolation::ExtraChain {
+                saw: "chain origin_dns2 {".into()
+            })
+        );
+        // Kind and hook lookalikes are a wrong base-chain shape and keep
+        // the precise WrongHook verdict.
+        for (what, header) in [
+            (
+                "kind lookalike filterx",
+                "type filterx hook output priority -300; policy accept;",
+            ),
+            (
+                "hook lookalike outputx",
+                "type filter hook outputx priority -300; policy accept;",
+            ),
+            (
+                "hook lookalike output2",
+                "type filter hook output2 priority -300; policy accept;",
+            ),
+        ] {
+            let listing = good_listing().replacen(
+                "type filter hook output priority -300; policy accept;",
+                header,
+                1,
+            );
+            assert_eq!(
+                assert_effective_floor(&listing),
+                Err(FloorViolation::WrongHook {
+                    saw: header.to_owned()
+                }),
+                "{what} must be rejected as a wrong base-chain shape"
+            );
+        }
+    }
+
+    #[test]
     fn handle_annotated_listing_is_rejected() {
         // Callers MUST verify the output of PLAIN
         // `nft list table inet rustynet_protected_dns`, never
@@ -1096,6 +1242,27 @@ table inet rustynet_protected_dns {\n\
         assert_eq!(
             assert_effective_floor(listing),
             Err(FloorViolation::TruncatedListing)
+        );
+    }
+
+    #[test]
+    fn service_name_listing_is_rejected_fail_closed() {
+        // L4 closure: the verifier compares ports NUMERICALLY. A listing
+        // rendered with service names (nft's opt-in `-S` flag: `domain` = 53,
+        // `domain-s` = 853) is not the reviewed rule text and is rejected fail
+        // closed with the precise existing variant (MissingRule for the
+        // numeric drop that no longer appears).
+        let listing = listing_with_rules(&[
+            "oifname \"lo\" ip daddr { 127.0.0.1, 127.0.0.53, 127.0.0.54 } udp dport 53 return",
+            "oifname \"lo\" ip daddr { 127.0.0.1, 127.0.0.53, 127.0.0.54 } tcp dport 53 return",
+            "udp dport { domain, domain-s } counter packets 0 bytes 0 drop",
+            "tcp dport { domain, domain-s } counter packets 0 bytes 0 drop",
+        ]);
+        assert_eq!(
+            assert_effective_floor(&listing),
+            Err(FloorViolation::MissingRule {
+                expected: RULE_UDP_DROP
+            })
         );
     }
 
@@ -1428,7 +1595,7 @@ table inet rustynet_protected_dns {\n\
     }
 
     #[test]
-    fn floor_table_is_not_a_generation_prune_candidate() {
+    fn floor_table_identity_pins_the_prune_candidate_rule() {
         // The ownership predicate of phase10.rs prune_owned_tables
         // (phase10.rs:4178-4179 in LinuxCommandSystem) is COPIED here
         // verbatim purely as DOCUMENTATION of the reviewed predicate
