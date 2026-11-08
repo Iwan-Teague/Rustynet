@@ -139,6 +139,17 @@ pub trait ScenarioHost {
     fn probe_ssh_target(&self, _target: &str) -> Result<SshTrustProbe, String> {
         Err("this scenario host cannot probe ssh targets".to_owned())
     }
+
+    /// Capture the client's `rustynet status` (bounded, through this host's
+    /// ssh transport, daemon at `socket_path`) so the traversal-adversarial
+    /// scenario can refuse an already-unhealthy client BEFORE its sibling
+    /// validator mutates the lab — with the status text in the refusal, not
+    /// an empty validator log. `Err` only when the host cannot ask at all;
+    /// parsing the captured text (fail closed on ambiguity) is the caller's
+    /// job via `baseline_status_is_fail_closed`.
+    fn capture_node_status(&self, _target: &str, _socket_path: &str) -> Result<String, String> {
+        Err("this scenario host cannot capture remote status".to_owned())
+    }
 }
 
 /// The pinned `known_hosts` file the orchestrator trusts, with its digest.
@@ -389,6 +400,61 @@ impl ScenarioHost for LocalScenarioHost {
         })
     }
 
+    fn capture_node_status(&self, target: &str, socket_path: &str) -> Result<String, String> {
+        let identity = self
+            .ssh_identity_file
+            .as_deref()
+            .ok_or_else(|| "no ssh identity file is configured".to_owned())?;
+        let (user, host, port) = parse_ssh_target(target)?;
+        // Same pinned, strict connection the sudo probe uses; only the remote
+        // command differs. `rustynet status` may exit non-zero on a fail-closed
+        // daemon while still printing its status — the captured stdout is the
+        // evidence, so any exit status is accepted here and parsed upstream.
+        let mut command = Command::new("ssh");
+        command
+            .args([
+                "-n",
+                "-F",
+                "/dev/null",
+                "-o",
+                "LogLevel=ERROR",
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "StrictHostKeyChecking=yes",
+                "-o",
+                "ConnectTimeout=15",
+                "-o",
+                "IdentitiesOnly=yes",
+                "-p",
+            ])
+            .arg(port.to_string())
+            .arg("-i")
+            .arg(identity);
+        if let Some(known_hosts) = &self.known_hosts_file {
+            command
+                .arg("-o")
+                .arg(format!("UserKnownHostsFile={}", known_hosts.display()));
+        }
+        if let Some(user) = &user {
+            command.arg("-l").arg(user);
+        }
+        command
+            .args([
+                "--",
+                host.as_str(),
+                "timeout",
+                "15",
+                "env",
+                &format!("RUSTYNET_DAEMON_SOCKET={socket_path}"),
+                super::REMOTE_RUSTYNET_BIN,
+                "status",
+            ])
+            .output()
+            .map_err(|err| format!("ssh status capture from {target} failed to start: {err}"))
+            .map(|output| String::from_utf8_lossy(&output.stdout).to_string())
+    }
+
     fn run_validator_bin(&self, bin: &str, args: &[&str]) -> Result<bool, String> {
         let mut command = Command::new("cargo");
         command
@@ -606,6 +672,10 @@ pub(crate) mod recording {
         pub artifact_write_errors: Vec<PathBuf>,
         /// Report paths whose generation fails outright.
         pub report_write_errors: Vec<PathBuf>,
+        /// `rustynet status` captures by ssh target for
+        /// [`ScenarioHost::capture_node_status`]; absent = the host cannot
+        /// answer (Err, fail closed).
+        pub node_status_by_target: BTreeMap<String, String>,
     }
 
     impl RecordingHost {
@@ -726,6 +796,13 @@ pub(crate) mod recording {
                 matched_candidate: Some(target.to_owned()),
                 passwordless_sudo: true,
             })
+        }
+
+        fn capture_node_status(&self, target: &str, _socket_path: &str) -> Result<String, String> {
+            self.node_status_by_target
+                .get(target)
+                .cloned()
+                .ok_or_else(|| format!("no scripted node status for {target}"))
         }
 
         fn write_report(

@@ -617,7 +617,12 @@ fn apply_signed_topology(
 /// (a restore failure must never be swallowed). Reuses the direct scenario's
 /// own provisioning — the same helper `remote_exit_dns` composes — so there
 /// is exactly one restore path, not a second one.
-fn restore_direct_baseline_after_relay_failure(
+///
+/// Also the D2 restore for the scenarios that compose this one as their relay
+/// baseline (`failback_roaming`, `controller_switch`): when that baseline
+/// fails they stop and call this same helper, so the lab is left on the
+/// direct baseline and the original failure is always the one reported.
+pub(super) fn restore_direct_baseline_after_relay_failure(
     inputs: &ScenarioInputs<'_>,
     lab: &LabContext,
     failure: String,
