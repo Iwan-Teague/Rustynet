@@ -415,6 +415,7 @@ mod tests {
     #[test]
     fn no_exit_node_fails() {
         let mut ctx = OrchestrationContext {
+            role_rewrites: std::collections::BTreeMap::new(),
             assignments: vec![],
             adapters: HashMap::new(),
             source_archive: None,
@@ -450,6 +451,7 @@ mod tests {
     #[test]
     fn build_membership_peers_threads_real_pubkeys_for_non_exit_peers() {
         let mut ctx = OrchestrationContext {
+            role_rewrites: std::collections::BTreeMap::new(),
             assignments: vec![
                 NodeRoleAssignment {
                     alias: "exit-1".to_owned(),
@@ -598,6 +600,7 @@ mod tests {
 
     fn base_ctx_with_one_client() -> OrchestrationContext {
         let mut ctx = OrchestrationContext {
+            role_rewrites: std::collections::BTreeMap::new(),
             assignments: vec![NodeRoleAssignment {
                 alias: "client-1".to_owned(),
                 role: NodeRole::Client,
@@ -650,6 +653,7 @@ mod tests {
     #[test]
     fn build_membership_peers_rejects_missing_or_invalid_pubkey() {
         let mut ctx = OrchestrationContext {
+            role_rewrites: std::collections::BTreeMap::new(),
             assignments: vec![NodeRoleAssignment {
                 alias: "client-1".to_owned(),
                 role: NodeRole::Client,

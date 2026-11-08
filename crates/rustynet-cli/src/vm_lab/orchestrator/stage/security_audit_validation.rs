@@ -525,6 +525,7 @@ mod tests {
             .expect("seed a previous invocation's artifact");
 
         let ctx = OrchestrationContext {
+            role_rewrites: std::collections::BTreeMap::new(),
             assignments: Vec::new(),
             adapters: std::collections::HashMap::new(),
             source_archive: None,

@@ -1175,6 +1175,7 @@ mod tests {
 
     fn make_ctx_with_exit(tmp_dir: &std::path::Path) -> OrchestrationContext {
         OrchestrationContext {
+            role_rewrites: std::collections::BTreeMap::new(),
             assignments: vec![NodeRoleAssignment {
                 alias: "exit-1".to_owned(),
                 role: NodeRole::Exit,
@@ -1227,6 +1228,7 @@ mod tests {
     fn preflight_fails_with_no_exit_node() {
         let tmp = tempfile::tempdir().unwrap();
         let mut ctx = OrchestrationContext {
+            role_rewrites: std::collections::BTreeMap::new(),
             assignments: vec![NodeRoleAssignment {
                 alias: "client-1".to_owned(),
                 role: NodeRole::Client,

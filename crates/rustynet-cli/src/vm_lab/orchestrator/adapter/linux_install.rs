@@ -1322,6 +1322,7 @@ printf '%s|%s|%s|%s|%s|%s|%s|%s|%s|%s' \
             role: NodeRole::Exit,
         }];
         let ctx = OrchestrationContext {
+            role_rewrites: std::collections::BTreeMap::new(),
             assignments,
             adapters: HashMap::new(),
             source_archive: None,
@@ -1375,6 +1376,7 @@ printf '%s|%s|%s|%s|%s|%s|%s|%s|%s|%s' \
     fn bootstrap_env_threads_lab_stun_servers_when_configured() {
         use std::collections::HashMap;
         let ctx = OrchestrationContext {
+            role_rewrites: std::collections::BTreeMap::new(),
             assignments: vec![],
             adapters: HashMap::new(),
             source_archive: None,
@@ -1419,6 +1421,7 @@ printf '%s|%s|%s|%s|%s|%s|%s|%s|%s|%s' \
     fn bootstrap_env_threads_the_linux_backend_pin_and_refuses_anything_else() {
         use std::collections::HashMap;
         let mut ctx = OrchestrationContext {
+            role_rewrites: std::collections::BTreeMap::new(),
             assignments: vec![],
             adapters: HashMap::new(),
             source_archive: None,
@@ -1483,6 +1486,7 @@ printf '%s|%s|%s|%s|%s|%s|%s|%s|%s|%s' \
     fn bootstrap_env_non_exit_roles_map_to_client() {
         use std::collections::HashMap;
         let ctx = OrchestrationContext {
+            role_rewrites: std::collections::BTreeMap::new(),
             assignments: vec![],
             adapters: HashMap::new(),
             source_archive: None,
@@ -2722,6 +2726,7 @@ mod daemon_launch_flag_parity_tests {
             ssh_password: None,
         };
         let ctx = OrchestrationContext {
+            role_rewrites: std::collections::BTreeMap::new(),
             assignments: vec![],
             adapters: HashMap::new(),
             source_archive: None,

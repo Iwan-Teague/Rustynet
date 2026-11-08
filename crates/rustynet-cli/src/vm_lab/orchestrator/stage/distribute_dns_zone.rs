@@ -61,6 +61,7 @@ mod tests {
     #[test]
     fn no_exit_node_fails() {
         let mut ctx = OrchestrationContext {
+            role_rewrites: std::collections::BTreeMap::new(),
             assignments: vec![],
             adapters: HashMap::new(),
             source_archive: None,

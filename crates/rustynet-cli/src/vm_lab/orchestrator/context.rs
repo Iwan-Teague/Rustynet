@@ -23,7 +23,13 @@ use serde::{Deserialize, Serialize};
 // stale is the fail-closed choice (re-run setup so reflexive endpoints are
 // actually collected under the configured STUN servers rather than resumed
 // without them).
-pub const ORCHESTRATION_CONTEXT_SCHEMA_VERSION: u64 = 6;
+// v7: added `role_rewrites` (per-alias ORIGINAL role recorded when
+// `live_lan_toggle_validation` reconciles an `aux`/`extra` snapshot to
+// `blind_exit`). A v6 snapshot predates the original-role record; rejecting
+// it as stale is the fail-closed choice (re-run so later stages resolve the
+// original aux/extra alias from a rewrite record instead of silently
+// skipping as if the topology lacked the role).
+pub const ORCHESTRATION_CONTEXT_SCHEMA_VERSION: u64 = 7;
 
 pub const ENV_ORCHESTRATOR_DIALECT: &str = "RUSTYNET_ORCHESTRATOR_DIALECT";
 
@@ -68,6 +74,13 @@ struct PersistedOrchestrationContext {
     #[serde(default)]
     substrate_record:
         Option<crate::vm_lab::orchestrator::stage::cross_network::substrate::SubstrateRecord>,
+    /// ORIGINAL (pre-promotion) role per node alias, recorded when
+    /// `live_lan_toggle_validation` reconciles an `aux`/`extra` snapshot to
+    /// `blind_exit`. Persisted so a resumed run's later stages still resolve
+    /// the original aux/extra alias instead of skipping as if the topology
+    /// lacked the role.
+    #[serde(default)]
+    role_rewrites: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -292,6 +305,75 @@ pub struct OrchestrationContext {
     /// context reloads as `None`, which the macOS anchor stages treat as a
     /// fail-closed failure rather than a silent pass.
     pub inventory_path: Option<std::path::PathBuf>,
+    /// ORIGINAL (pre-promotion) role per node alias, recorded when
+    /// `live_lan_toggle_validation` reconciles an `aux`/`extra` assignment to
+    /// `blind_exit` (xnet-186 follow-up; katana-1287/1288). The assignment
+    /// itself must keep the PROVED live role `blind_exit` — that is what
+    /// keeps bundle minting aligned with the daemon — but stages that run
+    /// AFTER the toggle and resolve a node by its ORIGINAL role label (the
+    /// enrollment-replay enrollee slot, the extended soak's `aux` /
+    /// second-client slots) must still find the promoted node instead of
+    /// skipping with "no node carries the aux role". Consumers go through
+    /// [`OrchestrationContext::resolve_role_alias`], never by matching
+    /// `assignments` directly.
+    pub role_rewrites: BTreeMap<String, String>,
+}
+
+/// Resolve the alias that holds `label` for a stage running after
+/// `live_lan_toggle_validation` may have promoted an `aux`/`extra` node to
+/// `blind_exit`. Resolution order:
+/// 1. an assignment whose CURRENT role is `label` (an exact live match
+///    always wins — the topology may genuinely carry the role);
+/// 2. an assignment whose ORIGINAL role (from the recorded rewrites) is
+///    `label` — the node the toggle promoted away from it. Its daemon now
+///    holds `blind_exit`, which is exactly what xnet-186 proved live, so the
+///    alias is the right node for later stages to drive.
+///
+/// A clear `Err` names both lookups when neither matches, so a topology that
+/// truly lacks the role fails/skips with an honest reason instead of a
+/// generic "not found".
+pub fn resolve_role_alias(
+    assignments: &[NodeRoleAssignment],
+    role_rewrites: &BTreeMap<String, String>,
+    label: &str,
+) -> Result<String, String> {
+    if let Some(assignment) = assignments.iter().find(|a| a.role.as_str() == label) {
+        return Ok(assignment.alias.clone());
+    }
+    // Deterministic order: assignments order (the plan's own node order),
+    // never the BTreeMap's sort, so the resolved alias is stable regardless
+    // of alias spelling.
+    if let Some(assignment) = assignments.iter().find(
+        |a| matches!(&role_rewrites.get(&a.alias), Some(original) if original.as_str() == label),
+    ) {
+        return Ok(assignment.alias.clone());
+    }
+    Err(format!(
+        "no node carries the '{label}' role in the assignments and no node was recorded \
+         as promoted away from it (recorded rewrites: {}); the role is genuinely absent \
+         from this topology",
+        describe_role_rewrites(role_rewrites),
+    ))
+}
+
+/// Human-readable, deterministically ordered summary of the recorded role
+/// rewrites for error/skip texts. Capped so a pathological context cannot
+/// flood a stage log.
+fn describe_role_rewrites(role_rewrites: &BTreeMap<String, String>) -> String {
+    const DESCRIBE_CAP: usize = 8;
+    if role_rewrites.is_empty() {
+        return "none".to_owned();
+    }
+    let mut parts: Vec<String> = role_rewrites
+        .iter()
+        .take(DESCRIBE_CAP)
+        .map(|(alias, original)| format!("{alias}={original}"))
+        .collect();
+    if role_rewrites.len() > DESCRIBE_CAP {
+        let rest = role_rewrites.len() - DESCRIBE_CAP;
+        parts.push(format!("+{rest} more"));
+    }
+    parts.join(", ")
 }
 
 impl OrchestrationContext {
@@ -320,6 +402,7 @@ impl OrchestrationContext {
             orchestrator_dialect: None,
             substrate: None,
             substrate_record: None,
+            role_rewrites: BTreeMap::new(),
             macos_anchor_validators_elected: false,
             macos_role_transition_elected: false,
             macos_reboot_recovery_elected: false,
@@ -331,6 +414,23 @@ impl OrchestrationContext {
 
     pub fn set_dialect(&mut self, dialect: OrchestratorDialect) {
         self.orchestrator_dialect = Some(dialect);
+    }
+
+    /// Record that `alias` was reconciled from `previous_role` to the role it
+    /// now carries in `assignments` (the LAN-toggle promotion). Only a real
+    /// promotion (aux/extra -> blind_exit) is recorded; a no-op reconcile
+    /// (the snapshot already carried `blind_exit`) must not register a
+    /// rewrite, or an original-role lookup could shadow a genuinely
+    /// re-promoted node.
+    pub fn record_role_rewrite(&mut self, alias: &str, previous_role: &str) {
+        self.role_rewrites
+            .insert(alias.to_owned(), previous_role.to_owned());
+    }
+
+    /// Resolve the alias holding `label`, honouring the recorded role
+    /// rewrites (see [`resolve_role_alias`]).
+    pub fn resolve_role_alias(&self, label: &str) -> Result<String, String> {
+        resolve_role_alias(&self.assignments, &self.role_rewrites, label)
     }
 
     pub fn record_outcome(&mut self, stage: StageId, outcome: StageOutcome) {
@@ -363,6 +463,7 @@ impl OrchestrationContext {
             orchestrator_dialect: self.orchestrator_dialect,
             reflexive_endpoints: self.reflexive_endpoints.clone().into_iter().collect(),
             substrate_record: self.substrate_record.clone(),
+            role_rewrites: self.role_rewrites.clone(),
         };
         let envelope = PersistedOrchestrationContextEnvelope {
             schema_version: ORCHESTRATION_CONTEXT_SCHEMA_VERSION,
@@ -455,6 +556,7 @@ impl OrchestrationContext {
             orchestrator_dialect: snapshot.orchestrator_dialect,
             substrate: None,
             substrate_record: snapshot.substrate_record,
+            role_rewrites: snapshot.role_rewrites,
             // Run-local election flag is never persisted; a resumed context
             // reloads `false` — the fail-closed direction (macOS anchor
             // runtime grades as a reported skip until the run is re-derived
@@ -606,5 +708,157 @@ mod tests {
         assert!(
             OrchestrationContext::load_bound(&path, tmp.path().to_path_buf(), &binding).is_err()
         );
+    }
+
+    // ── original-role resolution (LAN-toggle promotion follow-up) ─────────
+
+    fn assignment(alias: &str, role: NodeRole) -> NodeRoleAssignment {
+        NodeRoleAssignment {
+            alias: alias.to_owned(),
+            role,
+        }
+    }
+
+    /// The katana-1287/1288 shape: client, exit, entry, aux, with the aux
+    /// node promoted to blind_exit by `live_lan_toggle_validation` and its
+    /// ORIGINAL role recorded. An original-role lookup must find the
+    /// promoted alias; the promoted node looked up by its NEW role must find
+    /// the same alias.
+    #[test]
+    fn resolve_role_alias_finds_the_promoted_node_by_its_original_role() {
+        let assignments = vec![
+            assignment("client-1", NodeRole::Client),
+            assignment("exit-1", NodeRole::Exit),
+            assignment("entry-1", NodeRole::Entry),
+            assignment("aux-1", NodeRole::BlindExit),
+        ];
+        let mut rewrites = BTreeMap::new();
+        rewrites.insert("aux-1".to_owned(), "aux".to_owned());
+
+        assert_eq!(
+            resolve_role_alias(&assignments, &rewrites, "aux").as_deref(),
+            Ok("aux-1"),
+            "the original aux label must resolve to the promoted node"
+        );
+        assert_eq!(
+            resolve_role_alias(&assignments, &rewrites, "blind_exit").as_deref(),
+            Ok("aux-1"),
+            "the new role label must keep resolving the promoted node"
+        );
+    }
+
+    #[test]
+    fn resolve_role_alias_without_promotion_matches_the_exact_label() {
+        let assignments = vec![
+            assignment("client-1", NodeRole::Client),
+            assignment("aux-1", NodeRole::Aux),
+        ];
+        let rewrites = BTreeMap::new();
+        assert_eq!(
+            resolve_role_alias(&assignments, &rewrites, "aux").as_deref(),
+            Ok("aux-1")
+        );
+        assert!(
+            resolve_role_alias(&assignments, &rewrites, "exit").is_err(),
+            "an absent role must not resolve"
+        );
+    }
+
+    #[test]
+    fn resolve_role_alias_error_names_the_label_and_the_rewrites() {
+        let assignments = vec![assignment("client-1", NodeRole::Client)];
+        let mut rewrites = BTreeMap::new();
+        rewrites.insert("aux-1".to_owned(), "aux".to_owned());
+        let err = resolve_role_alias(&assignments, &rewrites, "extra")
+            .expect_err("neither a live extra nor an original extra exists");
+        assert!(err.contains("'extra'"), "{err}");
+        assert!(err.contains("aux-1=aux"), "{err}");
+        let err = resolve_role_alias(&assignments, &BTreeMap::new(), "aux")
+            .expect_err("no aux and no rewrite");
+        assert!(
+            err.contains("(recorded rewrites: none)"),
+            "an empty rewrite map must be said so: {err}"
+        );
+    }
+
+    /// A live `aux` assignment always wins over an original-aux rewrite: the
+    /// topology genuinely carries the role, so the exact match is the node
+    /// to drive.
+    #[test]
+    fn resolve_role_alias_prefers_the_current_role_over_a_rewrite() {
+        let assignments = vec![
+            assignment("aux-live", NodeRole::Aux),
+            assignment("aux-promoted", NodeRole::BlindExit),
+        ];
+        let mut rewrites = BTreeMap::new();
+        rewrites.insert("aux-promoted".to_owned(), "aux".to_owned());
+        assert_eq!(
+            resolve_role_alias(&assignments, &rewrites, "aux").as_deref(),
+            Ok("aux-live")
+        );
+    }
+
+    /// Two aux assignments with no rewrites: the FIRST assignment in plan
+    /// order wins, deterministically, regardless of alias sort order.
+    #[test]
+    fn resolve_role_alias_with_two_aux_assignments_is_deterministic() {
+        // Deliberately NOT in alias-sorted order: z-aux first.
+        let assignments = vec![
+            assignment("z-aux", NodeRole::Aux),
+            assignment("a-aux", NodeRole::Aux),
+        ];
+        assert_eq!(
+            resolve_role_alias(&assignments, &BTreeMap::new(), "aux").as_deref(),
+            Ok("z-aux")
+        );
+    }
+
+    /// Two promoted nodes originally held DIFFERENT labels (aux and extra,
+    /// the lan_toggle candidate labels): an original-`aux` lookup must pick
+    /// the aux one, never the extra one.
+    #[test]
+    fn resolve_role_alias_matches_the_original_label_not_just_any_rewrite() {
+        let assignments = vec![
+            assignment("katana-aux-1", NodeRole::BlindExit),
+            assignment("katana-extra-1", NodeRole::BlindExit),
+        ];
+        let mut rewrites = BTreeMap::new();
+        rewrites.insert("katana-aux-1".to_owned(), "aux".to_owned());
+        rewrites.insert("katana-extra-1".to_owned(), "extra".to_owned());
+        assert_eq!(
+            resolve_role_alias(&assignments, &rewrites, "aux").as_deref(),
+            Ok("katana-aux-1")
+        );
+        assert_eq!(
+            resolve_role_alias(&assignments, &rewrites, "extra").as_deref(),
+            Ok("katana-extra-1")
+        );
+    }
+
+    #[test]
+    fn role_rewrites_survive_the_persisted_context_round_trip() {
+        let tmp = tempdir().expect("tempdir");
+        let mut ctx = OrchestrationContext::new(
+            vec![
+                assignment("client-1", NodeRole::Client),
+                assignment("aux-1", NodeRole::BlindExit),
+            ],
+            tmp.path().to_path_buf(),
+            "net-1".to_owned(),
+        );
+        ctx.record_role_rewrite("aux-1", "aux");
+        let path = tmp.path().join("state/orchestration_context.json");
+        let binding = OrchestrationContextBinding {
+            report_dir: tmp.path().display().to_string(),
+            inventory_sha256: "inventory-digest".to_owned(),
+            source_mode: "working-tree".to_owned(),
+            repo_ref: None,
+        };
+        ctx.save_bound(path.as_path(), &binding).expect("save");
+        let loaded =
+            OrchestrationContext::load_bound(path.as_path(), tmp.path().to_path_buf(), &binding)
+                .expect("load");
+        assert_eq!(loaded.role_rewrites, ctx.role_rewrites);
+        assert_eq!(loaded.resolve_role_alias("aux").as_deref(), Ok("aux-1"));
     }
 }

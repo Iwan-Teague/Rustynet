@@ -1724,6 +1724,7 @@ mod tests {
 
     fn make_ctx(role: NodeRole) -> OrchestrationContext {
         OrchestrationContext {
+            role_rewrites: std::collections::BTreeMap::new(),
             assignments: vec![NodeRoleAssignment {
                 alias: "macos-1".to_owned(),
                 role,

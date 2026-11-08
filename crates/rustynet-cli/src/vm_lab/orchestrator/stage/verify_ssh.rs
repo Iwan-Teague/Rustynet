@@ -125,6 +125,7 @@ mod tests {
     #[test]
     fn empty_assignments_is_skipped_never_passed() {
         let mut ctx = OrchestrationContext {
+            role_rewrites: std::collections::BTreeMap::new(),
             assignments: vec![],
             adapters: HashMap::new(),
             source_archive: None,
@@ -161,6 +162,7 @@ mod tests {
     #[test]
     fn missing_adapter_fails() {
         let mut ctx = OrchestrationContext {
+            role_rewrites: std::collections::BTreeMap::new(),
             assignments: vec![NodeRoleAssignment {
                 alias: "exit-1".to_owned(),
                 role: NodeRole::Exit,

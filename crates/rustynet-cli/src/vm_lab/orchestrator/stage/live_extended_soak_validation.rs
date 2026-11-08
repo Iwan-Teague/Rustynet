@@ -38,14 +38,29 @@ impl OrchestrationStage for LiveExtendedSoakValidationStage {
         // it — skip rather than fail-closed, matching the two_hop /
         // enrollment-restart incomplete-topology skips. With all roles
         // present, any error below remains a hard fail.
-        let complete = ["exit", "client", "entry", "aux"]
+        // Name EVERY missing label in the skip reason (the two_hop per-label
+        // rule): the old single text ("lacks the second client") fired for
+        // ANY missing role and sent readers hunting for a node the topology
+        // never declared. Roles resolve through the shared original-role
+        // resolver, so the lan-toggle promotion (aux -> blind_exit,
+        // katana-1287/1288) no longer reads as a missing role.
+        let mut missing: Vec<String> = ["exit", "client", "entry", "aux"]
             .iter()
-            .all(|label| ssh_params_for_role(ctx, label).is_ok())
-            && ssh_params_for_second_client(ctx).is_ok();
-        if !complete {
-            return StageOutcome::Skipped(
-                "the topology lacks the second client this soak requires".to_owned(),
+            .filter(|label| ssh_params_for_role(ctx, label).is_err())
+            .map(|label| format!("no node carries the `{label}` role this soak drives"))
+            .collect();
+        let second_client_missing = ssh_params_for_second_client(ctx).is_err();
+        if second_client_missing {
+            missing.push(
+                "no node carries the `extra` or `aux` role for the soak's second client".to_owned(),
             );
+        }
+        let complete = missing.is_empty();
+        if !complete {
+            return StageOutcome::Skipped(format!(
+                "the extended soak needs a five-node topology and this run is missing: {}",
+                missing.join("; ")
+            ));
         }
         // AQ-256 design D (typed, non-blocking): the soak's lan-toggle substep
         // promotes the aux node to the blind_exit daemon role, which rustynetd
@@ -377,12 +392,15 @@ fn platform_for_node(ctx: &OrchestrationContext, alias: &str) -> Result<&'static
 }
 
 fn ssh_params_for_role(ctx: &OrchestrationContext, label: &str) -> Result<ResolvedParams, String> {
-    let alias = ctx
-        .assignments
-        .iter()
-        .find(|assignment| assignment.role.as_str() == label)
-        .map(|assignment| assignment.alias.clone())
-        .ok_or_else(|| format!("extended_soak requires node role label '{label}'"))?;
+    // Shared original-role resolver (katana-1287/1288): when the lan-toggle
+    // stage promoted the aux/extra node to `blind_exit`, the original label
+    // still resolves to that node, so the soak runs instead of skipping.
+    let alias = crate::vm_lab::orchestrator::context::resolve_role_alias(
+        &ctx.assignments,
+        &ctx.role_rewrites,
+        label,
+    )
+    .map_err(|reason| format!("extended_soak: {reason}"))?;
     let adapter = ctx
         .adapters
         .get(alias.as_str())
@@ -566,15 +584,24 @@ mod tests {
     /// `run_extended_soak`, BEFORE any substep (cargo) is spawned, which is
     /// what lets these tests run `execute` for real.
     fn soak_ctx(substrate_record: Option<SubstrateRecord>) -> OrchestrationContext {
-        use crate::vm_lab::orchestrator::adapter::linux::LinuxNodeAdapter;
-        use crate::vm_lab::orchestrator::connection::NodeConnection;
-        use crate::vm_lab::orchestrator::role_assignment::NodeRoleAssignment;
         let nodes = [
             ("exit-1", NodeRole::Exit, "192.0.2.10"),
             ("client-1", NodeRole::Client, "192.0.2.11"),
             ("entry-1", NodeRole::Entry, "192.0.2.12"),
             ("aux-1", NodeRole::Aux, "192.0.2.13"),
         ];
+        soak_ctx_with_nodes(&nodes, substrate_record)
+    }
+
+    /// Parametrised topology for the per-label skip tests: the same offline
+    /// Linux wiring as [`soak_ctx`], over any role subset.
+    fn soak_ctx_with_nodes(
+        nodes: &[(&str, NodeRole, &str)],
+        substrate_record: Option<SubstrateRecord>,
+    ) -> OrchestrationContext {
+        use crate::vm_lab::orchestrator::adapter::linux::LinuxNodeAdapter;
+        use crate::vm_lab::orchestrator::connection::NodeConnection;
+        use crate::vm_lab::orchestrator::role_assignment::NodeRoleAssignment;
         let assignments = nodes
             .iter()
             .map(|(alias, role, _)| NodeRoleAssignment {
@@ -589,11 +616,11 @@ mod tests {
         );
         for (alias, _, host) in nodes {
             ctx.adapters.insert(
-                alias.to_owned(),
+                (*alias).to_owned(),
                 Box::new(LinuxNodeAdapter::new(
-                    alias,
+                    *alias,
                     NodeConnection::Ssh {
-                        host: host.to_owned(),
+                        host: (*host).to_owned(),
                         port: 22,
                         user: Some("debian".to_owned()),
                         identity_file: PathBuf::from("/nonexistent/soak_guard_id"),
@@ -696,5 +723,115 @@ mod tests {
             skip_return < run,
             "the guard's skip return ({skip_return}) must precede the soak run ({run})"
         );
+    }
+
+    // ── C4: the skip reason names the missing label ──────────────────────
+
+    /// Run `execute` over an incomplete offline topology and return its skip
+    /// reason (panics if the stage does anything else — the incomplete
+    /// topologies here can never get past the completeness skip).
+    fn skip_reason_for_topology(nodes: &[(&str, NodeRole, &str)]) -> String {
+        let mut ctx = soak_ctx_with_nodes(nodes, None);
+        match LiveExtendedSoakValidationStage.execute(&mut ctx) {
+            StageOutcome::Skipped(reason) => reason,
+            other => panic!("an incomplete topology must skip, not {other:?}"),
+        }
+    }
+
+    fn full_topology() -> Vec<(&'static str, NodeRole, &'static str)> {
+        vec![
+            ("exit-1", NodeRole::Exit, "192.0.2.10"),
+            ("client-1", NodeRole::Client, "192.0.2.11"),
+            ("entry-1", NodeRole::Entry, "192.0.2.12"),
+            ("aux-1", NodeRole::Aux, "192.0.2.13"),
+        ]
+    }
+
+    #[test]
+    fn soak_skip_names_a_missing_exit() {
+        let nodes: Vec<_> = full_topology()
+            .into_iter()
+            .filter(|(alias, _, _)| *alias != "exit-1")
+            .collect();
+        let reason = skip_reason_for_topology(&nodes);
+        assert!(reason.contains("`exit`"), "{reason}");
+        assert!(
+            !reason.contains("the topology lacks the second client"),
+            "the old generic text must be gone: {reason}"
+        );
+    }
+
+    #[test]
+    fn soak_skip_names_a_missing_client() {
+        let nodes: Vec<_> = full_topology()
+            .into_iter()
+            .filter(|(alias, _, _)| *alias != "client-1")
+            .collect();
+        let reason = skip_reason_for_topology(&nodes);
+        assert!(reason.contains("`client`"), "{reason}");
+    }
+
+    #[test]
+    fn soak_skip_names_a_missing_entry() {
+        let nodes: Vec<_> = full_topology()
+            .into_iter()
+            .filter(|(alias, _, _)| *alias != "entry-1")
+            .collect();
+        let reason = skip_reason_for_topology(&nodes);
+        assert!(reason.contains("`entry`"), "{reason}");
+    }
+
+    #[test]
+    fn soak_skip_names_a_missing_aux_and_the_second_client() {
+        let nodes: Vec<_> = full_topology()
+            .into_iter()
+            .filter(|(alias, _, _)| *alias != "aux-1")
+            .collect();
+        let reason = skip_reason_for_topology(&nodes);
+        assert!(reason.contains("`aux`"), "{reason}");
+        assert!(
+            reason.contains("second client"),
+            "an aux-less topology also lacks the second-client slot: {reason}"
+        );
+    }
+
+    #[test]
+    fn soak_skip_names_every_missing_role_at_once() {
+        let nodes: Vec<_> = full_topology()
+            .into_iter()
+            .filter(|(alias, _, _)| *alias != "exit-1" && *alias != "client-1")
+            .collect();
+        let reason = skip_reason_for_topology(&nodes);
+        assert!(reason.contains("`exit`"), "{reason}");
+        assert!(reason.contains("`client`"), "{reason}");
+    }
+
+    // ── C5: the katana-1288 shape after the lan_toggle promotion ─────────
+
+    /// katana-1288 ran roles client, exit, entry, aux and the soak still
+    /// skipped with the old "second client" text: the orchestrator's
+    /// lan_toggle stage had already reconciled the aux snapshot to
+    /// blind_exit, so the exact-label aux lookup found nothing. After the
+    /// fix, the EXACT 1288 assignment list with the promotion applied (via
+    /// the real `reconcile_promoted_role_snapshot` + the recorded original
+    /// role) must run on past the topology skip — reaching the soak's own
+    /// QH-57 management-CIDR failure here, which proves every node resolved.
+    #[test]
+    fn the_katana_1288_topology_after_the_lan_toggle_promotion_still_runs() {
+        use super::super::live_lan_toggle_validation::reconcile_promoted_role_snapshot;
+        let mut ctx = soak_ctx(None);
+        let previous = reconcile_promoted_role_snapshot(&mut ctx.assignments, "aux-1")
+            .expect("an aux snapshot promotes");
+        assert_eq!(previous, "aux");
+        ctx.record_role_rewrite("aux-1", &previous);
+        let outcome = LiveExtendedSoakValidationStage.execute(&mut ctx);
+        match &outcome {
+            StageOutcome::Failed(reason) => assert!(
+                reason.contains("management CIDRs"),
+                "the promoted-1288 topology must reach the soak's own QH-57 check: {reason}"
+            ),
+            other => panic!("the katana-1288 topology after the promotion must run, not {other:?}"),
+        }
+        assert!(outcome.is_blocking(), "the QH-57 failure must block");
     }
 }

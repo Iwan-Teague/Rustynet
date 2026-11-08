@@ -724,6 +724,7 @@ mod tests {
 
     fn make_two_node_ctx() -> OrchestrationContext {
         let mut ctx = OrchestrationContext {
+            role_rewrites: std::collections::BTreeMap::new(),
             assignments: vec![
                 NodeRoleAssignment {
                     alias: "exit-1".to_owned(),
@@ -929,6 +930,7 @@ mod tests {
     #[test]
     fn no_exit_node_fails() {
         let mut ctx = OrchestrationContext {
+            role_rewrites: std::collections::BTreeMap::new(),
             assignments: vec![],
             adapters: HashMap::new(),
             source_archive: None,

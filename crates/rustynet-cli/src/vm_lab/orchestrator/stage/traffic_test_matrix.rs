@@ -550,6 +550,7 @@ mod tests {
     #[test]
     fn empty_assignments_no_mesh_ips_fails() {
         let mut ctx = OrchestrationContext {
+            role_rewrites: std::collections::BTreeMap::new(),
             assignments: vec![],
             adapters: HashMap::new(),
             source_archive: None,
@@ -786,6 +787,7 @@ mod tests {
         report_dir: &Path,
     ) -> OrchestrationContext {
         OrchestrationContext {
+            role_rewrites: std::collections::BTreeMap::new(),
             assignments,
             adapters,
             source_archive: None,

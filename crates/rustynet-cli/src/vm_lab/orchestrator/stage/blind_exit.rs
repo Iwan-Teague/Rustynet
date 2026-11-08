@@ -122,6 +122,7 @@ mod tests {
     #[test]
     fn empty_assignments_skips() {
         let mut ctx = OrchestrationContext {
+            role_rewrites: std::collections::BTreeMap::new(),
             assignments: vec![],
             adapters: HashMap::new(),
             source_archive: None,

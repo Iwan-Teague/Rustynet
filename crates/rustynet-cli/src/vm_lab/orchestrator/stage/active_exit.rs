@@ -451,6 +451,7 @@ mod tests {
         std::fs::create_dir_all(&report_dir).unwrap();
 
         let mut ctx = OrchestrationContext {
+            role_rewrites: std::collections::BTreeMap::new(),
             assignments: vec![
                 NodeRoleAssignment {
                     alias: "macos-utm-1".to_owned(),
@@ -604,6 +605,7 @@ mod tests {
     #[test]
     fn no_exit_node_fails_closed() {
         let mut ctx = OrchestrationContext {
+            role_rewrites: std::collections::BTreeMap::new(),
             assignments: vec![],
             adapters: HashMap::new(),
             source_archive: None,
@@ -649,6 +651,7 @@ mod tests {
         report_dir: std::path::PathBuf,
     ) -> OrchestrationContext {
         OrchestrationContext {
+            role_rewrites: std::collections::BTreeMap::new(),
             assignments,
             adapters,
             source_archive: None,
