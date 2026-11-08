@@ -15622,14 +15622,22 @@ fn build_relay_forward_test_metrics_script() -> String {
 /// rules is touched, reordered, or removed. Emits a marker line reporting
 /// how many `udp drop` rules ended up in the table (2 expected: one per
 /// direction).
+///
+/// Both rules carry an nft `counter` statement (evidence only, it never
+/// changes the verdict): after a timeout the table listing says whether any
+/// UDP to/from the peer actually reached the drop rule, i.e. whether the
+/// block took effect at all. The rule count marker counts lines holding
+/// both `udp` and `drop`, which matches the listing with or without the
+/// `counter packets N bytes M` text between them, so the stage's own
+/// `HP3_NFT_RULE_COUNT=2` check behaves exactly as before.
 fn build_relay_forward_test_block_script(peer_ip: &str) -> String {
     format!(
         "sudo nft add table inet {RELAY_FORWARD_TEST_NFT_TABLE} 2>/dev/null; \
          sudo nft add chain inet {RELAY_FORWARD_TEST_NFT_TABLE} out '{{ type filter hook output priority 0; policy accept; }}' 2>/dev/null; \
          sudo nft add chain inet {RELAY_FORWARD_TEST_NFT_TABLE} in '{{ type filter hook input priority 0; policy accept; }}' 2>/dev/null; \
-         sudo nft add rule inet {RELAY_FORWARD_TEST_NFT_TABLE} out ip daddr {peer_ip} meta l4proto udp drop; \
-         sudo nft add rule inet {RELAY_FORWARD_TEST_NFT_TABLE} in ip saddr {peer_ip} meta l4proto udp drop; \
-         echo \"HP3_NFT_RULE_COUNT=$(sudo nft list table inet {RELAY_FORWARD_TEST_NFT_TABLE} 2>/dev/null | grep -c 'udp drop')\""
+         sudo nft add rule inet {RELAY_FORWARD_TEST_NFT_TABLE} out ip daddr {peer_ip} meta l4proto udp counter drop; \
+         sudo nft add rule inet {RELAY_FORWARD_TEST_NFT_TABLE} in ip saddr {peer_ip} meta l4proto udp counter drop; \
+         echo \"HP3_NFT_RULE_COUNT=$(sudo nft list table inet {RELAY_FORWARD_TEST_NFT_TABLE} 2>/dev/null | grep -c 'udp.*drop')\""
     )
 }
 
@@ -15862,6 +15870,166 @@ mod node_health_timeout_error_tests {
         );
         assert!(err.contains("(node katana-exit-1)"), "{err}");
         assert!(err.ends_with("last raw status: "), "{err}");
+    }
+}
+
+/// Status fields worth keeping as evidence when the relay-routed session does
+/// not form: the programmed/live path, the relay session state and the
+/// per-peer traversal probe verdict with its reason. Read from the same
+/// `rustynet status` line the stage already polls.
+const RELAY_FORWARD_TEST_EVIDENCE_STATUS_KEYS: [&str; 30] = [
+    "node_role",
+    "restricted_safe_mode",
+    "path_mode",
+    "path_reason",
+    "path_programmed_mode",
+    "path_programmed_reason",
+    "path_live_proven",
+    "path_programmed_direct_peers",
+    "path_programmed_relay_peers",
+    "path_live_direct_peers",
+    "path_live_relay_peers",
+    "path_latest_live_handshake_unix",
+    "relay_session_configured",
+    "relay_session_state",
+    "relay_session_established_peers",
+    "relay_session_expired_peers",
+    "traversal_peer_count",
+    "traversal_probe_result",
+    "traversal_probe_reason",
+    "traversal_probe_attempts",
+    "traversal_probe_endpoint",
+    "traversal_probe_latest_handshake_unix",
+    "traversal_probe_next_reprobe_unix",
+    "traversal_probe_peer_count",
+    "traversal_probe_direct_peers",
+    "traversal_probe_relay_peers",
+    "traversal_probe_handshake_freshness_secs",
+    "traversal_probe_relay_switch_after_failures",
+    "traversal_alarm_state",
+    "traversal_alarm_reason",
+];
+/// Upper bound (chars) of one peer's rendered evidence block, so a chatty
+/// journal can never bloat the stage failure line without bound.
+const RELAY_FORWARD_TEST_EVIDENCE_MAX_CHARS: usize = 3500;
+
+/// Read-only evidence script run on a peer: the `hp3_relay_forward_test`
+/// table with its drop-rule counters, every WireGuard peer's latest
+/// handshake and endpoint, and the daemon journal lines about probes, relay
+/// and traversal. Every command is `|| true`-safe and the script always
+/// ends with a marker, so a missing table, a missing `wg` or an empty journal
+/// is rendered as text instead of failing anything. It mutates nothing.
+fn build_relay_forward_test_evidence_script() -> String {
+    format!(
+        "echo HP3_EV_NOW=$(date +%s 2>/dev/null); \
+         echo HP3_EV_NFT_BEGIN; sudo nft list table inet {RELAY_FORWARD_TEST_NFT_TABLE} 2>&1; echo HP3_EV_NFT_END; \
+         echo HP3_EV_WG_HANDSHAKES_BEGIN; sudo wg show all latest-handshakes 2>&1; echo HP3_EV_WG_HANDSHAKES_END; \
+         echo HP3_EV_WG_ENDPOINTS_BEGIN; sudo wg show all endpoints 2>&1; echo HP3_EV_WG_ENDPOINTS_END; \
+         echo HP3_EV_JOURNAL_BEGIN; sudo journalctl -u rustynetd.service --no-pager -n 600 2>&1 | grep -i -E 'probe|relay|traversal|handshake' | tail -n 40; echo HP3_EV_JOURNAL_END; \
+         echo HP3_EV_DONE=1"
+    )
+}
+
+/// `key=value` pairs of [`RELAY_FORWARD_TEST_EVIDENCE_STATUS_KEYS`] from one
+/// status line; a field the daemon did not report is `key=<absent>`, never
+/// silently dropped.
+fn relay_forward_test_status_evidence_fields(status_line: &str) -> String {
+    RELAY_FORWARD_TEST_EVIDENCE_STATUS_KEYS
+        .iter()
+        .map(|key| {
+            let value = parse_relay_forward_test_status_field(status_line, key)
+                .unwrap_or_else(|| "<absent>".to_owned());
+            format!("{key}={value}")
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Renders one peer's evidence. Pure: both inputs are the already-captured
+/// outcomes (`Err` = the capture itself failed), and a failed capture is
+/// rendered as `unavailable: ...` text, never propagated.
+fn render_relay_forward_test_peer_evidence(
+    role: &str,
+    label: &str,
+    status: &Result<String, String>,
+    script_output: &Result<String, String>,
+) -> String {
+    let status_part = match status {
+        Ok(line) => relay_forward_test_status_evidence_fields(line),
+        Err(err) => format!("status unavailable: {err}"),
+    };
+    let script_part = match script_output {
+        Ok(text) => text
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .collect::<Vec<_>>()
+            .join(" | "),
+        Err(err) => format!("evidence script unavailable: {err}"),
+    };
+    let rendered = format!("[{role} {label}] status: {status_part}; node: {script_part}");
+    if rendered.chars().count() > RELAY_FORWARD_TEST_EVIDENCE_MAX_CHARS {
+        let cut: String = rendered
+            .chars()
+            .take(RELAY_FORWARD_TEST_EVIDENCE_MAX_CHARS)
+            .collect();
+        format!("{cut}...[truncated]")
+    } else {
+        rendered
+    }
+}
+
+/// Gathers the evidence for both peers. Infallible by construction (returns
+/// text, not a `Result`): every SSH or parse failure is rendered into the
+/// text. It runs BEFORE cleanup (cleanup deletes the nft table and restarts
+/// the daemons, which would erase the counters and handshake state) and on
+/// both the failing and the passing path.
+fn collect_relay_forward_test_evidence(
+    sender_target: &RemoteTarget,
+    receiver_target: &RemoteTarget,
+    ssh_identity_file: &Path,
+    known_hosts_path: Option<&Path>,
+) -> String {
+    let status_script = build_relay_forward_test_status_script();
+    let evidence_script = build_relay_forward_test_evidence_script();
+    let mut blocks = Vec::new();
+    for (role, target) in [("sender", sender_target), ("receiver", receiver_target)] {
+        let status = run_relay_forward_test_script(
+            target,
+            ssh_identity_file,
+            known_hosts_path,
+            status_script.as_str(),
+            "rustynet status (evidence)",
+        );
+        let script_output = run_relay_forward_test_script(
+            target,
+            ssh_identity_file,
+            known_hosts_path,
+            evidence_script.as_str(),
+            "relay evidence capture",
+        );
+        blocks.push(render_relay_forward_test_peer_evidence(
+            role,
+            target.label.as_str(),
+            &status,
+            &script_output,
+        ));
+    }
+    blocks.join(" ")
+}
+
+/// Appends evidence text to the proof verdict WITHOUT ever changing which
+/// variant it is. Design choice: evidence is observability only. A passing
+/// proof stays a pass even if no evidence could be captured, and a failing
+/// proof stays a failure even if the evidence looks healthy; the text is
+/// appended to the summary or the error and nothing else reads it.
+pub(crate) fn attach_relay_forward_test_evidence(
+    proof: Result<String, String>,
+    evidence: &str,
+) -> Result<String, String> {
+    match proof {
+        Ok(summary) => Ok(format!("{summary}; relay-path evidence: {evidence}")),
+        Err(err) => Err(format!("{err}; relay-path evidence: {evidence}")),
     }
 }
 
@@ -16372,6 +16540,16 @@ pub(crate) fn exercise_linux_relay_forwards_frame(
     // stuck in the artificially-relay-forced state. The fold keeps BOTH
     // truths visible: a passed proof whose cleanup could not restore a
     // healthy mesh is a stage failure, not a pass.
+    // Evidence capture comes first: cleanup removes the nft table (and its
+    // counters) and restarts both daemons. It can only append text to the
+    // verdict, never flip it (see `attach_relay_forward_test_evidence`).
+    let evidence = collect_relay_forward_test_evidence(
+        sender_target,
+        receiver_target,
+        ssh_identity_file,
+        known_hosts_path,
+    );
+    let result = attach_relay_forward_test_evidence(result, evidence.as_str());
     let cleanup = cleanup_relay_forward_test(
         sender_target,
         receiver_target,
@@ -52225,9 +52403,150 @@ EF63D4C9-0E3D-4155-95C2-E758316CC8BA stopping debian-headless-3
         // `meta l4proto udp` (not bare `udp`) — a bare protocol name before
         // `drop` is an nft syntax error ("unexpected drop, expecting length
         // or checksum or sport or dport"), verified live on debian-headless-2.
-        assert!(script.contains("ip daddr 192.168.0.204 meta l4proto udp drop"));
-        assert!(script.contains("ip saddr 192.168.0.204 meta l4proto udp drop"));
+        // Both rules count what they drop (evidence for a timed-out wait).
+        assert!(script.contains("ip daddr 192.168.0.204 meta l4proto udp counter drop"));
+        assert!(script.contains("ip saddr 192.168.0.204 meta l4proto udp counter drop"));
         assert!(script.contains("hp3_relay_forward_test"));
+        // The stage's own 2-rule check must keep matching both the plain and
+        // the counter listing form.
+        assert!(script.contains("grep -c 'udp.*drop'"));
+        for listing_line in [
+            "ip daddr 192.168.0.204 meta l4proto udp drop",
+            "ip daddr 192.168.0.204 meta l4proto udp counter packets 0 bytes 0 drop",
+        ] {
+            assert!(
+                regex_free_udp_drop_match(listing_line),
+                "count pattern must match: {listing_line}"
+            );
+        }
+    }
+
+    /// Mirrors the shell `grep -c 'udp.*drop'`: a line with `udp` followed
+    /// later by `drop`.
+    fn regex_free_udp_drop_match(line: &str) -> bool {
+        line.find("udp")
+            .is_some_and(|at| line[at + "udp".len()..].contains("drop"))
+    }
+
+    #[test]
+    fn relay_forward_test_evidence_script_is_read_only_and_covers_counters_handshakes_and_probe_lines()
+     {
+        let script = super::build_relay_forward_test_evidence_script();
+        assert!(script.contains("nft list table inet hp3_relay_forward_test"));
+        assert!(script.contains("wg show all latest-handshakes"));
+        assert!(script.contains("wg show all endpoints"));
+        assert!(script.contains("journalctl -u rustynetd.service"));
+        assert!(script.contains("HP3_EV_DONE=1"));
+        for mutating in [
+            "nft add",
+            "nft delete",
+            "nft flush",
+            "systemctl",
+            "rm -",
+            "wg set",
+        ] {
+            assert!(
+                !script.contains(mutating),
+                "evidence must not mutate: {mutating}"
+            );
+        }
+    }
+
+    #[test]
+    fn relay_forward_test_status_evidence_lists_probe_reasons_and_marks_absent_fields() {
+        let status = "node_id=a path_mode=direct path_reason=direct_handshake_unproven \
+                      relay_session_state=unused path_programmed_relay_peers=0 \
+                      traversal_probe_reason=direct_handshake_fresh";
+        let fields = super::relay_forward_test_status_evidence_fields(status);
+        assert!(fields.contains("path_mode=direct"), "{fields}");
+        assert!(fields.contains("relay_session_state=unused"), "{fields}");
+        assert!(
+            fields.contains("traversal_probe_reason=direct_handshake_fresh"),
+            "{fields}"
+        );
+        assert!(fields.contains("node_role=<absent>"), "{fields}");
+    }
+
+    #[test]
+    fn relay_forward_test_peer_evidence_renders_capture_failures_as_text_and_is_bounded() {
+        let failed = super::render_relay_forward_test_peer_evidence(
+            "sender",
+            "katana-aux-1",
+            &Err("ssh timed out".to_owned()),
+            &Err("ssh refused".to_owned()),
+        );
+        assert!(
+            failed.contains("status unavailable: ssh timed out"),
+            "{failed}"
+        );
+        assert!(
+            failed.contains("evidence script unavailable: ssh refused"),
+            "{failed}"
+        );
+        let huge = "x".repeat(50_000);
+        let bounded = super::render_relay_forward_test_peer_evidence(
+            "receiver",
+            "katana-client-1",
+            &Ok("path_mode=relay".to_owned()),
+            &Ok(huge),
+        );
+        assert!(
+            bounded.chars().count()
+                <= super::RELAY_FORWARD_TEST_EVIDENCE_MAX_CHARS + "...[truncated]".len(),
+            "evidence must be bounded"
+        );
+        assert!(bounded.ends_with("...[truncated]"));
+    }
+
+    /// The choice, pinned: evidence only appends text. A pass stays a pass
+    /// and a failure stays a failure whatever the evidence says, including
+    /// when the evidence itself is a capture failure.
+    #[test]
+    fn attaching_relay_forward_test_evidence_never_changes_the_verdict() {
+        let unavailable =
+            "[sender a] status unavailable: ssh down; node: evidence script unavailable: ssh down";
+        let passed =
+            super::attach_relay_forward_test_evidence(Ok("proof passed".to_owned()), unavailable)
+                .expect("a pass must stay a pass when evidence is unavailable");
+        assert!(
+            passed.starts_with("proof passed; relay-path evidence: "),
+            "{passed}"
+        );
+        let failed = super::attach_relay_forward_test_evidence(
+            Err("timed out waiting for relay".to_owned()),
+            "[sender a] status: relay_session_state=established path_live_relay_peers=1",
+        )
+        .expect_err("a failure must stay a failure when the evidence looks healthy");
+        assert!(
+            failed.starts_with("timed out waiting for relay; relay-path evidence: "),
+            "{failed}"
+        );
+    }
+
+    #[test]
+    fn relay_forward_test_evidence_is_captured_before_cleanup_and_attached_without_a_question_mark()
+    {
+        let source = crate::vm_lab::implementation_source_slice(include_str!("mod.rs"))
+            .expect("mod.rs implementation slice must parse");
+        let start = source
+            .find("pub(crate) fn exercise_linux_relay_forwards_frame(")
+            .expect("exercise fn present");
+        let body = &source[start..];
+        let collect = body
+            .find("collect_relay_forward_test_evidence(")
+            .expect("evidence collection wired");
+        let cleanup = body
+            .find("cleanup_relay_forward_test(")
+            .expect("cleanup call");
+        assert!(
+            collect < cleanup,
+            "evidence must be read before cleanup deletes the table and restarts the daemons"
+        );
+        let wired = &body[collect..cleanup];
+        assert!(
+            !wired.contains('?'),
+            "the evidence path must not early-return: {wired}"
+        );
     }
 
     #[test]
