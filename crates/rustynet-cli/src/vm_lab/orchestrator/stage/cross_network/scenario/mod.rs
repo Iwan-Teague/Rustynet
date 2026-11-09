@@ -224,11 +224,29 @@ pub struct ScenarioOutcome {
     /// child baseline's evidence is the path evidence; the old shell passed its
     /// direct baseline report this way. `path_status_line`, when set, wins.
     pub path_evidence_report: Option<String>,
+    /// The relay/entry node's own `rustynet status` line, verbatim, captured
+    /// in the scenario's steady state (katana-xnet-1280 follow-up). The shell
+    /// captured this on the entry but never wrote it into the report, so a
+    /// stage that passed while the entry was already FailClosed Permanent
+    /// left no trace of the posture that mattered. Recorded additively as the
+    /// report's `entry_status`; never gates any verdict.
+    pub entry_status_line: Option<String>,
+    /// Why the entry status line is absent (review note L2): set when the
+    /// scenario failed before the steady-state capture could record it, so
+    /// the report's `entry_status` block can say `captured: false` with the
+    /// reason instead of leaving the block's absence ambiguous. Additive
+    /// evidence; never gates a verdict.
+    pub entry_status_uncaptured_reason: Option<String>,
     /// Extra artifact paths the scenario produced, recorded as
     /// `--source-artifact`.
     pub source_artifacts: Vec<String>,
     /// Extra log paths, recorded as `--log-artifact`.
     pub log_artifacts: Vec<String>,
+    /// Best-effort capture notes (review note M5): a scenario records here
+    /// when an additive evidence artifact could not be written, so the gap
+    /// itself reaches the report instead of vanishing into a discarded
+    /// `Result`. Never gates a verdict.
+    pub evidence_notes: Vec<String>,
 }
 
 impl ScenarioOutcome {
@@ -240,8 +258,11 @@ impl ScenarioOutcome {
             checks,
             path_status_line: None,
             path_evidence_report: None,
+            entry_status_line: None,
+            entry_status_uncaptured_reason: None,
             source_artifacts: Vec::new(),
             log_artifacts: Vec::new(),
+            evidence_notes: Vec::new(),
         }
     }
 
@@ -254,8 +275,11 @@ impl ScenarioOutcome {
             checks,
             path_status_line: None,
             path_evidence_report: None,
+            entry_status_line: None,
+            entry_status_uncaptured_reason: None,
             source_artifacts: Vec::new(),
             log_artifacts: Vec::new(),
+            evidence_notes: Vec::new(),
         }
     }
 
@@ -264,8 +288,29 @@ impl ScenarioOutcome {
         self
     }
 
+    /// Record the entry node's verbatim status line (additive evidence; the
+    /// verdict is never consulted or changed).
+    pub fn with_entry_status_line(mut self, line: impl Into<String>) -> Self {
+        self.entry_status_line = Some(line.into());
+        self
+    }
+
     pub fn with_path_evidence_report(mut self, report: impl Into<String>) -> Self {
         self.path_evidence_report = Some(report.into());
+        self
+    }
+
+    /// Record why the entry status line could not be captured (additive
+    /// evidence only; the verdict is never consulted or changed).
+    pub fn with_entry_status_uncaptured_reason(mut self, reason: impl Into<String>) -> Self {
+        self.entry_status_uncaptured_reason = Some(reason.into());
+        self
+    }
+
+    /// Record a best-effort capture note (additive evidence only; the verdict
+    /// is never consulted or changed).
+    pub fn with_evidence_note(mut self, note: impl Into<String>) -> Self {
+        self.evidence_notes.push(note.into());
         self
     }
 
@@ -414,6 +459,186 @@ pub fn capture_root_allow_failure(
     argv: &[&str],
 ) -> Result<String, String> {
     Ok(root_output(runner, argv)?.stdout.trim().to_owned())
+}
+
+// ───────────── entry-posture evidence (katana-xnet-1280 follow-up) ─────────────
+
+/// Byte cap for the filtered journal excerpt in the entry-posture evidence.
+/// The artifact must stay a bounded, greppable snapshot — never a
+/// multi-megabyte journal dump; the full journal lives on the guest.
+pub(crate) const ENTRY_POSTURE_JOURNAL_MAX_BYTES: usize = 8 * 1024;
+
+/// Line cap handed to `journalctl --lines` so the read itself is bounded
+/// (review note L3): the byte cap below only bounds what we KEEP — without a
+/// read bound, a chatty guest could stream megabytes through the capture
+/// before the filter ever sees them.
+pub(crate) const ENTRY_POSTURE_JOURNAL_MAX_LINES: usize = 2000;
+
+/// Journal keywords an entry-posture excerpt keeps: the reconcile loop, the
+/// bypass-route bookkeeping and the kernel route decisions are exactly the
+/// surface a FailClosed entry diagnosis needs (katana-xnet-1280's `ip route
+/// get ... local 198.18.10.4` verdict lived in all three).
+pub(crate) const ENTRY_POSTURE_JOURNAL_KEYWORDS: [&str; 3] = ["reconcile", "bypass", "route"];
+
+/// Artifact basename prefix of the entry-posture evidence snapshots; each
+/// capture point appends its own suffix so the three snapshots never
+/// overwrite each other.
+pub(crate) const ENTRY_POSTURE_EVIDENCE_FILE_PREFIX: &str = "cross_network_entry_posture_evidence_";
+
+/// Capture-point suffixes of the entry-posture evidence snapshots: after the
+/// relay stage's traversal bundles are installed, after the relay stage's
+/// role enforcement, and at the moment the failback/roaming scenario begins
+/// its relay->direct transition.
+pub(crate) const ENTRY_POSTURE_CAPTURE_TRAVERSAL_INSTALLED: &str =
+    "relay_stage_traversal_installed";
+pub(crate) const ENTRY_POSTURE_CAPTURE_ENFORCED: &str = "relay_stage_enforced";
+pub(crate) const ENTRY_POSTURE_CAPTURE_FAILBACK_START: &str = "failback_start";
+
+/// Keep only the reconcile/bypass/route lines of a raw `journalctl` excerpt,
+/// byte-capped, with ASCII control bytes stripped. Pure, so the capture path
+/// can never paste an unbounded, escape-littered or off-topic log into the
+/// stage's evidence directory.
+pub(crate) fn filtered_entry_posture_journal(raw: &str, max_bytes: usize) -> String {
+    let mut kept = String::new();
+    for line in raw.lines() {
+        // Strip control bytes BEFORE matching or keeping (review note L3):
+        // ANSI escapes and CR overwrites must not survive into evidence, and
+        // a keyword hidden behind an escape prefix must still be found. Tabs
+        // are kept — they are the journalctl/wg column separator.
+        let cleaned: String = line
+            .chars()
+            .filter(|c| !c.is_ascii_control() || *c == '\t')
+            .collect();
+        if !ENTRY_POSTURE_JOURNAL_KEYWORDS
+            .iter()
+            .any(|keyword| cleaned.contains(keyword))
+        {
+            continue;
+        }
+        if kept.len() + cleaned.len() + 1 > max_bytes {
+            kept.push_str("...excerpt truncated at the byte cap...\n");
+            return kept;
+        }
+        kept.push_str(&cleaned);
+        kept.push('\n');
+    }
+    kept
+}
+
+/// Capture the ENTRY node's posture into a stage artifact — WITHOUT ever
+/// failing or changing the scenario's verdict.
+///
+/// katana-xnet-1280 went FailClosed Permanent on the entry node while the
+/// relay stage itself reported PASS: the stage log alone could not answer
+/// "what did the entry actually believe at that moment". This snapshot,
+/// taken at named capture points, records: the daemon's own `status` line,
+/// the sha256 of the installed assignment/traversal bundles, the
+/// relay-candidate lines of the installed traversal wire, the kernel's route
+/// decision towards the relay transport address, and a bounded
+/// reconcile/bypass/route journal excerpt. Read-only and argv-only
+/// throughout; every probe tolerates failure (`unavailable: …` in the
+/// artifact) and even the artifact write itself is best-effort.
+pub(crate) fn capture_entry_posture_evidence(
+    host: &dyn host::ScenarioHost,
+    lab: &provisioning::LabContext,
+    entry: &ScenarioNode<'_>,
+    relay_transport_endpoint: &str,
+    relay_transport_endpoint_source: &str,
+    capture_point: &str,
+) -> Option<String> {
+    let mut text = String::new();
+    text.push_str(&format!("capture_point={capture_point}\n"));
+    // Review note L4: WHERE the transport endpoint came from is itself
+    // evidence — the failback snapshot falls back to the underlay address
+    // when the transit alias cannot be read, and a reader must be able to
+    // tell the two apart without decoding the route section.
+    text.push_str(&format!(
+        "relay_transport_endpoint_used={relay_transport_endpoint}\n"
+    ));
+    text.push_str(&format!(
+        "relay_transport_endpoint_source={relay_transport_endpoint_source}\n"
+    ));
+    text.push_str(&format!("node_id={}\n\n", entry.node_id));
+    let mut section = |name: &str, outcome: Result<String, String>| {
+        text.push_str(&format!("## {name}\n"));
+        match outcome {
+            Ok(output) if output.is_empty() => text.push_str("(no output)\n"),
+            Ok(output) => {
+                text.push_str(&output);
+                text.push('\n');
+            }
+            Err(err) => text.push_str(&format!("unavailable: {err}\n")),
+        }
+    };
+
+    section(
+        "status",
+        rustynet_capture_allow_failure(entry.runner, &["status"]),
+    );
+    section(
+        "bundle_hashes",
+        capture_root_allow_failure(
+            entry.runner,
+            &[
+                "sha256sum",
+                provisioning::TRAVERSAL_BUNDLE_PATH,
+                provisioning::ASSIGNMENT_BUNDLE_PATH,
+            ],
+        ),
+    );
+    section(
+        "relay_candidate_lines_in_installed_traversal",
+        capture_root_allow_failure(
+            entry.runner,
+            &["grep", "relay", provisioning::TRAVERSAL_BUNDLE_PATH],
+        ),
+    );
+    // The host part of `ip:port`; a spec without the port separator is used
+    // verbatim rather than guessed at.
+    let route_target = relay_transport_endpoint
+        .split_once(':')
+        .map(|(host, _port)| host)
+        .unwrap_or(relay_transport_endpoint);
+    section(
+        "route_get_towards_relay_transport",
+        capture_root_allow_failure(entry.runner, &["ip", "-4", "route", "get", route_target]),
+    );
+    // Bound the READ itself, not just the kept excerpt (review note L3):
+    // `journalctl --lines` keeps a chatty guest from streaming megabytes
+    // through the capture before the filter ever sees them.
+    let journal_line_bound = ENTRY_POSTURE_JOURNAL_MAX_LINES.to_string();
+    let raw_journal = capture_root_allow_failure(
+        entry.runner,
+        &[
+            "journalctl",
+            "-u",
+            "rustynetd",
+            "--since",
+            "10 minutes ago",
+            "--lines",
+            journal_line_bound.as_str(),
+            "--no-pager",
+        ],
+    );
+    section(
+        "journal_recent_reconcile_bypass_route",
+        raw_journal
+            .map(|raw| filtered_entry_posture_journal(&raw, ENTRY_POSTURE_JOURNAL_MAX_BYTES)),
+    );
+
+    let artifact_path = lab.artifact(&format!(
+        "{ENTRY_POSTURE_EVIDENCE_FILE_PREFIX}{capture_point}.txt"
+    ));
+    // Best-effort by contract: a failed write must never fail the scenario,
+    // but it must not vanish either — the caller records the returned note as
+    // additive report evidence so the gap itself is visible in the run's
+    // artifacts (review note M5: the old `let _ =` swallowed it silently).
+    match host.write_artifact(&artifact_path, &text) {
+        Ok(()) => None,
+        Err(err) => Some(format!(
+            "entry-posture evidence write failed at {capture_point}: {err}"
+        )),
+    }
 }
 
 /// Run `argv` as root, discarding stdout, failing closed on a non-zero exit.

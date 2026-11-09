@@ -1187,6 +1187,66 @@ mod tests {
         assert_eq!(parsed.endpoint, "198.18.64.5:4500");
     }
 
+    /// katana-xnet-1280, pinned at the minter boundary: the RELAY_SPEC this
+    /// stage mints, round-tripped through the REAL issuer
+    /// (`parse_relay_spec` -> `issue_traversal_bundle_artifacts`), must not
+    /// put the relay candidate into the bundles SOURCED at the relay node
+    /// itself. The daemon prefers a relay candidate over host candidates for
+    /// the static peer endpoint, so a self-named candidate would pin the
+    /// relay host's bypass route to its own address -- a kernel `local`
+    /// route, rejected fail-closed -- and take the whole entry node
+    /// FailClosed.
+    #[test]
+    fn relay_sourced_traversal_bundles_from_minted_env_omit_self_relay_candidate() {
+        let mut ctx = make_relay_three_node_ctx();
+        ctx.relay_forwarding_validation_elected = true;
+        ctx.relay_forward_candidate_endpoint = Some("198.18.64.5".to_owned());
+        let env = build_bundle_env(&ctx, &BundleKind::Traversal).unwrap();
+        let spec_line = |prefix: &str| {
+            env.lines()
+                .find(|line| line.starts_with(prefix))
+                .unwrap_or_else(|| panic!("{prefix} must be present in: {env}"))
+                .trim_start_matches(prefix)
+                .to_owned()
+        };
+        let nodes_spec = spec_line("NODES_SPEC=");
+        let allow_spec = spec_line("ALLOW_SPEC=");
+        let relay_spec = spec_line("RELAY_SPEC=");
+        let endpoints: std::collections::BTreeMap<String, String> = nodes_spec
+            .split(';')
+            .filter(|entry| !entry.is_empty())
+            .map(|entry| {
+                let (node_id, endpoint) = entry.split_once('|').expect("node_id|endpoint");
+                (node_id.to_owned(), endpoint.to_owned())
+            })
+            .collect();
+        let relay = crate::ops_e2e::parse_relay_spec(&relay_spec, &endpoints)
+            .expect("well-formed RELAY_SPEC must parse")
+            .expect("the elected relay run must mint a relay emission");
+        let bundles = crate::ops_e2e::issue_traversal_pairs_from_specs_for_tests(
+            &[7u8; 32],
+            &nodes_spec,
+            &allow_spec,
+            86400,
+            Some(&relay),
+        )
+        .expect("traversal pairs should issue from the minted specs");
+        assert_eq!(bundles.len(), 6, "full mesh over three nodes");
+        for (source, _target, wire) in &bundles {
+            if source == "relay-node-id-aaa" {
+                assert!(
+                    !wire.contains("type=relay") && wire.contains("candidate_count=1"),
+                    "relay-sourced bundle must not name the relay itself: {wire}"
+                );
+            } else {
+                assert!(
+                    wire.contains("type=relay") && wire.contains("candidate.1.addr=198.18.64.5"),
+                    "non-relay source must keep the relay candidate: {wire}"
+                );
+            }
+        }
+    }
+
     /// Fail-closed: an endpoint without the election is a hard error naming
     /// the election flag — never a silent skip (the value would otherwise be
     /// ignored while the operator believes a relay is being exercised).

@@ -2922,6 +2922,9 @@ fn parse_ops_command(args: &[String]) -> Result<OpsCommand, String> {
                     check_overrides,
                     path_status_line: parser.value("--path-status-line"),
                     path_evidence_report: parser.optional_path("--path-evidence-report"),
+                    entry_status_line: parser.value("--entry-status-line"),
+                    entry_status_uncaptured_reason: None,
+                    evidence_notes: Vec::new(),
                 },
             })
         }

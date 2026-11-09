@@ -4312,15 +4312,22 @@ pub(crate) fn parse_relay_spec(
                 "RELAY_SPEC relay label for {node_id} is invalid: {err}"
             ));
         }
-        if emission
-            .replace(RelayCandidateEmission {
-                node_id: node_id.to_owned(),
-                relay_label: relay_label.to_owned(),
-                endpoint: endpoint.to_owned(),
-            })
-            .is_some()
-        {
-            return Err(format!("RELAY_SPEC lists node {node_id} more than once"));
+        // Review note L5: name the actual problem. The same node twice is a
+        // "more than once" error; a DIFFERENT node after one already named is
+        // a "must name exactly one relay" error — the old message claimed the
+        // second node was listed more than once, which it never was.
+        if let Some(previous) = emission.replace(RelayCandidateEmission {
+            node_id: node_id.to_owned(),
+            relay_label: relay_label.to_owned(),
+            endpoint: endpoint.to_owned(),
+        }) {
+            if previous.node_id == node_id {
+                return Err(format!("RELAY_SPEC lists node {node_id} more than once"));
+            }
+            return Err(format!(
+                "RELAY_SPEC must name exactly one relay; it names {node_id} after {}",
+                previous.node_id
+            ));
         }
     }
     Ok(emission)
@@ -4340,13 +4347,20 @@ pub(crate) fn parse_relay_spec(
 /// duplicated -- the control plane rejects duplicate endpoints in one bundle,
 /// and on a publicly-addressed node the two legitimately coincide.
 ///
-/// When a relay emission is supplied (DESIGN-XNET-RELAY S2), every bundle also
-/// carries a relay candidate at the lowest priority: the relay is the last
-/// resort a pair tries, after host and server-reflexive paths. The relay
-/// endpoint belongs to a different node, so it is emitted verbatim without a
+/// When a relay emission is supplied (DESIGN-XNET-RELAY S2), every bundle
+/// SOURCED at another node also carries a relay candidate at the lowest
+/// priority: the relay is the last resort a pair tries, after host and
+/// server-reflexive paths. The relay endpoint belongs to a different node
+/// than the bundle's source, so it is emitted verbatim without a
 /// host-coincidence drop; if a misconfiguration makes it equal the target's
 /// host address, the control plane's duplicate-endpoint rejection is the
-/// fail-closed backstop. Absent emission means exactly the previous candidate
+/// fail-closed backstop. Bundles SOURCED at the relay node itself omit the
+/// relay candidate entirely (the caller filters the emission by source node):
+/// the daemon prefers a relay candidate over host candidates for the static
+/// peer endpoint, so a self-named candidate would pin the relay host's bypass
+/// route to its own address -- a kernel `local` route, which the daemon
+/// rejects fail-closed -- and take the whole node FailClosed
+/// (katana-xnet-1280). Absent emission means exactly the previous candidate
 /// list -- byte-identical bundles (pinned by the golden test).
 fn traversal_candidates_for_target(
     host_endpoint: &str,
@@ -4411,6 +4425,13 @@ fn issue_traversal_bundle_artifacts(
                     pair.target_node_id
                 )
             })?;
+        // The relay never relays to itself: a bundle SOURCED at the relay node
+        // must not name the relay's own transport address as a peer candidate.
+        // The daemon prefers a relay candidate over host candidates for the
+        // static peer endpoint, so the relay host would pin a bypass route to
+        // its own address (kernel route type `local`, rejected fail-closed)
+        // and go FailClosed.
+        let relay_for_pair = relay.filter(|emission| emission.node_id != pair.source_node_id);
         let bundle = core
             .signed_endpoint_hint_bundle(EndpointHintBundleRequest {
                 source_node_id: pair.source_node_id.clone(),
@@ -4421,7 +4442,7 @@ fn issue_traversal_bundle_artifacts(
                 candidates: traversal_candidates_for_target(
                     target_endpoint,
                     srflx_by_node.get(pair.target_node_id.as_str()),
-                    relay,
+                    relay_for_pair,
                 ),
             })
             .map_err(|err| format!("issue traversal bundle failed: {err}"))?;
@@ -5930,6 +5951,41 @@ pub(crate) fn parse_generic_nodes_for_tests(
             )
         })
         .collect())
+}
+
+/// `(source_node_id, target_node_id, wire)` of one issued traversal pair
+/// bundle, as plain values for cross-module tests.
+#[cfg(test)]
+#[allow(dead_code)]
+pub(crate) type IssuedTraversalPairForTests = (String, String, String);
+
+/// Test seam for the `--node` orchestrator's RELAY_SPEC self-relay test in
+/// `distribute_assignments.rs`: parse issuer-grammar NODES/ALLOW specs and
+/// issue the traversal pair bundles with no server-reflexive endpoints and no
+/// coordination persistence, exactly as the traversal env minter does.
+#[cfg(test)]
+#[allow(dead_code)]
+pub(crate) fn issue_traversal_pairs_from_specs_for_tests(
+    signing_secret: &[u8],
+    nodes_spec: &str,
+    allow_spec: &str,
+    ttl_secs: u64,
+    relay: Option<&RelayCandidateEmission>,
+) -> Result<Vec<IssuedTraversalPairForTests>, String> {
+    let nodes = parse_generic_nodes(nodes_spec)?;
+    let allow_pairs = parse_generic_allow_specs(allow_spec)?;
+    Ok(issue_traversal_bundle_artifacts(
+        signing_secret,
+        nodes.as_slice(),
+        allow_pairs.as_slice(),
+        ttl_secs,
+        &BTreeMap::new(),
+        relay,
+    )?
+    .pair_bundles
+    .into_iter()
+    .map(|bundle| (bundle.source_node_id, bundle.target_node_id, bundle.wire))
+    .collect())
 }
 
 fn parse_generic_allow_specs(encoded: &str) -> Result<Vec<GenericTraversalAllowSpec>, String> {
@@ -9806,13 +9862,34 @@ client-1|debian-headless-2:51820|1f1e1d1c1b1a191817161514131211100f0e0d0c0b0a090
         .expect_err("over-long relay label must fail closed");
         assert!(err.contains("relay label"), "got: {err}");
 
-        // More than one entry: hard error (a bundle carries one relay).
+        // Two DIFFERENT nodes: hard error (a bundle carries one relay). The
+        // message must name what actually happened — it must NOT claim the
+        // second node was listed more than once (review note L5).
         let err = super::parse_relay_spec(
             "node-a|relay-local|198.18.64.5:4500;node-b|relay-two|198.18.64.6:4500",
             &endpoints,
         )
         .expect_err("multiple entries must fail closed");
-        assert!(err.contains("more than once"), "got: {err}");
+        assert!(err.contains("must name exactly one relay"), "got: {err}");
+        assert!(
+            err.contains("node-b") && err.contains("node-a"),
+            "got: {err}"
+        );
+        assert!(!err.contains("more than once"), "got: {err}");
+    }
+
+    #[test]
+    fn parse_relay_spec_still_names_a_true_duplicate_more_than_once() {
+        let endpoints = BTreeMap::from([("node-a".to_owned(), "198.18.64.5:51820".to_owned())]);
+        let err = super::parse_relay_spec(
+            "node-a|relay-local|198.18.64.5:4500;node-a|relay-local|198.18.64.5:4500",
+            &endpoints,
+        )
+        .expect_err("a repeated node must fail closed");
+        assert!(
+            err.contains("lists node node-a more than once"),
+            "got: {err}"
+        );
     }
 
     /// DESIGN-XNET-RELAY S2 golden: with the relay emission ABSENT, the new
@@ -9986,6 +10063,55 @@ client-1|192.168.64.24:51820|1f1e1d1c1b1a191817161514131211100f0e0d0c0b0a0908070
             with_relay.pair_bundles[0].wire, without_relay.pair_bundles[0].wire,
             "a relay emission must change the bundle bytes"
         );
+    }
+
+    /// katana-xnet-1280: the relay host (entry) received bundles whose peer
+    /// candidates named its OWN transport address, so the daemon pinned a bypass
+    /// route to a `local` address and went FailClosed. Bundles sourced at the
+    /// relay node must carry no relay candidate; every other source keeps it.
+    #[test]
+    fn traversal_bundles_sourced_at_the_relay_node_omit_the_relay_candidate() {
+        let nodes = super::parse_generic_nodes(
+            "exit-1|192.168.64.22:51820|000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f;\
+relay-1|192.168.64.23:51820|0f0e0d0c0b0a09080706050403020100000102030405060708090a0b0c0d0e0f;\
+client-1|192.168.64.24:51820|1f1e1d1c1b1a191817161514131211100f0e0d0c0b0a09080706050403020100",
+        )
+        .expect("nodes should parse");
+        let allow_pairs = super::parse_generic_allow_specs(
+            "client-1|relay-1;relay-1|client-1;client-1|exit-1;exit-1|client-1;relay-1|exit-1;exit-1|relay-1",
+        )
+        .expect("pairs");
+        let relay = super::RelayCandidateEmission {
+            node_id: "relay-1".to_owned(),
+            relay_label: "relay-local".to_owned(),
+            endpoint: "198.18.64.5:4500".to_owned(),
+        };
+        let issued = super::issue_traversal_bundle_artifacts(
+            &[22u8; 32],
+            nodes.as_slice(),
+            allow_pairs.as_slice(),
+            120,
+            &BTreeMap::new(),
+            Some(&relay),
+        )
+        .expect("traversal artifacts should issue");
+        assert_eq!(issued.pair_bundles.len(), 6);
+        for bundle in &issued.pair_bundles {
+            let has_relay = bundle.wire.contains("type=relay");
+            if bundle.source_node_id == "relay-1" {
+                assert!(
+                    !has_relay && bundle.wire.contains("candidate_count=1"),
+                    "relay-sourced bundle must not name the relay itself: {}",
+                    bundle.wire
+                );
+            } else {
+                assert!(
+                    has_relay && bundle.wire.contains("candidate.1.addr=198.18.64.5"),
+                    "non-relay source must keep the relay candidate: {}",
+                    bundle.wire
+                );
+            }
+        }
     }
 
     #[test]

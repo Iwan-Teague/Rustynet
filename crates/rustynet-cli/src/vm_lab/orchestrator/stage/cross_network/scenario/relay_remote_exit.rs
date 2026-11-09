@@ -105,7 +105,8 @@ const ISSUE_ENV_PATH: &str = "/tmp/rn_issue_cross_network_relay.env";
 const TRAVERSAL_ENV_PATH: &str = "/tmp/rn_issue_cross_network_relay_traversal.env";
 
 /// Artifact basename of the server-IP bypass validator's report.
-const BYPASS_REPORT_FILE: &str = "cross_network_relay_remote_exit_server_ip_bypass_report.json";
+pub(crate) const BYPASS_REPORT_FILE: &str =
+    "cross_network_relay_remote_exit_server_ip_bypass_report.json";
 /// Artifact basename of the server-IP bypass validator's log.
 const BYPASS_LOG_FILE: &str = "cross_network_relay_remote_exit_server_ip_bypass.log";
 /// Artifact basename of the ssh trust summary.
@@ -120,6 +121,7 @@ pub fn run(
     let mut checks = Checks::new();
     checks.declare(CHECKS);
     let mut path_status_line = None;
+    let mut entry_status_line = None;
     let mut artifacts = Artifacts::default();
 
     match execute(
@@ -128,12 +130,24 @@ pub fn run(
         lab,
         &mut checks,
         &mut path_status_line,
+        &mut entry_status_line,
         &mut artifacts,
     ) {
-        Ok(()) => finish(ScenarioOutcome::passed(checks), path_status_line, artifacts),
-        Err(summary) => finish(
-            ScenarioOutcome::failed(checks, summary),
+        Ok(()) => finish(
+            ScenarioOutcome::passed(checks),
             path_status_line,
+            entry_status_line,
+            artifacts,
+        ),
+        Err(summary) => finish(
+            // Review note L2: a failure before the steady-state capture must
+            // say so explicitly in the report, not leave the entry_status
+            // block's absence ambiguous.
+            ScenarioOutcome::failed(checks, summary).with_entry_status_uncaptured_reason(
+                "entry status was not captured: the scenario failed before the steady-state capture",
+            ),
+            path_status_line,
+            entry_status_line,
             artifacts,
         ),
     }
@@ -143,18 +157,31 @@ pub fn run(
 struct Artifacts {
     source: Vec<String>,
     logs: Vec<String>,
+    evidence: Vec<String>,
 }
 
 fn finish(
     mut outcome: ScenarioOutcome,
     path_status_line: Option<String>,
+    entry_status_line: Option<String>,
     artifacts: Artifacts,
 ) -> ScenarioOutcome {
     if let Some(line) = path_status_line {
         outcome = outcome.with_path_status_line(line);
     }
+    // katana-xnet-1280 follow-up: the entry's own status line rides along as
+    // additive report evidence. Additive only — it never consults or changes
+    // the verdict.
+    if let Some(line) = entry_status_line {
+        outcome = outcome.with_entry_status_line(line);
+    }
     outcome.source_artifacts = artifacts.source;
     outcome.log_artifacts = artifacts.logs;
+    // Review note M5: a best-effort capture that could not write its
+    // artifact must still reach the report.
+    for note in artifacts.evidence {
+        outcome = outcome.with_evidence_note(note);
+    }
     outcome
 }
 
@@ -164,6 +191,7 @@ fn execute(
     lab: &LabContext,
     checks: &mut Checks,
     path_status_line: &mut Option<String>,
+    entry_status_line: &mut Option<String>,
     artifacts: &mut Artifacts,
 ) -> Result<(), String> {
     let client = &inputs.client;
@@ -197,7 +225,14 @@ fn execute(
         ],
     )?;
 
-    let (nodes, allow) = provision(inputs, lab, relay, relay_src_dir)?;
+    let (nodes, allow) = provision(
+        host,
+        inputs,
+        lab,
+        relay,
+        relay_src_dir,
+        &mut artifacts.evidence,
+    )?;
 
     // Relay session tokens live at most 120 s, so a generation minted during
     // provisioning may be near expiry by the time evidence is captured. Mint a
@@ -219,6 +254,10 @@ fn execute(
     *path_status_line = Some(client_netcheck.clone());
     let relay_status = during(phase, status(relay.runner))?;
     let exit_status = during(phase, status(exit.runner))?;
+    // katana-xnet-1280 follow-up: carry the ENTRY node's own status line out
+    // to the report. The stage previously captured it only for its checks and
+    // dropped it, so a passing stage left no trace of a FailClosed entry.
+    *entry_status_line = Some(relay_status.clone());
 
     let client_route = during(
         phase,
@@ -313,10 +352,12 @@ fn execute(
 /// `ALLOW_SPEC` strings so the caller can mint further relay-token generations
 /// against the same signed topology.
 fn provision(
+    host: &dyn ScenarioHost,
     inputs: &ScenarioInputs<'_>,
     lab: &LabContext,
     relay: &ScenarioNode<'_>,
     relay_src_dir: &str,
+    evidence: &mut Vec<String>,
 ) -> Result<(String, String), String> {
     let client = &inputs.client;
     let exit = &inputs.exit;
@@ -406,7 +447,7 @@ fn provision(
         relay_spec: &relay_spec,
         transport_endpoint: &transport_endpoint,
     };
-    apply_signed_topology(inputs, lab, relay, relay_src_dir, &topology)
+    apply_signed_topology(host, inputs, lab, relay, relay_src_dir, &topology, evidence)
         .map_err(|failure| restore_direct_baseline_after_relay_failure(inputs, lab, failure))?;
 
     Ok((nodes, allow))
@@ -427,11 +468,13 @@ struct RelayTopology<'a> {
 /// the first guest mutation, so the caller wraps the whole function in the
 /// direct-baseline restore.
 fn apply_signed_topology(
+    host: &dyn ScenarioHost,
     inputs: &ScenarioInputs<'_>,
     lab: &LabContext,
     relay: &ScenarioNode<'_>,
     relay_src_dir: &str,
     topology: &RelayTopology<'_>,
+    evidence: &mut Vec<String>,
 ) -> Result<(), String> {
     let client = &inputs.client;
     let exit = &inputs.exit;
@@ -530,6 +573,20 @@ fn apply_signed_topology(
         )?;
     }
 
+    // katana-xnet-1280 follow-up: snapshot the ENTRY node's posture while the
+    // freshly installed traversal state is still the newest thing that
+    // happened to it. Best-effort by contract — see the capture helper.
+    if let Some(note) = super::capture_entry_posture_evidence(
+        host,
+        lab,
+        relay,
+        topology.transport_endpoint,
+        "minted_relay_spec",
+        super::ENTRY_POSTURE_CAPTURE_TRAVERSAL_INSTALLED,
+    ) {
+        evidence.push(note);
+    }
+
     // The relay guest now holds /etc/rustynet/traversal.pub (installed with
     // its traversal bundle), which is the token verifier key the relay service
     // requires. Deploy the service bound to the transport endpoint minted into
@@ -594,6 +651,20 @@ fn apply_signed_topology(
     }
     for node in [exit, relay, client] {
         during(phase, wait_for_daemon_socket(node.runner))?;
+    }
+
+    // Second entry-posture snapshot: AFTER enforcement and the daemon
+    // restarts it triggers — the moment katana-xnet-1280's entry was already
+    // FailClosed while the stage carried on. Same best-effort contract.
+    if let Some(note) = super::capture_entry_posture_evidence(
+        host,
+        lab,
+        relay,
+        topology.transport_endpoint,
+        "minted_relay_spec",
+        super::ENTRY_POSTURE_CAPTURE_ENFORCED,
+    ) {
+        evidence.push(note);
     }
 
     // Both intermediate hops advertise a default route: the final exit for the
@@ -785,12 +856,26 @@ mod provision_order_tests {
         format!("{}=", "A".repeat(43))
     }
 
-    /// A runner whose only scripted answer is its WireGuard public key.
+    /// A runner whose only scripted answer is its WireGuard public key, plus
+    /// the systemd spool-environment answer `prepare_relay_token_spool`
+    /// verifies after installing its drop-in.
     fn pubkey_runner() -> MockLeafRunner {
         MockLeafRunner {
-            stdout_by_match: vec![(provisioning::WG_PUB_KEY_PATH.to_owned(), pubkey_stdout())],
+            stdout_by_match: vec![
+                (provisioning::WG_PUB_KEY_PATH.to_owned(), pubkey_stdout()),
+                spool_environment_stdout(),
+                node_clock_stdout(),
+            ],
             ..MockLeafRunner::default()
         }
+    }
+
+    /// In-memory [`ScenarioHost`] for the provision flows, so the
+    /// entry-posture evidence captures have somewhere to write.
+    fn recording_host()
+    -> crate::vm_lab::orchestrator::stage::cross_network::scenario::host::recording::RecordingHost
+    {
+        crate::vm_lab::orchestrator::stage::cross_network::scenario::host::recording::RecordingHost::default()
     }
 
     /// The issuer (exit) runner for the fail-injection tests: public key plus
@@ -803,18 +888,49 @@ mod provision_order_tests {
             stdout_by_match: vec![
                 (provisioning::WG_PUB_KEY_PATH.to_owned(), pubkey_stdout()),
                 ("base64 -w 0".to_owned(), "QUFB".to_owned()),
+                spool_environment_stdout(),
+                (
+                    "ls -1".to_owned(),
+                    "1794137386-00-01.relay-token\n1794137386-00-02.relay-token\n1794137386-01-01.relay-token\n1794137386-01-02.relay-token".to_owned(),
+                ),
+                node_clock_stdout(),
             ],
             ..MockLeafRunner::default()
         }
     }
 
-    /// The relay runner: public key plus the scripted `addr show` output.
+    /// The `systemctl show -p Environment` answer that proves the relay token
+    /// spool drop-in resolved for the daemon unit.
+    fn spool_environment_stdout() -> (String, String) {
+        (
+            "systemctl show".to_owned(),
+            format!(
+                "Environment={}={}",
+                crate::vm_lab::orchestrator::adapter::linux_relay_tokens::SPOOL_ENV_KEY,
+                crate::vm_lab::orchestrator::adapter::linux_relay_tokens::RELAY_TOKEN_SPOOL_DIR
+            ),
+        )
+    }
+
+    /// The `date -u --rfc-3339=seconds` answer the token spool install clocks
+    /// its purge decision on.
+    fn node_clock_stdout() -> (String, String) {
+        ("date -u".to_owned(), "2026-11-08 10:00:00+00:00".to_owned())
+    }
+
+    /// The relay runner: public key, the scripted `addr show` output, and the
+    /// traversal.pub verifier text `deploy_relay_service` reads back as hex.
     fn relay_runner(addr_show: &str, transport_error_on: Vec<usize>) -> MockLeafRunner {
         MockLeafRunner {
             transport_error_on,
             stdout_by_match: vec![
                 (provisioning::WG_PUB_KEY_PATH.to_owned(), pubkey_stdout()),
                 ("addr show".to_owned(), addr_show.to_owned()),
+                (
+                    format!("{}/traversal.pub", provisioning::CONFIG_DIR),
+                    "a".repeat(64),
+                ),
+                ("is-active".to_owned(), "active".to_owned()),
             ],
             ..MockLeafRunner::default()
         }
@@ -894,8 +1010,15 @@ mod provision_order_tests {
         let inputs = inputs_for(&client, &exit, &relay);
         let relay_node = inputs.require_relay(SUITE).expect("relay present");
 
-        let err = provision(&inputs, &lab_context(), relay_node, "/srv/rustynet-relay")
-            .expect_err("provision must fail without a 198.18/15 alias");
+        let err = provision(
+            &recording_host(),
+            &inputs,
+            &lab_context(),
+            relay_node,
+            "/srv/rustynet-relay",
+            &mut Vec::new(),
+        )
+        .expect_err("provision must fail without a 198.18/15 alias");
 
         assert!(
             err.contains("resolving the relay transport endpoint"),
@@ -923,8 +1046,15 @@ mod provision_order_tests {
         let inputs = inputs_for(&client, &exit, &relay);
         let relay_node = inputs.require_relay(SUITE).expect("relay present");
 
-        let err = provision(&inputs, &lab_context(), relay_node, "/srv/rustynet-relay")
-            .expect_err("transport failure must fail closed");
+        let err = provision(
+            &recording_host(),
+            &inputs,
+            &lab_context(),
+            relay_node,
+            "/srv/rustynet-relay",
+            &mut Vec::new(),
+        )
+        .expect_err("transport failure must fail closed");
 
         assert!(
             err.contains("resolving the relay transport endpoint"),
@@ -947,8 +1077,15 @@ mod provision_order_tests {
         let inputs = inputs_for(&client, &exit, &relay);
         let relay_node = inputs.require_relay(SUITE).expect("relay present");
 
-        let err = provision(&inputs, &lab_context(), relay_node, "/srv/rustynet-relay")
-            .expect_err("two aliases must be refused");
+        let err = provision(
+            &recording_host(),
+            &inputs,
+            &lab_context(),
+            relay_node,
+            "/srv/rustynet-relay",
+            &mut Vec::new(),
+        )
+        .expect_err("two aliases must be refused");
 
         assert!(
             err.contains("multiple 198.18.0.0/15 addresses on the relay guest"),
@@ -962,8 +1099,11 @@ mod provision_order_tests {
     /// D3 fail-injection: the issuer refusing the RELAY assignment issuance
     /// (the first guest mutation) reports the original failure AND restores
     /// the direct remote-exit baseline — the direct issuance argv appears on
-    /// the exit runner, the client is re-enforced, and the relay guest is
-    /// left untouched by the restore.
+    /// the exit runner, the client is re-enforced, and the relay/entry node
+    /// is restored onto the direct baseline too: its bundles are installed
+    /// and it is re-enforced with the plain `client` role against its own
+    /// source dir (E2; katana-xnet-1280's stale-relay restore is the
+    /// regression this now pins AGAINST).
     #[test]
     fn relay_issuance_failure_restores_the_direct_baseline() {
         let client = pubkey_runner();
@@ -975,8 +1115,15 @@ mod provision_order_tests {
         let inputs = inputs_for(&client, &exit, &relay);
         let relay_node = inputs.require_relay(SUITE).expect("relay present");
 
-        let err = provision(&inputs, &lab_context(), relay_node, "/srv/rustynet-relay")
-            .expect_err("issuer refusal must fail the stage");
+        let err = provision(
+            &recording_host(),
+            &inputs,
+            &lab_context(),
+            relay_node,
+            "/srv/rustynet-relay",
+            &mut Vec::new(),
+        )
+        .expect_err("issuer refusal must fail the stage");
 
         assert!(
             err.contains("issuing signed relay remote-exit assignments"),
@@ -1002,8 +1149,39 @@ mod provision_order_tests {
             "exit",
         );
         assert_recorded_once_containing(&client, &["e2e-enforce-host"], "client");
-        // The relay guest took no part in the restore.
-        assert_no_mutations(&relay, "relay");
+        // The relay/entry node took part in the restore (E2): its direct
+        // assignment and traversal bundles were installed on the relay guest
+        // and the guest was re-enforced with the plain `client` role against
+        // its OWN resolved source dir — never another node's tree.
+        assert_recorded_once_containing(
+            &relay,
+            &["rn-assignment-katana-relay-1", "0600"],
+            "relay assignment bundle",
+        );
+        // Traversal bundles are staged under the shared rn-traversal.* name
+        // (no node id in the staging path), which on THIS runner only the
+        // restore writes: the relay provisioning failed before its own
+        // traversal install.
+        assert_recorded_once_containing(
+            &relay,
+            &["rn-traversal.bundle", "0600"],
+            "relay traversal bundle",
+        );
+        let relay_client_enforce_hits = relay
+            .recorded()
+            .iter()
+            .filter(|call| {
+                let joined = call.join(" ");
+                joined.contains("e2e-enforce-host")
+                    && joined.contains("client")
+                    && joined.contains("/srv/rustynet-relay")
+            })
+            .count();
+        assert!(
+            relay_client_enforce_hits >= 1,
+            "relay guest must be re-enforced as plain client against its own src dir: {:?}",
+            relay.recorded()
+        );
     }
 
     /// A restore that itself fails must never be swallowed: the error names
@@ -1018,8 +1196,15 @@ mod provision_order_tests {
         let inputs = inputs_for(&client, &exit, &relay);
         let relay_node = inputs.require_relay(SUITE).expect("relay present");
 
-        let err = provision(&inputs, &lab_context(), relay_node, "/srv/rustynet-relay")
-            .expect_err("double issuance failure must fail the stage");
+        let err = provision(
+            &recording_host(),
+            &inputs,
+            &lab_context(),
+            relay_node,
+            "/srv/rustynet-relay",
+            &mut Vec::new(),
+        )
+        .expect_err("double issuance failure must fail the stage");
 
         assert!(
             err.contains("issuing signed relay remote-exit assignments"),
@@ -1032,6 +1217,155 @@ mod provision_order_tests {
         assert!(
             err.contains("issuing signed direct remote-exit assignments"),
             "restore phase missing: {err}"
+        );
+    }
+
+    /// E3 wiring (M10): on a happy-path `apply_signed_topology`, the entry
+    /// node's posture is snapshotted at BOTH capture points — once while the
+    /// freshly installed traversal state is newest, once after enforcement
+    /// restarted the daemon. Dropping either capture call must fail this
+    /// test; the captures are the evidence katana-xnet-1280's stage log
+    /// could not provide.
+    #[test]
+    fn a_failed_run_marks_the_entry_status_uncaptured() {
+        // Review note L2: when the scenario fails before the steady-state
+        // capture, the outcome must carry an explicit uncaptured reason so
+        // the report can say `captured: false` instead of leaving the block
+        // ambiguously absent.
+        let client = pubkey_runner();
+        let exit = issuer_runner(Vec::new(), "unused");
+        // No transit alias: provision fails at endpoint resolution, well
+        // before any steady-state capture.
+        let relay = relay_runner(ADDR_SHOW_WITHOUT_TRANSIT_ALIAS, Vec::new());
+        let inputs = inputs_for(&client, &exit, &relay);
+        let host = recording_host();
+
+        let outcome = super::run(&host, &inputs, &lab_context());
+
+        assert!(!outcome.is_pass(), "the run must fail");
+        assert!(
+            outcome.entry_status_line.is_none(),
+            "no steady-state capture happened: {:?}",
+            outcome.entry_status_line
+        );
+        assert_eq!(
+            outcome.entry_status_uncaptured_reason.as_deref(),
+            Some(
+                "entry status was not captured: the scenario failed before the steady-state capture"
+            ),
+            "failure summary: {}",
+            outcome.failure_summary
+        );
+    }
+
+    #[test]
+    fn apply_signed_topology_snapshots_entry_posture_at_both_capture_points() {
+        let client = pubkey_runner();
+        let exit = issuer_runner(Vec::new(), "unused");
+        let relay = relay_runner(ADDR_SHOW_WITH_TRANSIT_ALIAS, Vec::new());
+        let inputs = inputs_for(&client, &exit, &relay);
+        let relay_node = inputs.require_relay(SUITE).expect("relay present");
+        let host = recording_host();
+        let exit_node = &inputs.exit;
+        let client_node = &inputs.client;
+        let nodes = super::provisioning::nodes_spec(&[
+            super::NodeSpec::new(
+                exit_node.node_id.as_str(),
+                &exit_node.address,
+                super::WIREGUARD_PORT,
+                "QUFB",
+            )
+            .expect("exit spec"),
+            super::NodeSpec::new(
+                relay_node.node_id.as_str(),
+                &relay_node.address,
+                super::WIREGUARD_PORT,
+                "QUFB",
+            )
+            .expect("relay spec"),
+            super::NodeSpec::new(
+                client_node.node_id.as_str(),
+                &client_node.address,
+                super::WIREGUARD_PORT,
+                "QUFB",
+            )
+            .expect("client spec"),
+        ])
+        .expect("nodes spec");
+        let allow = super::AllowSpec::new()
+            .allow(&client_node.node_id, &relay_node.node_id)
+            .expect("allow client-relay")
+            .allow(&relay_node.node_id, &client_node.node_id)
+            .expect("allow relay-client")
+            .allow(&client_node.node_id, &exit_node.node_id)
+            .expect("allow client-exit")
+            .allow(&exit_node.node_id, &client_node.node_id)
+            .expect("allow exit-client")
+            .allow(&relay_node.node_id, &exit_node.node_id)
+            .expect("allow relay-exit")
+            .allow(&exit_node.node_id, &relay_node.node_id)
+            .expect("allow exit-relay")
+            .render()
+            .expect("allow render");
+        let assignments = super::AssignmentsSpec::new()
+            .assign(&exit_node.node_id, None)
+            .expect("assign exit")
+            .assign(&relay_node.node_id, Some(&exit_node.node_id))
+            .expect("assign relay")
+            .assign(&client_node.node_id, Some(&relay_node.node_id))
+            .expect("assign client")
+            .render()
+            .expect("assignments render");
+        let topology = RelayTopology {
+            nodes: nodes.as_str(),
+            allow: allow.as_str(),
+            assignments: assignments.as_str(),
+            relay_spec: "katana-relay-1|relay|198.18.64.5:51820",
+            transport_endpoint: "198.18.64.5:51820",
+        };
+
+        apply_signed_topology(
+            &host,
+            &inputs,
+            &lab_context(),
+            relay_node,
+            "/srv/rustynet-relay",
+            &topology,
+            &mut Vec::new(),
+        )
+        .expect("happy-path topology apply must succeed");
+
+        let capture_paths: Vec<String> = host
+            .recorded()
+            .iter()
+            .filter_map(|call| match call {
+                crate::vm_lab::orchestrator::stage::cross_network::scenario::host::recording::HostCall::WriteArtifact { path, .. } => {
+                    Some(path.display().to_string())
+                }
+                _ => None,
+            })
+            .collect();
+        for point in [
+            crate::vm_lab::orchestrator::stage::cross_network::scenario::ENTRY_POSTURE_CAPTURE_TRAVERSAL_INSTALLED,
+            crate::vm_lab::orchestrator::stage::cross_network::scenario::ENTRY_POSTURE_CAPTURE_ENFORCED,
+        ] {
+            let expected = format!(
+                "{PREFIX}{point}.txt",
+                PREFIX = crate::vm_lab::orchestrator::stage::cross_network::scenario::ENTRY_POSTURE_EVIDENCE_FILE_PREFIX
+            );
+            assert!(
+                capture_paths
+                    .iter()
+                    .any(|path| path.ends_with(expected.as_str())),
+                "capture point {point} must produce an artifact, got: {capture_paths:?}"
+            );
+        }
+        // The artifact basename prefix is a pinned contract (operators grep
+        // for it in run evidence), not an incidental string.
+        assert!(
+            capture_paths.iter().any(|path| path
+                .ends_with("cross_network_entry_posture_evidence_relay_stage_enforced.txt")),
+            "the pinned evidence basename is missing, got: {capture_paths:?}"
         );
     }
 }

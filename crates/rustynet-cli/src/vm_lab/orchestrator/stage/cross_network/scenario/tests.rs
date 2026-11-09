@@ -559,3 +559,434 @@ fn daemon_socket_wait_names_the_file_stage_and_skips_status_until_the_socket_app
         "no IPC round trip may be issued while the socket file is absent"
     );
 }
+
+// ───────────────── entry-posture evidence (katana-xnet-1280 follow-up) ─────────────────
+
+#[test]
+fn filtered_entry_posture_journal_keeps_only_diagnostic_lines_and_caps_bytes() {
+    let raw = concat!(
+        "systemd[1]: Started rustynet daemon service\n",
+        "daemon reconcile attempt 655 failed: threshold exceeded\n",
+        "bypass route bookkeeping pinned 198.18.10.4 to rustynet-vx0\n",
+        "kernel: route get verdict local 198.18.10.4 dev lo table local\n",
+        "a noise line without any diagnostic keyword\n",
+    );
+    let kept = filtered_entry_posture_journal(raw, 4096);
+    assert!(
+        kept.contains("daemon reconcile attempt 655 failed"),
+        "reconcile lines must be kept: {kept}"
+    );
+    assert!(
+        kept.contains("bypass route bookkeeping"),
+        "bypass lines must be kept: {kept}"
+    );
+    assert!(
+        kept.contains("route get verdict local 198.18.10.4"),
+        "route lines must be kept: {kept}"
+    );
+    assert!(
+        !kept.contains("Started rustynet daemon"),
+        "unrelated journal lines must be dropped: {kept}"
+    );
+    assert!(
+        !kept.contains("noise line"),
+        "unrelated journal lines must be dropped: {kept}"
+    );
+
+    let capped = filtered_entry_posture_journal(raw, 64);
+    let marker_len = "...excerpt truncated at the byte cap...\n".len();
+    assert!(
+        capped.len() <= 64 + marker_len,
+        "the excerpt must respect the byte cap ({} bytes): {capped}",
+        capped.len()
+    );
+    assert!(
+        capped.contains("truncated at the byte cap"),
+        "a capped excerpt must say so: {capped}"
+    );
+}
+
+#[test]
+fn the_entry_posture_journal_keyword_list_is_pinned_to_the_diagnostic_surface() {
+    // The reconcile/bypass/route surface is the review-pinned contract:
+    // katana-xnet-1280's `ip route get ... local 198.18.10.4` verdict lived
+    // in exactly these three journal families. Editing the list silently
+    // widens or narrows the evidence artifact, so the list itself is pinned,
+    // not just its behaviour.
+    assert_eq!(
+        ENTRY_POSTURE_JOURNAL_KEYWORDS,
+        ["reconcile", "bypass", "route"]
+    );
+    for keyword in ENTRY_POSTURE_JOURNAL_KEYWORDS {
+        let kept = filtered_entry_posture_journal(&format!("note {keyword} mid-line\n"), 4096);
+        assert!(
+            kept.contains(keyword),
+            "a line carrying the pinned keyword {keyword} must be kept: {kept}"
+        );
+    }
+    let dropped = filtered_entry_posture_journal("no diagnostic surface here\n", 4096);
+    assert!(
+        dropped.is_empty(),
+        "a line without any pinned keyword must be dropped: {dropped}"
+    );
+}
+
+#[test]
+fn entry_posture_evidence_survives_total_transport_failure_and_still_writes() {
+    use crate::vm_lab::orchestrator::stage::cross_network::scenario::host::recording::{
+        HostCall, RecordingHost,
+    };
+    use crate::vm_lab::orchestrator::stage::cross_network::substrate::mock::MockLeafRunner;
+
+    // Every probe fails at the transport layer: the evidence artifact must
+    // still be written, with every section marked unavailable — the capture
+    // may never fail or change a verdict (katana-xnet-1280 follow-up).
+    let entry_runner = MockLeafRunner {
+        transport_error_on: (0..=16).collect(),
+        ..MockLeafRunner::default()
+    };
+    let host = RecordingHost::default();
+    let lab = provisioning::LabContext {
+        ssh_identity_file: std::path::PathBuf::from("/tmp/rn-test-id_ed25519"),
+        ssh_allow_cidrs: "192.168.122.0/24".to_owned(),
+        artifact_dir: std::path::PathBuf::from("/tmp/rn-test-entry-posture-artifacts"),
+        client_ssh_target: "user@client".to_owned(),
+        exit_ssh_target: "user@exit".to_owned(),
+        relay_ssh_target: Some("user@relay".to_owned()),
+        probe_ssh_target: None,
+        client_network_id: "net-client".to_owned(),
+        exit_network_id: "net-exit".to_owned(),
+        relay_network_id: Some("net-relay".to_owned()),
+        client_src_dir: "/srv/rustynet-client".to_owned(),
+        exit_src_dir: "/srv/rustynet-exit".to_owned(),
+        relay_src_dir: Some("/srv/rustynet-relay".to_owned()),
+        time_scale: provisioning::TimeScale::Collapsed,
+    };
+    let entry = ScenarioNode::new(&entry_runner, "katana-entry-1-bootstrap", "192.168.122.99");
+
+    capture_entry_posture_evidence(
+        &host,
+        &lab,
+        &entry,
+        "198.18.10.4:4500",
+        "minted_relay_spec",
+        ENTRY_POSTURE_CAPTURE_ENFORCED,
+    );
+
+    let writes: Vec<(std::path::PathBuf, String)> = host
+        .recorded()
+        .into_iter()
+        .filter_map(|call| match call {
+            HostCall::WriteArtifact { path, contents } => Some((path, contents)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(writes.len(), 1, "exactly one evidence artifact: {writes:?}");
+    let (path, contents) = &writes[0];
+    let expected_enforced_name =
+        format!("{ENTRY_POSTURE_EVIDENCE_FILE_PREFIX}{ENTRY_POSTURE_CAPTURE_ENFORCED}.txt");
+    assert!(
+        path.to_string_lossy()
+            .ends_with(expected_enforced_name.as_str()),
+        "artifact must be named after the capture point: {path:?}"
+    );
+    for needle in [
+        "capture_point=relay_stage_enforced",
+        "node_id=katana-entry-1-bootstrap",
+        "## status",
+        "## bundle_hashes",
+        "## relay_candidate_lines_in_installed_traversal",
+        "## route_get_towards_relay_transport",
+        "## journal_recent_reconcile_bypass_route",
+    ] {
+        assert!(
+            contents.contains(needle),
+            "missing section {needle} in: {contents}"
+        );
+    }
+    assert!(
+        contents.matches("unavailable: ").count() >= 5,
+        "every failed probe must be recorded as an unavailable section: {contents}"
+    );
+}
+
+#[test]
+fn entry_posture_evidence_write_failure_is_surfaced_as_a_note_not_swallowed() {
+    use crate::vm_lab::orchestrator::stage::cross_network::scenario::host::recording::RecordingHost;
+    use crate::vm_lab::orchestrator::stage::cross_network::substrate::mock::MockLeafRunner;
+
+    // Review note M5: the capture must never fail the scenario, but a failed
+    // artifact write must reach the caller as a note naming the capture
+    // point — the old `let _ =` discarded it silently.
+    let entry_runner = MockLeafRunner::default();
+    let mut host = RecordingHost::default();
+    let lab = provisioning::LabContext {
+        ssh_identity_file: std::path::PathBuf::from("/tmp/rn-test-id_ed25519"),
+        ssh_allow_cidrs: "192.168.122.0/24".to_owned(),
+        artifact_dir: std::path::PathBuf::from("/tmp/rn-test-entry-posture-artifacts"),
+        client_ssh_target: "user@client".to_owned(),
+        exit_ssh_target: "user@exit".to_owned(),
+        relay_ssh_target: Some("user@relay".to_owned()),
+        probe_ssh_target: None,
+        client_network_id: "net-client".to_owned(),
+        exit_network_id: "net-exit".to_owned(),
+        relay_network_id: Some("net-relay".to_owned()),
+        client_src_dir: "/srv/rustynet-client".to_owned(),
+        exit_src_dir: "/srv/rustynet-exit".to_owned(),
+        relay_src_dir: Some("/srv/rustynet-relay".to_owned()),
+        time_scale: provisioning::TimeScale::Collapsed,
+    };
+    host.artifact_write_errors.push(lab.artifact(&format!(
+        "{ENTRY_POSTURE_EVIDENCE_FILE_PREFIX}{ENTRY_POSTURE_CAPTURE_TRAVERSAL_INSTALLED}.txt"
+    )));
+    let entry = ScenarioNode::new(&entry_runner, "katana-entry-1-bootstrap", "192.168.122.99");
+
+    let note = capture_entry_posture_evidence(
+        &host,
+        &lab,
+        &entry,
+        "198.18.10.4:4500",
+        "minted_relay_spec",
+        ENTRY_POSTURE_CAPTURE_TRAVERSAL_INSTALLED,
+    );
+
+    let note = note.expect("a failed evidence write must be surfaced as a note");
+    assert!(
+        note.contains("entry-posture evidence write failed at relay_stage_traversal_installed"),
+        "the note must name the capture point: {note}"
+    );
+    assert!(
+        note.contains("mock: cannot write"),
+        "the underlying error must survive into the note: {note}"
+    );
+}
+
+#[test]
+fn entry_posture_evidence_records_probe_output_and_filters_the_journal() {
+    use crate::vm_lab::orchestrator::stage::cross_network::scenario::host::recording::{
+        HostCall, RecordingHost,
+    };
+    use crate::vm_lab::orchestrator::stage::cross_network::substrate::mock::MockLeafRunner;
+
+    // A journal run well past the excerpt byte cap: the evidence artifact
+    // must stay bounded even when the guest's journal is not.
+    let oversized_reconcile_run: String = (0..300)
+        .map(|i| format!("daemon reconcile attempt {i} failed on the entry path\n"))
+        .collect();
+    let entry_runner = MockLeafRunner {
+        stdout_by_match: vec![
+            (
+                "rustynet status".to_owned(),
+                "node_id=katana-entry-1-bootstrap node_role=admin state=FailClosed \
+                 restriction_mode=Permanent"
+                    .to_owned(),
+            ),
+            (
+                "sha256sum".to_owned(),
+                "aaa111  /var/lib/rustynet/rustynetd.traversal\n\
+                 bbb222  /var/lib/rustynet/rustynetd.assignment"
+                    .to_owned(),
+            ),
+            (
+                "grep relay".to_owned(),
+                "type=relay relay_label=relay-local endpoint=198.18.10.4:4500".to_owned(),
+            ),
+            (
+                "route get".to_owned(),
+                "local 198.18.10.4 dev lo table local src 198.18.10.4".to_owned(),
+            ),
+            (
+                "journalctl".to_owned(),
+                concat!(
+                    "systemd[1]: Started rustynet daemon service\n",
+                    "daemon reconcile attempt 655 failed\n",
+                    "noise without keywords\n",
+                    "bypass route re-pinned to rustynet-vx0\n",
+                )
+                .to_owned()
+                    + &oversized_reconcile_run,
+            ),
+        ],
+        ..MockLeafRunner::default()
+    };
+    let host = RecordingHost::default();
+    let lab = provisioning::LabContext {
+        ssh_identity_file: std::path::PathBuf::from("/tmp/rn-test-id_ed25519"),
+        ssh_allow_cidrs: "192.168.122.0/24".to_owned(),
+        artifact_dir: std::path::PathBuf::from("/tmp/rn-test-entry-posture-artifacts"),
+        client_ssh_target: "user@client".to_owned(),
+        exit_ssh_target: "user@exit".to_owned(),
+        relay_ssh_target: Some("user@relay".to_owned()),
+        probe_ssh_target: None,
+        client_network_id: "net-client".to_owned(),
+        exit_network_id: "net-exit".to_owned(),
+        relay_network_id: Some("net-relay".to_owned()),
+        client_src_dir: "/srv/rustynet-client".to_owned(),
+        exit_src_dir: "/srv/rustynet-exit".to_owned(),
+        relay_src_dir: Some("/srv/rustynet-relay".to_owned()),
+        time_scale: provisioning::TimeScale::Collapsed,
+    };
+    let entry = ScenarioNode::new(&entry_runner, "katana-entry-1-bootstrap", "192.168.122.99");
+
+    capture_entry_posture_evidence(
+        &host,
+        &lab,
+        &entry,
+        "198.18.10.4:4500",
+        "minted_relay_spec",
+        ENTRY_POSTURE_CAPTURE_TRAVERSAL_INSTALLED,
+    );
+
+    let writes: Vec<(std::path::PathBuf, String)> = host
+        .recorded()
+        .into_iter()
+        .filter_map(|call| match call {
+            HostCall::WriteArtifact { path, contents } => Some((path, contents)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(writes.len(), 1, "exactly one evidence artifact: {writes:?}");
+    let (path, contents) = &writes[0];
+    assert_eq!(
+        path.file_name().and_then(|name| name.to_str()),
+        Some("cross_network_entry_posture_evidence_relay_stage_traversal_installed.txt"),
+        "the evidence artifact basename is a pinned contract"
+    );
+    assert!(
+        contents.contains("state=FailClosed"),
+        "the daemon's own status line must be captured verbatim: {contents}"
+    );
+    assert!(
+        contents.contains("aaa111  /var/lib/rustynet/rustynetd.traversal"),
+        "bundle hashes must be captured: {contents}"
+    );
+    assert!(
+        contents.contains("type=relay relay_label=relay-local"),
+        "relay-candidate lines of the installed traversal must be captured: {contents}"
+    );
+    assert!(
+        contents.contains("route get verdict") || contents.contains("local 198.18.10.4 dev lo"),
+        "the kernel route decision must be captured: {contents}"
+    );
+    assert!(
+        contents.contains("daemon reconcile attempt 655 failed"),
+        "the journal excerpt must keep reconcile lines: {contents}"
+    );
+    assert!(
+        contents.contains("bypass route re-pinned"),
+        "the journal excerpt must keep bypass lines: {contents}"
+    );
+    assert!(
+        !contents.contains("Started rustynet daemon service")
+            && !contents.contains("noise without keywords"),
+        "the journal excerpt must drop non-diagnostic lines: {contents}"
+    );
+    assert!(
+        !contents.contains("unavailable: "),
+        "a healthy transport must record no unavailable sections: {contents}"
+    );
+    // The journal excerpt is capped (ENTRY_POSTURE_JOURNAL_MAX_BYTES = 8 KiB):
+    // a 12 KB diagnostic run must not blow the artifact past the cap plus the
+    // other bounded sections' slack.
+    assert!(
+        contents.len() <= 10 * 1024,
+        "the journal excerpt must stay bounded: {} bytes",
+        contents.len()
+    );
+}
+
+#[test]
+fn the_entry_posture_journal_bounds_are_pinned_literals() {
+    // Review note L3: the read bound and the excerpt byte cap are operator
+    // contracts (the artifact must stay greppable, the guest read bounded),
+    // not incidental numbers — pin both.
+    assert_eq!(ENTRY_POSTURE_JOURNAL_MAX_LINES, 2000);
+    assert_eq!(ENTRY_POSTURE_JOURNAL_MAX_BYTES, 8 * 1024);
+}
+
+#[test]
+fn the_entry_posture_journal_strips_control_bytes_but_keeps_tabs() {
+    // ANSI escapes, CR overwrites and DEL bytes must not survive into the
+    // evidence artifact; a keyword behind an escape prefix must still be
+    // found; tabs (the journalctl column separator) survive.
+    let raw = "Nov 08 10:00:00 h rustynetd[1]: \u{1b}[31mreconcile\u{1b}[0m denied route=5\n\
+               bypass\tchecker ready\n\
+               route \u{7f}gate closed\n\
+               over\u{0d}route written twice\n\
+               unrelated noise\n";
+    let kept = filtered_entry_posture_journal(raw, ENTRY_POSTURE_JOURNAL_MAX_BYTES);
+    let lines: Vec<&str> = kept.lines().collect();
+    assert_eq!(lines.len(), 4, "three diagnostic lines survive: {kept:?}");
+    assert!(!kept.contains('\u{1b}'), "ANSI escapes stripped: {kept:?}");
+    assert!(!kept.contains('\u{7f}'), "DEL bytes stripped: {kept:?}");
+    assert!(!kept.contains('\u{0d}'), "CR stripped: {kept:?}");
+    assert!(
+        kept.contains("reconcile") && kept.contains("denied route=5"),
+        "keyword behind an escape prefix still matched, cleaned: {kept:?}"
+    );
+    assert!(
+        kept.contains("bypass\tchecker ready"),
+        "tabs are kept verbatim: {kept:?}"
+    );
+    assert!(
+        kept.contains("route gate closed") && kept.contains("overroute written twice"),
+        "the DEL/CR lines survive with the control bytes removed: {kept:?}"
+    );
+}
+
+#[test]
+fn the_entry_posture_journal_read_is_bounded_by_lines_on_the_guest() {
+    use crate::vm_lab::orchestrator::stage::cross_network::scenario::host::recording::RecordingHost;
+    use crate::vm_lab::orchestrator::stage::cross_network::substrate::mock::MockLeafRunner;
+
+    // Review note L3: the byte cap bounds what we KEEP; `journalctl --lines`
+    // must bound what we READ, so the argv itself carries the bound.
+    let entry_runner = MockLeafRunner::default();
+    let host = RecordingHost::default();
+    let lab = provisioning::LabContext {
+        ssh_identity_file: std::path::PathBuf::from("/tmp/rn-test-id_ed25519"),
+        ssh_allow_cidrs: "192.168.122.0/24".to_owned(),
+        artifact_dir: std::path::PathBuf::from("/tmp/rn-test-entry-posture-artifacts"),
+        client_ssh_target: "user@client".to_owned(),
+        exit_ssh_target: "user@exit".to_owned(),
+        relay_ssh_target: Some("user@relay".to_owned()),
+        probe_ssh_target: None,
+        client_network_id: "net-client".to_owned(),
+        exit_network_id: "net-exit".to_owned(),
+        relay_network_id: Some("net-relay".to_owned()),
+        client_src_dir: "/srv/rustynet-client".to_owned(),
+        exit_src_dir: "/srv/rustynet-exit".to_owned(),
+        relay_src_dir: Some("/srv/rustynet-relay".to_owned()),
+        time_scale: provisioning::TimeScale::Collapsed,
+    };
+    let entry = ScenarioNode::new(&entry_runner, "katana-entry-1-bootstrap", "192.168.122.99");
+
+    let note = capture_entry_posture_evidence(
+        &host,
+        &lab,
+        &entry,
+        "198.18.10.4:4500",
+        "minted_relay_spec",
+        ENTRY_POSTURE_CAPTURE_ENFORCED,
+    );
+    assert!(note.is_none(), "a passing write yields no note: {note:?}");
+
+    let runner_calls = entry_runner.recorded();
+    let journal_call = runner_calls
+        .iter()
+        .map(|call| call.as_slice())
+        .find(|call| call.contains(&"journalctl".to_owned()))
+        .expect("the capture must read the daemon journal");
+    let lines_at = journal_call
+        .iter()
+        .position(|arg| arg == "--lines")
+        .unwrap_or_else(|| panic!("journalctl read must be bounded by --lines: {journal_call:?}"));
+    let bound = journal_call
+        .get(lines_at + 1)
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or_else(|| panic!("--lines must carry a numeric bound: {journal_call:?}"));
+    assert_eq!(
+        bound, ENTRY_POSTURE_JOURNAL_MAX_LINES,
+        "the argv bound must be the pinned constant"
+    );
+}

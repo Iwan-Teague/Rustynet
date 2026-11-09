@@ -1072,6 +1072,9 @@ fn write_cross_network_scenario_report(
         check_overrides: outcome.checks.as_report_args(),
         path_status_line: outcome.path_status_line.clone(),
         path_evidence_report: outcome.path_evidence_report.as_deref().map(PathBuf::from),
+        entry_status_line: outcome.entry_status_line.clone(),
+        entry_status_uncaptured_reason: outcome.entry_status_uncaptured_reason.clone(),
+        evidence_notes: outcome.evidence_notes.clone(),
     };
     if let Err(err) =
         crate::ops_cross_network_reports::execute_ops_generate_cross_network_remote_exit_report(
