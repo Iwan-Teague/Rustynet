@@ -3964,9 +3964,14 @@ destination: default
 
         // u32::MAX, u32::MAX - 1 and MAX_GATEWAY_LEASE_SECS all clamp
         // to MAX_GATEWAY_LEASE_SECS: each expiry is at least the cap
-        // past `before` and no more than the cap plus the call window
-        // (plus 1 s of slack) — never a raw u32::MAX lifetime, and
-        // the arithmetic never panicked to get here.
+        // past `before` and no more than the cap plus the call window —
+        // never a raw u32::MAX lifetime, and the arithmetic never
+        // panicked to get here. No constant slack: every call inside
+        // the window reads its own base Instant between `before` and
+        // `after`, so `rel` is exactly bounded by `max_dur + spread`
+        // however long the scheduler stalls (a stall only widens
+        // `spread`); anything past that bound means the clamp used a
+        // lifetime above MAX_GATEWAY_LEASE_SECS.
         for clamped_to_cap in [huge, huge_minus_one, at_cap] {
             let rel = clamped_to_cap.saturating_duration_since(before);
             assert!(
@@ -3975,7 +3980,7 @@ destination: default
                  MAX_GATEWAY_LEASE_SECS; got {rel:?}"
             );
             assert!(
-                rel <= max_dur + spread + Duration::from_secs(1),
+                rel <= max_dur + spread,
                 "clamped expiry drifted past the call window; \
                  got {rel:?}, spread {spread:?}"
             );

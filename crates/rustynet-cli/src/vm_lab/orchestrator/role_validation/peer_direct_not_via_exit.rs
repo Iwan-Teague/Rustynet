@@ -1357,10 +1357,13 @@ mod tests {
             ],
             ok("LISTEN 0 128 100.66.184.214:23231 0.0.0.0:*"),
         );
-        let start = std::time::Instant::now();
         let peer_dyn: Arc<dyn RemoteShellHost> = peer.clone();
         assert!(wait_listener_ready(&peer_dyn, PEER_TCP_PROBE_PORT, 5));
-        assert!(start.elapsed().as_secs() < 5, "must return on first poll");
+        // Event-based instead of a wall-clock assertion: the kernel
+        // table agrees on the very first poll, so exactly one poll must
+        // have been issued — no polling delay can make this flaky under
+        // load, and a mutant that retries is caught by the count.
+        assert_eq!(peer.run_log().len(), 1, "must return on the first poll");
 
         // Never ready + zero budget: exactly one poll, then fail.
         let peer = Arc::new(MockShellHost::new());
