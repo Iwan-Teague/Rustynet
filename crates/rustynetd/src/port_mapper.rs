@@ -3943,24 +3943,89 @@ destination: default
         // could panic on platforms where the Instant representation
         // cannot hold the result. The clamp at MAX_GATEWAY_LEASE_SECS
         // keeps the arithmetic safely inside the representable range.
-        let now = Instant::now();
+        //
+        // Determinism: every bound below is derived from `spread`,
+        // the wall-clock width of the call window itself, so a
+        // scheduler stall between the two reads can only widen the
+        // accepted interval; a correct implementation can no longer
+        // fail the way a fixed `Duration::from_millis` tolerance did
+        // under load.
+        let before = Instant::now();
         let huge = expires_at_from_lifetime(u32::MAX);
+        let huge_minus_one = expires_at_from_lifetime(u32::MAX - 1);
+        let at_cap = expires_at_from_lifetime(MAX_GATEWAY_LEASE_SECS);
+        let below_cap = expires_at_from_lifetime(MAX_GATEWAY_LEASE_SECS - 1);
         let zero = expires_at_from_lifetime(0);
         let small = expires_at_from_lifetime(60);
+        let after = Instant::now();
+        let spread = after.saturating_duration_since(before);
 
-        // Huge clamps to MAX_GATEWAY_LEASE_SECS (24h).
-        let huge_dur = huge.saturating_duration_since(now);
+        let max_dur = Duration::from_secs(u64::from(MAX_GATEWAY_LEASE_SECS));
+
+        // u32::MAX, u32::MAX - 1 and MAX_GATEWAY_LEASE_SECS all clamp
+        // to MAX_GATEWAY_LEASE_SECS: each expiry is at least the cap
+        // past `before` and no more than the cap plus the call window
+        // (plus 1 s of slack) — never a raw u32::MAX lifetime, and
+        // the arithmetic never panicked to get here.
+        for clamped_to_cap in [huge, huge_minus_one, at_cap] {
+            let rel = clamped_to_cap.saturating_duration_since(before);
+            assert!(
+                rel >= max_dur,
+                "u32::MAX-range lifetime must clamp to \
+                 MAX_GATEWAY_LEASE_SECS; got {rel:?}"
+            );
+            assert!(
+                rel <= max_dur + spread + Duration::from_secs(1),
+                "clamped expiry drifted past the call window; \
+                 got {rel:?}, spread {spread:?}"
+            );
+        }
+
+        // MAX_GATEWAY_LEASE_SECS - 1 passes through unclamped: its
+        // expiry lies exactly one second below the cap, inside the
+        // same call window.
+        let below_rel = below_cap.saturating_duration_since(before);
         assert!(
-            huge_dur.as_secs() <= u64::from(MAX_GATEWAY_LEASE_SECS) + 1,
-            "u32::MAX lifetime must clamp to MAX_GATEWAY_LEASE_SECS; got {}s",
-            huge_dur.as_secs()
+            below_rel >= max_dur - Duration::from_secs(1),
+            "MAX_GATEWAY_LEASE_SECS-1 lifetime must pass through \
+             unclamped; got {below_rel:?}"
         );
+        assert!(
+            below_rel <= max_dur + spread,
+            "MAX_GATEWAY_LEASE_SECS-1 expiry drifted past the call \
+             window; got {below_rel:?}, spread {spread:?}"
+        );
+
         // Zero is `now` (or a few microseconds later from the
-        // checked_add side-trip).
-        assert!(zero.saturating_duration_since(now) <= Duration::from_millis(50));
-        // Small passes through.
-        let small_dur = small.saturating_duration_since(now);
-        assert!(small_dur.as_secs() >= 59 && small_dur.as_secs() <= 61);
+        // checked_add side-trip): the expiry Instant was read inside
+        // the call window, so `before <= zero <= after` holds however
+        // long the scheduler stalls between the two reads.
+        assert!(
+            zero >= before,
+            "zero-lifetime expiry must not precede the call window; \
+             zero {zero:?}, before {before:?}"
+        );
+        assert!(
+            zero <= after,
+            "zero-lifetime expiry must fall inside the call window; \
+             zero {zero:?}, after {after:?}"
+        );
+
+        // 60 s passes through, measured from the zero-lifetime read
+        // rather than from a fixed millisecond constant: the true gap
+        // is exactly 60 s plus the distance between the two internal
+        // reads, which `spread` bounds from above.
+        let small_gap = small.saturating_duration_since(zero);
+        assert!(
+            small_gap >= Duration::from_secs(60),
+            "60 s lifetime must pass through; got {small_gap:?} from \
+             the zero-lifetime read"
+        );
+        assert!(
+            small_gap <= Duration::from_secs(60) + spread,
+            "60 s lifetime drifted past the call window; got \
+             {small_gap:?}, spread {spread:?}"
+        );
     }
 
     #[test]
