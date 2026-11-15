@@ -669,6 +669,36 @@ fn prepare_scenario_stage(
     Ok((topology, stage_dir))
 }
 
+/// The interim guard against a false NAT-profile pass.
+///
+/// The vxlan scenario stages never call `NatSubstrateProvider::apply_nat_profile`:
+/// the requested profile reaches the scenario only as a label that is copied into
+/// the report (`ScenarioInputs.nat_profile`) and the per-profile witness line. A run
+/// asked for `symmetric`, `full_cone` or `port_restricted_cone` therefore runs on the
+/// flat overlay and would write a passing report naming a NAT that no packet crossed
+/// (and `double_nat_cgnat` is not realisable on a vxlan site at all). Until the
+/// stage applies the profile and records an enforcement witness, any profile other
+/// than the default is NOT PROVEN, never a pass and never a skip: the suite was
+/// requested, so the run must say it could not prove it.
+///
+/// Returns the first non-default profile in request order. A request that only
+/// names the default profile (`baseline_lan`, which needs no NAT) is not judged here.
+fn cross_network_nat_profile_not_applied(
+    profiles: &[substrate::NatProfileId],
+    stage_name: &str,
+) -> Option<StageOutcome> {
+    let default_profile = default_nat_profile();
+    let unapplied = profiles
+        .iter()
+        .find(|profile| **profile != default_profile)?;
+    Some(StageOutcome::NotProven {
+        reason: crate::vm_lab::orchestrator::error::ReasonCode::RequiredCapabilityAbsent,
+        detail: format!(
+            "{stage_name} is not provable for NAT profile `{unapplied}`: this build runs the vxlan scenario stages on the flat overlay and does not yet apply a NAT profile or record an enforcement witness, so a pass report would name a NAT that no packet crossed; only `{DEFAULT_PROFILE}` is provable here"
+        ),
+    })
+}
+
 /// CN-3: run `cross_network_direct_remote_exit` in process.
 ///
 /// The three process boundaries the old path carried — orchestrator → `cargo
@@ -686,6 +716,13 @@ fn run_ported_scenario_stage(
         Ok(prepared) => prepared,
         Err(outcome) => return outcome,
     };
+
+    // After the topology gate, before the first profile runs and before any
+    // guest is touched: a requested NAT profile this stage cannot apply is NOT
+    // PROVEN (see `cross_network_nat_profile_not_applied`).
+    if let Some(outcome) = cross_network_nat_profile_not_applied(&options.nat_profiles, spec.name) {
+        return outcome;
+    }
 
     for (idx, profile) in options.nat_profiles.iter().enumerate() {
         // The path helpers are shared with the unported `cargo run --bin` fan
@@ -1772,6 +1809,100 @@ mod tests {
         assert_eq!(default_nat_profile().as_str(), DEFAULT_PROFILE);
     }
 
+    fn profile(name: &str) -> substrate::NatProfileId {
+        substrate::NatProfileId::parse(name).expect("known NAT profile")
+    }
+
+    /// The interim guard: the vxlan scenario stages do not apply a NAT profile,
+    /// so every profile except the default is NOT PROVEN. It is a blocking
+    /// non-pass, never a pass and never a skip, and the default (which needs no
+    /// NAT) is left to the scenario and its report.
+    #[test]
+    fn a_nat_profile_the_stage_cannot_apply_is_not_proven_never_a_pass() {
+        assert_eq!(
+            cross_network_nat_profile_not_applied(&[profile("baseline_lan")], "s"),
+            None
+        );
+        assert_eq!(cross_network_nat_profile_not_applied(&[], "s"), None);
+        for name in [
+            "full_cone",
+            "port_restricted_cone",
+            "symmetric",
+            "double_nat_cgnat",
+        ] {
+            let outcome =
+                cross_network_nat_profile_not_applied(&[profile(name)], "cross_network_stage")
+                    .unwrap_or_else(|| panic!("{name} must not be provable here"));
+            match &outcome {
+                StageOutcome::NotProven { reason, detail } => {
+                    assert_eq!(
+                        *reason,
+                        crate::vm_lab::orchestrator::error::ReasonCode::RequiredCapabilityAbsent
+                    );
+                    assert!(detail.contains("cross_network_stage"), "{detail}");
+                    assert!(detail.contains(&format!("`{name}`")), "{detail}");
+                    assert!(detail.contains("`baseline_lan`"), "{detail}");
+                }
+                other => panic!("expected NotProven for {name}, got {other:?}"),
+            }
+            assert!(outcome.is_blocking(), "{name}: a blocking non-pass");
+            assert!(
+                !matches!(outcome, StageOutcome::Passed | StageOutcome::Skipped(_)),
+                "{name}: never a pass, never a skip"
+            );
+        }
+    }
+
+    /// A mixed request is refused as a whole, and names the first profile that
+    /// cannot be applied, so `baseline_lan,symmetric` cannot launder the
+    /// second profile behind a pass of the first.
+    #[test]
+    fn a_mixed_nat_profile_request_is_refused_naming_the_first_unapplied_profile() {
+        let requested = [
+            profile("baseline_lan"),
+            profile("symmetric"),
+            profile("full_cone"),
+        ];
+        match cross_network_nat_profile_not_applied(&requested, "s") {
+            Some(StageOutcome::NotProven { detail, .. }) => {
+                assert!(detail.contains("`symmetric`"), "{detail}");
+                assert!(!detail.contains("`full_cone`"), "{detail}");
+            }
+            other => panic!("expected NotProven, got {other:?}"),
+        }
+    }
+
+    /// Source pin: the guard runs after the topology gate (`prepare_scenario_stage`)
+    /// and before the first profile runs (so before any guest is touched), and the
+    /// profile loop still starts only after it.
+    #[test]
+    fn the_nat_profile_guard_sits_between_the_topology_gate_and_the_profile_loop() {
+        let production =
+            crate::vm_lab::implementation_source_slice(include_str!("cross_network.rs"))
+                .expect("cross_network.rs implementation slice must parse");
+        let body = &production[production
+            .find("fn run_ported_scenario_stage(")
+            .expect("runner exists")..];
+        let prepare = body
+            .find("prepare_scenario_stage(ctx, options, spec)")
+            .expect("topology gate");
+        let nat_guard = body
+            .find("cross_network_nat_profile_not_applied(")
+            .expect("nat guard");
+        let profiles = body
+            .find("for (idx, profile) in options.nat_profiles.iter().enumerate()")
+            .expect("profile loop");
+        assert!(prepare < nat_guard && nat_guard < profiles);
+        // The guard speaks only when it returns Some: a call site that returns
+        // NotProven unconditionally would stop every baseline_lan run too.
+        assert!(
+            body.contains(
+                "if let Some(outcome) = cross_network_nat_profile_not_applied(&options.nat_profiles, spec.name) {\n        return outcome;\n    }"
+            ),
+            "the guard result must be returned only when the guard speaks"
+        );
+    }
+
     #[test]
     fn cross_network_options_reject_missing_required_profile() {
         let err = CrossNetworkOptions::from_cli(
@@ -2142,6 +2273,109 @@ mod tests {
                 resolve_dispatchable_topology(&ctx, &vxlan_options()).is_ok(),
                 "a dispatchable topology must not be skipped away from the validator"
             );
+        }
+
+        /// The topology gate wins over the NAT guard: a run whose topology cannot
+        /// dispatch is a typed skip whatever NAT profile was asked for, never a
+        /// NOT PROVEN naming a profile it could never have run.
+        #[test]
+        fn an_undispatchable_topology_skips_before_the_nat_profile_guard_speaks() {
+            let mut ctx = ctx_with(&[
+                ("client-1", NodeRole::Client, "192.168.64.10"),
+                ("exit-1", NodeRole::Exit, "192.168.64.11"),
+                ("entry-1", NodeRole::Entry, "192.168.64.12"),
+                ("aux-1", NodeRole::Aux, "192.168.64.13"),
+            ]);
+            let options =
+                CrossNetworkOptions::from_cli(true, Some("symmetric"), None, None, Some("vxlan"))
+                    .expect("options");
+            let outcome = CrossNetworkDirectRemoteExitStage::new(options).execute(&mut ctx);
+            assert!(
+                matches!(outcome, StageOutcome::Skipped(ref reason)
+                    if reason.contains("distinct underlay prefixes")),
+                "{outcome:?}"
+            );
+        }
+
+        /// The decisive wiring of the NAT guard, through the real stages: a
+        /// dispatchable vxlan run that asks for a profile the stage cannot apply
+        /// is NOT PROVEN (never a pass, never a skip), whichever of the eight
+        /// scenario stages it reaches, and also when `baseline_lan` is the
+        /// REQUIRED profile (so the guard must read `nat_profiles`, the list
+        /// that selects the scenario, not `required_nat_profiles`, the list the
+        /// matrix grades). Pins the call site that the unit tests of the guard
+        /// function alone cannot see: a discarded result or the wrong list.
+        #[test]
+        fn a_dispatchable_run_with_an_unapplied_nat_profile_is_not_proven() {
+            // Documentation addresses (RFC 5737, never routed) and a private report
+            // directory: if the guard were ever defeated this test would run real
+            // scenario code, which must neither reach a real host nor leave fixed-name
+            // directories in the shared temp dir.
+            let mut ctx = ctx_with(&[
+                ("client-1", NodeRole::Client, "192.0.2.10"),
+                ("exit-1", NodeRole::Exit, "198.51.100.30"),
+                ("entry-1", NodeRole::Entry, "192.0.2.12"),
+                ("aux-1", NodeRole::Aux, "198.51.100.31"),
+            ]);
+            ctx.report_dir = unique_witness_dir("nat_guard_through_stage");
+            for (profiles, required) in [
+                ("symmetric", "symmetric"),
+                ("baseline_lan,symmetric", "baseline_lan"),
+                ("baseline_lan,baseline_lan,full_cone", "baseline_lan"),
+            ] {
+                let options = CrossNetworkOptions::from_cli(
+                    true,
+                    Some(profiles),
+                    Some(required),
+                    None,
+                    Some("vxlan"),
+                )
+                .expect("options");
+                // Every scenario stage kind shares `run_ported_scenario_stage`;
+                // all eight are driven so a guard limited to some of them
+                // (a kind-specific exemption) cannot stay green.
+                for (stage, outcome) in [
+                    (
+                        "direct_remote_exit",
+                        CrossNetworkDirectRemoteExitStage::new(options.clone()).execute(&mut ctx),
+                    ),
+                    (
+                        "relay_remote_exit",
+                        CrossNetworkRelayRemoteExitStage::new(options.clone()).execute(&mut ctx),
+                    ),
+                    (
+                        "traversal_adversarial",
+                        CrossNetworkTraversalAdversarialStage::new(options.clone())
+                            .execute(&mut ctx),
+                    ),
+                    (
+                        "node_network_switch",
+                        CrossNetworkNodeNetworkSwitchStage::new(options.clone()).execute(&mut ctx),
+                    ),
+                    (
+                        "failback_roaming",
+                        CrossNetworkFailbackRoamingStage::new(options.clone()).execute(&mut ctx),
+                    ),
+                    (
+                        "controller_switch",
+                        CrossNetworkControllerSwitchStage::new(options.clone()).execute(&mut ctx),
+                    ),
+                    (
+                        "remote_exit_dns",
+                        CrossNetworkRemoteExitDnsStage::new(options.clone()).execute(&mut ctx),
+                    ),
+                    (
+                        "remote_exit_soak",
+                        CrossNetworkRemoteExitSoakStage::new(options.clone()).execute(&mut ctx),
+                    ),
+                ] {
+                    assert!(
+                        matches!(outcome, StageOutcome::NotProven { .. }),
+                        "{stage}: {profiles} / required {required}: {outcome:?}"
+                    );
+                }
+            }
+            let _ = fs::remove_dir_all(&ctx.report_dir);
         }
 
         /// The substrate guard is shared too: a netns run skips the gate and
