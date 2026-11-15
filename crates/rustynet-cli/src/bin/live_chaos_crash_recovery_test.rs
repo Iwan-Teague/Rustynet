@@ -603,6 +603,7 @@ recovery_start_unix="$start_unix"
 wg_interface_present=false
 wg_peer_handshakes="0 "
 poll_now_unix=0
+mesh_loop_converged=false
 if [ "$recovered" = true ]; then
   # Recovery (active unit + socket) precedes mesh convergence by seconds:
   # re-handshake, signed-state apply, path proof. Poll the status line and
@@ -689,12 +690,47 @@ if [ "$recovered" = true ]; then
         if (state == "authoritative_backend_shared_transport") printf "true"; else printf "false"
       }}')"
     if [ "$status_half" = true ] && {{ [ "$shared_basis" = true ] || {{ [ "$wg_interface_present" = true ] && [ "$wg_rekeyed" = true ]; }}; }}; then
+      # The loop may stop on the status half alone (shared transport), but the
+      # stage verdict also needs the OS interface (see `mesh_recovered`), so a
+      # missing interface is NOT converged for the diagnostics either.
+      if [ "$wg_interface_present" = true ]; then mesh_loop_converged=true; fi
       break
     fi
     [ "$(date +%s)" -ge "$mesh_end_unix" ] && break
     sleep 2
   done
   mesh_poll_secs="$(( $(date +%s) - start_unix ))"
+fi
+
+# Diagnostics for an UNCONVERGED recovery only (the loop never saw the full
+# criterion, or the daemon never recovered at all). Live 2026-11-15
+# (katana-xnet-1491): `recovered` was true after 1 s, then no parsable status
+# for 270 s, and nothing on the target said why. These reads are read-only,
+# run only on the failure path, change no verdict, and are capped (each read
+# at 20 s where `timeout` exists; 80 journal lines, each cut to 300 BYTES; the
+# Rust parser caps the same in characters); the unit state is one `key=value`
+# line and every journal line is emitted under the fixed `diag_journal_line=`
+# prefix, so a journal line (daemon-controlled text) can never spell another
+# key the parser reads. The redaction is a shape filter, not a proof: it
+# replaces hex runs of 32 or more characters (the repo's secrets-not-in-logs
+# stage treats 32 and 64 hex characters as key material), colon or dash
+# separated hex byte strings of 16 or more bytes, Debug byte arrays of 16 or
+# more numbers, and standard base64 runs of 40 or more characters. Identifier
+# tokens with underscores or dashes (`transport_socket_identity_error=...`)
+# are kept; URL-safe base64 is not recognised.
+diag_unit_state=""
+diag_journal_lines=""
+if [ "$mesh_loop_converged" != true ]; then
+  diag_timeout=""
+  if command -v timeout >/dev/null 2>&1; then diag_timeout="timeout 20"; fi
+  diag_unit_state="$($diag_timeout systemctl show "$service" -p ActiveState -p SubState -p Result -p NRestarts -p ExecMainStatus 2>/dev/null | tr '\n' ' ' | head -c 400 || true)"
+  diag_journal_lines="$($diag_timeout journalctl -u "$service" --since "@$start_unix" --no-pager -o short-unix -n 80 2>/dev/null | tail -n 80 | tr -d '\r' | sed -E -e 's|[0-9A-Fa-f]{{32,}}|<redacted>|g' -e 's|([0-9A-Fa-f]{{2}}[:-]){{15,}}[0-9A-Fa-f]{{2}}|<redacted>|g' -e 's|\[([0-9]{{1,3}}, ){{15,}}[0-9]{{1,3}}\]|<redacted>|g' -e 's|[A-Za-z0-9+/]{{40,}}={{0,2}}|<redacted>|g' | cut -c1-300 || true)"
+fi
+printf 'diag_unit_state=%s\n' "$diag_unit_state"
+if [ -n "$diag_journal_lines" ]; then
+  printf '%s\n' "$diag_journal_lines" | while IFS= read -r diag_line; do
+    printf 'diag_journal_line=%s\n' "$diag_line"
+  done
 fi
 printf 'mesh_poll_secs=%s\n' "$mesh_poll_secs"
 printf 'recovered=%s\n' "$recovered"
@@ -1074,7 +1110,24 @@ struct CrashStageObservation {
     /// latest live handshake is freshness-checked. 0 = unknown => fail
     /// closed.
     poll_now_unix: u64,
+    /// `systemctl show` of the daemon unit (ActiveState, SubState, Result,
+    /// NRestarts, ExecMainStatus on one line), captured only when the mesh did
+    /// not converge. Evidence only: it is never read by [`Self::passed`].
+    /// Empty when the recovery converged or the remote output predates it.
+    diag_unit_state: String,
+    /// Last daemon journal lines of the recovery window (at most
+    /// [`MAX_DIAG_JOURNAL_LINES`], each at most [`MAX_DIAG_JOURNAL_LINE_CHARS`]
+    /// characters), captured only when the mesh did not converge. Evidence
+    /// only: never read by [`Self::passed`].
+    diag_journal_lines: Vec<String>,
 }
+
+/// Bounds on the unconverged-recovery diagnostics. The remote script already
+/// caps them; the parser enforces the same caps so an old or hostile remote
+/// output cannot inflate the report.
+const MAX_DIAG_JOURNAL_LINES: usize = 80;
+const MAX_DIAG_JOURNAL_LINE_CHARS: usize = 300;
+const MAX_DIAG_UNIT_STATE_CHARS: usize = 400;
 
 impl CrashStageObservation {
     fn parse(output: &str) -> Result<Self, String> {
@@ -1129,7 +1182,32 @@ impl CrashStageObservation {
             wg_interface_present: parse_bool("wg_interface_present")?,
             wg_peer_handshakes: parse_str("wg_peer_handshakes")?,
             poll_now_unix: parse_u64("poll_now_unix")?,
+            // Diagnostics are optional evidence: absent on a converged
+            // recovery, and never a reason to fail or pass the stage.
+            diag_unit_state: value("diag_unit_state")
+                .unwrap_or("")
+                .chars()
+                .take(MAX_DIAG_UNIT_STATE_CHARS)
+                .collect(),
+            diag_journal_lines: output
+                .lines()
+                .filter_map(|line| line.strip_prefix("diag_journal_line="))
+                .take(MAX_DIAG_JOURNAL_LINES)
+                .map(|line| line.chars().take(MAX_DIAG_JOURNAL_LINE_CHARS).collect())
+                .collect(),
         })
+    }
+
+    /// Whether the unconverged-recovery diagnostics carry anything.
+    fn diagnostics_captured(&self) -> bool {
+        !self.diag_unit_state.trim().is_empty() || !self.diag_journal_lines.is_empty()
+    }
+
+    /// Whether `rustynet status` ever answered with a line the poller kept.
+    /// `recovered` only proves the unit is active and the socket file exists;
+    /// a daemon that never serves status still reports `recovered: true`.
+    fn mesh_status_answered(&self) -> bool {
+        !self.mesh_status_line.trim().is_empty()
     }
 
     /// Whether the daemon converged to a healthy, fully-live mesh after
@@ -1211,6 +1289,8 @@ fn render_live_report(config: &Config, observation: &CrashStageObservation) -> V
                         observation.keystore_empty_files,
                     ),
                     "mesh_converged": observation.mesh_converged(),
+                    "mesh_status_answered": observation.mesh_status_answered(),
+                    "daemon_diagnostics": daemon_diagnostics_json(observation),
                     "recovery_start_unix": observation.recovery_start_unix,
                     "poll_now_unix": observation.poll_now_unix,
                     "transport_socket_identity_state": json!(
@@ -1278,6 +1358,20 @@ fn render_live_report(config: &Config, observation: &CrashStageObservation) -> V
                 observation.recovery_start_unix,
             ),
         }
+    })
+}
+
+/// Unconverged-recovery diagnostics for the report JSON: the daemon unit's
+/// systemd state and the tail of its journal for the recovery window. Evidence
+/// only; `captured: false` on a converged recovery. It never feeds a verdict.
+fn daemon_diagnostics_json(observation: &CrashStageObservation) -> Value {
+    if !observation.diagnostics_captured() {
+        return json!({ "captured": false });
+    }
+    json!({
+        "captured": true,
+        "unit_state": observation.diag_unit_state,
+        "journal_tail": observation.diag_journal_lines,
     })
 }
 
@@ -1979,6 +2073,520 @@ mod tests {
             path_pos < first_lookup,
             "PATH must precede the first lookup:\n{script}"
         );
+    }
+
+    /// Live 2026-11-15 (katana-xnet-1491): `recovered` was true, then the
+    /// daemon never answered status for 270 s and nothing on the target said
+    /// why. The failure path must capture the unit state and the journal; the
+    /// capture must be read-only, bounded, redacting and absent on a
+    /// converged recovery.
+    #[test]
+    fn remote_script_captures_unconverged_diagnostics_only_on_the_failure_path() {
+        let script = render_remote_crash_script(
+            &parse(&["--dry-run"]).expect("dry-run config should parse"),
+        );
+        let poll_end = script
+            .find("mesh_poll_secs=\"$(( $(date +%s) - start_unix ))\"")
+            .expect("the mesh poll ends here");
+        let init = script
+            .find("mesh_loop_converged=false")
+            .expect("the converged flag starts false");
+        let set = script
+            .find("if [ \"$wg_interface_present\" = true ]; then mesh_loop_converged=true; fi")
+            .expect("the flag is set on the success path only when the interface is present");
+        let block_start = script
+            .find("diag_unit_state=\"\"")
+            .expect("the diagnostics block exists");
+        let block_end = script
+            .find("printf 'mesh_poll_secs=%s\\n'")
+            .expect("the diagnostics block ends before the first report line");
+        assert!(init < set && set < poll_end, "{script}");
+        assert!(
+            poll_end < block_start && block_start < block_end,
+            "{script}"
+        );
+        let block = &script[block_start..block_end];
+        assert!(
+            block.contains("if [ \"$mesh_loop_converged\" != true ]; then"),
+            "the capture runs only when the mesh did not converge:\n{block}"
+        );
+        assert!(
+            block.contains("systemctl show \"$service\""),
+            "unit state is captured:\n{block}"
+        );
+        assert!(
+            block.contains("journalctl -u \"$service\" --since \"@$start_unix\""),
+            "the journal of the recovery window is captured:\n{block}"
+        );
+        assert!(
+            block.contains("tail -n 80") && block.contains("cut -c1-300"),
+            "the capture is bounded:\n{block}"
+        );
+        // The time bound: both reads run under `timeout 20` when it exists. The
+        // executed tests cannot see this (their stubs get the same argv with
+        // or without the prefix), so it is pinned in the text.
+        assert!(
+            block.contains("diag_timeout=\"timeout 20\"")
+                && block.contains("$diag_timeout systemctl show \"$service\"")
+                && block.contains("$diag_timeout journalctl -u \"$service\""),
+            "both diagnostic reads must run under the timeout wrapper:\n{block}"
+        );
+        assert!(
+            block.contains("{40,}") && block.contains("<redacted>"),
+            "long token-like runs are replaced:\n{block}"
+        );
+        assert!(
+            block.contains("printf 'diag_journal_line=%s\\n' \"$diag_line\""),
+            "every journal line sits under the fixed prefix:\n{block}"
+        );
+        // Read-only: nothing in the block may change the unit or the host.
+        for forbidden in [
+            "systemctl start",
+            "systemctl stop",
+            "systemctl restart",
+            "systemctl kill",
+            "systemctl reset-failed",
+            "systemctl reload",
+            "kill ",
+            "rm ",
+        ] {
+            assert!(
+                !block.contains(forbidden),
+                "the diagnostics block must be read-only, found `{forbidden}`:\n{block}"
+            );
+        }
+    }
+
+    /// The diagnostics are evidence, never a verdict input: a converged run
+    /// with no diagnostics parses as before, and adding diagnostics to either a
+    /// passing or a failing observation changes no pass condition.
+    #[test]
+    fn diagnostics_are_evidence_only_and_never_change_the_verdict() {
+        let config = parse(&["--dry-run", "--persistence-boundary", "bundle-write"])
+            .expect("dry-run config should parse");
+        let converged = CrashStageObservation::parse(&passing_output()).expect("parse");
+        assert!(converged.passed(90));
+        assert!(!converged.diagnostics_captured());
+        assert!(converged.mesh_status_answered());
+        let report = render_live_report(&config, &converged);
+        assert_eq!(report["stages"][2]["daemon_diagnostics"]["captured"], false);
+        assert_eq!(report["stages"][2]["mesh_status_answered"], true);
+
+        // Diagnostics attached to a PASSING observation do not flip anything.
+        let with_diag_pass = format!(
+            "{}\ndiag_unit_state=ActiveState=active SubState=running\ndiag_journal_line=rustynetd started",
+            passing_output()
+        );
+        let observation = CrashStageObservation::parse(&with_diag_pass).expect("parse");
+        assert!(observation.passed(90));
+        assert!(observation.diagnostics_captured());
+
+        // The 1491 shape: recovered, no parsable status, wg interface absent.
+        let failing = passing_output()
+            .lines()
+            .map(|line| {
+                if line.starts_with("mesh_status_line=") {
+                    "mesh_status_line="
+                } else if line.starts_with("wg_interface_present=") {
+                    "wg_interface_present=false"
+                } else if line.starts_with("wg_peer_handshakes=") {
+                    "wg_peer_handshakes=0 "
+                } else {
+                    line
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let bare = CrashStageObservation::parse(&failing).expect("parse");
+        assert!(bare.recovered, "recovered is still true in this shape");
+        assert!(!bare.mesh_status_answered());
+        assert!(!bare.passed(90));
+        let with_diag = format!(
+            "{failing}\ndiag_unit_state=ActiveState=failed SubState=failed Result=start-limit-hit NRestarts=5 ExecMainStatus=0\ndiag_journal_line=1794732830.1 host rustynetd[1]: bootstrap error\ndiag_journal_line=1794732831.2 host systemd[1]: rustynetd.service: Start request repeated too quickly."
+        );
+        let diagnosed = CrashStageObservation::parse(&with_diag).expect("parse");
+        assert!(
+            !diagnosed.passed(90),
+            "diagnostics never make a failure pass"
+        );
+        assert!(diagnosed.diagnostics_captured());
+        assert_eq!(diagnosed.diag_journal_lines.len(), 2);
+        let report = render_live_report(&config, &diagnosed);
+        let stage = &report["stages"][2];
+        assert_eq!(stage["status"], "fail");
+        assert_eq!(stage["recovered"], true);
+        assert_eq!(stage["mesh_status_answered"], false);
+        assert_eq!(stage["daemon_diagnostics"]["captured"], true);
+        assert!(
+            stage["daemon_diagnostics"]["unit_state"]
+                .as_str()
+                .expect("unit state")
+                .contains("Result=start-limit-hit")
+        );
+        assert_eq!(
+            stage["daemon_diagnostics"]["journal_tail"]
+                .as_array()
+                .expect("journal tail")
+                .len(),
+            2
+        );
+    }
+
+    /// A journal line is daemon-controlled text. Under the fixed prefix it
+    /// cannot spell a key the parser reads, and the parser enforces the same
+    /// bounds the script applies.
+    #[test]
+    fn journal_lines_cannot_forge_keys_and_are_bounded() {
+        let forged = format!(
+            "{}\ndiag_journal_line=observed_kill_count=99\ndiag_journal_line=recovered=false\ndiag_journal_line=mesh_status_line=forged",
+            passing_output()
+        );
+        let observation = CrashStageObservation::parse(&forged).expect("parse");
+        assert_eq!(observation.observed_kill_count, 12);
+        assert!(observation.recovered);
+        assert!(observation.mesh_status_line.starts_with("node_id=node-a"));
+        assert!(observation.passed(90));
+
+        let mut flood = passing_output();
+        for n in 0..(MAX_DIAG_JOURNAL_LINES + 40) {
+            flood.push_str(&format!("\ndiag_journal_line=line {n}"));
+        }
+        flood.push_str(&format!(
+            "\ndiag_unit_state={}",
+            "x".repeat(MAX_DIAG_UNIT_STATE_CHARS + 100)
+        ));
+        let observation = CrashStageObservation::parse(&flood).expect("parse");
+        assert_eq!(observation.diag_journal_lines.len(), MAX_DIAG_JOURNAL_LINES);
+        assert_eq!(
+            observation.diag_unit_state.chars().count(),
+            MAX_DIAG_UNIT_STATE_CHARS
+        );
+
+        let long = format!(
+            "{}\ndiag_journal_line={}",
+            passing_output(),
+            "y".repeat(MAX_DIAG_JOURNAL_LINE_CHARS + 500)
+        );
+        let observation = CrashStageObservation::parse(&long).expect("parse");
+        assert_eq!(
+            observation.diag_journal_lines[0].chars().count(),
+            MAX_DIAG_JOURNAL_LINE_CHARS
+        );
+    }
+
+    /// The rendered remote script EXECUTED under `sh` with stub `systemctl`,
+    /// `journalctl`, `rustynet` and `wg` first on PATH, then its real output
+    /// parsed by the real parser. The text-only tests above cannot see a
+    /// capture that never fires, a mutating command added to the block, a lost
+    /// `g` flag or raised caps; these do. Linux only: the stubs assume a POSIX
+    /// `sh` with coreutils and the converged case needs `/sys/class/net/lo`.
+    #[cfg(target_os = "linux")]
+    mod executed_script {
+        use super::*;
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::net::UnixListener;
+        use std::process::Command;
+
+        const UNIT_STATE: &str = "ActiveState=failed\nSubState=failed\nResult=start-limit-hit\nNRestarts=5\nExecMainStatus=0\n";
+        const HEX32: &str = "aabbccddeeff00112233445566778899";
+        const IDENT: &str =
+            "transport_socket_identity_error=backend_authoritative_shared_transport_not_exposed";
+        const BASE64: &str = "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVphYmNkZWZnaGlqa2xtbm9w==";
+
+        struct Sandbox {
+            dir: PathBuf,
+            _socket: UnixListener,
+        }
+
+        impl Sandbox {
+            fn new(name: &str) -> Self {
+                let dir = std::env::temp_dir()
+                    .join(format!("rn-crash-diag-{}-{name}", std::process::id()));
+                let _ = std::fs::remove_dir_all(&dir);
+                std::fs::create_dir_all(dir.join("bin")).expect("bin dir");
+                let socket = UnixListener::bind(dir.join("daemon.sock")).expect("socket");
+                let sandbox = Self {
+                    dir,
+                    _socket: socket,
+                };
+                sandbox.stub(
+                    "systemctl",
+                    "echo \"systemctl $*\" >> \"$STUB_DIR/calls.log\"\nif [ \"$1\" = show ]; then cat \"$STUB_DIR/unit_state.txt\" 2>/dev/null; fi\nexit 0\n",
+                );
+                sandbox.stub(
+                    "journalctl",
+                    "echo \"journalctl $*\" >> \"$STUB_DIR/calls.log\"\ncat \"$STUB_DIR/journal.txt\" 2>/dev/null\nexit 0\n",
+                );
+                sandbox.stub(
+                    "rustynet",
+                    "echo \"rustynet $*\" >> \"$STUB_DIR/calls.log\"\nif [ -f \"$STUB_DIR/converged\" ]; then\n  now=\"$(date +%s)\"\n  printf 'node_id=node-a bootstrap_error=none restricted_safe_mode=false transport_socket_identity_state=authoritative_backend_shared_transport managed_peer_endpoints=203.0.113.1:51820+203.0.113.2:51820 path_live_peer_count=2 path_programmed_peer_count=2 path_latest_live_handshake_unix=%s\\n' \"$now\"\n  exit 0\nfi\nexit 1\n",
+                );
+                sandbox.stub("wg", "exit 1\n");
+                std::fs::write(sandbox.dir.join("calls.log"), "").expect("calls log");
+                sandbox
+            }
+
+            fn stub(&self, name: &str, body: &str) {
+                let path = self.dir.join("bin").join(name);
+                std::fs::write(&path, format!("#!/bin/sh\n{body}")).expect("write stub");
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+                    .expect("chmod stub");
+            }
+
+            fn file(&self, name: &str, contents: &str) {
+                std::fs::write(self.dir.join(name), contents).expect("write fixture");
+            }
+
+            fn path_str(&self, name: &str) -> String {
+                self.dir.join(name).to_string_lossy().into_owned()
+            }
+
+            /// Render, rewrite (system sbin PATH prefix and the absolute rustynet path
+            /// only), run under `sh`, return stdout and the stub call log.
+            fn run(&self, wg_interface: &str, deadline_secs: u64) -> (String, Vec<String>) {
+                let args = [
+                    "--dry-run".to_owned(),
+                    "--socket-path".to_owned(),
+                    self.path_str("daemon.sock"),
+                    "--service-name".to_owned(),
+                    "rustynetd.service".to_owned(),
+                    "--bundle-path".to_owned(),
+                    self.path_str("bundle"),
+                    "--watermark-path".to_owned(),
+                    self.path_str("watermark"),
+                    "--keystore-dir".to_owned(),
+                    self.path_str("keys"),
+                    "--wg-interface".to_owned(),
+                    wg_interface.to_owned(),
+                    "--recovery-deadline-secs".to_owned(),
+                    deadline_secs.to_string(),
+                    "--crash-iterations".to_owned(),
+                    "1".to_owned(),
+                ];
+                let config = Config::parse(args).expect("config");
+                let script = render_remote_crash_script(&config);
+                let path_line = "PATH=\"/usr/local/sbin:/usr/sbin:/sbin:${PATH:-/usr/local/bin:/usr/bin:/bin}\"; export PATH";
+                assert!(
+                    script.contains(path_line),
+                    "the script's PATH prologue changed; update this harness:\n{script}"
+                );
+                let rustynet_quoted = shell_quote(REMOTE_RUSTYNET_BIN);
+                assert!(script.contains(&rustynet_quoted), "{script}");
+                let script = script.replace(path_line, "export PATH").replace(
+                    &rustynet_quoted,
+                    &shell_quote(&self.dir.join("bin").join("rustynet").to_string_lossy()),
+                );
+                self.file("script.sh", &script);
+                let output = Command::new("sh")
+                    .arg(self.dir.join("script.sh"))
+                    .env_clear()
+                    .env(
+                        "PATH",
+                        format!("{}:/usr/bin:/bin", self.dir.join("bin").display()),
+                    )
+                    .env("STUB_DIR", &self.dir)
+                    .output()
+                    .expect("run sh");
+                let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+                assert!(
+                    output.status.success(),
+                    "script failed: {:?}\nstdout:\n{stdout}\nstderr:\n{}",
+                    output.status,
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                let calls = std::fs::read_to_string(self.dir.join("calls.log"))
+                    .expect("calls log")
+                    .lines()
+                    .map(str::to_owned)
+                    .collect();
+                (stdout, calls)
+            }
+        }
+
+        impl Drop for Sandbox {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.dir);
+            }
+        }
+
+        fn hostile_journal() -> String {
+            let mut lines = (0..200)
+                .map(|n| format!("1794732830.{n} host rustynetd[1]: filler line {n}"))
+                .collect::<Vec<_>>();
+            let colon_hex = (0..32)
+                .map(|b| format!("{b:02x}"))
+                .collect::<Vec<_>>()
+                .join(":");
+            let byte_array = (0..32)
+                .map(|b| b.to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            lines.push(format!(
+                "1794732831.1 h rustynetd[1]: key {HEX32} and {HEX32} end"
+            ));
+            lines.push(format!("1794732831.2 h rustynetd[1]: sig {BASE64} end"));
+            lines.push(format!("1794732831.3 h rustynetd[1]: mac {colon_hex} end"));
+            lines.push(format!(
+                "1794732831.4 h rustynetd[1]: raw [{byte_array}] end"
+            ));
+            lines.push(format!("1794732831.5 h rustynetd[1]: {IDENT}"));
+            lines.push("recovered=false".to_owned());
+            lines.push("1794732831.6 h systemd[1]: carriage\rreturn kept".to_owned());
+            lines.push(format!(
+                "1794732831.7 h rustynetd[1]: {}",
+                "word ".repeat(200)
+            ));
+            let mut text = lines.join("\n");
+            text.push('\n');
+            text
+        }
+
+        /// The failure path, executed: the unit state and the journal are
+        /// captured, only the last 80 lines survive, token-like values are
+        /// replaced, identifier tokens and CR handling behave, no line passes
+        /// 300 bytes, a hostile line cannot spell a key, and the capture runs
+        /// exactly two read-only commands before the existing cleanup.
+        #[test]
+        fn an_unconverged_recovery_captures_bounded_redacted_read_only_diagnostics() {
+            let sandbox = Sandbox::new("unconverged");
+            sandbox.file("unit_state.txt", UNIT_STATE);
+            sandbox.file("journal.txt", &hostile_journal());
+            let (stdout, calls) = sandbox.run("rnshim0", 1);
+            let observation = CrashStageObservation::parse(&stdout).expect("parse real output");
+
+            assert!(observation.recovered, "{stdout}");
+            assert_eq!(observation.observed_kill_count, 1, "{stdout}");
+            assert!(!observation.mesh_converged());
+            assert!(!observation.passed(90));
+            assert!(observation.diagnostics_captured(), "{stdout}");
+            assert!(
+                observation
+                    .diag_unit_state
+                    .contains("Result=start-limit-hit")
+            );
+            assert!(observation.diag_unit_state.contains("NRestarts=5"));
+
+            let lines = &observation.diag_journal_lines;
+            assert_eq!(
+                lines.len(),
+                80,
+                "tail -n 80 keeps exactly the last 80 lines"
+            );
+            assert!(
+                lines[0].contains("filler line 128"),
+                "the window is the END of the journal: {}",
+                lines[0]
+            );
+            let joined = lines.join("\n");
+            assert!(
+                !joined.contains(HEX32),
+                "32-hex runs are replaced (all of them)"
+            );
+            assert!(
+                !joined.contains("QUJDREVGR0hJSktMTU5P"),
+                "base64 is replaced"
+            );
+            assert!(
+                !joined.contains("00:01:02:03:04:05"),
+                "colon hex is replaced"
+            );
+            assert!(
+                !joined.contains("0, 1, 2, 3, 4, 5"),
+                "byte arrays are replaced"
+            );
+            assert!(
+                joined.matches("<redacted>").count() >= 5,
+                "every secret-shaped token is replaced: {joined}"
+            );
+            assert!(joined.contains(IDENT), "identifier tokens are not blanked");
+            assert!(!joined.contains('\r'), "carriage returns are stripped");
+            assert!(
+                lines.iter().all(|line| line.len() <= 300),
+                "no journal line may pass 300 bytes"
+            );
+            assert!(
+                stdout.contains("\ndiag_journal_line=recovered=false\n"),
+                "a hostile line stays under the fixed prefix"
+            );
+            assert!(observation.recovered, "and it did not change `recovered`");
+
+            let first_show = calls
+                .iter()
+                .position(|call| call.starts_with("systemctl show"))
+                .expect("the unit state was read");
+            let after = &calls[first_show..];
+            assert_eq!(
+                after.len(),
+                4,
+                "the capture is two reads, then only the existing cleanup: {after:?}"
+            );
+            assert_eq!(
+                after[0],
+                "systemctl show rustynetd.service -p ActiveState -p SubState -p Result -p NRestarts -p ExecMainStatus"
+            );
+            assert!(
+                after[1].starts_with("journalctl -u rustynetd.service --since @")
+                    && after[1].ends_with(" --no-pager -o short-unix -n 80"),
+                "{}",
+                after[1]
+            );
+            assert_eq!(after[2], "systemctl reset-failed rustynetd.service");
+            assert_eq!(after[3], "systemctl start rustynetd.service");
+        }
+
+        /// The converged path, executed: nothing is captured and neither
+        /// diagnostic command runs.
+        #[test]
+        fn a_converged_recovery_captures_nothing_and_runs_no_diagnostic_command() {
+            let sandbox = Sandbox::new("converged");
+            sandbox.file("unit_state.txt", UNIT_STATE);
+            sandbox.file(
+                "journal.txt",
+                "1794732830.0 h rustynetd[1]: SHOULD_NOT_APPEAR\n",
+            );
+            sandbox.file("converged", "");
+            let (stdout, calls) = sandbox.run("lo", 3);
+            let observation = CrashStageObservation::parse(&stdout).expect("parse real output");
+            assert!(observation.mesh_converged(), "{stdout}");
+            assert!(!observation.diagnostics_captured(), "{stdout}");
+            assert!(!stdout.contains("SHOULD_NOT_APPEAR"), "{stdout}");
+            assert!(stdout.contains("\ndiag_unit_state=\n"), "{stdout}");
+            assert!(
+                !calls.iter().any(
+                    |call| call.starts_with("journalctl") || call.starts_with("systemctl show")
+                ),
+                "no diagnostic command on a converged recovery: {calls:?}"
+            );
+        }
+
+        /// The script's poll can stop on the status half alone, but the stage
+        /// verdict also needs the OS interface. A healthy-looking status with no
+        /// interface is a FAILED stage, so it must still carry diagnostics.
+        #[test]
+        fn a_healthy_status_with_a_missing_interface_still_captures_diagnostics() {
+            let sandbox = Sandbox::new("noiface");
+            sandbox.file("unit_state.txt", UNIT_STATE);
+            sandbox.file(
+                "journal.txt",
+                "1794732830.0 h rustynetd[1]: interface never came up\n",
+            );
+            sandbox.file("converged", "");
+            let (stdout, _calls) = sandbox.run("rnshim0", 3);
+            let observation = CrashStageObservation::parse(&stdout).expect("parse real output");
+            assert!(!observation.wg_interface_present, "{stdout}");
+            assert!(
+                !observation.mesh_converged(),
+                "the verdict needs the interface"
+            );
+            assert!(observation.diagnostics_captured(), "{stdout}");
+            assert!(
+                observation
+                    .diag_journal_lines
+                    .iter()
+                    .any(|line| line.contains("interface never came up")),
+                "{stdout}"
+            );
+        }
     }
 
     // Live 2026-09-11: socket recovery in 8 s but the mesh had not re-proven a
