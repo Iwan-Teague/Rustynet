@@ -1353,7 +1353,7 @@ pub(crate) fn execute_ops_install_systemd() -> Result<String, String> {
 
     if trust_auto_refresh_enabled || assignment_auto_refresh_enabled || auto_tunnel_enforce_enabled
     {
-        wait_for_unix_socket(socket_path.as_path(), 40, 250)?;
+        wait_for_daemon_socket(socket_path.as_path())?;
         let socket_value = display_path(socket_path.as_path());
         run_command_checked_with_env(
             "rustynet",
@@ -2933,6 +2933,33 @@ fn run_command_checked_with_env(
     run_command_capture_with_env(command, args, env_vars).map(|_| ())
 }
 
+/// Probes of the daemon control socket after `systemctl restart
+/// rustynetd.service`, and the pause between probes: 120 x 250 ms = 30 s.
+///
+/// The daemon binds its control socket only after its runtime bootstrap, and
+/// the bootstrap can block for one relay hello round trip: a relay-client
+/// node whose relay does not answer waits one relay session timeout
+/// (`RelayClientConfig::session_timeout`, 10 s, set in
+/// `crates/rustynetd/src/relay_client.rs`) before it gives up on that peer
+/// and carries on. The former wait of 40 x 250 ms = 10 s ended at the same
+/// moment, so a daemon that was alive and only waiting for its relay was
+/// reported as having no socket (live-lab katana-xnet-1470, exit node). The
+/// budget must cover two such timeouts plus 5 s of ordinary start-up; a unit
+/// test pins that against `RelayClientConfig::default()`. A daemon that never
+/// binds its socket still fails this step, only 20 s later than before.
+const DAEMON_SOCKET_WAIT_ATTEMPTS: usize = 120;
+const DAEMON_SOCKET_WAIT_SLEEP_MS: u64 = 250;
+
+/// Waits for the daemon control socket within the budget above. The enforce
+/// step calls this and nothing else, so the budget lives in one place.
+fn wait_for_daemon_socket(path: &Path) -> Result<(), String> {
+    wait_for_unix_socket(
+        path,
+        DAEMON_SOCKET_WAIT_ATTEMPTS,
+        DAEMON_SOCKET_WAIT_SLEEP_MS,
+    )
+}
+
 /// Waits until the daemon control socket at `path` accepts a connection.
 ///
 /// A socket file alone is not readiness. rustynetd never unlinks its socket
@@ -3215,8 +3242,9 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     use super::{
-        EGRESS_SOURCE_DERIVED, EGRESS_SOURCE_OPERATOR, EgressPinProvenance,
-        ResolvedEgressInterface, assignment_peer_endpoint, bytes_to_hex, confirm_explicit_egress,
+        DAEMON_SOCKET_WAIT_ATTEMPTS, DAEMON_SOCKET_WAIT_SLEEP_MS, EGRESS_SOURCE_DERIVED,
+        EGRESS_SOURCE_OPERATOR, EgressPinProvenance, ResolvedEgressInterface,
+        assignment_peer_endpoint, bytes_to_hex, confirm_explicit_egress,
         inherited_pin_may_be_rederived, installer_unit_start_order, parse_dev_interface_token,
         parse_dns_resolver_bind_addr_install, parse_install_bool,
         parse_traversal_stun_servers_install, read_env_file_values,
@@ -4241,6 +4269,61 @@ mod tests {
 
         drop(listener);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// katana-xnet-1470: the exit daemon's runtime bootstrap blocked for one
+    /// relay hello round trip (`RelayClientConfig::session_timeout`, 10 s)
+    /// before it bound its control socket, and the enforce step's wait of
+    /// 40 x 250 ms = 10 s ran out first. The wait must cover two relay
+    /// session timeouts plus 5 s. MUTANT: 40 attempts (or a shorter pause)
+    /// and this test fails.
+    #[test]
+    fn daemon_socket_wait_outlasts_two_relay_session_timeouts() {
+        let session_timeout = rustynetd::relay_client::RelayClientConfig::default().session_timeout;
+        let attempts = u32::try_from(DAEMON_SOCKET_WAIT_ATTEMPTS).expect("attempt count fits u32");
+        let budget = std::time::Duration::from_millis(DAEMON_SOCKET_WAIT_SLEEP_MS) * attempts;
+        let required = 2 * session_timeout + std::time::Duration::from_secs(5);
+        assert!(
+            budget >= required,
+            "the daemon socket wait ({budget:?}) must be at least two relay session \
+             timeouts plus 5 s ({required:?})"
+        );
+    }
+
+    /// The enforce step must wait through the named budget, not through a
+    /// literal that could drift back to the old 40 x 250 ms, and the helper
+    /// must hand the wait's result back unchanged (a missing or dead daemon
+    /// socket must still fail the step). The helper is too slow to run here
+    /// (30 s on a missing path), so this reads the implementation half of
+    /// this file (everything before the test module).
+    #[test]
+    fn install_systemd_waits_for_the_daemon_socket_through_the_named_budget() {
+        let source = include_str!("ops_install_systemd.rs");
+        let (implementation, _tests) = source
+            .split_once("\n#[cfg(test)]\nmod tests {")
+            .expect("the test module marker must be present");
+        // Whitespace-free (and without rustfmt's trailing comma), so line
+        // wrapping cannot change the match.
+        let compact = implementation
+            .split_whitespace()
+            .collect::<String>()
+            .replace(",)", ")");
+        assert!(
+            compact.contains("wait_for_daemon_socket(socket_path.as_path())?;"),
+            "the enforce step must call wait_for_daemon_socket and propagate its error"
+        );
+        assert!(
+            compact.contains(
+                "fnwait_for_daemon_socket(path:&Path)->Result<(),String>{\
+                 wait_for_unix_socket(path,DAEMON_SOCKET_WAIT_ATTEMPTS,DAEMON_SOCKET_WAIT_SLEEP_MS)}"
+            ),
+            "wait_for_daemon_socket must be the raw wait over the two named constants, \
+             returning its result unchanged"
+        );
+        assert!(
+            !compact.contains("wait_for_unix_socket(socket_path.as_path()"),
+            "the enforce step must not call the raw wait with its own numbers"
+        );
     }
 
     #[test]

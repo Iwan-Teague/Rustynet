@@ -1023,17 +1023,33 @@ fn conntrack_flush_command() -> Result<ssh::RemoteCommand, AdapterError> {
     ssh::RemoteCommand::from_args("linux cleanup conntrack flush", &args)
 }
 
-/// Classify a conntrack-flush outcome into a one-line note. NEVER an error:
-/// katana guests ship without the `conntrack` binary (exit 127) and any
-/// dispatch failure is equally tolerated — the flush is hygiene for the NEXT
-/// run's capture-start snapshot, never a stage-verdict input.
+/// What the flush prints when the guest has no `conntrack` binary. It used to
+/// say "nothing to flush", which is wrong: there is a table, and it was not
+/// flushed. The guest toolchain and the bootstrap now install and verify the
+/// tool, so this line means the guest predates that and must be re-provisioned.
+const CONNTRACK_ABSENT_NOTE: &str = "conntrack binary absent on guest: the table was NOT flushed \
+     (the guest toolchain installs and verifies conntrack; re-provision this guest)";
+
+/// Classify a conntrack-flush outcome into a one-line note. NEVER an error in
+/// the teardown path: the flush is hygiene for the NEXT run's capture-start
+/// snapshot, never a stage-verdict input, and the always-run cleanup must not
+/// fail on it. Absence is reported as absence in both shapes it arrives in: a
+/// bare shell exits 127, and `sudo -n conntrack -F` (the shape this module
+/// sends) exits 1 with `sudo: conntrack: command not found`. Before the
+/// second arm every lab run on a tool-less guest logged the generic "skipped"
+/// line and the 127 arm never matched.
 fn conntrack_flush_note(outcome: &Result<String, AdapterError>) -> String {
     match outcome {
         Ok(_) => "conntrack table flushed".to_owned(),
         Err(AdapterError::Command {
             exit_code: Some(127),
             ..
-        }) => "conntrack binary absent on guest; nothing to flush".to_owned(),
+        }) => CONNTRACK_ABSENT_NOTE.to_owned(),
+        Err(AdapterError::Command { stderr, .. })
+            if stderr.contains("conntrack: command not found") =>
+        {
+            CONNTRACK_ABSENT_NOTE.to_owned()
+        }
         Err(e) => format!("conntrack flush skipped (best-effort): {e}"),
     }
 }
@@ -1094,6 +1110,30 @@ pub fn cleanup_runtime_state(conn: &NodeConnection) -> Result<(), AdapterError> 
          done",
         Duration::from_secs(60),
     );
+    // Remove the relay stage's hello-time packet view (a bounded, header-only
+    // tcpdump file the cross-network relay stage starts before its enforce
+    // step). Best-effort, and BEFORE the hard spool step below so a failure
+    // there cannot leave it behind: a diagnostics file must never stop a
+    // cleanup, and a node without one is a no-op (`rm -f`).
+    let _ = crate::vm_lab::orchestrator::adapter::linux_relay_tokens::remove_relay_hello_view(conn);
+    // Remove the preissued relay-token spool configuration a cross-network or
+    // relay-forwarding stage of an EARLIER run may have left on this node: the
+    // systemd drop-in that points the daemon at the spool, then the spool
+    // directory. With the drop-in in place the daemon builds a relay client at
+    // start and needs the traversal verifier key for it; this cleanup removes
+    // that key with the rest of the signed state, so the NEXT run's bootstrap
+    // started a daemon that exited at once ("invalid config: relay token
+    // verifier key invalid: ... traversal verifier key open failed: No such
+    // file or directory") and `bootstrap_hosts` failed on every node that had
+    // ever prepared a spool (katana-xnet-1462 after katana-xnet-1461). The
+    // cross-network scenarios prepare the spool and nothing removed it.
+    //
+    // Hard, not best-effort: a node this cannot be removed from is not clean,
+    // and saying so here beats a bootstrap that dies without a reason. The
+    // daemon is already stopped; the reload restarts nothing. A node that
+    // never had a spool is a no-op (`rm -f`, reload, an environment without
+    // the variable).
+    crate::vm_lab::orchestrator::adapter::linux_relay_tokens::teardown_relay_token_spool(conn)?;
     // Remove the vxlan lab substrate attestation (see the constant for why it
     // sits here: daemon stopped, attestation gone, THEN the nft reset destroys
     // the boot table, THEN the interface reset deletes the overlay links).
@@ -1934,6 +1974,80 @@ node-b|10.0.0.2:51820|b|client\nALLOW_SPEC=\n";
     /// units are stopped, before the nft reset (which destroys the boot table
     /// carrying the transit allowance) and before the interface reset (which
     /// deletes the overlay links).
+    /// katana-xnet-1462: a relay-token spool drop-in left by the previous
+    /// run's cross-network relay stage made every later bootstrap fail on
+    /// that node. Cleanup must remove it: after the units are stopped (so the
+    /// reload restarts nothing and no daemon is reading the spool), as a hard
+    /// step, and before the signed state (with the traversal verifier key the
+    /// spool needs) is purged.
+    #[test]
+    fn cleanup_removes_the_relay_token_spool_configuration_as_a_hard_step() {
+        let source = crate::vm_lab::implementation_source_slice(include_str!("linux_traffic.rs"))
+            .expect("linux_traffic.rs implementation slice must parse");
+        let body = source
+            .split_once("pub fn cleanup_runtime_state")
+            .expect("cleanup_runtime_state must exist")
+            .1;
+        let body = body
+            .split_once("\npub fn ")
+            .map_or(body, |(this_fn, _)| this_fn);
+        let stop_at = body
+            .find("systemctl disable --now")
+            .expect("units must be stopped first");
+        let spool_at = body
+            .find("linux_relay_tokens::teardown_relay_token_spool(conn)?;")
+            .expect("cleanup must tear the relay token spool down, propagating a failure");
+        let purge_at = body
+            .find("/var/lib/rustynet/rustynetd.traversal ")
+            .expect("the signed-state purge must exist");
+        assert!(stop_at < spool_at, "stop the daemon before the reload");
+        assert!(
+            spool_at < purge_at,
+            "remove the spool configuration before the state purge"
+        );
+        // The teardown it calls removes the DROP-IN (the thing that poisons
+        // the next start), not only the directory.
+        let teardown =
+            crate::vm_lab::implementation_source_slice(include_str!("linux_relay_tokens.rs"))
+                .expect("linux_relay_tokens.rs implementation slice must parse");
+        let teardown = teardown
+            .split_once("pub fn teardown_relay_token_spool(")
+            .expect("teardown fn")
+            .1;
+        assert!(teardown.contains("DROPIN_FILE"));
+        assert!(teardown.contains("cmd_daemon_reload"));
+    }
+
+    /// The relay stage's hello-time packet view is removed by the node cleanup,
+    /// best-effort (`let _ =`: a diagnostics file never stops a cleanup), after
+    /// the daemons are stopped and BEFORE the hard spool step (whose failure
+    /// returns early). MUTANTS: the call dropped, made hard (`?`), or moved
+    /// behind the spool step.
+    #[test]
+    fn cleanup_removes_the_relay_hello_view_best_effort_before_the_hard_spool_step() {
+        let source = crate::vm_lab::implementation_source_slice(include_str!("linux_traffic.rs"))
+            .expect("linux_traffic.rs implementation slice must parse");
+        let body = source
+            .split_once("pub fn cleanup_runtime_state")
+            .expect("cleanup_runtime_state must exist")
+            .1;
+        let body = body
+            .split_once("\npub fn ")
+            .map_or(body, |(this_fn, _)| this_fn);
+        let stop_at = body
+            .find("systemctl disable --now")
+            .expect("units must be stopped first");
+        let call = "let _ = crate::vm_lab::orchestrator::adapter::linux_relay_tokens::remove_relay_hello_view(conn);";
+        let hello_at = body
+            .find(call)
+            .expect("cleanup must remove the hello view best-effort");
+        let spool_at = body
+            .find("linux_relay_tokens::teardown_relay_token_spool(conn)?;")
+            .expect("the hard spool step must exist");
+        assert!(stop_at < hello_at, "stop the daemons first");
+        assert!(hello_at < spool_at, "before the hard spool step");
+    }
+
     #[test]
     fn cleanup_removes_the_substrate_attestation_before_the_nft_and_interface_resets() {
         let source = crate::vm_lab::implementation_source_slice(include_str!("linux_traffic.rs"))
@@ -2648,6 +2762,29 @@ table ip other_nat {
         let note = conntrack_flush_note(&absent);
         assert!(note.contains("absent"), "{note}");
         assert!(!note.contains('\n'), "note must be one line: {note}");
+    }
+
+    /// `sudo -n conntrack -F` on a guest without the tool exits 1, not 127,
+    /// with sudo's own message (every katana run logged exactly this). It is
+    /// absence, and the note must say the table was NOT flushed.
+    /// Mutation caught: dropping the stderr arm files it under "skipped".
+    #[test]
+    fn conntrack_flush_reports_absence_behind_sudo_and_says_nothing_was_flushed() {
+        let absent = Err(AdapterError::Command {
+            exit_code: Some(1),
+            stderr: "sudo: conntrack: command not found".to_owned(),
+        });
+        let note = conntrack_flush_note(&absent);
+        assert!(note.contains("absent"), "{note}");
+        assert!(note.contains("NOT flushed"), "{note}");
+        assert!(!note.contains("skipped"), "{note}");
+        assert!(!note.contains('\n'), "note must be one line: {note}");
+        // A different failure of a present tool is still the generic note.
+        let failed = Err(AdapterError::Command {
+            exit_code: Some(1),
+            stderr: "conntrack v1.4.7: Operation failed: permission denied".to_owned(),
+        });
+        assert!(conntrack_flush_note(&failed).contains("skipped"));
     }
 
     /// Any other dispatch failure (SSH spawn failure, timeout, remote

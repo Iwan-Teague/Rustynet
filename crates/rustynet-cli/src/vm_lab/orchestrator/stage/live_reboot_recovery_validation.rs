@@ -66,6 +66,123 @@ fn reboot_binary_extra_args(defer_post_reboot_refresh: bool) -> &'static [&'stat
     }
 }
 
+/// What this stage tells the reboot binary about its nested two-hop
+/// sub-checks (`--two-hop`). The binary used to INFER it from which arguments
+/// it was given, and this stage never passed the entry / second-client
+/// arguments, so on every live run both sub-checks read `skipped` and the
+/// stage passed regardless (owner checklist C2). The stage knows the topology,
+/// so it now states the expectation and the binary types the result.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TwoHopExpectation {
+    /// The topology has a Linux entry hop and a Linux second client and no lab
+    /// substrate is in the way: the binary must run both sub-checks, which
+    /// then read `pass` or `fail`.
+    Required {
+        entry_target: String,
+        entry_node_id: String,
+        second_client_target: String,
+        second_client_node_id: String,
+    },
+    /// The topology has no (Linux) entry hop or no (Linux) second client: the
+    /// sub-checks cannot exist here and read the typed `not_applicable`.
+    NotApplicable,
+    /// A lab substrate is provisioned: its overlay is gone after the reboot
+    /// until this stage re-creates it AFTER the binary returns, so a two-hop
+    /// path cannot be proven inside the binary. Nothing is declared and the
+    /// binary keeps reporting `skipped` (an honest "did not run"), never
+    /// `not_applicable`.
+    DeferredToSubstrate,
+}
+
+/// The reboot binary's `--two-hop` flag.
+const TWO_HOP_FLAG: &str = "--two-hop";
+
+/// One two-hop peer as the binary needs it: `user@host` and its node id.
+type TwoHopPeer = (String, String);
+
+/// Pure decision, so every combination is unit-tested.
+fn decide_two_hop_expectation(
+    defer_post_reboot_refresh: bool,
+    entry: Option<TwoHopPeer>,
+    second_client: Option<TwoHopPeer>,
+) -> TwoHopExpectation {
+    if defer_post_reboot_refresh {
+        return TwoHopExpectation::DeferredToSubstrate;
+    }
+    match (entry, second_client) {
+        (
+            Some((entry_target, entry_node_id)),
+            Some((second_client_target, second_client_node_id)),
+        ) => TwoHopExpectation::Required {
+            entry_target,
+            entry_node_id,
+            second_client_target,
+            second_client_node_id,
+        },
+        _ => TwoHopExpectation::NotApplicable,
+    }
+}
+
+/// The binary arguments for an expectation (argv, never a shell string).
+fn two_hop_binary_args(expectation: &TwoHopExpectation) -> Vec<String> {
+    match expectation {
+        TwoHopExpectation::Required {
+            entry_target,
+            entry_node_id,
+            second_client_target,
+            second_client_node_id,
+        } => vec![
+            "--entry-host".to_owned(),
+            entry_target.clone(),
+            "--entry-node-id".to_owned(),
+            entry_node_id.clone(),
+            "--second-client-host".to_owned(),
+            second_client_target.clone(),
+            "--second-client-node-id".to_owned(),
+            second_client_node_id.clone(),
+            TWO_HOP_FLAG.to_owned(),
+            "required".to_owned(),
+        ],
+        TwoHopExpectation::NotApplicable => {
+            vec![TWO_HOP_FLAG.to_owned(), "not-applicable".to_owned()]
+        }
+        TwoHopExpectation::DeferredToSubstrate => Vec::new(),
+    }
+}
+
+/// Resolve the first node carrying one of `labels` as a two-hop peer.
+///
+/// `Ok(None)` means the topology has no such Linux node (the scenario is not
+/// applicable). A node that IS assigned the role but cannot be resolved (no
+/// adapter, no SSH parameters, no node id) is an error: an unresolvable peer
+/// must fail the stage, never downgrade the expectation to not-applicable.
+fn resolve_two_hop_peer(
+    ctx: &OrchestrationContext,
+    labels: &[&str],
+) -> Result<Option<TwoHopPeer>, String> {
+    let Some(label) = labels
+        .iter()
+        .find(|label| alias_matching_label(ctx, label).is_some())
+    else {
+        return Ok(None);
+    };
+    let params = ssh_params_for_role(ctx, label)?;
+    let is_linux = ctx
+        .adapters
+        .get(params.alias.as_str())
+        .is_some_and(|adapter| adapter.platform() == VmGuestPlatform::Linux);
+    if !is_linux {
+        // The nested two-hop binary is Linux-only.
+        return Ok(None);
+    }
+    let node_id = ctx
+        .node_ids
+        .get(&params.alias)
+        .cloned()
+        .ok_or_else(|| format!("{} ({label}): node_id not found", params.alias))?;
+    Ok(Some((format!("{}@{}", params.user, params.host), node_id)))
+}
+
 /// How the reboot binary ended.
 enum BinaryRun {
     Succeeded,
@@ -659,6 +776,21 @@ impl OrchestrationStage for LiveRebootRecoveryValidationStage {
         let substrate_provisioned = substrate_is_provisioned(ctx);
         let defer_post_reboot_refresh = substrate_provisioned;
 
+        // C2: state what the binary's nested two-hop sub-checks must do.
+        let entry_peer = match resolve_two_hop_peer(ctx, &["entry"]) {
+            Ok(peer) => peer,
+            Err(err) => return StageOutcome::Failed(err),
+        };
+        let second_client_peer = match resolve_two_hop_peer(ctx, &["extra", "aux"]) {
+            Ok(peer) => peer,
+            Err(err) => return StageOutcome::Failed(err),
+        };
+        let two_hop_args = two_hop_binary_args(&decide_two_hop_expectation(
+            defer_post_reboot_refresh,
+            entry_peer,
+            second_client_peer,
+        ));
+
         let result = {
             let mut args: Vec<&str> = vec![
                 "run",
@@ -690,6 +822,7 @@ impl OrchestrationStage for LiveRebootRecoveryValidationStage {
                 log_path_str,
             ];
             args.extend_from_slice(reboot_binary_extra_args(defer_post_reboot_refresh));
+            args.extend(two_hop_args.iter().map(String::as_str));
             std::process::Command::new("cargo").args(&args).output()
         };
 
@@ -776,6 +909,90 @@ mod tests {
     };
     use std::collections::HashMap;
     use std::sync::{Arc, Mutex};
+
+    fn peer(target: &str, node_id: &str) -> TwoHopPeer {
+        (target.to_owned(), node_id.to_owned())
+    }
+
+    /// C2: with an entry hop and a second client the binary is told two-hop is
+    /// REQUIRED and is given the topology; without them it is told
+    /// not-applicable. MUTANT: return no arguments for a complete topology
+    /// (the old behaviour) and this test fails.
+    #[test]
+    fn the_stage_declares_the_two_hop_expectation_to_the_binary() {
+        let required = decide_two_hop_expectation(
+            false,
+            Some(peer("debian@10.0.0.3", "entry-1")),
+            Some(peer("debian@10.0.0.4", "aux-1")),
+        );
+        assert_eq!(
+            two_hop_binary_args(&required),
+            [
+                "--entry-host",
+                "debian@10.0.0.3",
+                "--entry-node-id",
+                "entry-1",
+                "--second-client-host",
+                "debian@10.0.0.4",
+                "--second-client-node-id",
+                "aux-1",
+                "--two-hop",
+                "required",
+            ]
+        );
+        for (entry, second_client) in [
+            (None, None),
+            (Some(peer("debian@10.0.0.3", "entry-1")), None),
+            (None, Some(peer("debian@10.0.0.4", "aux-1"))),
+        ] {
+            let expectation = decide_two_hop_expectation(false, entry, second_client);
+            assert_eq!(expectation, TwoHopExpectation::NotApplicable);
+            assert_eq!(
+                two_hop_binary_args(&expectation),
+                ["--two-hop", "not-applicable"],
+                "an incomplete topology is declared, never left to inference"
+            );
+        }
+    }
+
+    /// On a lab substrate the overlay is restored only after the binary
+    /// returns, so two-hop cannot be proven inside it: nothing is declared
+    /// (the binary keeps its honest `skipped`), and in particular the stage
+    /// never claims `not-applicable` for a topology that has the peers.
+    #[test]
+    fn a_lab_substrate_run_declares_nothing_about_two_hop() {
+        let expectation = decide_two_hop_expectation(
+            true,
+            Some(peer("debian@10.0.0.3", "entry-1")),
+            Some(peer("debian@10.0.0.4", "aux-1")),
+        );
+        assert_eq!(expectation, TwoHopExpectation::DeferredToSubstrate);
+        assert!(two_hop_binary_args(&expectation).is_empty());
+    }
+
+    /// Source pin on the plumbing a unit test cannot reach (the stage spawns
+    /// cargo): both peers are resolved and the expectation's arguments are
+    /// appended to the binary's argv.
+    #[test]
+    fn the_two_hop_arguments_reach_the_binary_argv() {
+        let production = crate::vm_lab::implementation_source_slice(include_str!(
+            "live_reboot_recovery_validation.rs"
+        ))
+        .expect("live_reboot_recovery_validation.rs implementation slice must parse");
+        assert!(
+            production.contains("args.extend(two_hop_args.iter().map(String::as_str));"),
+            "the two-hop arguments must be appended to the binary argv"
+        );
+        for resolve in [
+            "resolve_two_hop_peer(ctx, &[\"entry\"])",
+            "resolve_two_hop_peer(ctx, &[\"extra\", \"aux\"])",
+        ] {
+            assert!(
+                production.contains(resolve),
+                "the stage resolves both two-hop peers: {resolve}"
+            );
+        }
+    }
 
     #[test]
     fn stage_id_is_live_reboot_recovery() {

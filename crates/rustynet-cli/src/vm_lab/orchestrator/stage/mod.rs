@@ -690,11 +690,13 @@ define_stage_catalog! {
     // Passed path (fatal write; tests relay_forwards_frame_witness_note_carries_aliases_and_summary
     // / relay_forwards_frame_witness_write_failure_is_propagated).
     RelayForwardsFrameValidation => "relay_forwards_frame_validation" @ Disruptive / T1Role / StageEvidence::File("relay_forwards_frame_validation.evidence.json"),
-    // QH-83: pass witness = the reboot-recovery report the final sequential
-    // substep writes (fatal verify_report_artifact; tests
+    // QH-83: pass witness = the soak's own manifest, written only after all
+    // four substeps succeeded and each substep report exists (fatal, content-
+    // checked verify_report_artifact; tests
     // live_extended_soak_declared_witness_matches_its_artifact_path /
-    // live_extended_soak_pass_without_report_artifact_is_fatal).
-    LiveExtendedSoakValidation => "extended_soak" @ Soak / T2Resilience / StageEvidence::File("live_linux_reboot_recovery_report.json"),
+    // the_final_substep_report_alone_is_not_a_soak_witness /
+    // the_soak_manifest_passes_only_with_every_substep_report).
+    LiveExtendedSoakValidation => "extended_soak" @ Soak / T2Resilience / StageEvidence::File("extended_soak_report.json"),
     // Cross-NETWORK ≠ cross-OS: this suite exercises NAT/netns traversal
     // between simulated networks (spec §3 has no cross-network tier), so
     // each stage tiers by its SUBJECT — substrate correctness (T0), role

@@ -669,6 +669,47 @@ fn prepare_scenario_stage(
     Ok((topology, stage_dir))
 }
 
+/// The one Linux daemon backend that hosts the authoritative shared transport
+/// the cross-network proofs are defined on. The kernel backend
+/// (`linux-wireguard`) declares a `transport_socket_identity_blocker`
+/// (`blocked_backend_opaque_socket`): its UDP socket belongs to the OS, so the
+/// daemon cannot do the STUN and relay round trips on the tunnel's own
+/// transport.
+const AUTHORITATIVE_TRANSPORT_LINUX_BACKEND: &str = "linux-wireguard-userspace-shared";
+
+/// Typed "not provable on this backend".
+///
+/// Every cross-network pass report must carry
+/// `transport_socket_identity_state=authoritative_backend_shared_transport`
+/// (`ops_cross_network_reports`), which a kernel-backend node can never
+/// report. A run whose Linux nodes are PINNED to another backend therefore
+/// cannot pass any of these proofs; it used to spend the whole scenario and
+/// then fail on that one report field, which reads like a product failure.
+/// It is not: the claim was not provable on the backend that was selected.
+/// That is `NotProven { RequiredCapabilityAbsent }`: a blocking non-pass, never
+/// a pass and never a skip (the suite was enabled, so the run claims it).
+///
+/// Only an EXPLICIT pin decides. With no `--linux-backend` the installer keeps
+/// whatever backend the guest already had, so the orchestrator does not know
+/// it and the scenario runs and is judged by its report as before. A run with
+/// no Linux node is not judged here either.
+fn cross_network_unprovable_on_pinned_backend(
+    linux_backend_pin: Option<&str>,
+    has_linux_node: bool,
+    stage_name: &str,
+) -> Option<StageOutcome> {
+    let pinned = linux_backend_pin?;
+    if !has_linux_node || pinned == AUTHORITATIVE_TRANSPORT_LINUX_BACKEND {
+        return None;
+    }
+    Some(StageOutcome::NotProven {
+        reason: crate::vm_lab::orchestrator::error::ReasonCode::RequiredCapabilityAbsent,
+        detail: format!(
+            "{stage_name} is not provable on this backend: the run pins Linux nodes to `{pinned}`, which cannot host the authoritative shared transport every cross-network pass report requires; re-run with --linux-backend {AUTHORITATIVE_TRANSPORT_LINUX_BACKEND}"
+        ),
+    })
+}
+
 /// The interim guard against a false NAT-profile pass.
 ///
 /// The vxlan scenario stages never call `NatSubstrateProvider::apply_nat_profile`:
@@ -716,6 +757,22 @@ fn run_ported_scenario_stage(
         Ok(prepared) => prepared,
         Err(outcome) => return outcome,
     };
+
+    // After the topology gate (a run with no cross-network topology is a
+    // skip), before any guest is touched: a run PINNED to the kernel backend
+    // cannot produce the evidence these proofs require.
+    let has_linux_node = ctx.assignments.iter().any(|assignment| {
+        ctx.adapters
+            .get(assignment.alias.as_str())
+            .is_some_and(|adapter| adapter.platform() == VmGuestPlatform::Linux)
+    });
+    if let Some(outcome) = cross_network_unprovable_on_pinned_backend(
+        ctx.linux_backend.as_deref(),
+        has_linux_node,
+        spec.name,
+    ) {
+        return outcome;
+    }
 
     // After the topology gate, before the first profile runs and before any
     // guest is touched: a requested NAT profile this stage cannot apply is NOT
@@ -1708,6 +1765,100 @@ mod tests {
     }
 
     use super::*;
+
+    /// A run pinned to the kernel backend gets the typed, BLOCKING "not
+    /// provable on this backend" outcome for a cross-network scenario: never
+    /// a pass, never a skip. MUTANT: return `None` (run the scenario) or a
+    /// `Skipped` and this test fails.
+    #[test]
+    fn a_kernel_backend_pin_makes_a_cross_network_scenario_not_proven_never_a_pass() {
+        use crate::vm_lab::orchestrator::error::ReasonCode;
+        let outcome = cross_network_unprovable_on_pinned_backend(
+            Some("linux-wireguard"),
+            true,
+            "cross_network_relay_remote_exit",
+        )
+        .expect("a kernel pin cannot prove a cross-network scenario");
+        match &outcome {
+            StageOutcome::NotProven { reason, detail } => {
+                assert_eq!(*reason, ReasonCode::RequiredCapabilityAbsent);
+                assert!(
+                    detail.contains("cross_network_relay_remote_exit"),
+                    "{detail}"
+                );
+                assert!(detail.contains("`linux-wireguard`"), "{detail}");
+                assert!(
+                    detail.contains("--linux-backend linux-wireguard-userspace-shared"),
+                    "the remedy is named: {detail}"
+                );
+            }
+            other => panic!("expected NotProven, got {other:?}"),
+        }
+        assert!(outcome.is_blocking(), "not provable is a blocking non-pass");
+        assert!(!matches!(
+            outcome,
+            StageOutcome::Passed | StageOutcome::Skipped(_)
+        ));
+    }
+
+    /// The real PASS path and the cases the gate must not judge: the
+    /// authoritative backend runs the scenario; an unpinned run (backend
+    /// unknown to the orchestrator) and a run with no Linux node are left to
+    /// the scenario and its report.
+    #[test]
+    fn the_backend_gate_only_decides_on_an_explicit_non_authoritative_linux_pin() {
+        assert_eq!(
+            cross_network_unprovable_on_pinned_backend(
+                Some(AUTHORITATIVE_TRANSPORT_LINUX_BACKEND),
+                true,
+                "cross_network_direct_remote_exit",
+            ),
+            None
+        );
+        assert_eq!(
+            cross_network_unprovable_on_pinned_backend(
+                None,
+                true,
+                "cross_network_direct_remote_exit"
+            ),
+            None
+        );
+        assert_eq!(
+            cross_network_unprovable_on_pinned_backend(
+                Some("linux-wireguard"),
+                false,
+                "cross_network_direct_remote_exit",
+            ),
+            None
+        );
+        // Every allow-listed pin is either the authoritative backend or gated.
+        for mode in crate::vm_lab::LINUX_BACKEND_MODES {
+            let gated = cross_network_unprovable_on_pinned_backend(Some(mode), true, "s");
+            assert_eq!(
+                gated.is_none(),
+                *mode == AUTHORITATIVE_TRANSPORT_LINUX_BACKEND,
+                "{mode}"
+            );
+        }
+        // Source pin: the gate sits after the topology gate and before the
+        // first profile runs.
+        let production =
+            crate::vm_lab::implementation_source_slice(include_str!("cross_network.rs"))
+                .expect("cross_network.rs implementation slice must parse");
+        let body = &production[production
+            .find("fn run_ported_scenario_stage(")
+            .expect("runner exists")..];
+        let prepare = body
+            .find("prepare_scenario_stage(ctx, options, spec)")
+            .expect("prepare");
+        let gate = body
+            .find("cross_network_unprovable_on_pinned_backend(")
+            .expect("gate");
+        let profiles = body
+            .find("for (idx, profile) in options.nat_profiles.iter().enumerate()")
+            .expect("profile loop");
+        assert!(prepare < gate && gate < profiles);
+    }
 
     /// The profile names as plain strings, so assertions stay readable now
     /// that the flags parse onto `NatProfileId`.

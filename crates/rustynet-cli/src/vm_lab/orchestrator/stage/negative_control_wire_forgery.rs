@@ -41,7 +41,7 @@
 //! pin the expected rejection class of each forgery.
 
 use crate::vm_lab::orchestrator::context::OrchestrationContext;
-use crate::vm_lab::orchestrator::error::StageOutcome;
+use crate::vm_lab::orchestrator::error::{ReasonCode, StageOutcome};
 use crate::vm_lab::orchestrator::stage::{OrchestrationStage, StageFanout, StageId};
 use crate::vm_lab::{VmGuestPlatform, sha256_hex_bytes};
 use std::path::Path;
@@ -737,6 +737,46 @@ echo "wf_log_sha=$(hash_file "$mlog")"
     pub(crate) struct WireForgeryOutcome {
         pub(crate) verdicts: Vec<(&'static str, bool, String)>,
         pub(crate) pass: bool,
+        /// WHAT the legs established. `pass` is `finding == Rejected`; the
+        /// other three are all non-passes and are not interchangeable.
+        pub(crate) finding: WireForgeryFinding,
+    }
+
+    /// What the control established. Before this type every non-pass was
+    /// reported as "control inverted: one or more forgeries moved state or
+    /// was not rejected", which reads as a security failure of the product.
+    /// lenovo-lab-967 showed the cost: the run's setup had failed, the target
+    /// daemon had no gossip socket, the forged datagrams reached nothing,
+    /// both IPC forgeries were rejected by name and no state moved, and the
+    /// stage still said "control inverted".
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum WireForgeryFinding {
+        /// Every forgery was rejected by name and no state moved.
+        Rejected,
+        /// Acceptance evidence: state moved on a node, or an IPC forgery drew
+        /// a reply that is not an error. The product failed the control.
+        Inverted,
+        /// The legs that need the target's gossip socket (both UDP datagrams
+        /// and the gossip push) never reached the verifier, because the
+        /// daemon itself says it has no gossip transport; every other leg
+        /// passed. The fault was not applied, so nothing was proven either
+        /// way: a blocking non-pass, never a pass and never "inverted".
+        Undelivered,
+        /// Nothing was accepted and no state moved, but at least one
+        /// rejection was not shown by name. The control fails as before.
+        NotWitnessed,
+    }
+
+    impl WireForgeryFinding {
+        /// Stable token for the transcript header and the stage summary.
+        pub(crate) fn as_str(self) -> &'static str {
+            match self {
+                WireForgeryFinding::Rejected => "PASS",
+                WireForgeryFinding::Inverted => "INVERTED",
+                WireForgeryFinding::Undelivered => "UNDELIVERED",
+                WireForgeryFinding::NotWitnessed => "NOT-WITNESSED",
+            }
+        }
     }
 
     impl WireForgeryOutcome {
@@ -746,6 +786,21 @@ echo "wf_log_sha=$(hash_file "$mlog")"
     }
 
     pub(crate) const ROLE_DENIAL_MARKER: &str = "command denied";
+
+    /// The daemon's reply to `gossip push` when it has no gossip socket
+    /// (`rustynetd/src/daemon.rs`, `ingest_inbound_gossip_bundle`:
+    /// `Err("gossip transport not bound")`, rendered `err|...` on the IPC
+    /// line). Compared whole: a reply that merely contains these words is not
+    /// this statement.
+    pub(crate) const GOSSIP_NOT_BOUND_REPLY: &str = "err|gossip transport not bound";
+
+    /// The three legs that can only reach the verifier through the target's
+    /// gossip socket.
+    const GOSSIP_SOCKET_LEGS: &[&str] = &[
+        "WF-A_udp_forged_rejected",
+        "WF-B_udp_superseded_rejected",
+        "WF-E_ipc_gossip_forged_rejected",
+    ];
 
     /// Pure adjudication. IPC legs: the attacker-observed reply must be an
     /// `err|…` REJECTION in one of the two accepted families — either the
@@ -848,7 +903,84 @@ echo "wf_log_sha=$(hash_file "$mlog")"
         );
 
         let pass = verdicts.iter().all(|(_, ok, _)| *ok);
-        WireForgeryOutcome { verdicts, pass }
+        let failed = |tag: &str| verdicts.iter().any(|(t, ok, _)| *t == tag && !*ok);
+        // Acceptance evidence, checked FIRST so nothing below can soften it:
+        // state moved on either node, or an IPC forgery drew a non-empty reply
+        // that is not an error. (An empty reply is a transport gap, and an
+        // `err|` reply of the wrong class is an unrelated refusal: neither
+        // shows acceptance, both stay failures under `NotWitnessed`.)
+        let ipc_accepted = |reply: &str| {
+            let reply = reply.trim();
+            !reply.is_empty() && !reply.starts_with("err|")
+        };
+        let accepted = failed("target_state_immobile")
+            || failed("aux_view_unchanged")
+            || ipc_accepted(&post_target.ipc_forged)
+            || ipc_accepted(&post_target.ipc_superseded)
+            || ipc_accepted(&post_target.ipc_gossip);
+        // Undelivered only when the daemon itself says it has no gossip
+        // socket AND every failing leg is one that needs that socket. A
+        // restricted-safe-mode reading, or a failed membership IPC leg, is
+        // not explained by a missing gossip socket and keeps the failure.
+        let only_gossip_socket_legs_failed = verdicts
+            .iter()
+            .filter(|(_, ok, _)| !*ok)
+            .all(|(tag, _, _)| GOSSIP_SOCKET_LEGS.contains(tag));
+        let finding = if pass {
+            WireForgeryFinding::Rejected
+        } else if accepted {
+            WireForgeryFinding::Inverted
+        } else if post_target.ipc_gossip.trim() == GOSSIP_NOT_BOUND_REPLY
+            && only_gossip_socket_legs_failed
+        {
+            WireForgeryFinding::Undelivered
+        } else {
+            WireForgeryFinding::NotWitnessed
+        };
+        WireForgeryOutcome {
+            verdicts,
+            pass,
+            finding,
+        }
+    }
+
+    /// The stage outcome for a non-passing control. Every text keeps the
+    /// `wire-forgery negative control [target <alias>]:` prefix that report
+    /// readers match. `Undelivered` is `NotProven { FaultUnverified }`
+    /// ("unverified fault application is never a pass"): blocking, visible,
+    /// and no longer filed as a product failure.
+    pub(crate) fn non_pass_outcome(
+        finding: WireForgeryFinding,
+        target_alias: &str,
+        transcript: &str,
+    ) -> StageOutcome {
+        let prefix = format!("wire-forgery negative control [target {target_alias}]");
+        match finding {
+            WireForgeryFinding::Inverted => StageOutcome::Failed(format!(
+                "{prefix}: control inverted: a forgery was accepted or moved state; \
+                 transcript follows\n{transcript}"
+            )),
+            WireForgeryFinding::Undelivered => StageOutcome::NotProven {
+                reason: ReasonCode::FaultUnverified,
+                detail: format!(
+                    "{prefix}: attack undelivered: the target daemon has no gossip transport \
+                     bound (`{GOSSIP_NOT_BOUND_REPLY}`), so the forged datagrams and the gossip \
+                     push never reached the verifier; no forgery was accepted and no state \
+                     moved; the mesh was not fully set up when this control ran; transcript \
+                     follows\n{transcript}"
+                ),
+            },
+            // `Rejected` never reaches this function on the pass path; if it
+            // ever does, the caller asked for a non-pass outcome and gets a
+            // failure rather than a silent pass.
+            WireForgeryFinding::NotWitnessed | WireForgeryFinding::Rejected => {
+                StageOutcome::Failed(format!(
+                    "{prefix}: rejection not witnessed: no forgery was accepted and no state \
+                     moved, but at least one forgery was not rejected by name; transcript \
+                     follows\n{transcript}"
+                ))
+            }
+        }
     }
 
     // ── transport ────────────────────────────────────────────────────────
@@ -1147,10 +1279,7 @@ echo "wf_log_sha=$(hash_file "$mlog")"
             &outcome,
         );
         if !outcome.pass {
-            return fail(format!(
-                "control inverted: one or more forgeries moved state or was not rejected; \
-                 transcript follows\n{transcript}"
-            ));
+            return non_pass_outcome(outcome.finding, target_alias, &transcript);
         }
         if let Err(err) = std::fs::create_dir_all(workdir)
             .map_err(|e| format!("create {}: {e}", workdir.display()))
@@ -1187,7 +1316,12 @@ echo "wf_log_sha=$(hash_file "$mlog")"
             post_aux,
         } = *facts;
         let mut out = String::new();
-        out.push_str("QH-88 wire-forgery negative control — PASS transcript\n");
+        // The header names the verdict. It used to say "PASS transcript" on
+        // every run, including the failing ones it was attached to.
+        out.push_str(&format!(
+            "QH-88 wire-forgery negative control — transcript (verdict: {})\n",
+            outcome.finding.as_str()
+        ));
         out.push_str(&format!(
             "target identity: network_id={} epoch={} prev_state_root={}\n",
             identity.network_id, identity.epoch, identity.prev_state_root
@@ -1783,6 +1917,175 @@ wf_udp_forged_sent=0\nwf_udp_superseded_sent=0\nwf_mid_ts=5\n"
                 )
                 .pass
             );
+        }
+
+        /// The lenovo-lab-967 shape: setup had failed, the target daemon had
+        /// no gossip socket, the two datagrams and the gossip push reached
+        /// nothing, both membership IPC forgeries were rejected by name, no
+        /// state moved, no safe-mode reading. That is an attack that was never
+        /// delivered, not an inverted control.
+        fn undelivered_artifacts() -> (TargetProbe, TargetPost, NodeStateHashes, AuxPost) {
+            let (probe, mut target_post, aux_pre, aux_post) = all_pass_artifacts();
+            target_post.udp_forged_hits = 0;
+            target_post.udp_superseded_hits = 0;
+            target_post.ipc_gossip = GOSSIP_NOT_BOUND_REPLY.to_owned();
+            (probe, target_post, aux_pre, aux_post)
+        }
+
+        fn finding_of(
+            artifacts: &(TargetProbe, TargetPost, NodeStateHashes, AuxPost),
+        ) -> WireForgeryFinding {
+            let (probe, target_post, aux_pre, aux_post) = artifacts;
+            let outcome = adjudicate(
+                "signer is not authorized",
+                "epoch chain mismatch",
+                probe,
+                target_post,
+                aux_pre,
+                aux_post,
+            );
+            assert_eq!(
+                outcome.pass,
+                outcome.finding == WireForgeryFinding::Rejected,
+                "pass and finding must agree: {outcome:?}"
+            );
+            outcome.finding
+        }
+
+        #[test]
+        fn an_attack_that_never_reached_the_verifier_is_undelivered_not_inverted() {
+            assert_eq!(
+                finding_of(&undelivered_artifacts()),
+                WireForgeryFinding::Undelivered
+            );
+            assert_eq!(
+                finding_of(&all_pass_artifacts()),
+                WireForgeryFinding::Rejected
+            );
+        }
+
+        #[test]
+        fn acceptance_evidence_is_inverted_even_when_the_gossip_socket_is_unbound() {
+            // Target state moved.
+            let mut moved = undelivered_artifacts();
+            moved.1.hashes = hashes("moved");
+            assert_eq!(finding_of(&moved), WireForgeryFinding::Inverted);
+            // The second node's view changed.
+            let mut aux_moved = undelivered_artifacts();
+            aux_moved.3.hashes = hashes("moved");
+            assert_eq!(finding_of(&aux_moved), WireForgeryFinding::Inverted);
+            // An IPC forgery drew a reply that is not an error.
+            for field in 0..3 {
+                let mut accepted = undelivered_artifacts();
+                let reply = "ok|membership update applied".to_owned();
+                match field {
+                    0 => accepted.1.ipc_forged = reply,
+                    1 => accepted.1.ipc_superseded = reply,
+                    _ => accepted.1.ipc_gossip = reply,
+                }
+                assert_eq!(
+                    finding_of(&accepted),
+                    WireForgeryFinding::Inverted,
+                    "field {field}"
+                );
+            }
+        }
+
+        #[test]
+        fn an_unbound_gossip_socket_explains_only_the_legs_that_need_it() {
+            // Gossip unbound AND a membership IPC leg not rejected by name
+            // (empty reply): the missing socket does not explain that leg.
+            let mut ipc_gap = undelivered_artifacts();
+            ipc_gap.1.ipc_forged = String::new();
+            assert_eq!(finding_of(&ipc_gap), WireForgeryFinding::NotWitnessed);
+            // Gossip unbound AND a restricted-safe-mode reading.
+            let mut restricted = undelivered_artifacts();
+            restricted.1.safe_flaps = 1;
+            assert_eq!(finding_of(&restricted), WireForgeryFinding::NotWitnessed);
+            // The reply must be the daemon's statement, whole: a reply that
+            // only mentions the words is an ordinary unexplained failure.
+            let mut lookalike = undelivered_artifacts();
+            lookalike.1.ipc_gossip = "err|peer said: gossip transport not bound".to_owned();
+            assert_eq!(finding_of(&lookalike), WireForgeryFinding::NotWitnessed);
+            // Gossip BOUND and a datagram not rejected in the journal: the
+            // historical failure, still a failure.
+            let mut silent = all_pass_artifacts();
+            silent.1.udp_forged_hits = 0;
+            assert_eq!(finding_of(&silent), WireForgeryFinding::NotWitnessed);
+        }
+
+        #[test]
+        fn non_pass_outcomes_are_typed_and_none_of_them_is_a_pass() {
+            let transcript = "T";
+            let undelivered =
+                non_pass_outcome(WireForgeryFinding::Undelivered, "exit-1", transcript);
+            match &undelivered {
+                StageOutcome::NotProven { reason, detail } => {
+                    assert_eq!(*reason, ReasonCode::FaultUnverified);
+                    assert!(
+                        detail.starts_with("wire-forgery negative control [target exit-1]: "),
+                        "{detail}"
+                    );
+                    assert!(detail.contains("attack undelivered"), "{detail}");
+                    assert!(!detail.contains("control inverted"), "{detail}");
+                }
+                other => panic!("an undelivered attack must be NotProven, got {other:?}"),
+            }
+            assert!(undelivered.is_blocking(), "NotProven blocks like a failure");
+
+            let inverted = non_pass_outcome(WireForgeryFinding::Inverted, "exit-1", transcript);
+            match &inverted {
+                StageOutcome::Failed(text) => {
+                    assert!(text.contains("control inverted"), "{text}");
+                    assert!(
+                        text.starts_with("wire-forgery negative control [target exit-1]: "),
+                        "{text}"
+                    );
+                }
+                other => panic!("acceptance evidence must be Failed, got {other:?}"),
+            }
+            for finding in [
+                WireForgeryFinding::NotWitnessed,
+                WireForgeryFinding::Rejected,
+            ] {
+                match non_pass_outcome(finding, "exit-1", transcript) {
+                    StageOutcome::Failed(text) => {
+                        assert!(text.contains("rejection not witnessed"), "{text}");
+                        assert!(!text.contains("control inverted"), "{text}");
+                    }
+                    other => panic!("{finding:?} must be Failed here, got {other:?}"),
+                }
+            }
+        }
+
+        #[test]
+        fn the_transcript_header_names_the_verdict() {
+            let artifacts = undelivered_artifacts();
+            let (probe, target_post, aux_pre, aux_post) = &artifacts;
+            let outcome = adjudicate(
+                "signer is not authorized",
+                "epoch chain mismatch",
+                probe,
+                target_post,
+                aux_pre,
+                aux_post,
+            );
+            let identity = sample_identity();
+            let transcript = render_transcript(
+                &TranscriptFacts {
+                    identity: &identity,
+                    forged_class: "signer is not authorized",
+                    superseded_class: "epoch chain mismatch",
+                    pre_target: probe,
+                    post_target: target_post,
+                    pre_aux: aux_pre,
+                    post_aux: aux_post,
+                },
+                &outcome,
+            );
+            let header = transcript.lines().next().unwrap_or_default();
+            assert!(header.contains("verdict: UNDELIVERED"), "{header}");
+            assert!(!header.contains("PASS"), "{header}");
         }
 
         #[test]

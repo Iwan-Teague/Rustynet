@@ -288,6 +288,18 @@ pub enum PrivilegedCommandProgram {
     /// long-lived flow) is therefore unrepresentable rather than merely
     /// validated against, as are `-L`, `-E`, and any second filter (QH-47).
     LinuxConntrackFlush,
+    /// In-helper protected-DNS floor builtin (`linux_protected_dns_floor`,
+    /// ki-0001 floor-first slice 2). NOT an external binary from the daemon's
+    /// point of view: the single argument is one of three fixed selectors
+    /// (`install`, `verify`, `remove`) and the helper owns everything else. It
+    /// renders the reviewed nft batch itself, feeds it to its own resolved
+    /// `nft` on stdin, lists the table and checks the effective listing with
+    /// the strict verifier, all inside the root process. No table name, rule
+    /// text, interface, address or file path crosses the boundary, so the
+    /// daemon cannot weaken the floor, and the generic `nft` program still
+    /// cannot touch it: `rustynet_protected_dns` is not an owned-table token,
+    /// so `nft delete table inet rustynet_protected_dns` stays refused.
+    ProtectedDnsFloor,
     /// In-helper wireguard-go termination builtin (`wireguard_go_terminate`,
     /// RSA-0033). NOT an external binary from the daemon's point of view: the
     /// single argument is the validated utun interface name, and the helper —
@@ -327,6 +339,9 @@ impl PrivilegedCommandProgram {
             PrivilegedCommandProgram::LinuxConntrackFlush => {
                 crate::linux_conntrack_flush::LINUX_CONNTRACK_FLUSH_PROGRAM
             }
+            PrivilegedCommandProgram::ProtectedDnsFloor => {
+                crate::linux_protected_dns_floor::PROTECTED_DNS_FLOOR_PROGRAM
+            }
         }
     }
 
@@ -356,6 +371,9 @@ impl PrivilegedCommandProgram {
             _ if value == crate::linux_conntrack_flush::LINUX_CONNTRACK_FLUSH_PROGRAM => {
                 Some(PrivilegedCommandProgram::LinuxConntrackFlush)
             }
+            _ if value == crate::linux_protected_dns_floor::PROTECTED_DNS_FLOOR_PROGRAM => {
+                Some(PrivilegedCommandProgram::ProtectedDnsFloor)
+            }
             _ => None,
         }
     }
@@ -370,6 +388,7 @@ impl PrivilegedCommandProgram {
                 | PrivilegedCommandProgram::MacosPfLoad
                 | PrivilegedCommandProgram::LinuxFirewalldZone
                 | PrivilegedCommandProgram::LinuxConntrackFlush
+                | PrivilegedCommandProgram::ProtectedDnsFloor
                 | PrivilegedCommandProgram::TerminateWireguardGo
         )
     }
@@ -415,6 +434,7 @@ impl PrivilegedCommandProgram {
             | PrivilegedCommandProgram::MacosPfLoad
             | PrivilegedCommandProgram::LinuxFirewalldZone
             | PrivilegedCommandProgram::LinuxConntrackFlush
+            | PrivilegedCommandProgram::ProtectedDnsFloor
             | PrivilegedCommandProgram::TerminateWireguardGo => &[],
         }
     }
@@ -1411,6 +1431,8 @@ fn execute_builtin(
         #[cfg(not(windows))]
         PrivilegedCommandProgram::LinuxConntrackFlush => execute_linux_conntrack_flush(args),
         #[cfg(not(windows))]
+        PrivilegedCommandProgram::ProtectedDnsFloor => execute_protected_dns_floor(args),
+        #[cfg(not(windows))]
         PrivilegedCommandProgram::LinuxFirewalldZone => execute_linux_firewalld_zone(args),
         PrivilegedCommandProgram::TerminateWireguardGo => {
             crate::wireguard_go_terminate::execute_terminate_wireguard_go(args)
@@ -1690,6 +1712,156 @@ fn execute_linux_conntrack_flush(args: &[&str]) -> Result<PrivilegedCommandOutpu
         stdout: ConntrackFlushOutcome::Flushed { entries }.encode(),
         stderr: String::new(),
     })
+}
+
+/// Run the protected-DNS floor builtin.
+///
+/// * `install`: one atomic `nft -f -` transaction with the reviewed batch,
+///   then a listing that must be EXACTLY the reviewed floor. A non-zero nft
+///   exit or any verifier violation is an error: the caller must not treat
+///   the node as protected.
+/// * `verify`: the listing must be exactly the reviewed floor. A missing
+///   table is an error (nft exits non-zero), never "nothing to check".
+/// * `remove`: one atomic transaction that deletes the table (idempotent).
+///
+/// The nft binary is the helper's own audited `nft` (same candidate paths and
+/// ownership checks as the `nft` program); the daemon names nothing.
+#[cfg(not(windows))]
+fn execute_protected_dns_floor(args: &[&str]) -> Result<PrivilegedCommandOutput, String> {
+    use crate::linux_protected_dns_floor::FloorOp;
+
+    // `validate_request` has already refused everything but one fixed selector
+    // (both the helper path and the direct path run it first). This second
+    // parse is defence in depth, and its text differs from the gate's on
+    // purpose: seeing THIS text means the gate was not run.
+    let op = match args {
+        [selector] => FloorOp::parse(selector),
+        _ => None,
+    }
+    .ok_or_else(|| PROTECTED_DNS_FLOOR_UNVALIDATED_ARGS.to_owned())?;
+    let nft = PrivilegedCommandProgram::Nft.resolve_binary()?;
+    let mut run_nft = |argv: &[String], stdin: Option<&[u8]>, timeout: Duration| {
+        match stdin {
+            Some(bytes) => run_privileged_subprocess_with_stdin(&nft, argv, bytes, timeout),
+            None => run_privileged_subprocess(&nft, argv, timeout),
+        }
+        .map_err(|err| format!("{}: {err}", nft.display()))
+    };
+    run_protected_dns_floor_sequence(
+        op,
+        Duration::from_millis(DEFAULT_PRIVILEGED_HELPER_TIMEOUT_MS),
+        &mut run_nft,
+    )?;
+    Ok(PrivilegedCommandOutput {
+        status: 0,
+        stdout: op.selector().to_owned(),
+        stderr: String::new(),
+    })
+}
+
+/// Error of the floor executor's own (second) argument check. Never the same
+/// text as the validation gate's, so a log tells the two apart.
+#[cfg(not(windows))]
+const PROTECTED_DNS_FLOOR_UNVALIDATED_ARGS: &str =
+    "protected-dns-floor executor refused an argument the validation gate did not see";
+
+/// One nft invocation of the floor sequence: argv, optional stdin, and the
+/// time it may take. The production runner execs the audited nft binary; the
+/// tests pass a recorder.
+#[cfg(not(windows))]
+type FloorNftRunner<'a> =
+    dyn FnMut(&[String], Option<&[u8]>, Duration) -> Result<std::process::Output, String> + 'a;
+
+/// The floor sequence for one operation, against a given nft runner.
+///
+/// Rules that hold whatever the runner does:
+///
+/// * `install` is not done until the listing AFTER the transaction is exactly
+///   the reviewed floor. A transaction that nft accepted but whose result is
+///   not the reviewed floor is an error.
+/// * A runner error, a non-zero nft exit and a verifier violation are all
+///   `Err`. There is no path that returns `Ok` without the check its
+///   operation names.
+/// * The whole operation has ONE time budget. Each nft call gets what is left
+///   of it, and a call is not started once it is spent (two calls can no
+///   longer take twice the helper's timeout between them).
+#[cfg(not(windows))]
+fn run_protected_dns_floor_sequence(
+    op: crate::linux_protected_dns_floor::FloorOp,
+    budget: Duration,
+    run_nft: &mut FloorNftRunner<'_>,
+) -> Result<(), String> {
+    use crate::linux_protected_dns_floor::{
+        FloorOp, assert_effective_floor, floor_list_argv, render_floor_install_batch,
+        render_floor_remove_batch,
+    };
+
+    struct FloorRun<'a, 'b> {
+        deadline: Instant,
+        budget: Duration,
+        run_nft: &'a mut FloorNftRunner<'b>,
+    }
+    impl FloorRun<'_, '_> {
+        fn nft(
+            &mut self,
+            what: &str,
+            argv: &[String],
+            stdin: Option<&[u8]>,
+        ) -> Result<std::process::Output, String> {
+            let remaining = self.deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(format!(
+                    "protected-dns-floor {what} not started: the operation's time budget ({} ms) is spent",
+                    self.budget.as_millis()
+                ));
+            }
+            (self.run_nft)(argv, stdin, remaining)
+                .map_err(|err| format!("protected-dns-floor {what} failed ({err})"))
+        }
+
+        fn apply(&mut self, what: &str, batch: &str) -> Result<(), String> {
+            let argv = ["-f".to_owned(), "-".to_owned()];
+            let output = self.nft(what, &argv, Some(batch.as_bytes()))?;
+            if output.status.success() {
+                Ok(())
+            } else {
+                Err(format!(
+                    "protected-dns-floor {what} failed: nft status={} stderr={}",
+                    exit_status_code(output.status),
+                    truncate_lossy(&output.stderr, 256)
+                ))
+            }
+        }
+
+        fn verify(&mut self) -> Result<(), String> {
+            let argv: Vec<String> = floor_list_argv().iter().map(|s| (*s).to_owned()).collect();
+            let output = self.nft("listing", &argv, None)?;
+            if !output.status.success() {
+                return Err(format!(
+                    "protected-dns-floor is not installed: nft list status={} stderr={}",
+                    exit_status_code(output.status),
+                    truncate_lossy(&output.stderr, 256)
+                ));
+            }
+            assert_effective_floor(&String::from_utf8_lossy(&output.stdout)).map_err(|violation| {
+                format!("protected-dns-floor is not the reviewed floor: {violation}")
+            })
+        }
+    }
+
+    let mut run = FloorRun {
+        deadline: Instant::now() + budget,
+        budget,
+        run_nft,
+    };
+    match op {
+        FloorOp::Install => {
+            run.apply("install", &render_floor_install_batch())?;
+            run.verify()
+        }
+        FloorOp::Verify => run.verify(),
+        FloorOp::Remove => run.apply("remove", &render_floor_remove_batch()),
+    }
 }
 
 /// Resolve `conntrack` from the audited candidate paths, applying the same
@@ -2276,6 +2448,71 @@ fn run_privileged_subprocess(
     }
 }
 
+/// [`run_privileged_subprocess`] with a fixed byte string on the child's
+/// stdin. Only in-helper builtins use it, and only with text the helper
+/// rendered itself (never bytes from a request). The write happens on a
+/// helper thread so a child that does not read cannot block the deadline loop;
+/// dropping the handle closes stdin, which is what ends `nft -f -`.
+#[cfg(not(windows))]
+fn run_privileged_subprocess_with_stdin(
+    binary: &Path,
+    args: &[String],
+    stdin_bytes: &[u8],
+    timeout: Duration,
+) -> Result<std::process::Output, String> {
+    use std::io::Write;
+
+    let mut command = Command::new(binary);
+    command.args(args);
+    command.env_clear();
+    command.env("PATH", PRIVILEGED_CHILD_PATH);
+    scrub_privileged_child_environment(&mut command);
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|err| err.to_string())?;
+    let Some(mut stdin) = child.stdin.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err("child stdin was not captured".to_owned());
+    };
+    let payload = stdin_bytes.to_vec();
+    let writer = std::thread::Builder::new()
+        .name("privileged-stdin".to_owned())
+        .spawn(move || stdin.write_all(&payload).and_then(|()| stdin.flush()));
+    let writer = match writer {
+        Ok(handle) => handle,
+        Err(err) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("stdin writer thread could not start: {err}"));
+        }
+    };
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait().map_err(|err| err.to_string())? {
+            Some(status) => {
+                // A failed or panicked write means the child did not get the
+                // whole batch: never report its exit status as the result.
+                match writer.join() {
+                    Ok(Ok(())) => {}
+                    Ok(Err(err)) => return Err(format!("stdin write failed: {err}")),
+                    Err(_) => return Err("stdin writer thread panicked".to_owned()),
+                }
+                return drain_privileged_subprocess_output(child, status);
+            }
+            None if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("timed out after {} ms", timeout.as_millis()));
+            }
+            None => sleep(Duration::from_millis(10)),
+        }
+    }
+}
+
 #[cfg(not(windows))]
 fn exit_status_code(status: ExitStatus) -> i32 {
     status.code().unwrap_or(-1)
@@ -2351,6 +2588,23 @@ pub fn validate_request(program: PrivilegedCommandProgram, args: &[&str]) -> Res
         PrivilegedCommandProgram::MacosPfLoad => validate_macos_pf_load_args(args),
         PrivilegedCommandProgram::LinuxFirewalldZone => validate_linux_firewalld_zone_args(args),
         PrivilegedCommandProgram::LinuxConntrackFlush => validate_linux_conntrack_flush_args(args),
+        PrivilegedCommandProgram::ProtectedDnsFloor => validate_protected_dns_floor_args(args),
+    }
+}
+
+/// The protected-DNS floor builtin takes exactly one argument, and it must be
+/// one of the three fixed selectors. There is no free position at all.
+fn validate_protected_dns_floor_args(args: &[&str]) -> Result<(), String> {
+    match args {
+        [selector]
+            if crate::linux_protected_dns_floor::FloorOp::parse(selector).is_some() =>
+        {
+            Ok(())
+        }
+        _ => Err(
+            "unsupported protected-dns-floor argument schema (expected exactly one of: install, verify, remove)"
+                .to_owned(),
+        ),
     }
 }
 
@@ -4489,6 +4743,343 @@ mod tests {
             refused.is_err(),
             "the direct path must refuse a blanket source network too"
         );
+    }
+
+    /// The floor builtin's whole grammar: exactly one of three fixed selectors.
+    /// Anything else — a second argument, an nft keyword, a table name, shell
+    /// or batch smuggling — is refused before any nft runs.
+    #[test]
+    fn protected_dns_floor_accepts_only_its_three_fixed_selectors() {
+        for op in crate::linux_protected_dns_floor::FloorOp::ALL {
+            assert!(
+                validate_request(
+                    PrivilegedCommandProgram::ProtectedDnsFloor,
+                    &[op.selector()]
+                )
+                .is_ok(),
+                "{op:?}"
+            );
+        }
+        for bad in [
+            &[][..],
+            &["install", "verify"][..],
+            &["install", "inet", "rustynet_protected_dns"][..],
+            &["Install"][..],
+            &["install "][..],
+            &["flush"][..],
+            &["delete"][..],
+            &["-f"][..],
+            &["-f", "-"][..],
+            &["install;delete table inet rustynet_g1"][..],
+            &["install\ndelete table inet rustynet_g1"][..],
+            &["table inet rustynet_protected_dns { }"][..],
+            &["$(reboot)"][..],
+            &[""][..],
+        ] {
+            assert!(
+                validate_request(PrivilegedCommandProgram::ProtectedDnsFloor, bad).is_err(),
+                "helper must reject protected-dns-floor argv {bad:?}"
+            );
+        }
+    }
+
+    /// The floor is reachable ONLY through its builtin. It has no external
+    /// binary of its own, and the generic nft program cannot list, add to or
+    /// delete the floor table (it is not an owned-table token), so removing
+    /// the floor needs the reviewed `remove` selector.
+    #[test]
+    fn the_floor_table_is_unreachable_through_the_generic_nft_program() {
+        let program = PrivilegedCommandProgram::ProtectedDnsFloor;
+        assert!(program.is_builtin());
+        let err = program
+            .resolve_binary()
+            .expect_err("builtin must have no external binary");
+        assert!(err.contains("builtin"), "{err}");
+        assert_eq!(
+            program.as_str(),
+            crate::linux_protected_dns_floor::PROTECTED_DNS_FLOOR_PROGRAM
+        );
+        assert_eq!(
+            PrivilegedCommandProgram::parse(program.as_str()),
+            Some(program)
+        );
+        let table = crate::linux_protected_dns_floor::FLOOR_TABLE;
+        for argv in [
+            &["delete", "table", "inet", table][..],
+            &["list", "table", "inet", table][..],
+            &["add", "table", "inet", table][..],
+            &["flush", "chain", "inet", table, "forward"][..],
+            &["add", "chain", "inet", table, "origin_dns"][..],
+            &["add", "rule", "inet", table, "origin_dns", "accept"][..],
+            &["-f", "-"][..],
+        ] {
+            assert!(
+                validate_request(PrivilegedCommandProgram::Nft, argv).is_err(),
+                "the generic nft program must not reach the floor table: {argv:?}"
+            );
+        }
+    }
+
+    /// The helper-less direct path applies the identical gate (RN-19).
+    #[test]
+    fn protected_dns_floor_direct_path_applies_the_same_allowlist() {
+        let refused = crate::privileged_helper::try_execute_builtin_program(
+            PrivilegedCommandProgram::ProtectedDnsFloor,
+            &["delete"],
+        )
+        .expect("the builtin must be dispatched, not fall through to exec");
+        let err = refused.expect_err("an unknown selector is refused");
+        // Refused by the validation GATE, before the executor is entered. The
+        // executor's own second check has a different text; seeing that one
+        // here would mean the direct path skipped the gate.
+        assert!(
+            err.contains("unsupported protected-dns-floor argument schema"),
+            "{err}"
+        );
+        assert!(!err.contains("executor refused"), "{err}");
+        // And the executor's own check, reached without the gate, refuses too
+        // and says which check it was.
+        for bad in [&["delete"][..], &[][..], &["install", "verify"][..]] {
+            let err = super::execute_protected_dns_floor(bad)
+                .expect_err("the executor re-checks its argument");
+            assert_eq!(err, super::PROTECTED_DNS_FLOOR_UNVALIDATED_ARGS);
+        }
+    }
+
+    /// The floor sequence, against a recording nft runner: what is sent to
+    /// nft, in which order, and that no outcome but "the listing after the
+    /// transaction is exactly the reviewed floor" lets `install` succeed.
+    #[cfg(unix)]
+    mod floor_sequence {
+        use super::super::run_protected_dns_floor_sequence;
+        use crate::linux_protected_dns_floor::{
+            FloorOp, render_floor_install_batch, render_floor_remove_batch,
+        };
+        use std::os::unix::process::ExitStatusExt;
+        use std::process::{ExitStatus, Output};
+        use std::time::Duration;
+
+        const GOOD_LISTING: &str = "table inet rustynet_protected_dns {\n\
+\tchain origin_dns {\n\
+\t\ttype filter hook output priority -300; policy accept;\n\
+\t\toifname \"lo\" ip daddr { 127.0.0.1, 127.0.0.53, 127.0.0.54 } udp dport 53 return\n\
+\t\toifname \"lo\" ip daddr { 127.0.0.1, 127.0.0.53, 127.0.0.54 } tcp dport 53 return\n\
+\t\tudp dport { 53, 853 } counter packets 7 bytes 490 drop\n\
+\t\ttcp dport { 53, 853 } counter packets 0 bytes 0 drop\n\
+\t}\n\
+}\n";
+
+        fn output(exit_code: i32, stdout: &str, stderr: &str) -> Output {
+            Output {
+                status: ExitStatus::from_raw(exit_code << 8),
+                stdout: stdout.as_bytes().to_vec(),
+                stderr: stderr.as_bytes().to_vec(),
+            }
+        }
+
+        /// One recorded nft call: argv and the stdin it was given.
+        type Call = (Vec<String>, Option<String>);
+
+        /// Run `op` against scripted nft answers (one per call, in order).
+        /// Returns the result and the calls that were made.
+        fn run(
+            op: FloorOp,
+            answers: Vec<Result<Output, String>>,
+        ) -> (Result<(), String>, Vec<Call>) {
+            let mut calls: Vec<Call> = Vec::new();
+            let mut answers = answers.into_iter();
+            let mut runner = |argv: &[String], stdin: Option<&[u8]>, _timeout: Duration| {
+                calls.push((
+                    argv.to_vec(),
+                    stdin.map(|bytes| String::from_utf8_lossy(bytes).into_owned()),
+                ));
+                answers
+                    .next()
+                    .unwrap_or_else(|| Err("unexpected extra nft call".to_owned()))
+            };
+            let result = run_protected_dns_floor_sequence(op, Duration::from_secs(30), &mut runner);
+            (result, calls)
+        }
+
+        fn apply_call(batch: String) -> Call {
+            (vec!["-f".to_owned(), "-".to_owned()], Some(batch))
+        }
+
+        fn list_call() -> Call {
+            (
+                ["list", "table", "inet", "rustynet_protected_dns"]
+                    .iter()
+                    .map(|s| (*s).to_owned())
+                    .collect(),
+                None,
+            )
+        }
+
+        #[test]
+        fn install_sends_the_reviewed_batch_then_lists_and_passes_only_on_the_reviewed_floor() {
+            let (result, calls) = run(
+                FloorOp::Install,
+                vec![Ok(output(0, "", "")), Ok(output(0, GOOD_LISTING, ""))],
+            );
+            assert_eq!(result, Ok(()));
+            assert_eq!(
+                calls,
+                vec![apply_call(render_floor_install_batch()), list_call()]
+            );
+        }
+
+        /// MUTANT: drop the `run.verify()` after the install transaction and
+        /// every case here returns Ok.
+        #[test]
+        fn install_fails_when_the_listing_after_it_is_not_the_reviewed_floor() {
+            // nft accepted the transaction, but what is installed is not the floor.
+            let widened = GOOD_LISTING.replace("udp dport { 53, 853 }", "udp dport 853");
+            for (label, listing_answer, expect) in [
+                (
+                    "a different ruleset",
+                    Ok(output(0, &widened, "")),
+                    "is not the reviewed floor",
+                ),
+                (
+                    "an empty listing",
+                    Ok(output(0, "", "")),
+                    "is not the reviewed floor",
+                ),
+                (
+                    "the table is missing",
+                    Ok(output(1, "", "Error: No such file or directory")),
+                    "is not installed",
+                ),
+                (
+                    "nft could not be run",
+                    Err("spawn failed".to_owned()),
+                    "listing failed (spawn failed)",
+                ),
+            ] {
+                let (result, calls) = run(
+                    FloorOp::Install,
+                    vec![Ok(output(0, "", "")), listing_answer],
+                );
+                let err = result.expect_err(label);
+                assert!(err.contains(expect), "{label}: {err}");
+                assert_eq!(calls.len(), 2, "{label}");
+            }
+        }
+
+        #[test]
+        fn a_refused_transaction_is_an_error_and_is_not_followed_by_a_listing() {
+            for op in [FloorOp::Install, FloorOp::Remove] {
+                let (result, calls) = run(op, vec![Ok(output(1, "", "Error: syntax error"))]);
+                let err = result.expect_err("a non-zero nft exit is an error");
+                assert!(err.contains("nft status=1"), "{err}");
+                assert!(err.contains("syntax error"), "{err}");
+                assert_eq!(calls.len(), 1, "nothing runs after a refused transaction");
+
+                let (result, calls) = run(op, vec![Err("timed out".to_owned())]);
+                let err = result.expect_err("a runner error is an error");
+                assert!(err.contains("timed out"), "{err}");
+                assert_eq!(calls.len(), 1);
+            }
+        }
+
+        #[test]
+        fn verify_only_lists_and_remove_only_sends_the_remove_batch() {
+            let (result, calls) = run(FloorOp::Verify, vec![Ok(output(0, GOOD_LISTING, ""))]);
+            assert_eq!(result, Ok(()));
+            assert_eq!(calls, vec![list_call()]);
+
+            let (result, calls) = run(FloorOp::Verify, vec![Ok(output(1, "", "no such table"))]);
+            assert!(
+                result
+                    .expect_err("missing table")
+                    .contains("is not installed")
+            );
+            assert_eq!(calls, vec![list_call()]);
+
+            let (result, calls) = run(FloorOp::Remove, vec![Ok(output(0, "", ""))]);
+            assert_eq!(result, Ok(()));
+            assert_eq!(calls, vec![apply_call(render_floor_remove_batch())]);
+        }
+
+        /// One budget for the whole operation. MUTANT: give every call the
+        /// full budget again and the second timeout equals the first.
+        #[test]
+        fn the_two_nft_calls_of_an_install_share_one_time_budget() {
+            let budget = Duration::from_secs(5);
+            let spent_by_first = Duration::from_millis(120);
+            let mut timeouts: Vec<Duration> = Vec::new();
+            let mut runner = |_argv: &[String], stdin: Option<&[u8]>, timeout: Duration| {
+                timeouts.push(timeout);
+                if stdin.is_some() {
+                    std::thread::sleep(spent_by_first);
+                    Ok(output(0, "", ""))
+                } else {
+                    Ok(output(0, GOOD_LISTING, ""))
+                }
+            };
+            run_protected_dns_floor_sequence(FloorOp::Install, budget, &mut runner)
+                .expect("install");
+            let [first, second] = *timeouts.as_slice() else {
+                panic!("expected two nft calls, got {timeouts:?}");
+            };
+            assert!(first <= budget);
+            assert!(
+                second <= budget.saturating_sub(spent_by_first),
+                "the listing may only use what the transaction left: {second:?}"
+            );
+
+            // A spent budget starts nothing.
+            let mut called = false;
+            let mut runner = |_argv: &[String], _stdin: Option<&[u8]>, _timeout: Duration| {
+                called = true;
+                Ok(output(0, GOOD_LISTING, ""))
+            };
+            let err =
+                run_protected_dns_floor_sequence(FloorOp::Verify, Duration::ZERO, &mut runner)
+                    .expect_err("no budget, no call");
+            assert!(err.contains("time budget"), "{err}");
+            assert!(!called);
+        }
+    }
+
+    /// The stdin runner delivers exactly the bytes it was given, closes stdin
+    /// (the child sees EOF), reports a non-zero exit as a status rather than an
+    /// error, and enforces its deadline on a child that never exits.
+    #[test]
+    fn privileged_subprocess_with_stdin_feeds_the_child_and_enforces_its_deadline() {
+        let cat = Path::new("/bin/cat");
+        let sh = Path::new("/bin/sh");
+        if !cat.exists() || !sh.exists() {
+            return;
+        }
+        let batch = "table inet rustynet_protected_dns\ndelete table inet rustynet_protected_dns\n";
+        let output = super::run_privileged_subprocess_with_stdin(
+            cat,
+            &[],
+            batch.as_bytes(),
+            Duration::from_secs(10),
+        )
+        .expect("cat echoes stdin and exits at EOF");
+        assert!(output.status.success());
+        assert_eq!(String::from_utf8_lossy(&output.stdout), batch);
+
+        let failing = super::run_privileged_subprocess_with_stdin(
+            sh,
+            &["-c".to_owned(), "cat >/dev/null; exit 3".to_owned()],
+            b"x",
+            Duration::from_secs(10),
+        )
+        .expect("a non-zero exit is an Output, not an Err");
+        assert_eq!(super::exit_status_code(failing.status), 3);
+
+        let err = super::run_privileged_subprocess_with_stdin(
+            sh,
+            &["-c".to_owned(), "sleep 30".to_owned()],
+            b"x",
+            Duration::from_millis(200),
+        )
+        .expect_err("a child that outlives the deadline is killed");
+        assert!(err.contains("timed out"), "{err}");
     }
 
     #[test]

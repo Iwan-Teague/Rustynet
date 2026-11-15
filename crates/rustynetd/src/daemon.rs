@@ -3399,6 +3399,56 @@ struct TraversalProbeStatus {
     next_reprobe_unix: Option<u64>,
 }
 
+/// True when the peer is already on a Direct path that the probe itself
+/// treats as proven, so a relay session for it would be established and then
+/// immediately closed.
+///
+/// The relay session is only a fallback. `evaluate_traversal_probes` returns
+/// Direct (`ExistingFreshHandshake`) without touching the relay when the
+/// peer's current endpoint is one of the signed direct candidates, its
+/// handshake is fresh and the endpoint is not quality-demoted; the sync then
+/// closes any relay session on a Direct decision. Establishing a session
+/// first spends one preissued relay token per peer per sync for nothing, and
+/// a client holds only a few tokens per peer, so it ran out of tokens and
+/// failed closed (measured in lab run katana-xnet-1472).
+///
+/// This mirrors exactly those short-circuit conditions and nothing broader:
+/// a missing or stale handshake, an endpoint that is not a signed direct
+/// candidate and a quality-demoted incumbent all return false, so the relay
+/// stays armed whenever the direct path is not proven. One guard is added on
+/// top of the short-circuit: a Relay path never counts (the evaluator ignores
+/// the path, but a Relay peer must keep its session).
+///
+/// The caller must pass the endpoint the evaluator reads (the backend's live
+/// endpoint), not the controller's configured one: after a roam they differ,
+/// and the evaluator then does not short-circuit.
+fn direct_path_proven_without_relay(
+    current: TraversalProbeCurrentState,
+    direct_candidates: &[ProbeTraversalCandidate],
+    quality_demoted_endpoint: Option<SocketEndpoint>,
+    now_unix: u64,
+    handshake_freshness_secs: u64,
+) -> bool {
+    if matches!(current.path, Some(PathMode::Relay)) {
+        return false;
+    }
+    let Some(endpoint) = current.endpoint else {
+        return false;
+    };
+    if quality_demoted_endpoint == Some(endpoint) {
+        return false;
+    }
+    if !direct_candidates
+        .iter()
+        .any(|candidate| candidate.endpoint == endpoint)
+    {
+        return false;
+    }
+    current
+        .latest_handshake_unix
+        .is_some_and(|stamp| now_unix.saturating_sub(stamp) <= handshake_freshness_secs)
+}
+
 /// Decide whether a peer's traversal race is due.
 ///
 /// Split out of `DaemonRuntime` so the pacing rules are testable without
@@ -5127,6 +5177,11 @@ struct DaemonRuntime {
     trust_evidence_path: PathBuf,
     trust_verifier_key_path: PathBuf,
     trust_watermark_path: PathBuf,
+    /// Monotonic anchor for the age of the accepted trust-evidence generation
+    /// (`freshness_anchor`): a backward wall-clock step cannot make a stale
+    /// generation look fresh again. In memory only; behind a mutex because
+    /// `load_verified_trust` takes `&self`.
+    trust_freshness_anchor: std::sync::Mutex<Option<crate::freshness_anchor::FreshnessAnchor>>,
     membership_snapshot_path: PathBuf,
     membership_log_path: PathBuf,
     membership_watermark_path: PathBuf,
@@ -5722,6 +5777,7 @@ impl DaemonRuntime {
             trust_evidence_path: config.trust_evidence_path.clone(),
             trust_verifier_key_path: config.trust_verifier_key_path.clone(),
             trust_watermark_path: config.trust_watermark_path.clone(),
+            trust_freshness_anchor: std::sync::Mutex::new(None),
             membership_snapshot_path: config.membership_snapshot_path.clone(),
             membership_log_path: config.membership_log_path.clone(),
             membership_watermark_path: config.membership_watermark_path.clone(),
@@ -5893,6 +5949,20 @@ impl DaemonRuntime {
             self.trust_policy,
             previous_watermark,
         )?;
+        // The wall-clock checks above passed. Judge the same generation by the
+        // monotonic anchor too, BEFORE its watermark is persisted: a wall
+        // clock moved backwards must not keep a stale generation alive.
+        let mut anchor = self.trust_freshness_anchor.lock().map_err(|_| {
+            TrustBootstrapError::Io("trust freshness anchor lock is poisoned".to_owned())
+        })?;
+        enforce_anchored_trust_freshness(
+            &mut anchor,
+            envelope.watermark,
+            self.trust_policy.max_signed_data_age_secs,
+            unix_now(),
+            Instant::now(),
+        )?;
+        drop(anchor);
         persist_trust_watermark(&self.trust_watermark_path, envelope.watermark)?;
         Ok(envelope.evidence)
     }
@@ -8351,7 +8421,7 @@ impl DaemonRuntime {
                     remote_node_id.as_str()
                 )));
             };
-            let endpoints = select_runtime_traversal_endpoints(&bundle.bundle.candidates);
+            let endpoints = self.runtime_traversal_endpoints(&bundle.bundle.candidates)?;
             let relay_endpoint = endpoints.1;
             let direct_candidates = traversal_direct_probe_candidates(
                 &bundle.bundle.candidates,
@@ -8391,8 +8461,31 @@ impl DaemonRuntime {
                 )));
             }
 
+            // A peer already on a proven Direct path does not need a relay
+            // session this sync (see `direct_path_proven_without_relay`).
+            let direct_proven_without_relay = direct_path_proven_without_relay(
+                TraversalProbeCurrentState {
+                    // The probe evaluator's short-circuit reads the backend's
+                    // live endpoint, which differs from the controller's
+                    // configured one after a roam. Read the same source, so a
+                    // peer the evaluator would still race keeps its relay. A
+                    // read error means "not proven": the relay stays armed
+                    // and the evaluator reports its own error.
+                    endpoint: self
+                        .controller
+                        .current_peer_endpoint(&remote_node_id)
+                        .ok()
+                        .flatten(),
+                    ..current
+                },
+                &direct_candidates,
+                self.quality_demoted_endpoints.get(&remote_node_id).copied(),
+                now_unix,
+                self.traversal_probe_handshake_freshness_secs,
+            );
             let relay_refresh_due =
-                self.relay_session_refresh_due(&remote_node_id, bundle, now_unix)?;
+                self.relay_session_refresh_due(&remote_node_id, bundle, now_unix)?
+                    && !direct_proven_without_relay;
             // FIS-0013: a pending quality re-race forces the probe through
             // (the trigger already checked the FIS-0010 breaker was closed).
             let quality_reprobe = self.pending_quality_reprobe.remove(&remote_node_id);
@@ -8418,7 +8511,7 @@ impl DaemonRuntime {
                 relay_keepalive_failed_peers.contains(&remote_node_id);
 
             let relay_endpoint = if self.relay_client.is_some() {
-                if probe_due
+                if (probe_due && !direct_proven_without_relay)
                     || relay_refresh_due
                     || relay_keepalive_recovery_due
                     || matches!(current.path, Some(PathMode::Relay))
@@ -8760,6 +8853,61 @@ impl DaemonRuntime {
         )
     }
 
+    /// Refuse a relay endpoint that is this node itself (see
+    /// [`ensure_relay_candidate_is_not_this_node`]). The single place the
+    /// runtime's own addresses are gathered for that comparison, so every
+    /// relay-endpoint path below judges against the same sets.
+    fn ensure_relay_endpoint_is_not_this_node(&self, endpoint: SocketAddr) -> Result<(), String> {
+        let interface_addrs: Vec<IpAddr> = self
+            .local_host_candidates
+            .values()
+            .flatten()
+            .copied()
+            .collect();
+        ensure_relay_candidate_is_not_this_node(
+            endpoint,
+            &interface_addrs,
+            &self.local_stun_candidates,
+        )
+    }
+
+    /// The runtime's (direct, relay) endpoints for a peer's verified bundle,
+    /// with the relay endpoint refused when it is this node. This is the ONLY
+    /// way the runtime reads a relay endpoint straight from a bundle: the
+    /// traversal sync uses it (and programs that endpoint directly when no
+    /// relay client is configured) and so does the static endpoint used for
+    /// peers without a probe status. Before it existed those two paths took
+    /// the raw candidate from `select_runtime_traversal_endpoints`, with no
+    /// self check at all.
+    fn runtime_traversal_endpoints(
+        &self,
+        candidates: &[TraversalCandidate],
+    ) -> Result<(Option<SocketEndpoint>, Option<SocketEndpoint>), String> {
+        let endpoints = select_runtime_traversal_endpoints(candidates);
+        if let Some(relay) = endpoints.1 {
+            self.ensure_relay_endpoint_is_not_this_node(SocketAddr::new(relay.addr, relay.port))?;
+        }
+        Ok(endpoints)
+    }
+
+    /// The relay-client selector: the verified-fleet selection, then the same
+    /// refusal of a candidate that is this node itself. Session refresh and
+    /// endpoint resolution both go through it.
+    fn select_relay_candidate_for_this_node(
+        &self,
+        candidates: &[TraversalCandidate],
+    ) -> Result<Option<RuntimeRelayCandidate>, String> {
+        let Some(candidate) = select_runtime_relay_candidate_with_verified_fleet(
+            candidates,
+            self.relay_fleet.as_ref(),
+        )?
+        else {
+            return Ok(None);
+        };
+        self.ensure_relay_endpoint_is_not_this_node(candidate.endpoint)?;
+        Ok(Some(candidate))
+    }
+
     fn relay_session_refresh_due(
         &self,
         remote_node_id: &NodeId,
@@ -8769,10 +8917,8 @@ impl DaemonRuntime {
         let Some(relay_client) = self.relay_client.as_ref() else {
             return Ok(false);
         };
-        let Some(relay_candidate) = select_runtime_relay_candidate_with_verified_fleet(
-            &bundle.bundle.candidates,
-            self.relay_fleet.as_ref(),
-        )?
+        let Some(relay_candidate) =
+            self.select_relay_candidate_for_this_node(&bundle.bundle.candidates)?
         else {
             return Ok(false);
         };
@@ -8793,10 +8939,8 @@ impl DaemonRuntime {
         if self.transport_socket_identity_blocker.is_some() {
             return Ok(None);
         }
-        let Some(relay_candidate) = select_runtime_relay_candidate_with_verified_fleet(
-            &bundle.bundle.candidates,
-            self.relay_fleet.as_ref(),
-        )?
+        let Some(relay_candidate) =
+            self.select_relay_candidate_for_this_node(&bundle.bundle.candidates)?
         else {
             return Ok(None);
         };
@@ -8938,13 +9082,15 @@ impl DaemonRuntime {
         bundle: &TraversalBundleEnvelope,
         remote_node_id: &NodeId,
     ) -> Result<SocketEndpoint, String> {
-        let endpoints = select_runtime_traversal_endpoints(&bundle.bundle.candidates);
-        endpoints.1.or(endpoints.0).ok_or_else(|| {
-            format!(
-                "traversal authority bundle for peer {} contains no usable runtime endpoints",
-                remote_node_id.as_str()
-            )
-        })
+        let endpoints = self.runtime_traversal_endpoints(&bundle.bundle.candidates)?;
+        static_peer_endpoint_from_candidates(endpoints, self.relay_client.is_some()).ok_or_else(
+            || {
+                format!(
+                    "traversal authority bundle for peer {} contains no usable runtime endpoints",
+                    remote_node_id.as_str()
+                )
+            },
+        )
     }
 
     fn validated_traversal_coordination_schedule(
@@ -9672,6 +9818,13 @@ impl DaemonRuntime {
             self.is_serving_exit_node(self.selected_exit_node.as_deref())
         };
 
+        // The static endpoints below include a bundle's relay endpoint, which
+        // is refused when it is one of this node's own addresses. That check
+        // needs the node's addresses, and at bootstrap nothing has gathered
+        // them yet (the traversal sync does, but it runs after this apply):
+        // without this refresh the first apply after start would program a
+        // self-relay endpoint that every later pass refuses.
+        self.refresh_local_host_candidates_for_traversal();
         let peers = match self.apply_traversal_authority_to_peers(peers, &membership_directory) {
             Ok(peers) => peers,
             Err(err) => {
@@ -11445,6 +11598,10 @@ impl DaemonRuntime {
                 self.is_serving_exit_node(self.selected_exit_node.as_deref())
             };
 
+            // Same reason as at bootstrap: the node's own addresses must be
+            // current before a bundle's relay endpoint is accepted as a peer
+            // endpoint (an interface may have appeared since the last sync).
+            self.refresh_local_host_candidates_for_traversal();
             let peers = match self.apply_traversal_authority_to_peers(peers, &membership_directory)
             {
                 Ok(peers) => peers,
@@ -16037,6 +16194,100 @@ fn load_remote_ops_access_token_verifying_key(path: &Path) -> Result<VerifyingKe
         .map_err(|_| DaemonError::InvalidConfig("remote ops verifier key is invalid".to_owned()))
 }
 
+/// Apply the monotonic freshness anchor to a trust-evidence generation that
+/// already passed signature, future-dating, wall-clock age and watermark
+/// checks. `Stale` when the generation is older than `max_age_secs` by the
+/// larger of its wall-clock age and its anchored age (see
+/// `freshness_anchor`). Clock inputs are parameters so the rule is tested
+/// without sleeping.
+fn enforce_anchored_trust_freshness(
+    slot: &mut Option<crate::freshness_anchor::FreshnessAnchor>,
+    watermark: TrustWatermark,
+    max_age_secs: u64,
+    wall_now_unix: u64,
+    mono_now: Instant,
+) -> Result<(), TrustBootstrapError> {
+    match crate::freshness_anchor::observe_anchored_freshness(
+        slot,
+        watermark.updated_at_unix,
+        watermark.nonce,
+        wall_now_unix,
+        mono_now,
+        max_age_secs,
+    ) {
+        crate::freshness_anchor::AnchoredFreshness::Fresh { .. } => Ok(()),
+        crate::freshness_anchor::AnchoredFreshness::Stale {
+            judged_age_secs,
+            wall_age_secs,
+        } => {
+            // Not a secret: two ages in seconds. Logged once per rejection so
+            // an operator can tell "the clock was moved back" (wall age within
+            // the limit) from an ordinary expiry.
+            log::warn!(
+                "trust evidence generation judged stale by the monotonic anchor: judged_age={judged_age_secs}s wall_clock_age={wall_age_secs}s max_age={max_age_secs}s"
+            );
+            Err(TrustBootstrapError::Stale)
+        }
+    }
+}
+
+/// How many ancestors [`stat_failure_context`] describes. `/var/lib/rustynet`
+/// is three levels deep; five covers any reviewed state path without letting
+/// one error line grow without bound.
+const STAT_FAILURE_CONTEXT_MAX_ANCESTORS: usize = 5;
+
+/// Diagnostic suffix for a failed `stat` of a state file: the effective
+/// uid/gid of this process and, for each ancestor directory (nearest first),
+/// its owner, group and mode, or the error reading it.
+///
+/// Why: `stat(/var/lib/rustynet/rustynetd.trust.watermark): Permission denied`
+/// appeared in 80% of the lab exit diagnostics and the cause was never found,
+/// because EACCES on a `stat` says only that SOME ancestor denied search to
+/// this process. The message did not say which ancestor, who owns it, what
+/// its mode is, or which uid the daemon was running as, so the question could
+/// only be answered by catching a guest in the act. Now the failure carries
+/// its own evidence. It changes nothing about the decision: the caller still
+/// fails closed on every non-NotFound stat error. Paths, numeric ids and mode
+/// bits only: no file content, no secret.
+#[cfg(unix)]
+fn stat_failure_context(path: &Path) -> String {
+    let mut parts = vec![format!(
+        "euid={} egid={}",
+        nix::unistd::Uid::effective().as_raw(),
+        nix::unistd::Gid::effective().as_raw()
+    )];
+    for ancestor in path
+        .ancestors()
+        .skip(1)
+        .filter(|ancestor| !ancestor.as_os_str().is_empty())
+        .take(STAT_FAILURE_CONTEXT_MAX_ANCESTORS)
+    {
+        match fs::symlink_metadata(ancestor) {
+            Ok(metadata) => parts.push(format!(
+                "{} uid={} gid={} mode={:04o}{}",
+                ancestor.display(),
+                metadata.uid(),
+                metadata.gid(),
+                metadata.mode() & 0o7777,
+                if metadata.file_type().is_symlink() {
+                    " symlink"
+                } else if metadata.is_dir() {
+                    ""
+                } else {
+                    " not-a-directory"
+                }
+            )),
+            Err(err) => parts.push(format!("{} stat failed: {err}", ancestor.display())),
+        }
+    }
+    format!(" [{}]", parts.join("; "))
+}
+
+#[cfg(not(unix))]
+fn stat_failure_context(_path: &Path) -> String {
+    String::new()
+}
+
 fn load_trust_watermark(path: &Path) -> Result<Option<TrustWatermark>, TrustBootstrapError> {
     // A missing watermark is the legitimate TOFU starting state; every other
     // stat failure (EACCES, ELOOP, EIO, ...) must fail closed instead of
@@ -16046,8 +16297,9 @@ fn load_trust_watermark(path: &Path) -> Result<Option<TrustWatermark>, TrustBoot
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
         Err(err) => {
             return Err(TrustBootstrapError::Io(format!(
-                "trust watermark stat({}): {err}",
-                path.display()
+                "trust watermark stat({}): {err}{}",
+                path.display(),
+                stat_failure_context(path)
             )));
         }
     }
@@ -17884,6 +18136,12 @@ fn validate_traversal_candidate_ip(
     ip: std::net::IpAddr,
     index: usize,
 ) -> Result<(), TraversalBootstrapError> {
+    // Judge the CANONICAL address. An IPv4-mapped IPv6 spelling
+    // (`::ffff:a.b.c.d`) is an IPv4 destination on the wire, but as a raw
+    // `IpAddr::V6` it is not loopback, private, link-local or CGNAT to any
+    // of the checks below, so `::ffff:127.0.0.1` or `::ffff:10.0.0.1` used
+    // to pass every class rule a plain IPv4 candidate is held to.
+    let ip = ip.to_canonical();
     if ip.is_unspecified() || ip.is_loopback() || ip.is_multicast() {
         return Err(TraversalBootstrapError::InvalidFormat(format!(
             "candidate index {index} uses disallowed special address"
@@ -17927,6 +18185,41 @@ fn validate_traversal_candidate_ip(
         }
     }
     Ok(())
+}
+
+/// The WireGuard endpoint a peer is configured with BEFORE the traversal sync
+/// has a probe status for it (every fresh daemon start), from the bundle's
+/// `(direct, relay)` endpoints.
+///
+/// With a relay client the bundle's relay candidate is the relay's CONTROL
+/// address: the address the session hello goes to. It is never a WireGuard
+/// endpoint (a relay session's peer endpoint is the relay address with the
+/// port the relay ALLOCATED). Configuring a peer with it has two effects, both
+/// seen live in katana-xnet-1467: WireGuard handshakes are sent to the relay's
+/// control port, and the transport-owning backends refuse the hello itself
+/// ("round trip target matches a configured peer endpoint"), so no relay
+/// session can ever be established. So with a relay client the direct
+/// candidate comes first; the traversal sync then opens the session and moves
+/// the peer to the allocated relay endpoint when the probe decides relay. The
+/// signed path policy is `direct_preferred_relay_allowed`, and the sync probes
+/// the same direct candidate anyway, so this contacts no address the node
+/// would not contact.
+///
+/// Without a relay client the relay candidate is a plain forwarder endpoint
+/// that IS programmed directly, and it keeps its precedence. A bundle with a
+/// relay candidate and no direct one keeps the relay candidate in both modes
+/// (unchanged; with a relay client that case still cannot establish a session
+/// on a transport-owning backend).
+fn static_peer_endpoint_from_candidates(
+    endpoints: (Option<SocketEndpoint>, Option<SocketEndpoint>),
+    relay_client_configured: bool,
+) -> Option<SocketEndpoint> {
+    let (direct, relay) = endpoints;
+    if relay_client_configured {
+        direct.or(relay)
+    } else {
+        relay.or(direct)
+    }
 }
 
 fn select_runtime_traversal_endpoints(
@@ -18008,6 +18301,56 @@ fn select_runtime_relay_candidate_with_verified_fleet(
     Ok(Some(selected))
 }
 
+/// Refuse a relay candidate that names this node itself.
+///
+/// A relay is by definition a THIRD party between two peers. A signed
+/// traversal bundle that lists the receiving node's own address as its relay
+/// is wrong for that node, whatever signed it: katana-xnet-1280's issuer put
+/// the relay node's own transit alias into the bundle sourced at that node,
+/// the daemon accepted the candidate, programmed a path to itself, and the
+/// later `local` route check fail-closed the whole node. The issuer was fixed
+/// (fdc43ab90) and that commit left this daemon-side refusal for a separate
+/// security change.
+///
+/// Refused here, in candidate selection, like every other unusable relay
+/// candidate (private address, unknown relay id, not in the signed fleet),
+/// and with the same consequence: the traversal sync fails as invalid, no
+/// path is programmed, and under an enforced traversal authority the node
+/// restricts and fails closed exactly as it does for any other invalid
+/// signed traversal state. So this does NOT make such a bundle harmless; it
+/// makes the refusal explicit, earlier (before anything is programmed) and
+/// named, instead of a `local` route error after the fact. Two comparisons,
+/// deliberately different:
+///
+/// * an INTERFACE address of this node matches on IP alone: any port on one
+///   of our own addresses is this host;
+/// * a server-reflexive (STUN) address matches only on the exact `ip:port`:
+///   a genuine relay behind the same NAT shares our public IP on a different
+///   port and must stay usable.
+fn ensure_relay_candidate_is_not_this_node(
+    endpoint: SocketAddr,
+    local_interface_addrs: &[IpAddr],
+    local_reflexive_addrs: &[SocketAddr],
+) -> Result<(), String> {
+    // Compare canonical addresses: an IPv4-mapped IPv6 spelling
+    // (`::ffff:a.b.c.d`) of one of our IPv4 addresses is the same host and
+    // must not slip past an equality test on the raw form.
+    let candidate_ip = endpoint.ip().to_canonical();
+    if local_interface_addrs
+        .iter()
+        .any(|local| local.to_canonical() == candidate_ip)
+    {
+        return Err("relay candidate is one of this node's own interface addresses".to_owned());
+    }
+    if local_reflexive_addrs
+        .iter()
+        .any(|local| local.ip().to_canonical() == candidate_ip && local.port() == endpoint.port())
+    {
+        return Err("relay candidate is this node's own reflexive transport address".to_owned());
+    }
+    Ok(())
+}
+
 fn ensure_runtime_relay_candidate_in_verified_fleet(
     candidate: RuntimeRelayCandidate,
     relay_fleet: &SignedRelayFleetBundle,
@@ -18080,11 +18423,13 @@ pub fn validate_runtime_relay_candidate_endpoint(endpoint: SocketAddr) -> Result
     if endpoint.port() == 0 {
         return Err("relay candidate must not use port 0".to_owned());
     }
-    if endpoint.ip().is_unspecified() || endpoint.ip().is_loopback() || endpoint.ip().is_multicast()
-    {
+    // Canonical address, for the same reason as `validate_traversal_candidate_ip`:
+    // an IPv4-mapped IPv6 spelling must be held to the IPv4 rules.
+    let ip = endpoint.ip().to_canonical();
+    if ip.is_unspecified() || ip.is_loopback() || ip.is_multicast() {
         return Err("relay candidate must not use special transport address".to_owned());
     }
-    match endpoint.ip() {
+    match ip {
         std::net::IpAddr::V4(v4) => {
             if v4.is_private()
                 || v4.is_link_local()
@@ -28168,6 +28513,152 @@ mod tests {
         let _ = std::fs::remove_dir_all(test_dir);
     }
 
+    /// The daemon's trust path applies the monotonic anchor: a generation
+    /// that passed the wall-clock checks is still refused once it is older
+    /// than its maximum age by real elapsed time, however far back the wall
+    /// clock was moved; a refreshed generation passes. MUTANT: skip the
+    /// `enforce_anchored_trust_freshness` call (or return Ok on Stale) and
+    /// this test fails.
+    #[test]
+    fn a_trust_generation_kept_alive_by_a_backward_clock_step_is_refused_as_stale() {
+        let generation = |updated_at_unix: u64, nonce: u64| TrustWatermark {
+            updated_at_unix,
+            nonce,
+            payload_digest: None,
+        };
+        let issued = 1_000_000u64;
+        let max_age = 300u64;
+        let t0 = Instant::now();
+        let mut slot = None;
+        super::enforce_anchored_trust_freshness(
+            &mut slot,
+            generation(issued, 9),
+            max_age,
+            issued + 10,
+            t0,
+        )
+        .expect("a fresh generation is accepted");
+        // Refresh blocked; 400 s later the wall clock is pinned 50 s after issue.
+        let err = super::enforce_anchored_trust_freshness(
+            &mut slot,
+            generation(issued, 9),
+            max_age,
+            issued + 50,
+            t0 + Duration::from_secs(400),
+        )
+        .expect_err("the wall clock cannot keep a stale generation alive");
+        assert!(matches!(err, super::TrustBootstrapError::Stale), "{err:?}");
+        // The real pass path: the refreshed generation is accepted at once.
+        super::enforce_anchored_trust_freshness(
+            &mut slot,
+            generation(issued + 395, 10),
+            max_age,
+            issued + 401,
+            t0 + Duration::from_secs(401),
+        )
+        .expect("a refreshed generation gets a new anchor");
+
+        // Source pin: the runtime path calls it after verification and before
+        // the watermark is persisted.
+        let source = include_str!("daemon.rs");
+        let body = &source[source
+            .find("fn load_verified_trust(&self)")
+            .expect("load_verified_trust exists")..];
+        let body = &body[..body
+            .find("fn load_verified_membership")
+            .expect("next method exists")];
+        let verify = body.find("load_trust_evidence(").expect("verifies first");
+        let enforce = body
+            .find("enforce_anchored_trust_freshness(")
+            .expect("applies the anchor");
+        let persist = body
+            .find("persist_trust_watermark(")
+            .expect("persists the watermark");
+        assert!(verify < enforce && enforce < persist);
+        // The verdict must be propagated (`?`), with the policy's own max age:
+        // a call whose result is dropped would satisfy the order check alone.
+        let call = &body[enforce..persist];
+        assert!(
+            call.contains("self.trust_policy.max_signed_data_age_secs,"),
+            "the anchor is judged against the trust policy's max age: {call}"
+        );
+        assert!(
+            call.contains("        )?;\n"),
+            "a stale-by-anchor verdict must return from load_verified_trust: {call}"
+        );
+        assert!(!call.contains("let _ ="), "{call}");
+    }
+
+    /// The EACCES seen on 80% of lab exit diagnostics could not be explained
+    /// because the error named only the file. It now names this process's
+    /// euid/egid and every ancestor directory with its owner and mode, so the
+    /// denying directory is in the message. Still fails closed. MUTANT: drop
+    /// the `stat_failure_context` suffix and this test fails.
+    #[cfg(unix)]
+    #[test]
+    fn a_denied_trust_watermark_stat_names_the_ancestor_that_denied_it() {
+        if nix::unistd::Uid::effective().is_root() {
+            return; // root traverses mode-000 directories; the precondition cannot be staged.
+        }
+        use std::os::unix::fs::PermissionsExt;
+        let test_dir = secure_test_dir("rustynetd-trust-watermark-denied-context");
+        let sealed_dir = test_dir.join("sealed");
+        std::fs::create_dir_all(&sealed_dir).expect("sealed dir should create");
+        let watermark_path = sealed_dir.join("trust.watermark");
+        std::fs::write(&watermark_path, "version=2\nupdated_at_unix=1\nnonce=1\n")
+            .expect("watermark should be written");
+        std::fs::set_permissions(&sealed_dir, std::fs::Permissions::from_mode(0o000))
+            .expect("sealed dir permissions should be set");
+        let err =
+            load_trust_watermark(&watermark_path).expect_err("a denied stat must fail closed");
+        std::fs::set_permissions(&sealed_dir, std::fs::Permissions::from_mode(0o700))
+            .expect("sealed dir permissions should be restored for cleanup");
+        assert!(
+            matches!(err, super::TrustBootstrapError::Io(_)),
+            "still an Io failure (fail closed), got: {err:?}"
+        );
+        let message = err.to_string();
+        let euid = nix::unistd::Uid::effective().as_raw();
+        assert!(message.contains(&format!("euid={euid} ")), "{message}");
+        assert!(
+            message.contains(&format!("{} uid={euid} gid=", sealed_dir.display())),
+            "the denying directory and its owner are named: {message}"
+        );
+        assert!(
+            message.contains("mode=0000"),
+            "the denying directory's mode is named: {message}"
+        );
+        assert!(
+            message.contains(&format!("{} uid=", test_dir.display())),
+            "the next ancestor is described too: {message}"
+        );
+        let _ = std::fs::remove_dir_all(test_dir);
+    }
+
+    /// The context is bounded and names no file content: at most the fixed
+    /// number of ancestors, each as path + numeric owner + mode.
+    #[cfg(unix)]
+    #[test]
+    fn stat_failure_context_is_bounded_and_carries_only_ids_and_modes() {
+        let deep = std::path::Path::new("/a/b/c/d/e/f/g/h/i/j/file.watermark");
+        let context = super::stat_failure_context(deep);
+        assert!(context.starts_with(" [euid="), "{context}");
+        assert_eq!(
+            context.matches("stat failed").count() + context.matches(" uid=").count(),
+            super::STAT_FAILURE_CONTEXT_MAX_ANCESTORS,
+            "exactly the bounded number of ancestors is described: {context}"
+        );
+        assert!(!context.contains("file.watermark"), "{context}");
+        // A missing watermark is still the TOFU start, with no context and no error.
+        let test_dir = secure_test_dir("rustynetd-trust-watermark-absent-context");
+        assert!(
+            load_trust_watermark(&test_dir.join("absent.watermark"))
+                .expect("NotFound is the legitimate starting state")
+                .is_none()
+        );
+        let _ = std::fs::remove_dir_all(test_dir);
+    }
+
     /// F1: the watermark is the only trust artifact with no owner/mode/
     /// symlink validation. A symlinked watermark must be refused at
     /// preflight, like every sibling artifact.
@@ -31912,6 +32403,123 @@ mod tests {
         let _ = std::fs::remove_dir_all(test_dir);
     }
 
+    /// katana-xnet-1467: the selection rule itself, all four input shapes in
+    /// both modes. MUTANTS: swap the two arms, or return `relay.or(direct)`
+    /// in both, and this test fails.
+    #[test]
+    fn static_peer_endpoint_is_direct_first_only_with_a_relay_client() {
+        let direct = SocketEndpoint {
+            addr: "10.0.0.2".parse().expect("direct addr"),
+            port: 51_820,
+        };
+        let relay = SocketEndpoint {
+            addr: "203.0.113.36".parse().expect("relay addr"),
+            port: 40_026,
+        };
+        // With a relay client the relay candidate is a control address: the
+        // direct candidate is the peer endpoint whenever one exists.
+        assert_eq!(
+            super::static_peer_endpoint_from_candidates((Some(direct), Some(relay)), true),
+            Some(direct)
+        );
+        assert_eq!(
+            super::static_peer_endpoint_from_candidates((Some(direct), None), true),
+            Some(direct)
+        );
+        assert_eq!(
+            super::static_peer_endpoint_from_candidates((None, Some(relay)), true),
+            Some(relay),
+            "a relay-only bundle keeps its candidate (unchanged behaviour)"
+        );
+        assert_eq!(
+            super::static_peer_endpoint_from_candidates((None, None), true),
+            None
+        );
+        // Without a relay client the relay candidate is programmed directly
+        // and keeps its precedence.
+        assert_eq!(
+            super::static_peer_endpoint_from_candidates((Some(direct), Some(relay)), false),
+            Some(relay)
+        );
+        assert_eq!(
+            super::static_peer_endpoint_from_candidates((Some(direct), None), false),
+            Some(direct)
+        );
+        assert_eq!(
+            super::static_peer_endpoint_from_candidates((None, Some(relay)), false),
+            Some(relay)
+        );
+        assert_eq!(
+            super::static_peer_endpoint_from_candidates((None, None), false),
+            None
+        );
+    }
+
+    /// katana-xnet-1467, the defect end to end: a fresh start with a relay
+    /// client and a bundle that has a direct AND a relay candidate. The test
+    /// backend applies the transport-owning backends' rule (a round trip to a
+    /// configured peer endpoint is refused), so with the peer statically
+    /// configured on the relay control address the hello is refused and the
+    /// node fails closed, exactly as on the lab guests. MUTANT: make
+    /// `static_peer_endpoint_from_candidates` prefer the relay candidate with
+    /// a relay client and this test fails on the refused hello.
+    #[test]
+    fn a_fresh_start_with_a_relay_client_can_open_its_relay_session() {
+        let relay_addr: SocketAddr = "203.0.113.36:40026".parse().expect("relay addr");
+        let (mut runtime, test_dir) = build_runtime_with_custom_relay(
+            "rustynetd-runtime-relay-static-endpoint-not-control",
+            relay_addr,
+            "relay-eu-1",
+        );
+        let authoritative_local_addr: SocketAddr =
+            "0.0.0.0:51820".parse().expect("local addr should parse");
+        let exit_node = NodeId::new("node-exit".to_owned()).expect("node id should parse");
+
+        configure_runtime_authoritative_transport(&mut runtime, authoritative_local_addr);
+        script_runtime_authoritative_relay_ack(
+            &mut runtime,
+            relay_addr,
+            authoritative_local_addr,
+            [0x48; 16],
+            61_048,
+        );
+        runtime.relay_client = Some(build_test_relay_client(
+            "daemon-local",
+            Duration::from_millis(200),
+            Duration::from_millis(50),
+            Vec::new(),
+        ));
+
+        runtime.bootstrap();
+
+        assert_ne!(
+            runtime.controller.state(),
+            DataplaneState::FailClosed,
+            "bootstrap error: {:?}",
+            runtime.bootstrap_error
+        );
+        assert!(
+            runtime
+                .relay_client
+                .as_ref()
+                .expect("relay client should be configured")
+                .has_session(&exit_node),
+            "the relay hello must not be refused: {:?}",
+            runtime.bootstrap_error
+        );
+        let control_endpoint = SocketEndpoint {
+            addr: relay_addr.ip(),
+            port: relay_addr.port(),
+        };
+        assert_ne!(
+            runtime.controller.managed_peer_endpoint(&exit_node),
+            Some(control_endpoint),
+            "a peer must never be configured on the relay control address"
+        );
+
+        let _ = std::fs::remove_dir_all(test_dir);
+    }
+
     #[test]
     fn daemon_runtime_relay_keepalive_reestablish_failure_fail_closes() {
         let relay_addr: SocketAddr = "203.0.113.35:40025".parse().expect("relay addr");
@@ -32142,6 +32750,550 @@ mod tests {
         assert!(netcheck.message.contains("relay_session_state=live"));
 
         let _ = std::fs::remove_dir_all(test_dir);
+    }
+
+    const RELAY_BURN_SCRIPTED_ESTABLISHMENTS: usize = 12;
+
+    /// Runtime with one peer that has a relay candidate and a direct host
+    /// candidate, a relay client holding a fixed number of scripted
+    /// establishments (each one stands for one preissued relay token), and,
+    /// when asked, a fresh handshake at the direct candidate BEFORE bootstrap
+    /// (the peer starts on the direct candidate, as in the lab).
+    fn relay_burn_runtime(
+        test_name: &str,
+        direct_handshake_before_bootstrap: bool,
+    ) -> (DaemonRuntime, std::path::PathBuf, SocketAddr) {
+        let relay_addr: SocketAddr = "203.0.113.16:40006".parse().expect("relay addr");
+        let (mut runtime, test_dir) =
+            build_runtime_with_custom_relay(test_name, relay_addr, "relay-eu-1");
+        let authoritative_local_addr: SocketAddr =
+            "0.0.0.0:51820".parse().expect("local addr should parse");
+        configure_runtime_authoritative_transport(&mut runtime, authoritative_local_addr);
+        let scripted: Vec<Result<u16, RelayClientError>> = (0..RELAY_BURN_SCRIPTED_ESTABLISHMENTS)
+            .map(|i| Ok(61_100 + i as u16))
+            .collect();
+        runtime.relay_client = Some(build_test_relay_client(
+            "daemon-local",
+            Duration::from_secs(30),
+            Duration::from_millis(50),
+            scripted,
+        ));
+        if direct_handshake_before_bootstrap {
+            relay_burn_set_direct_handshake(&mut runtime, Some(unix_now()));
+        }
+        runtime.bootstrap();
+        seed_local_probe_candidate_snapshot(&mut runtime);
+        runtime.controller.set_stability_windows(0, 0);
+        (runtime, test_dir, relay_addr)
+    }
+
+    fn relay_burn_direct_endpoint() -> SocketEndpoint {
+        SocketEndpoint {
+            addr: "10.0.0.2".parse().expect("ipv4 should parse"),
+            port: 51820,
+        }
+    }
+
+    fn relay_burn_set_handshake_at(
+        runtime: &mut DaemonRuntime,
+        endpoint: SocketEndpoint,
+        handshake_unix: Option<u64>,
+    ) {
+        runtime
+            .controller
+            .backend_mut_for_test()
+            .set_test_endpoint_latest_handshake_unix(endpoint, handshake_unix)
+            .expect("test handshake injection should succeed");
+    }
+
+    fn relay_burn_set_direct_handshake(runtime: &mut DaemonRuntime, handshake_unix: Option<u64>) {
+        relay_burn_set_handshake_at(runtime, relay_burn_direct_endpoint(), handshake_unix);
+    }
+
+    fn relay_burn_sync(
+        runtime: &mut DaemonRuntime,
+        test_dir: &Path,
+        relay_addr: SocketAddr,
+        nonce: u64,
+        force_reprobe: bool,
+    ) {
+        write_traversal_file_with_custom_relay(
+            &test_dir.join("traversal.bundle"),
+            &test_dir.join("traversal.pub"),
+            "daemon-local",
+            "node-exit",
+            nonce,
+            relay_addr,
+            "relay-eu-1",
+        );
+        runtime.refresh_traversal_hint_state(force_reprobe);
+    }
+
+    fn relay_burn_remaining(runtime: &DaemonRuntime) -> usize {
+        runtime
+            .relay_client
+            .as_ref()
+            .map(|client| client.scripted_establishments_remaining_for_test())
+            .unwrap_or(0)
+    }
+
+    fn relay_burn_has_session(runtime: &DaemonRuntime) -> bool {
+        let exit_node = NodeId::new("node-exit".to_owned()).expect("node id should parse");
+        runtime
+            .relay_client
+            .as_ref()
+            .is_some_and(|client| client.has_session(&exit_node))
+    }
+
+    /// Regression for the client relay token burn (lab run katana-xnet-1472,
+    /// `charter/design/relay-diag-dossier-2026-11-14/11-TOKEN-BURN-REPRO.md`):
+    /// a peer on a proven Direct path used to spend one relay establishment
+    /// per forced sync (a Direct decision closed the session, the next sync
+    /// re-established it) until the client had no tokens and failed closed.
+    #[test]
+    fn daemon_runtime_proven_direct_peer_spends_no_relay_token_on_forced_syncs() {
+        let (mut runtime, test_dir, relay_addr) =
+            relay_burn_runtime("rustynetd-relay-burn-direct-forced", true);
+        let exit_node = NodeId::new("node-exit".to_owned()).expect("node id should parse");
+        assert_eq!(
+            relay_burn_remaining(&runtime),
+            RELAY_BURN_SCRIPTED_ESTABLISHMENTS,
+            "bootstrap must not spend a relay token for a peer already on a proven Direct path"
+        );
+        for i in 0..5u64 {
+            relay_burn_sync(&mut runtime, &test_dir, relay_addr, 3 + i, true);
+            assert_eq!(
+                relay_burn_remaining(&runtime),
+                RELAY_BURN_SCRIPTED_ESTABLISHMENTS,
+                "forced sync {i} must not spend a relay token for a proven Direct peer"
+            );
+            assert!(!relay_burn_has_session(&runtime));
+            assert_eq!(
+                runtime.controller.peer_path(&exit_node),
+                Some(PathMode::Direct)
+            );
+            assert_eq!(
+                runtime
+                    .traversal_probe_statuses
+                    .get(&exit_node)
+                    .map(|status| status.decision),
+                Some(super::TraversalProbeDecision::Direct)
+            );
+        }
+        let _ = std::fs::remove_dir_all(test_dir);
+    }
+
+    #[test]
+    fn daemon_runtime_proven_direct_peer_spends_no_relay_token_on_unforced_syncs() {
+        let (mut runtime, test_dir, relay_addr) =
+            relay_burn_runtime("rustynetd-relay-burn-direct-unforced", true);
+        for i in 0..5u64 {
+            relay_burn_sync(&mut runtime, &test_dir, relay_addr, 3 + i, false);
+            assert_eq!(
+                relay_burn_remaining(&runtime),
+                RELAY_BURN_SCRIPTED_ESTABLISHMENTS,
+                "unforced sync {i} must not spend a relay token for a proven Direct peer"
+            );
+            assert!(!relay_burn_has_session(&runtime));
+        }
+        let _ = std::fs::remove_dir_all(test_dir);
+    }
+
+    /// Control: a peer that stays on Relay keeps its one session and spends
+    /// nothing more on later syncs (this held before the fix as well).
+    #[test]
+    fn daemon_runtime_relay_peer_keeps_its_single_relay_session_across_syncs() {
+        let (mut runtime, test_dir, relay_addr) =
+            relay_burn_runtime("rustynetd-relay-burn-relay-peer", false);
+        let after_bootstrap = relay_burn_remaining(&runtime);
+        assert_eq!(after_bootstrap, RELAY_BURN_SCRIPTED_ESTABLISHMENTS - 1);
+        assert!(relay_burn_has_session(&runtime));
+        for i in 0..5u64 {
+            relay_burn_sync(&mut runtime, &test_dir, relay_addr, 3 + i, i % 2 == 0);
+            assert_eq!(relay_burn_remaining(&runtime), after_bootstrap);
+            assert!(relay_burn_has_session(&runtime));
+        }
+        let _ = std::fs::remove_dir_all(test_dir);
+    }
+
+    /// The fix must not remove the fallback: when the direct handshake goes
+    /// stale the next forced sync has to establish a relay session again.
+    #[test]
+    fn daemon_runtime_direct_peer_losing_its_handshake_gets_a_relay_session() {
+        let (mut runtime, test_dir, relay_addr) =
+            relay_burn_runtime("rustynetd-relay-burn-handshake-lost", true);
+        relay_burn_sync(&mut runtime, &test_dir, relay_addr, 3, true);
+        assert_eq!(
+            relay_burn_remaining(&runtime),
+            RELAY_BURN_SCRIPTED_ESTABLISHMENTS,
+            "proven Direct peer: no relay establishment yet"
+        );
+        relay_burn_set_direct_handshake(&mut runtime, Some(unix_now().saturating_sub(3_600)));
+        relay_burn_sync(&mut runtime, &test_dir, relay_addr, 4, true);
+        assert_eq!(
+            relay_burn_remaining(&runtime),
+            RELAY_BURN_SCRIPTED_ESTABLISHMENTS - 1,
+            "a stale direct handshake must arm the relay (one establishment)"
+        );
+        let _ = std::fs::remove_dir_all(test_dir);
+    }
+
+    /// The probe evaluator reads the backend's LIVE endpoint, not the
+    /// controller's configured one. After a roam the two differ: the live
+    /// endpoint is no signed candidate, so the evaluator does not
+    /// short-circuit and its race needs the relay. The skip must therefore
+    /// not apply (review finding of 2026-11-14: reading the configured
+    /// endpoint skipped the relay here).
+    #[test]
+    fn daemon_runtime_peer_roamed_off_its_signed_candidate_keeps_its_relay_fallback() {
+        use rustynet_backend_api::TunnelBackend as _;
+        let (mut runtime, test_dir, relay_addr) =
+            relay_burn_runtime("rustynetd-relay-burn-roamed", true);
+        let exit_node = NodeId::new("node-exit".to_owned()).expect("node id should parse");
+        let roamed = SocketEndpoint {
+            addr: "10.0.0.9".parse().expect("ipv4 should parse"),
+            port: 40_000,
+        };
+        relay_burn_sync(&mut runtime, &test_dir, relay_addr, 3, true);
+        assert_eq!(
+            relay_burn_remaining(&runtime),
+            RELAY_BURN_SCRIPTED_ESTABLISHMENTS,
+            "baseline: proven Direct peer spends nothing"
+        );
+        runtime
+            .controller
+            .backend_mut_for_test()
+            .update_peer_endpoint(&exit_node, roamed)
+            .expect("backend endpoint update should succeed");
+        relay_burn_set_handshake_at(&mut runtime, roamed, Some(unix_now()));
+        assert_eq!(
+            runtime.controller.managed_peer_endpoint(&exit_node),
+            Some(relay_burn_direct_endpoint()),
+            "the configured endpoint is still the signed candidate"
+        );
+        assert_eq!(
+            runtime
+                .controller
+                .current_peer_endpoint(&exit_node)
+                .expect("live endpoint should read"),
+            Some(roamed),
+            "the live endpoint has roamed"
+        );
+        relay_burn_sync(&mut runtime, &test_dir, relay_addr, 4, true);
+        assert_eq!(
+            relay_burn_remaining(&runtime),
+            RELAY_BURN_SCRIPTED_ESTABLISHMENTS - 1,
+            "a peer whose live endpoint is no signed candidate must keep its relay (one establishment)"
+        );
+        let _ = std::fs::remove_dir_all(test_dir);
+    }
+
+    /// The handshake age must be judged against the runtime's own freshness
+    /// window at the call site, not only inside the predicate: a handshake
+    /// younger than the window is proven, one older is not.
+    #[test]
+    fn daemon_runtime_direct_handshake_age_is_judged_against_the_runtime_freshness_window() {
+        let (mut runtime, test_dir, relay_addr) =
+            relay_burn_runtime("rustynetd-relay-burn-window", true);
+        let window = runtime.traversal_probe_handshake_freshness_secs;
+        assert!(
+            window >= 10,
+            "test needs a window with room for a 5 s margin"
+        );
+        relay_burn_set_direct_handshake(&mut runtime, Some(unix_now() - (window - 5)));
+        relay_burn_sync(&mut runtime, &test_dir, relay_addr, 3, true);
+        assert_eq!(
+            relay_burn_remaining(&runtime),
+            RELAY_BURN_SCRIPTED_ESTABLISHMENTS,
+            "a handshake younger than the window is proven: no establishment"
+        );
+        relay_burn_set_direct_handshake(&mut runtime, Some(unix_now() - (window + 5)));
+        relay_burn_sync(&mut runtime, &test_dir, relay_addr, 4, true);
+        assert_eq!(
+            relay_burn_remaining(&runtime),
+            RELAY_BURN_SCRIPTED_ESTABLISHMENTS - 1,
+            "a handshake older than the window is not proven: one establishment"
+        );
+        let _ = std::fs::remove_dir_all(test_dir);
+    }
+
+    /// A peer on a Relay path that loses its session gets one re-established
+    /// on a forced sync, and only one.
+    #[test]
+    fn daemon_runtime_relay_path_peer_with_lost_session_still_establishes() {
+        let (mut runtime, test_dir, relay_addr) =
+            relay_burn_runtime("rustynetd-relay-burn-relay-path-establish", false);
+        let exit_node = NodeId::new("node-exit".to_owned()).expect("node id should parse");
+        let after_bootstrap = relay_burn_remaining(&runtime);
+        assert_eq!(after_bootstrap, RELAY_BURN_SCRIPTED_ESTABLISHMENTS - 1);
+        assert!(relay_burn_has_session(&runtime));
+        relay_burn_set_direct_handshake(&mut runtime, Some(unix_now()));
+        runtime.close_relay_session(&exit_node);
+        assert!(!relay_burn_has_session(&runtime));
+        relay_burn_sync(&mut runtime, &test_dir, relay_addr, 3, true);
+        assert_eq!(
+            relay_burn_remaining(&runtime),
+            after_bootstrap - 1,
+            "a Relay-path peer with a lost session must re-arm the relay (one token)"
+        );
+        assert!(relay_burn_has_session(&runtime));
+        relay_burn_sync(&mut runtime, &test_dir, relay_addr, 4, true);
+        assert_eq!(relay_burn_remaining(&runtime), after_bootstrap - 1);
+        assert!(relay_burn_has_session(&runtime));
+        let _ = std::fs::remove_dir_all(test_dir);
+    }
+
+    /// A peer whose incumbent direct endpoint is quality-demoted must still
+    /// arm the relay on the demoted sync, once: the probe evaluation consumes
+    /// the demotion, after which the skip applies again.
+    #[test]
+    fn daemon_runtime_quality_demoted_incumbent_still_establishes_relay_once() {
+        let (mut runtime, test_dir, relay_addr) =
+            relay_burn_runtime("rustynetd-relay-burn-demoted-establish", true);
+        let exit_node = NodeId::new("node-exit".to_owned()).expect("node id should parse");
+        relay_burn_sync(&mut runtime, &test_dir, relay_addr, 3, true);
+        assert_eq!(
+            relay_burn_remaining(&runtime),
+            RELAY_BURN_SCRIPTED_ESTABLISHMENTS,
+            "baseline proven-Direct sync must not spend a token"
+        );
+        runtime
+            .quality_demoted_endpoints
+            .insert(exit_node.clone(), relay_burn_direct_endpoint());
+        relay_burn_sync(&mut runtime, &test_dir, relay_addr, 4, true);
+        assert_eq!(
+            relay_burn_remaining(&runtime),
+            RELAY_BURN_SCRIPTED_ESTABLISHMENTS - 1,
+            "a quality-demoted incumbent must still arm the relay (one establishment)"
+        );
+        assert!(runtime.quality_demoted_endpoints.is_empty());
+        relay_burn_sync(&mut runtime, &test_dir, relay_addr, 5, true);
+        assert_eq!(
+            relay_burn_remaining(&runtime),
+            RELAY_BURN_SCRIPTED_ESTABLISHMENTS - 1,
+            "no second establishment once the demotion is consumed"
+        );
+        let _ = std::fs::remove_dir_all(test_dir);
+    }
+
+    /// The other half of the safety argument: a Direct decision closes the
+    /// relay session, and nothing new is spent. The peer starts on Relay with
+    /// a live session; its backend endpoint then moves to the signed direct
+    /// candidate with a fresh handshake, so the probe evaluator short-circuits
+    /// to Direct (it ignores the path).
+    #[test]
+    fn daemon_runtime_direct_decision_closes_the_relay_session() {
+        use rustynet_backend_api::TunnelBackend as _;
+        let (mut runtime, test_dir, relay_addr) =
+            relay_burn_runtime("rustynetd-relay-burn-close-on-direct", false);
+        let exit_node = NodeId::new("node-exit".to_owned()).expect("node id should parse");
+        let after_bootstrap = relay_burn_remaining(&runtime);
+        assert_eq!(after_bootstrap, RELAY_BURN_SCRIPTED_ESTABLISHMENTS - 1);
+        assert!(relay_burn_has_session(&runtime));
+        runtime
+            .controller
+            .backend_mut_for_test()
+            .update_peer_endpoint(&exit_node, relay_burn_direct_endpoint())
+            .expect("backend endpoint update should succeed");
+        relay_burn_set_direct_handshake(&mut runtime, Some(unix_now()));
+        relay_burn_sync(&mut runtime, &test_dir, relay_addr, 3, true);
+        assert_eq!(
+            runtime
+                .traversal_probe_statuses
+                .get(&exit_node)
+                .map(|status| status.decision),
+            Some(super::TraversalProbeDecision::Direct)
+        );
+        assert!(
+            !relay_burn_has_session(&runtime),
+            "a Direct decision closes the relay session"
+        );
+        assert_eq!(
+            relay_burn_remaining(&runtime),
+            after_bootstrap,
+            "closing the session spends nothing"
+        );
+        let _ = std::fs::remove_dir_all(test_dir);
+    }
+
+    /// Runtime equivalence: for a peer on the signed direct candidate, the
+    /// relay skip applies exactly when the probe evaluator short-circuits
+    /// (`ExistingFreshHandshake`). A relay token is spent if and only if the
+    /// evaluator does not short-circuit, so the evaluator never races without
+    /// the relay armed.
+    #[test]
+    fn daemon_runtime_relay_skip_applies_exactly_when_the_probe_short_circuits() {
+        for (index, case) in ["now", "inside", "outside", "ancient", "missing"]
+            .into_iter()
+            .enumerate()
+        {
+            let (mut runtime, test_dir, relay_addr) =
+                relay_burn_runtime(&format!("rustynetd-relay-burn-equivalence-{index}"), true);
+            let exit_node = NodeId::new("node-exit".to_owned()).expect("node id should parse");
+            let window = runtime.traversal_probe_handshake_freshness_secs;
+            assert!(
+                window >= 10,
+                "test needs a window with room for a 5 s margin"
+            );
+            let stamp = match case {
+                "now" => Some(unix_now()),
+                "inside" => Some(unix_now() - (window - 5)),
+                "outside" => Some(unix_now() - (window + 5)),
+                "ancient" => Some(unix_now().saturating_sub(3_600)),
+                _ => None,
+            };
+            relay_burn_set_direct_handshake(&mut runtime, stamp);
+            relay_burn_sync(&mut runtime, &test_dir, relay_addr, 3, true);
+            let spent = RELAY_BURN_SCRIPTED_ESTABLISHMENTS - relay_burn_remaining(&runtime);
+            let short_circuited = runtime
+                .traversal_probe_statuses
+                .get(&exit_node)
+                .map(|status| status.reason)
+                == Some(super::TraversalProbeReason::ExistingFreshHandshake);
+            assert_eq!(
+                short_circuited,
+                matches!(case, "now" | "inside"),
+                "case {case}: the evaluator short-circuits exactly inside the window"
+            );
+            assert_eq!(
+                spent == 0,
+                short_circuited,
+                "case {case}: spent {spent} relay tokens, short-circuit {short_circuited}"
+            );
+            let _ = std::fs::remove_dir_all(test_dir);
+        }
+    }
+
+    #[test]
+    fn direct_path_proven_without_relay_needs_a_fresh_handshake_at_a_signed_direct_endpoint() {
+        const FRESHNESS: u64 = 30;
+        let now = 10_000u64;
+        let direct = SocketEndpoint {
+            addr: "10.0.0.2".parse().expect("ipv4 should parse"),
+            port: 51820,
+        };
+        let other = SocketEndpoint {
+            addr: "10.0.0.3".parse().expect("ipv4 should parse"),
+            port: 51820,
+        };
+        let candidates = vec![super::ProbeTraversalCandidate {
+            endpoint: direct,
+            priority: 100,
+            source: crate::traversal::CandidateSource::Host,
+            observed_at_unix: 0,
+        }];
+        let proven = super::TraversalProbeCurrentState {
+            path: Some(super::PathMode::Direct),
+            endpoint: Some(direct),
+            latest_handshake_unix: Some(now - 5),
+        };
+        let check = |current, demoted| {
+            super::direct_path_proven_without_relay(current, &candidates, demoted, now, FRESHNESS)
+        };
+        assert!(
+            check(proven, None),
+            "fresh handshake at a signed direct endpoint"
+        );
+        // Boundary: exactly the freshness window is still fresh, one more second is not.
+        assert!(check(
+            super::TraversalProbeCurrentState {
+                latest_handshake_unix: Some(now - FRESHNESS),
+                ..proven
+            },
+            None
+        ));
+        assert!(!check(
+            super::TraversalProbeCurrentState {
+                latest_handshake_unix: Some(now - FRESHNESS - 1),
+                ..proven
+            },
+            None
+        ));
+        // A relay path never counts, even with a fresh handshake.
+        assert!(!check(
+            super::TraversalProbeCurrentState {
+                path: Some(super::PathMode::Relay),
+                ..proven
+            },
+            None
+        ));
+        // No handshake evidence, no endpoint, or an endpoint that no signed direct
+        // candidate offers: not proven.
+        assert!(!check(
+            super::TraversalProbeCurrentState {
+                latest_handshake_unix: None,
+                ..proven
+            },
+            None
+        ));
+        assert!(!check(
+            super::TraversalProbeCurrentState {
+                endpoint: None,
+                ..proven
+            },
+            None
+        ));
+        assert!(!check(
+            super::TraversalProbeCurrentState {
+                endpoint: Some(other),
+                ..proven
+            },
+            None
+        ));
+        // A quality-demoted incumbent must be re-raced, so it is not proven; a
+        // demotion recorded for a different endpoint does not matter.
+        assert!(!check(proven, Some(direct)));
+        assert!(check(proven, Some(other)));
+        // No direct candidates at all: nothing to prove.
+        assert!(!super::direct_path_proven_without_relay(
+            proven,
+            &[],
+            None,
+            now,
+            FRESHNESS
+        ));
+        // A peer with no recorded path is judged like the evaluator judges it:
+        // by endpoint and handshake only.
+        assert!(check(
+            super::TraversalProbeCurrentState {
+                path: None,
+                ..proven
+            },
+            None
+        ));
+        // Any signed candidate counts, not only the first; the port matters.
+        let two_candidates = vec![
+            super::ProbeTraversalCandidate {
+                endpoint: other,
+                priority: 200,
+                source: crate::traversal::CandidateSource::Host,
+                observed_at_unix: 0,
+            },
+            super::ProbeTraversalCandidate {
+                endpoint: direct,
+                priority: 100,
+                source: crate::traversal::CandidateSource::Host,
+                observed_at_unix: 0,
+            },
+        ];
+        assert!(super::direct_path_proven_without_relay(
+            proven,
+            &two_candidates,
+            None,
+            now,
+            FRESHNESS
+        ));
+        let direct_other_port = SocketEndpoint {
+            port: 51821,
+            ..direct
+        };
+        assert!(!check(
+            super::TraversalProbeCurrentState {
+                endpoint: Some(direct_other_port),
+                ..proven
+            },
+            None
+        ));
     }
 
     #[test]
@@ -37928,6 +39080,250 @@ mod tests {
         assert_eq!(selected.relay_id, expected);
     }
 
+    /// The katana-xnet-1280 defect, daemon side: a relay candidate that is
+    /// this node's own address is refused before anything is programmed.
+    /// MUTANT: make `ensure_relay_candidate_is_not_this_node` return Ok and
+    /// this test fails.
+    #[test]
+    fn a_relay_candidate_that_is_this_node_is_refused() {
+        let own_v4: IpAddr = "198.18.0.7".parse().expect("ip");
+        let own_v6: IpAddr = "2001:db8::7".parse().expect("ip");
+        let interfaces = [own_v4, own_v6];
+        let reflexive: [SocketAddr; 1] = ["203.0.113.9:51820".parse().expect("addr")];
+
+        // Own interface address, any port, v4 and v6.
+        for own in ["198.18.0.7:443", "198.18.0.7:51820", "[2001:db8::7]:443"] {
+            let err = super::ensure_relay_candidate_is_not_this_node(
+                own.parse().expect("addr"),
+                &interfaces,
+                &reflexive,
+            )
+            .expect_err("a relay candidate on our own interface address must be refused");
+            assert!(err.contains("own interface addresses"), "{own}: {err}");
+        }
+        // Our own reflexive address: exact ip:port only.
+        let err = super::ensure_relay_candidate_is_not_this_node(
+            "203.0.113.9:51820".parse().expect("addr"),
+            &interfaces,
+            &reflexive,
+        )
+        .expect_err("our own reflexive transport address must be refused");
+        assert!(err.contains("reflexive"), "{err}");
+
+        // An IPv4-mapped IPv6 spelling of our own address is still us, for
+        // the interface address (any port) and the reflexive address (exact).
+        for mapped in ["[::ffff:198.18.0.7]:443", "[::ffff:203.0.113.9]:51820"] {
+            super::ensure_relay_candidate_is_not_this_node(
+                mapped.parse().expect("addr"),
+                &interfaces,
+                &reflexive,
+            )
+            .expect_err("an IPv4-mapped spelling of our own address must be refused");
+        }
+
+        // The real pass paths: a third party, and a relay behind the SAME NAT
+        // (our public IP, a different port).
+        for third_party in [
+            "203.0.113.77:443",
+            "203.0.113.9:443",
+            "198.18.0.8:443",
+            "[::ffff:203.0.113.9]:443",
+        ] {
+            super::ensure_relay_candidate_is_not_this_node(
+                third_party.parse().expect("addr"),
+                &interfaces,
+                &reflexive,
+            )
+            .unwrap_or_else(|err| panic!("{third_party} is a usable relay: {err}"));
+        }
+        // No known local address: nothing can be refused on that ground.
+        super::ensure_relay_candidate_is_not_this_node(
+            "198.18.0.7:443".parse().expect("addr"),
+            &[],
+            &[],
+        )
+        .expect("with no local address known there is nothing to compare");
+    }
+
+    fn node_owning(addr: &str) -> BTreeMap<String, Vec<IpAddr>> {
+        let mut snapshot = BTreeMap::new();
+        snapshot.insert("eth0".to_owned(), vec![addr.parse().expect("ip")]);
+        snapshot
+    }
+
+    /// The path the first version of this change missed (found in review): a
+    /// node with NO relay client takes the bundle's relay endpoint straight
+    /// from `select_runtime_traversal_endpoints` and programs it. With the
+    /// bundle's relay candidate equal to one of the node's own addresses the
+    /// traversal sync must be refused and no relay path programmed. MUTANT:
+    /// read the endpoints with `select_runtime_traversal_endpoints` directly
+    /// in the sync loop again and this test fails.
+    #[test]
+    fn a_self_relay_candidate_is_refused_when_the_bundle_endpoint_is_programmed_directly() {
+        let relay_addr: SocketAddr = "203.0.113.10:40000".parse().expect("relay addr");
+        let (mut runtime, test_dir) = build_runtime_with_custom_relay(
+            "rustynetd-runtime-self-relay-no-client",
+            relay_addr,
+            "relay-eu-1",
+        );
+        assert!(
+            runtime.relay_client.is_none(),
+            "this is the no-relay-client path"
+        );
+        // The node owns the address the bundle names as its relay.
+        runtime.test_local_host_candidates_snapshot = Some(node_owning("203.0.113.10"));
+
+        runtime.bootstrap();
+
+        let exit_node = NodeId::new("node-exit".to_owned()).expect("node id should parse");
+        // The refusal is reported wherever it struck first: at the bootstrap
+        // apply (the static peer endpoint) or in the traversal sync.
+        let reported = format!(
+            "bootstrap_error={:?} traversal_hint_error={:?}",
+            runtime.bootstrap_error, runtime.traversal_hint_error
+        );
+        assert!(
+            reported.contains("relay candidate is one of this node's own interface addresses"),
+            "the refusal names its reason: {reported}"
+        );
+        assert_eq!(
+            runtime.controller.managed_peer_endpoint(&exit_node),
+            None,
+            "the refused bundle must not program any endpoint for the peer: {reported}"
+        );
+        assert_ne!(
+            runtime.controller.peer_path(&exit_node),
+            Some(PathMode::Relay),
+            "no relay path may be programmed to the node's own address"
+        );
+        assert_ne!(
+            runtime.controller.managed_peer_endpoint(&exit_node),
+            Some(SocketEndpoint {
+                addr: relay_addr.ip(),
+                port: relay_addr.port(),
+            }),
+            "the node's own address must not become the peer endpoint"
+        );
+        let _ = std::fs::remove_dir_all(test_dir);
+    }
+
+    /// Same refusal on the relay-client path, and the real pass path: the
+    /// same bundle on a node that does NOT own the relay address is not
+    /// refused on this ground.
+    #[test]
+    fn a_self_relay_candidate_is_refused_on_the_relay_client_path_and_a_third_party_is_not() {
+        let relay_addr: SocketAddr = "203.0.113.10:40000".parse().expect("relay addr");
+        let candidate = TraversalCandidate {
+            candidate_type: TraversalCandidateType::Relay,
+            endpoint: relay_addr,
+            relay_id: Some("relay-eu-1".to_owned()),
+            priority: 20,
+        };
+
+        let (mut own, own_dir) = build_runtime_with_custom_relay(
+            "rustynetd-runtime-self-relay-client",
+            relay_addr,
+            "relay-eu-1",
+        );
+        own.local_host_candidates = node_owning("203.0.113.10");
+        let err = own
+            .select_relay_candidate_for_this_node(std::slice::from_ref(&candidate))
+            .expect_err("the relay-client selector refuses the node's own address");
+        assert!(err.contains("own interface addresses"), "{err}");
+        let err = own
+            .runtime_traversal_endpoints(std::slice::from_ref(&candidate))
+            .expect_err("the bundle-endpoint accessor refuses it too");
+        assert!(err.contains("own interface addresses"), "{err}");
+        // The node's own reflexive address is refused only on the exact port.
+        own.local_host_candidates = node_owning("192.0.2.50");
+        own.local_stun_candidates = vec![relay_addr];
+        let err = own
+            .runtime_traversal_endpoints(std::slice::from_ref(&candidate))
+            .expect_err("our own reflexive ip:port is refused");
+        assert!(err.contains("reflexive"), "{err}");
+        own.local_stun_candidates = vec!["203.0.113.10:40001".parse().expect("addr")];
+        own.runtime_traversal_endpoints(std::slice::from_ref(&candidate))
+            .expect("a relay behind the same NAT on another port is usable");
+        let _ = std::fs::remove_dir_all(own_dir);
+
+        let (mut other, other_dir) = build_runtime_with_custom_relay(
+            "rustynetd-runtime-third-party-relay",
+            relay_addr,
+            "relay-eu-1",
+        );
+        other.local_host_candidates = node_owning("192.0.2.50");
+        let endpoints = other
+            .runtime_traversal_endpoints(std::slice::from_ref(&candidate))
+            .expect("a third-party relay is not refused");
+        assert_eq!(
+            endpoints.1,
+            Some(SocketEndpoint {
+                addr: relay_addr.ip(),
+                port: relay_addr.port(),
+            })
+        );
+        other
+            .select_relay_candidate_for_this_node(std::slice::from_ref(&candidate))
+            .expect("the relay-client selector accepts a third-party relay")
+            .expect("and selects it");
+        let _ = std::fs::remove_dir_all(other_dir);
+    }
+
+    /// No runtime code reads a relay endpoint from a bundle except through the
+    /// two node-aware accessors: the raw selectors each have exactly one
+    /// production caller, and it is the accessor.
+    #[test]
+    fn no_runtime_path_reads_a_bundle_relay_endpoint_without_the_self_refusal() {
+        let source = include_str!("daemon.rs");
+        let code = &source[..source
+            .find("\n#[cfg(all(test, not(windows)))]\nmod tests {")
+            .expect("test module marker")];
+        assert_eq!(
+            code.matches("select_runtime_traversal_endpoints(").count(),
+            2,
+            "definition + runtime_traversal_endpoints; no other caller"
+        );
+        assert_eq!(
+            code.matches("self.runtime_traversal_endpoints(&bundle.bundle.candidates)?")
+                .count(),
+            2,
+            "the traversal sync and the static endpoint both use the accessor"
+        );
+        assert_eq!(
+            code.matches("select_runtime_relay_candidate_with_verified_fleet(")
+                .count(),
+            3,
+            "definition + node-aware selector + cfg(test) wrapper; no other caller"
+        );
+        assert_eq!(
+            code.matches("self.select_relay_candidate_for_this_node(&bundle.bundle.candidates)?")
+                .count(),
+            2,
+            "session refresh and endpoint resolution both use the node-aware selector"
+        );
+        assert_eq!(
+            code.matches("self.ensure_relay_endpoint_is_not_this_node(")
+                .count(),
+            2,
+            "both accessors apply the refusal"
+        );
+        // The node's own addresses are refreshed immediately before each of
+        // the two applies that turn a bundle endpoint into a peer endpoint.
+        assert_eq!(
+            code.matches(
+                "self.refresh_local_host_candidates_for_traversal();\n        let peers = match self.apply_traversal_authority_to_peers("
+            )
+            .count()
+                + code
+                    .matches(
+                        "self.refresh_local_host_candidates_for_traversal();\n            let peers = match self.apply_traversal_authority_to_peers("
+                    )
+                    .count(),
+            2,
+            "bootstrap apply and reconcile apply both refresh first"
+        );
+    }
+
     #[test]
     fn runtime_relay_candidate_rejects_ambiguous_relay_id_label() {
         let candidate = TraversalCandidate {
@@ -37942,6 +39338,39 @@ mod tests {
         let err = select_runtime_relay_candidate(&[candidate])
             .expect_err("ambiguous relay id must be rejected");
         assert!(err.contains("relay candidate relay_id"));
+    }
+
+    /// An IPv4-mapped IPv6 spelling of a loopback, private, link-local, CGNAT
+    /// or unspecified IPv4 address is refused by both candidate address
+    /// validators, exactly like the plain IPv4 form; a mapped PUBLIC address
+    /// stays acceptable. MUTANT: classify the raw address again and the
+    /// mapped forms pass.
+    #[test]
+    fn ipv4_mapped_candidate_addresses_are_held_to_the_ipv4_rules() {
+        for mapped in [
+            "[::ffff:127.0.0.1]:443",
+            "[::ffff:10.0.0.10]:443",
+            "[::ffff:192.168.1.5]:443",
+            "[::ffff:169.254.1.1]:443",
+            "[::ffff:100.64.0.10]:443",
+            "[::ffff:0.0.0.0]:443",
+        ] {
+            let endpoint: SocketAddr = mapped.parse().expect("mapped addr");
+            super::validate_runtime_relay_candidate_endpoint(endpoint)
+                .expect_err("a mapped unsafe address must be refused at runtime");
+            super::validate_traversal_candidate_ip(TraversalCandidateType::Relay, endpoint.ip(), 0)
+                .expect_err("a mapped unsafe address must be refused at bundle parse");
+        }
+        let public: SocketAddr = "[::ffff:203.0.113.77]:443".parse().expect("mapped addr");
+        super::validate_runtime_relay_candidate_endpoint(public)
+            .expect("a mapped public address is the same as its IPv4 form");
+        super::validate_traversal_candidate_ip(TraversalCandidateType::Relay, public.ip(), 0)
+            .expect("a mapped public relay address parses");
+        // Native IPv6 rules are unchanged.
+        super::validate_runtime_relay_candidate_endpoint(
+            "[2001:db8::1]:443".parse().expect("v6 addr"),
+        )
+        .expect("a global IPv6 relay stays acceptable");
     }
 
     #[test]

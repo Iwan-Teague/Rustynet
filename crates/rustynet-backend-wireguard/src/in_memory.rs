@@ -555,6 +555,20 @@ impl TunnelBackend for WireguardBackend {
         timeout: Duration,
     ) -> Result<AuthoritativeTransportResponse, BackendError> {
         self.ensure_running()?;
+        // Same rule as both transport-owning backends
+        // (`reject_round_trip_target`): a round trip aimed at a configured
+        // peer's endpoint is refused before anything is sent. Without it this
+        // double accepted a relay hello the real backends refuse, and the
+        // daemon's relay tests could not see that defect (katana-xnet-1467).
+        if self
+            .peers
+            .values()
+            .any(|peer| SocketAddr::new(peer.endpoint.addr, peer.endpoint.port) == remote_addr)
+        {
+            return Err(BackendError::invalid_input(
+                "in-memory authoritative transport round trip target matches a configured peer endpoint",
+            ));
+        }
         let Some(transport) = self.authoritative_transport.as_mut() else {
             return Err(self.authoritative_transport_unavailable_error("round trip"));
         };
@@ -694,6 +708,49 @@ mod tests {
         assert_eq!(stats.peer_count, 1);
 
         backend.shutdown().expect("shutdown should succeed");
+    }
+
+    /// The rule both transport-owning backends enforce, on the double the
+    /// daemon tests run against: a round trip to a configured peer endpoint is
+    /// refused, nothing is recorded as sent and the scripted reply is not
+    /// consumed; removing the peer lifts the refusal. MUTANT: drop the check
+    /// and the first assertion fails.
+    #[test]
+    fn in_memory_backend_round_trip_refuses_a_configured_peer_endpoint() {
+        let mut backend = WireguardBackend::default();
+        backend.start(runtime_context()).expect("backend starts");
+        let peer = sample_peer("peer-on-target");
+        let target = SocketAddr::new(peer.endpoint.addr, peer.endpoint.port);
+        backend
+            .configure_peer(peer.clone())
+            .expect("peer configures");
+        backend.script_authoritative_round_trip_for_test(Ok(AuthoritativeTransportResponse {
+            local_addr: SocketAddr::from(([127, 0, 0, 1], 51_820)),
+            remote_addr: target,
+            payload: b"reply".to_vec(),
+        }));
+
+        let err = backend
+            .authoritative_transport_round_trip(target, b"hello", Duration::from_millis(250))
+            .expect_err("a round trip to a configured peer endpoint must be refused");
+        assert_eq!(err.kind, BackendErrorKind::InvalidInput);
+        assert!(
+            err.to_string()
+                .contains("round trip target matches a configured peer endpoint"),
+            "{err}"
+        );
+        assert!(
+            backend
+                .recorded_authoritative_transport_operations_for_test()
+                .is_empty(),
+            "a refused round trip sends nothing"
+        );
+
+        backend.remove_peer(&peer.node_id).expect("peer removes");
+        let response = backend
+            .authoritative_transport_round_trip(target, b"hello", Duration::from_millis(250))
+            .expect("the scripted reply was kept for the first allowed round trip");
+        assert_eq!(response.payload, b"reply".to_vec());
     }
 
     #[test]

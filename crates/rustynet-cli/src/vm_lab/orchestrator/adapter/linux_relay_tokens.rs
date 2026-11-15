@@ -711,9 +711,45 @@ pub fn teardown_relay_token_spool(conn: &NodeConnection) -> Result<(), AdapterEr
     Ok(())
 }
 
+/// Where the cross-network relay stage keeps the bounded, header-only packet
+/// view of the relay control port that it starts on each node just before the
+/// enforce step (written by root under `umask 077`, so mode 0600; bounded in
+/// time and in packets by the command that writes it). The failure evidence
+/// reads it; node cleanup removes it.
+pub const RELAY_HELLO_VIEW_FILE: &str = "/tmp/rn_relay_hello_view.txt";
+
+fn cmd_remove_relay_hello_view() -> Result<RemoteCommand, AdapterError> {
+    argv(
+        "linux relay hello view removal",
+        &["sudo", "-n", "rm", "-f", "--", RELAY_HELLO_VIEW_FILE],
+    )
+}
+
+/// Remove the relay stage's hello-time packet view ([`RELAY_HELLO_VIEW_FILE`]).
+/// `rm -f`: a node that never had one is a no-op. Meant to be called best-effort
+/// by the node cleanup, which must not stop for a diagnostics file.
+pub fn remove_relay_hello_view(conn: &NodeConnection) -> Result<(), AdapterError> {
+    let rm = cmd_remove_relay_hello_view()?;
+    ssh::run_remote(conn, rm.as_str(), SHORT_TIMEOUT)?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The hello-time packet view is removed with one exact, root `rm -f` of
+    /// its own file and nothing else. MUTANTS: another path, `-r`, a wildcard,
+    /// no `sudo`.
+    #[test]
+    fn the_hello_view_removal_is_one_exact_rm_of_its_own_file() {
+        assert_eq!(RELAY_HELLO_VIEW_FILE, "/tmp/rn_relay_hello_view.txt");
+        let cmd = cmd_remove_relay_hello_view().expect("cmd");
+        assert_eq!(
+            cmd.as_str(),
+            "'sudo' '-n' 'rm' '-f' '--' '/tmp/rn_relay_hello_view.txt'"
+        );
+    }
 
     #[test]
     fn constants_match_the_daemon_contract() {

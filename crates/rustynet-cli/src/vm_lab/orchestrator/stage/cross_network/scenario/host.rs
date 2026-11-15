@@ -152,6 +152,29 @@ pub trait ScenarioHost {
     }
 }
 
+/// The remote argv [`ScenarioHost::capture_node_status`] runs on the guest.
+///
+/// It runs as ROOT (`sudo -n`), like every other status read the scenarios
+/// make: the daemon socket is not readable by the ssh user. Without the
+/// prefix the capture is `error [generic_failure (1)]: daemon unreachable:
+/// inspect daemon socket failed (...): Permission denied`, which the caller
+/// rightly reads as "unparseable" and refuses on, so
+/// `cross_network_traversal_adversarial` could never get past its baseline
+/// check (katana-xnet-1461). `sudo -n` never prompts: a guest without
+/// passwordless sudo fails here, it is not waited on.
+fn node_status_remote_argv(socket_path: &str) -> Vec<String> {
+    vec![
+        "sudo".to_owned(),
+        "-n".to_owned(),
+        "timeout".to_owned(),
+        "15".to_owned(),
+        "env".to_owned(),
+        format!("RUSTYNET_DAEMON_SOCKET={socket_path}"),
+        super::REMOTE_RUSTYNET_BIN.to_owned(),
+        "status".to_owned(),
+    ]
+}
+
 /// The pinned `known_hosts` file the orchestrator trusts, with its digest.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PinnedKnownHosts {
@@ -440,16 +463,9 @@ impl ScenarioHost for LocalScenarioHost {
             command.arg("-l").arg(user);
         }
         command
-            .args([
-                "--",
-                host.as_str(),
-                "timeout",
-                "15",
-                "env",
-                &format!("RUSTYNET_DAEMON_SOCKET={socket_path}"),
-                super::REMOTE_RUSTYNET_BIN,
-                "status",
-            ])
+            .arg("--")
+            .arg(host.as_str())
+            .args(node_status_remote_argv(socket_path))
             .output()
             .map_err(|err| format!("ssh status capture from {target} failed to start: {err}"))
             .map(|output| String::from_utf8_lossy(&output.stdout).to_string())
@@ -944,5 +960,39 @@ mod validator_stage_log_tests {
         let content = std::fs::read_to_string(&log).expect("read log");
         assert!(content.contains("policy_reject"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod node_status_capture_tests {
+    use super::node_status_remote_argv;
+    use crate::ops_live_lab_orchestrator::baseline_status_is_fail_closed;
+
+    /// katana-xnet-1461: the capture ran as the ssh user and could not open
+    /// the daemon socket. It must run as root, without a prompt, bounded.
+    #[test]
+    fn the_status_capture_runs_as_root_without_a_prompt_and_bounded() {
+        let argv = node_status_remote_argv("/run/rustynet/rustynetd.sock");
+        assert_eq!(&argv[..2], ["sudo", "-n"], "{argv:?}");
+        assert_eq!(&argv[2..4], ["timeout", "15"], "{argv:?}");
+        assert!(
+            argv.contains(&"RUSTYNET_DAEMON_SOCKET=/run/rustynet/rustynetd.sock".to_owned()),
+            "{argv:?}"
+        );
+        assert_eq!(
+            &argv[argv.len() - 2..],
+            [super::super::REMOTE_RUSTYNET_BIN, "status"],
+            "{argv:?}"
+        );
+    }
+
+    /// The refusal that exposed the defect stays a refusal: the verbatim text
+    /// an unprivileged capture produced in katana-xnet-1461 is never a healthy
+    /// baseline. The fix is to ask as root, not to accept this answer.
+    #[test]
+    fn the_unprivileged_capture_text_is_not_a_healthy_baseline() {
+        let captured = "error [generic_failure (1)]: daemon unreachable: inspect daemon socket failed (/run/rustynet/rustynetd.sock): Permission denied (os error 13)";
+        assert!(baseline_status_is_fail_closed(captured));
+        assert!(baseline_status_is_fail_closed(""));
     }
 }

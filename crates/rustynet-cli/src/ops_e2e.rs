@@ -3424,6 +3424,35 @@ fn issue_relay_session_token_artifacts(
     })
 }
 
+/// Test seam for the lab harness: run the REAL env-file parser, request
+/// parser and token mint on an env-file body the harness rendered, and return
+/// each minted file name with the (node, peer) pair it was minted for. A
+/// harness that writes a pair the control plane refuses fails here, instead of
+/// on the first lab run that reaches the relay stage.
+#[cfg(test)]
+pub(crate) fn mint_relay_tokens_from_env_text_for_test(
+    env_text: &str,
+    issued_at_unix: u64,
+) -> Result<Vec<(String, String, String)>, String> {
+    let values = parse_simple_env_content(env_text, "relay token env file")?;
+    let request = parse_relay_token_issue_request(&values)?;
+    let nodes = parse_generic_nodes(request.nodes_spec.as_str())?;
+    let allow = parse_generic_allow_specs(request.allow_spec.as_str())?;
+    let artifacts =
+        issue_relay_session_token_artifacts(&[7u8; 32], &nodes, &allow, &request, issued_at_unix)?;
+    let per_pair = usize::try_from(request.tokens_per_pair)
+        .map_err(|err| format!("tokens per pair does not fit usize: {err}"))?;
+    Ok(artifacts
+        .tokens
+        .iter()
+        .enumerate()
+        .map(|(index, token)| {
+            let (node, peer) = request.pairs[index / per_pair].clone();
+            (token.file_name.clone(), node, peer)
+        })
+        .collect())
+}
+
 /// `ops e2e-issue-relay-session-tokens-from-env`: mint short-lived, one-use
 /// relay session tokens for the preissued token spool
 /// (`RUSTYNET_RELAY_SESSION_TOKEN_SPOOL_DIR`) of the named nodes. Runs where the

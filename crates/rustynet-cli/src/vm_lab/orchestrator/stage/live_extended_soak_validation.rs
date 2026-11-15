@@ -82,34 +82,160 @@ impl OrchestrationStage for LiveExtendedSoakValidationStage {
         {
             return skip;
         }
-        match run_extended_soak(ctx) {
-            Ok(()) => match verify_report_artifact(&ctx.report_dir) {
-                Ok(()) => StageOutcome::Passed,
-                Err(e) => StageOutcome::Failed(e),
-            },
+        let soak = clear_stale_soak_substep_reports(&ctx.report_dir)
+            .and_then(|()| run_extended_soak(ctx))
+            .and_then(|()| write_soak_report(&ctx.report_dir))
+            .and_then(|()| verify_report_artifact(&ctx.report_dir));
+        match soak {
+            Ok(()) => StageOutcome::Passed,
             Err(err) => StageOutcome::Failed(err),
         }
     }
 }
 
-/// QH-83: the soak's pass verdict rests on the final substep's report, the
-/// reboot-recovery JSON. Substeps are sequential and exit-gated, so on every
-/// `Passed` path that artifact exists; verify it is present and non-empty
-/// before recording the pass, and fail the stage (never a best-effort note)
-/// when it is not.
-const REBOOT_RECOVERY_REPORT_RELATIVE: &str = "live_linux_reboot_recovery_report.json";
+/// QH-83: the soak's pass witness is the soak's OWN report, a manifest naming
+/// every substep and the report each one wrote.
+///
+/// It used to be `live_linux_reboot_recovery_report.json`, the report of the
+/// soak's FINAL substep, checked for presence only. That witness says "the
+/// last binary wrote a file"; it does not name the soak, says nothing about
+/// the three substeps before it, and a file of that name left in the report
+/// directory by an earlier invocation satisfied it. The manifest is written
+/// only after every substep returned success AND every substep report exists
+/// and is non-empty, and the substep reports are cleared before the first
+/// substep runs so none can be inherited.
+const SOAK_REPORT_RELATIVE: &str = "extended_soak_report.json";
 
-fn verify_report_artifact(report_dir: &Path) -> Result<(), String> {
-    let path = report_dir.join(REBOOT_RECOVERY_REPORT_RELATIVE);
+/// The soak's substeps in execution order: manifest name and the report file
+/// (relative to the report dir) the substep binary writes via `--report-path`.
+const SOAK_SUBSTEPS: [(&str, &str); 4] = [
+    (
+        "pre_reboot_two_hop",
+        "live_linux_two_hop_soak_pre_reboot_report.json",
+    ),
+    ("exit_handoff", "live_linux_exit_handoff_soak_report.json"),
+    ("lan_toggle", "live_linux_lan_toggle_soak_report.json"),
+    ("reboot_recovery", "live_linux_reboot_recovery_report.json"),
+];
+
+/// Remove every substep report a previous invocation may have left in this
+/// report directory. A report that cannot be removed fails the stage: the
+/// manifest could otherwise list a file this run did not write.
+fn clear_stale_soak_substep_reports(report_dir: &Path) -> Result<(), String> {
+    for (name, relative) in SOAK_SUBSTEPS {
+        let path = report_dir.join(relative);
+        if let Err(err) = std::fs::remove_file(&path)
+            && err.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(format!(
+                "extended soak: stale {name} report {} could not be cleared before the soak: {err}",
+                path.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Size of one substep's report, or why it is not evidence.
+fn soak_substep_report_len(report_dir: &Path, name: &str, relative: &str) -> Result<u64, String> {
+    let path = report_dir.join(relative);
     match std::fs::metadata(&path) {
-        Ok(meta) if meta.is_file() && meta.len() > 0 => Ok(()),
+        Ok(meta) if meta.is_file() && meta.len() > 0 => Ok(meta.len()),
         Ok(_) => Err(format!(
-            "extended soak witness artifact {REBOOT_RECOVERY_REPORT_RELATIVE} is not a non-empty regular file"
+            "extended soak substep {name}: report {relative} is not a non-empty regular file"
         )),
         Err(err) => Err(format!(
-            "extended soak witness artifact {REBOOT_RECOVERY_REPORT_RELATIVE} missing or unreadable: {err}"
+            "extended soak substep {name}: report {relative} missing or unreadable: {err}"
         )),
     }
+}
+
+/// Write the soak manifest. Called only after every substep binary returned
+/// success; refuses when any substep's own report is absent or empty.
+fn write_soak_report(report_dir: &Path) -> Result<(), String> {
+    let mut substeps = Vec::new();
+    for (name, relative) in SOAK_SUBSTEPS {
+        let bytes = soak_substep_report_len(report_dir, name, relative)?;
+        substeps.push(serde_json::json!({
+            "name": name,
+            "status": "pass",
+            "report": relative,
+            "report_bytes": bytes,
+        }));
+    }
+    let payload = serde_json::json!({
+        "schema_version": 1,
+        "mode": "extended_soak",
+        "status": "pass",
+        "substeps": substeps,
+    });
+    let body = serde_json::to_string_pretty(&payload)
+        .map_err(|err| format!("serialise extended soak report failed: {err}"))?;
+    let path = report_dir.join(SOAK_REPORT_RELATIVE);
+    std::fs::write(&path, body)
+        .map_err(|err| format!("write extended soak report {}: {err}", path.display()))
+}
+
+/// Content check behind the soak's PASS: the manifest must be the soak's
+/// report (`mode`), say `pass`, list exactly [`SOAK_SUBSTEPS`] in order each
+/// with status `pass`, and every listed substep report must still be a
+/// non-empty file. Presence of the manifest alone proves nothing.
+fn verify_report_artifact(report_dir: &Path) -> Result<(), String> {
+    let path = report_dir.join(SOAK_REPORT_RELATIVE);
+    let raw = std::fs::read_to_string(&path).map_err(|err| {
+        format!(
+            "extended soak witness artifact {SOAK_REPORT_RELATIVE} missing or unreadable: {err}"
+        )
+    })?;
+    let value: serde_json::Value = serde_json::from_str(&raw).map_err(|err| {
+        format!("extended soak witness artifact {SOAK_REPORT_RELATIVE} is not valid JSON: {err}")
+    })?;
+    let field = |key: &str| value.get(key).and_then(|v| v.as_str()).unwrap_or_default();
+    if field("mode") != "extended_soak" || field("status") != "pass" {
+        return Err(format!(
+            "extended soak witness artifact {SOAK_REPORT_RELATIVE} is not a passing extended_soak report (mode={:?}, status={:?})",
+            field("mode"),
+            field("status")
+        ));
+    }
+    let listed: Vec<(String, String, String)> = value
+        .get("substeps")
+        .and_then(|v| v.as_array())
+        .map(|entries| {
+            entries
+                .iter()
+                .map(|entry| {
+                    let text = |key: &str| {
+                        entry
+                            .get(key)
+                            .and_then(|v| v.as_str())
+                            .unwrap_or_default()
+                            .to_owned()
+                    };
+                    (text("name"), text("status"), text("report"))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let expected: Vec<(String, String, String)> = SOAK_SUBSTEPS
+        .iter()
+        .map(|(name, relative)| {
+            (
+                (*name).to_owned(),
+                "pass".to_owned(),
+                (*relative).to_owned(),
+            )
+        })
+        .collect();
+    if listed != expected {
+        return Err(format!(
+            "extended soak witness artifact {SOAK_REPORT_RELATIVE} does not list every substep as passed, in order: got {listed:?}"
+        ));
+    }
+    for (name, relative) in SOAK_SUBSTEPS {
+        soak_substep_report_len(report_dir, name, relative)?;
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone)]
@@ -307,6 +433,8 @@ fn run_extended_soak(ctx: &OrchestrationContext) -> Result<(), String> {
                 node_id_for_alias(ctx, &second_client.alias)?,
                 "--ssh-allow-cidrs".to_owned(),
                 ssh_allow_cidrs,
+                SOAK_REBOOT_TWO_HOP_ARGS[0].to_owned(),
+                SOAK_REBOOT_TWO_HOP_ARGS[1].to_owned(),
                 "--report-path".to_owned(),
                 ctx.report_dir
                     .join("live_linux_reboot_recovery_report.json")
@@ -319,6 +447,13 @@ fn run_extended_soak(ctx: &OrchestrationContext) -> Result<(), String> {
         &reboot_recovery_log,
     )
 }
+
+/// The soak always drives the full five-node topology, so its reboot-recovery
+/// substep REQUIRES the nested two-hop sub-checks: the binary then refuses an
+/// incomplete two-hop topology up front and can only report them `pass` or
+/// `fail`. Without the declaration a dropped entry / second-client argument
+/// would silently turn both sub-checks into `skipped` inside a passing soak.
+const SOAK_REBOOT_TWO_HOP_ARGS: [&str; 2] = ["--two-hop", "required"];
 
 fn cargo_bin_command(bin: &str, extra_args: Vec<String>) -> Command {
     let mut command = Command::new("cargo");
@@ -500,14 +635,193 @@ mod tests {
         use crate::vm_lab::orchestrator::stage::StageEvidence;
         assert_eq!(
             StageId::LiveExtendedSoakValidation.evidence(),
-            StageEvidence::File(REBOOT_RECOVERY_REPORT_RELATIVE)
+            StageEvidence::File(SOAK_REPORT_RELATIVE)
         );
+        // The soak's witness is its own report, never a substep's and never
+        // another stage's (the reboot-recovery stage declares its own file).
+        assert_eq!(SOAK_REPORT_RELATIVE, "extended_soak_report.json");
+        assert!(
+            SOAK_SUBSTEPS
+                .iter()
+                .all(|(_, relative)| *relative != SOAK_REPORT_RELATIVE)
+        );
+        assert_ne!(
+            StageId::LiveExtendedSoakValidation.evidence(),
+            StageId::LiveRebootRecoveryValidation.evidence()
+        );
+    }
+
+    fn soak_witness_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "soak_witness_{label}_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        dir
+    }
+
+    /// The old witness was the FINAL substep's report, presence only. With
+    /// just that file in the directory the soak must not be able to pass.
+    /// MUTANT: restore the presence check on
+    /// `live_linux_reboot_recovery_report.json` and this test fails.
+    #[test]
+    fn the_final_substep_report_alone_is_not_a_soak_witness() {
+        let dir = soak_witness_dir("final_only");
+        std::fs::write(
+            dir.join("live_linux_reboot_recovery_report.json"),
+            b"{\"status\":\"pass\"}",
+        )
+        .expect("write reboot report");
+        let err = super::write_soak_report(&dir)
+            .expect_err("three substep reports are missing: no manifest");
+        assert!(err.contains("pre_reboot_two_hop"), "{err}");
+        assert!(!dir.join(SOAK_REPORT_RELATIVE).exists());
+        let err = super::verify_report_artifact(&dir).expect_err("no manifest, no pass");
+        assert!(err.contains(SOAK_REPORT_RELATIVE), "{err}");
+        std::fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    /// The real PASS path, and what breaks it: every substep report present
+    /// gives a manifest that verifies; an empty or later-removed substep
+    /// report, a manifest that drops, reorders or fails a substep, or one that
+    /// is not the soak's report, do not.
+    #[test]
+    fn the_soak_manifest_passes_only_with_every_substep_report() {
+        let dir = soak_witness_dir("manifest");
+        for (_, relative) in SOAK_SUBSTEPS {
+            std::fs::write(dir.join(relative), b"{\"status\":\"pass\"}").expect("substep report");
+        }
+        super::write_soak_report(&dir).expect("all four substep reports present");
+        super::verify_report_artifact(&dir).expect("a complete manifest is a pass witness");
+        let manifest = std::fs::read_to_string(dir.join(SOAK_REPORT_RELATIVE)).expect("manifest");
+        for (name, relative) in SOAK_SUBSTEPS {
+            assert!(
+                manifest.contains(name) && manifest.contains(relative),
+                "{manifest}"
+            );
+        }
+
+        // A substep report that vanished or was truncated after the manifest.
+        std::fs::write(dir.join(SOAK_SUBSTEPS[1].1), b"").expect("truncate");
+        let err = super::verify_report_artifact(&dir).expect_err("empty substep report");
+        assert!(err.contains("exit_handoff"), "{err}");
+        assert!(
+            super::write_soak_report(&dir).is_err(),
+            "an empty report is not evidence"
+        );
+        std::fs::write(dir.join(SOAK_SUBSTEPS[1].1), b"{}").expect("restore");
+
+        // Tampered manifests.
+        let good: serde_json::Value = serde_json::from_str(&manifest).expect("json");
+        let mut dropped = good.clone();
+        dropped["substeps"].as_array_mut().expect("array").remove(2);
+        let mut failed = good.clone();
+        failed["substeps"][0]["status"] = serde_json::json!("fail");
+        let mut skipped = good.clone();
+        skipped["substeps"][3]["status"] = serde_json::json!("skipped");
+        let mut reordered = good.clone();
+        reordered["substeps"]
+            .as_array_mut()
+            .expect("array")
+            .swap(0, 1);
+        let mut wrong_mode = good.clone();
+        wrong_mode["mode"] = serde_json::json!("live_linux_reboot_recovery");
+        let mut not_pass = good.clone();
+        not_pass["status"] = serde_json::json!("fail");
+        for (label, tampered) in [
+            ("dropped substep", dropped),
+            ("failed substep", failed),
+            ("skipped substep", skipped),
+            ("reordered substeps", reordered),
+            ("another stage's report", wrong_mode),
+            ("failing soak", not_pass),
+        ] {
+            std::fs::write(dir.join(SOAK_REPORT_RELATIVE), tampered.to_string()).expect("write");
+            assert!(
+                super::verify_report_artifact(&dir).is_err(),
+                "{label} must not verify"
+            );
+        }
+        std::fs::write(dir.join(SOAK_REPORT_RELATIVE), b"not json").expect("write");
+        assert!(super::verify_report_artifact(&dir).is_err());
+        std::fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    /// Substep reports left by an earlier invocation in the same report
+    /// directory are removed before the soak runs, so the manifest can only
+    /// list reports this run wrote.
+    #[test]
+    fn stale_substep_reports_are_cleared_before_the_soak() {
+        let dir = soak_witness_dir("stale");
+        for (_, relative) in SOAK_SUBSTEPS {
+            std::fs::write(dir.join(relative), b"{\"status\":\"pass\"}").expect("stale report");
+        }
+        super::clear_stale_soak_substep_reports(&dir).expect("clear");
+        for (_, relative) in SOAK_SUBSTEPS {
+            assert!(!dir.join(relative).exists(), "{relative} must be gone");
+        }
+        // Nothing to clear is fine; a report that cannot be removed is not.
+        super::clear_stale_soak_substep_reports(&dir).expect("idempotent");
+        std::fs::create_dir(dir.join(SOAK_SUBSTEPS[0].1)).expect("a directory in the way");
+        let err = super::clear_stale_soak_substep_reports(&dir)
+            .expect_err("an unremovable stale report fails the stage");
+        assert!(err.contains("pre_reboot_two_hop"), "{err}");
+        assert!(super::write_soak_report(&dir).is_err());
+        std::fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    /// The soak's reboot substep declares its two-hop sub-checks required.
+    /// MUTANT: drop the two argv entries and this test fails.
+    #[test]
+    fn the_soak_reboot_substep_requires_its_two_hop_sub_checks() {
+        assert_eq!(SOAK_REBOOT_TWO_HOP_ARGS, ["--two-hop", "required"]);
+        let production = crate::vm_lab::implementation_source_slice(include_str!(
+            "live_extended_soak_validation.rs"
+        ))
+        .expect("live_extended_soak_validation.rs implementation slice must parse");
+        let reboot_substep = &production[production
+            .find("\"extended_soak reboot recovery\"")
+            .expect("the reboot substep exists")..];
+        let report_arg = reboot_substep
+            .find("\"--report-path\".to_owned()")
+            .expect("the reboot substep passes a report path");
+        let declared = reboot_substep
+            .find("SOAK_REBOOT_TWO_HOP_ARGS[0].to_owned(),\n                SOAK_REBOOT_TWO_HOP_ARGS[1].to_owned(),")
+            .expect("the reboot substep passes the two-hop declaration");
+        assert!(
+            declared < report_arg,
+            "the declaration is part of the reboot substep argv"
+        );
+    }
+
+    /// Source pin on the order the stage enforces (it spawns cargo, so the
+    /// sequence itself is not unit-reachable): clear, run, write, verify.
+    #[test]
+    fn the_stage_clears_runs_writes_and_verifies_in_that_order() {
+        let production = crate::vm_lab::implementation_source_slice(include_str!(
+            "live_extended_soak_validation.rs"
+        ))
+        .expect("live_extended_soak_validation.rs implementation slice must parse");
+        let position = |needle: &str| {
+            production
+                .find(needle)
+                .unwrap_or_else(|| panic!("`{needle}` must be in the stage"))
+        };
+        let clear = position("clear_stale_soak_substep_reports(&ctx.report_dir)");
+        let run = position(".and_then(|()| run_extended_soak(ctx))");
+        let write = position(".and_then(|()| write_soak_report(&ctx.report_dir))");
+        let verify = position(".and_then(|()| verify_report_artifact(&ctx.report_dir))");
+        assert!(clear < run && run < write && write < verify);
     }
 
     #[test]
     fn live_extended_soak_pass_without_report_artifact_is_fatal() {
-        // QH-83: a `Passed` verdict with no reboot-recovery report must be
-        // impossible — the verifier fails closed and names the artifact.
+        // QH-83: a `Passed` verdict with no soak report must be impossible —
+        // the verifier fails closed and names the artifact.
         let dir = std::env::temp_dir().join(format!(
             "soak_witness_missing_{}_{}",
             std::process::id(),
@@ -518,7 +832,7 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).expect("temp dir");
         let err = super::verify_report_artifact(&dir).expect_err("missing artifact must fail");
-        assert!(err.contains(REBOOT_RECOVERY_REPORT_RELATIVE), "{err}");
+        assert!(err.contains(SOAK_REPORT_RELATIVE), "{err}");
         std::fs::remove_dir_all(&dir).expect("cleanup");
     }
 
@@ -707,9 +1021,16 @@ mod tests {
         let guard = execute_body
             .find("substrate_blind_exit_conflict_skip(")
             .expect("the substrate guard must exist");
+        // The soak sequence starts by clearing stale substep reports, then
+        // runs the substeps: the guard must precede both, so a typed skip
+        // neither deletes earlier evidence nor spawns a substep.
         let run = execute_body
-            .find("match run_extended_soak(ctx)")
-            .expect("the soak run must exist");
+            .find("clear_stale_soak_substep_reports(&ctx.report_dir)")
+            .expect("the soak sequence must exist");
+        assert!(
+            execute_body[run..].contains(".and_then(|()| run_extended_soak(ctx))"),
+            "the soak run must follow the stale-report clear"
+        );
         assert!(
             complete < guard && guard < run,
             "the substrate guard ({guard}) must follow the topology skip ({complete}) and \

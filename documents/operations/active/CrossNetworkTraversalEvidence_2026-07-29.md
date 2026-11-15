@@ -339,6 +339,9 @@ fail-closed reasoning, but it means **NAT traversal is only possible on a usersp
 backend**. Both Ubuntu nodes had to be switched to
 `linux-wireguard-userspace-shared` for this run.
 
+Decided 2026-11-13 (owner, TODO L24): NAT traversal and relay stay userspace-backend only on
+Linux; `documents/Requirements.md` section 3.2 says so. The kernel backend is unchanged.
+
 ---
 
 ## 4c. Same-network regression validation of every fix (2026-07-30)

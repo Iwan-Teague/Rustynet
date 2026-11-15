@@ -1742,6 +1742,12 @@ printf '%s|%s|%s|%s|%s|%s|%s|%s|%s|%s' \
         assert!(BOOTSTRAP_SCRIPT.contains("wireguard-tools tar gzip tcpdump iputils"));
         assert!(BOOTSTRAP_SCRIPT.contains("tcpdump iputils-ping"));
         assert!(BOOTSTRAP_SCRIPT.contains("gzip tcpdump ping"));
+        // conntrack: installed on both package families and REQUIRED by the
+        // prerequisite loop (the cleanup flush needs it; a guest without it
+        // must fail bootstrap, not skip the flush on every run).
+        assert!(BOOTSTRAP_SCRIPT.contains("iproute iproute-tc conntrack-tools"));
+        assert!(BOOTSTRAP_SCRIPT.contains("iproute2 libfaketime conntrack"));
+        assert!(BOOTSTRAP_SCRIPT.contains(" clang nft conntrack wg "));
         assert!(BOOTSTRAP_SCRIPT.contains("install_rustup_hardened"));
         assert!(BOOTSTRAP_SCRIPT.contains("${HOME}/.cargo/bin:/usr/local/sbin"));
         assert!(BOOTSTRAP_SCRIPT.contains("rustup-init.sha256"));
@@ -2100,6 +2106,163 @@ if apt_attempt_failed_on_package_lock "$2"; then echo LOCK; else echo OTHER; fi
         let _ = std::fs::remove_file(&net_log_path);
     }
 
+    /// katana-xnet-1454 (2026-11-12, all four guests): the package install
+    /// could never start, because the wait counted
+    /// `/usr/bin/python3 /usr/share/unattended-upgrades/unattended-upgrade-shutdown --wait-for-signal`
+    /// as a lock holder. That helper is alive for the whole uptime of a
+    /// Debian/Ubuntu guest and holds no package lock while it waits.
+    #[test]
+    fn bootstrap_wait_names_the_idle_shutdown_helper_as_the_one_non_holder() {
+        assert!(
+            BOOTSTRAP_SCRIPT.contains(
+                "local idle_helper_re='^[0-9]+[[:space:]]+(/usr/bin/python3[0-9.]*[[:space:]]+)?/usr/share/unattended-upgrades/unattended-upgrade-shutdown[[:space:]]+--wait-for-signal[[:space:]]*$'"
+            ),
+            "only the exact, whole command line of the idle shutdown helper may be left out of the holders"
+        );
+        let wait_fn = &BOOTSTRAP_SCRIPT[BOOTSTRAP_SCRIPT
+            .find("\nwait_for_package_manager_idle() {")
+            .expect("wait fn")..];
+        let wait_fn = &wait_fn[..wait_fn.find("\n}\n").expect("wait fn end")];
+        assert!(
+            wait_fn.contains("holders=\"$(package_manager_holders \"$pattern\")\"")
+                && wait_fn.contains("printf '%s\\n' \"${holders}\" >&2"),
+            "the wait must judge the filtered holder list and report the holders it last saw:\n{wait_fn}"
+        );
+        assert!(
+            !wait_fn.contains("pgrep"),
+            "the wait must not judge busy from a raw pgrep match again:\n{wait_fn}"
+        );
+    }
+
+    /// Run the extracted `package_manager_holders` + `wait_for_package_manager_idle`
+    /// against a canned process list: `pgrep` is a shell function that prints
+    /// the given `pid command line` lines and returns the given status, and
+    /// `sleep` is a no-op. Returns (exit status, stderr).
+    #[cfg(unix)]
+    fn wait_idle_with_process_list(case: &str, lines: &str, pgrep_rc: i32) -> (i32, String) {
+        use std::process::Command;
+
+        let script_path = write_rsa0068_test_file(
+            &format!("rn_bootstrap_lg1_holders_{case}.sh"),
+            BOOTSTRAP_SCRIPT.as_bytes(),
+            0o700,
+        );
+        let list_path = write_rsa0068_test_file(
+            &format!("rn_bootstrap_lg1_plist_{case}"),
+            lines.as_bytes(),
+            0o600,
+        );
+        let driver_path = write_rsa0068_test_file(
+            &format!("rn_bootstrap_lg1_holders_driver_{case}.sh"),
+            r#"set -euo pipefail
+pgrep() { cat "$RN_FAKE_PGREP_LIST"; return "$RN_FAKE_PGREP_RC"; }
+sleep() { :; }
+eval "$(awk '/^package_manager_holders\(\) \{/,/^\}$/ {print}' "$1")"
+eval "$(awk '/^wait_for_package_manager_idle\(\) \{/,/^\}$/ {print}' "$1")"
+wait_for_package_manager_idle 'apt-get|/usr/lib/apt/methods/|dpkg|unattended-upgr' 'apt/dpkg' 2
+echo IDLE-OK
+"#
+            .as_bytes(),
+            0o700,
+        );
+        let output = Command::new("bash")
+            .arg(driver_path.as_os_str())
+            .arg(script_path.as_os_str())
+            .env("RN_FAKE_PGREP_LIST", list_path.as_os_str())
+            .env("RN_FAKE_PGREP_RC", pgrep_rc.to_string())
+            .output()
+            .expect("run the extracted holder list under bash");
+        for path in [&script_path, &list_path, &driver_path] {
+            let _ = std::fs::remove_file(path);
+        }
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let code = output.status.code().expect("exit code");
+        assert_eq!(
+            stdout.trim() == "IDLE-OK",
+            code == 0,
+            "idle must mean exit 0 and nothing else: stdout={stdout}"
+        );
+        (code, String::from_utf8_lossy(&output.stderr).into_owned())
+    }
+
+    /// The holder list, case by case, with the exact command line katana
+    /// showed. Before the fix the first case failed (exit 1 after the full
+    /// wait) on every guest that runs unattended-upgrades.
+    #[cfg(unix)]
+    #[test]
+    fn bootstrap_wait_ignores_the_idle_shutdown_helper_and_nothing_else() {
+        const HELPER: &str = "715 /usr/bin/python3 /usr/share/unattended-upgrades/unattended-upgrade-shutdown --wait-for-signal";
+
+        // Only the idle helper matches the pattern: idle at once.
+        let (code, stderr) = wait_idle_with_process_list("idle", &format!("{HELPER}\n"), 0);
+        assert_eq!(
+            code, 0,
+            "the idle shutdown helper alone is not a holder: {stderr}"
+        );
+        assert!(!stderr.contains("remained busy"), "{stderr}");
+        // Run directly, without the interpreter in front.
+        let (code, stderr) = wait_idle_with_process_list(
+            "idle_direct",
+            "715 /usr/share/unattended-upgrades/unattended-upgrade-shutdown --wait-for-signal\n",
+            0,
+        );
+        assert_eq!(code, 0, "{stderr}");
+        // Nothing matches at all (pgrep exits 1 for no match).
+        let (code, stderr) = wait_idle_with_process_list("none", "", 1);
+        assert_eq!(code, 0, "{stderr}");
+
+        // The helper beside a running upgrade: busy, and the report names the
+        // upgrade run only.
+        let upgrade = "3515 /usr/bin/python3 /usr/bin/unattended-upgrade";
+        let (code, stderr) =
+            wait_idle_with_process_list("upgrade", &format!("{HELPER}\n{upgrade}\n"), 0);
+        assert_eq!(code, 1, "a running upgrade is a holder: {stderr}");
+        assert!(
+            stderr.contains("remained busy") && stderr.contains(&format!("{upgrade}\n")),
+            "the busy report must name the upgrade run: {stderr}"
+        );
+        assert!(
+            !stderr.contains("--wait-for-signal"),
+            "the busy report must not list the idle helper: {stderr}"
+        );
+
+        // Everything that only LOOKS like the idle helper still counts.
+        for (case, line) in [
+            (
+                "stop_only",
+                "729 /usr/bin/python3 /usr/share/unattended-upgrades/unattended-upgrade-shutdown --stop-only",
+            ),
+            (
+                "extra_arg",
+                "730 /usr/bin/python3 /usr/share/unattended-upgrades/unattended-upgrade-shutdown --wait-for-signal --debug",
+            ),
+            (
+                "wrapped",
+                "900 flock /var/lib/dpkg/lock-frontend /usr/share/unattended-upgrades/unattended-upgrade-shutdown --wait-for-signal",
+            ),
+            (
+                "other_path",
+                "901 /bin/sh /tmp/x/unattended-upgrade-shutdown --wait-for-signal",
+            ),
+            ("apt", "902 apt-get install -y conntrack"),
+        ] {
+            let (code, stderr) = wait_idle_with_process_list(case, &format!("{line}\n"), 0);
+            assert_eq!(code, 1, "{case} must count as a holder: {stderr}");
+            assert!(
+                stderr.contains(&format!("{line}\n")),
+                "{case}: the busy report must name it: {stderr}"
+            );
+        }
+
+        // pgrep could not answer: fail closed, and say so.
+        let (code, stderr) = wait_idle_with_process_list("pgrep_failed", "", 2);
+        assert_eq!(
+            code, 1,
+            "a pgrep that cannot answer must not read as idle: {stderr}"
+        );
+        assert!(stderr.contains("pgrep failed (exit 2)"), "{stderr}");
+    }
+
     /// Behavioural witness for the bounded wait: with a fake unattended-upgr
     /// holder running, the extracted `wait_for_package_manager_idle` must
     /// fail (exit 1, holder named on stderr) within the caller's bound
@@ -2128,6 +2291,7 @@ if apt_attempt_failed_on_package_lock "$2"; then echo LOCK; else echo OTHER; fi
         let driver_path = write_rsa0068_test_file(
             "rn_bootstrap_b126_wait_driver.sh",
             r#"set -u
+eval "$(awk '/^package_manager_holders\(\) \{/,/^\}$/ {print}' "$1")"
 eval "$(awk '/^wait_for_package_manager_idle\(\) \{/,/^\}$/ {print}' "$1")"
 case "$2" in
   busy)

@@ -1861,10 +1861,14 @@ mod tests {
     }
 
     fn issued_token_listing() -> String {
-        "1794137386-00-01.relay-token\n\
-         1794137386-00-02.relay-token\n\
+        "1794137386-00-00.relay-token\n\
+         1794137386-00-01.relay-token\n\
+         1794137386-01-00.relay-token\n\
          1794137386-01-01.relay-token\n\
-         1794137386-01-02.relay-token"
+         1794137386-02-00.relay-token\n\
+         1794137386-02-01.relay-token\n\
+         1794137386-03-00.relay-token\n\
+         1794137386-03-01.relay-token"
             .to_owned()
     }
 

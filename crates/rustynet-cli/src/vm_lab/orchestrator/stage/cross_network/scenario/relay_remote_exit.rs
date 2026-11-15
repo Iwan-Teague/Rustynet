@@ -225,7 +225,7 @@ fn execute(
         ],
     )?;
 
-    let (nodes, allow) = provision(
+    let (nodes, allow, transport_endpoint) = provision(
         host,
         inputs,
         lab,
@@ -243,7 +243,7 @@ fn execute(
     // same direct-baseline restore wraps it as provisioning.
     during(
         "refreshing relay session tokens",
-        reissue_relay_token_spools(exit, client, &nodes, &allow),
+        reissue_relay_token_spools(exit, client, relay, &nodes, &allow),
     )
     .map_err(|failure| restore_direct_baseline_after_relay_failure(inputs, lab, failure))?;
 
@@ -334,6 +334,22 @@ fn execute(
                     .to_owned(),
             );
         }
+        // katana-xnet-1471: this is where the relay stage failed (the client
+        // daemon FailClosed after the enforce step had passed), and nothing
+        // was captured here: the evidence came from a LATER stage, after the
+        // nodes had gone silent. Capture it now, before anything touches the
+        // nodes again. Best-effort and read-only: it never changes the
+        // verdict or the error below, and its own failure only adds a note.
+        if let Some(note) = super::capture_relay_session_failure_evidence(
+            host,
+            lab,
+            &[("exit", exit), ("client", client)],
+            relay,
+            exit,
+            &transport_endpoint,
+        ) {
+            artifacts.evidence.push(note);
+        }
         return Err("relay remote-exit steady-state checks did not all pass".to_owned());
     }
     if !checks.passed("remote_exit_no_underlay_leak") {
@@ -350,7 +366,8 @@ fn execute(
 /// Issue, distribute and enforce the signed state for the three-node chain,
 /// then bring both advertised default routes up. Returns the `NODES_SPEC` and
 /// `ALLOW_SPEC` strings so the caller can mint further relay-token generations
-/// against the same signed topology.
+/// against the same signed topology, and the relay transport endpoint it
+/// resolved, which the steady-state failure evidence names.
 fn provision(
     host: &dyn ScenarioHost,
     inputs: &ScenarioInputs<'_>,
@@ -358,7 +375,7 @@ fn provision(
     relay: &ScenarioNode<'_>,
     relay_src_dir: &str,
     evidence: &mut Vec<String>,
-) -> Result<(String, String), String> {
+) -> Result<(String, String, String), String> {
     let client = &inputs.client;
     let exit = &inputs.exit;
 
@@ -447,10 +464,27 @@ fn provision(
         relay_spec: &relay_spec,
         transport_endpoint: &transport_endpoint,
     };
-    apply_signed_topology(host, inputs, lab, relay, relay_src_dir, &topology, evidence)
-        .map_err(|failure| restore_direct_baseline_after_relay_failure(inputs, lab, failure))?;
+    if let Err(failure) =
+        apply_signed_topology(host, inputs, lab, relay, relay_src_dir, &topology, evidence)
+    {
+        // BEFORE the restore: it restarts the daemons and reinstalls signed
+        // state, which is the evidence of why the relay bootstrap failed.
+        if let Some(note) = super::capture_relay_session_failure_evidence(
+            host,
+            lab,
+            &[("exit", exit), ("client", client)],
+            relay,
+            exit,
+            &transport_endpoint,
+        ) {
+            evidence.push(note);
+        }
+        return Err(restore_direct_baseline_after_relay_failure(
+            inputs, lab, failure,
+        ));
+    }
 
-    Ok((nodes, allow))
+    Ok((nodes, allow, transport_endpoint))
 }
 
 /// The pure-built signed-state inputs `apply_signed_topology` installs.
@@ -626,8 +660,26 @@ fn apply_signed_topology(
     during(phase, prepare_relay_token_spool(exit.runner))?;
     during(
         phase,
-        reissue_relay_token_spools(exit, client, topology.nodes, topology.allow),
+        reissue_relay_token_spools(exit, client, relay, topology.nodes, topology.allow),
     )?;
+
+    // katana-xnet-1471: the relay hellos happen in the seconds after the
+    // enforce step restarts the daemons, so a packet view for them has to be
+    // running BEFORE it (and after the token spools above, so it also never
+    // delays them). One detached, bounded, passive, header-only capture of the
+    // relay control port per node: it changes no rule and no route, and it is
+    // best-effort. A node where it cannot be started costs the stage one
+    // report note, never a failure: the failure evidence says where it is
+    // missing.
+    let relay_port = super::relay_endpoint_port(topology.transport_endpoint);
+    for (label, node) in [("exit", exit), ("relay", relay), ("client", client)] {
+        if let Err(reason) = super::start_relay_hello_view(node.runner, relay_port) {
+            evidence.push(format!(
+                "relay hello-time packet view not started on the {label} ({}): {reason}",
+                node.node_id
+            ));
+        }
+    }
 
     // The relay runs as `admin`, not a distinct relay role: the shell enforced
     // `admin` on both the relay and the final exit, and only the client as
@@ -708,36 +760,100 @@ pub(super) fn restore_direct_baseline_after_relay_failure(
     }
 }
 
+/// Which node's spool a minted relay token goes to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RelayTokenHolder {
+    Client,
+    Exit,
+}
+
+/// The holder of each `RELAY_TOKEN_PAIRS` entry, by pair index. The mint
+/// writes the pair index into every token file name, and that index is the
+/// only routing key the install step has, so this table and
+/// [`relay_token_pairs_spec`] are one fact stated twice; a test holds them
+/// together through the real mint.
+const RELAY_TOKEN_PAIR_HOLDERS: [RelayTokenHolder; 4] = [
+    RelayTokenHolder::Client,
+    RelayTokenHolder::Client,
+    RelayTokenHolder::Exit,
+    RelayTokenHolder::Exit,
+];
+
+/// The `RELAY_TOKEN_PAIRS` value for the relay remote-exit topology: one
+/// DIRECTED (holder, peer) pair for every peer a spool-holding node reaches.
+///
+/// A relay session token is bound to (`node_id`, `peer_node_id`, `relay_id`):
+/// the holder, the PEER NODE, and the relay. The relay is named once, by
+/// `RELAY_ID`; it is never the peer of a pair:
+///
+/// * the control plane refuses a peer that is not a node of the topology
+///   (`issue_relay_session_token`: "relay token peer node does not exist");
+/// * a daemon with a relay client opens a relay session for EVERY managed peer
+///   whose traversal bundle carries a relay candidate (`rustynetd` `daemon.rs`,
+///   `resolve_relay_client_endpoint`), and each needs a spooled token whose
+///   `peer_node_id` is that peer (`relay_client.rs`: "no matching preissued
+///   relay session token available" fails the whole traversal sync).
+///
+/// The client and the final exit hold spools. Each has two managed peers with
+/// a relay candidate in this topology: the relay NODE (bundles sourced at the
+/// client or the exit carry the candidate; only bundles sourced at the relay
+/// itself omit it) and each other. Hence four pairs, the client's two first.
+///
+/// Until katana-xnet-1461 this wrote `client|relay-local;exit|relay-local`
+/// (the relay LABEL in the peer position), which the mint refuses; no lab had
+/// reached this step before, so it had never run.
+fn relay_token_pairs_spec(client_node_id: &str, exit_node_id: &str, relay_node_id: &str) -> String {
+    format!(
+        "{client_node_id}|{relay_node_id};{client_node_id}|{exit_node_id};{exit_node_id}|{relay_node_id};{exit_node_id}|{client_node_id}"
+    )
+}
+
+/// The env file the relay-token mint (`ops
+/// e2e-issue-relay-session-tokens-from-env`) is run with. Split out so a test
+/// can hand exactly this text to the real mint.
+fn relay_token_mint_env(
+    client_node_id: &str,
+    exit_node_id: &str,
+    relay_node_id: &str,
+    nodes: &str,
+    allow: &str,
+) -> Result<EnvFile, String> {
+    EnvFile::new()
+        .set("NODES_SPEC", nodes)?
+        .set("ALLOW_SPEC", allow)?
+        .set("RELAY_ID", RELAY_ID_LABEL)?
+        .set(
+            "RELAY_TOKEN_PAIRS",
+            &relay_token_pairs_spec(client_node_id, exit_node_id, relay_node_id),
+        )?
+        .set("RELAY_TOKENS_PER_PAIR", "2")?
+        .set("RELAY_TOKEN_TTL_SECS", "120")
+}
+
 /// Mint one generation of relay session tokens on the final exit and install
 /// it into the per-peer spools on the client and the exit.
 ///
-/// `RELAY_TOKEN_PAIRS` is written client-first (`client|relay;exit|relay`) so
-/// the mint's pair index doubles as the routing key: every `…-00-….relay-token`
-/// file belongs to the client's spool and every `…-01-…` file to the exit's.
-/// Each install supersedes the previous generation (≤128 files, expired files
-/// purged before the new batch lands).
+/// The pairs come from [`relay_token_pairs_spec`]; each minted file is routed
+/// to its holder's spool by [`relay_token_holder`]. Each install supersedes
+/// the previous generation (≤128 files, expired files purged before the new
+/// batch lands).
 fn reissue_relay_token_spools(
     exit: &ScenarioNode<'_>,
     client: &ScenarioNode<'_>,
+    relay: &ScenarioNode<'_>,
     nodes: &str,
     allow: &str,
 ) -> Result<(), String> {
     let phase = "minting relay session tokens";
     let mint_env = during(
         phase,
-        EnvFile::new()
-            .set("NODES_SPEC", nodes)?
-            .set("ALLOW_SPEC", allow)?
-            .set("RELAY_ID", RELAY_ID_LABEL)?
-            .set(
-                "RELAY_TOKEN_PAIRS",
-                &format!(
-                    "{}|{};{}|{}",
-                    client.node_id, RELAY_ID_LABEL, exit.node_id, RELAY_ID_LABEL
-                ),
-            )?
-            .set("RELAY_TOKENS_PER_PAIR", "2")?
-            .set("RELAY_TOKEN_TTL_SECS", "120"),
+        relay_token_mint_env(
+            client.node_id.as_str(),
+            exit.node_id.as_str(),
+            relay.node_id.as_str(),
+            nodes,
+            allow,
+        ),
     )?;
     during(
         phase,
@@ -749,10 +865,10 @@ fn reissue_relay_token_spools(
     let mut client_batch = Vec::new();
     let mut exit_batch = Vec::new();
     for file in issued {
-        match parse_relay_token_name(&file.name) {
-            Some((_, 0, _)) => client_batch.push(file),
-            Some((_, 1, _)) => exit_batch.push(file),
-            _ => {
+        match relay_token_holder(&file.name) {
+            Some(RelayTokenHolder::Client) => client_batch.push(file),
+            Some(RelayTokenHolder::Exit) => exit_batch.push(file),
+            None => {
                 return Err(format!(
                     "relay token {} does not route to a known peer pair",
                     file.name
@@ -766,6 +882,16 @@ fn reissue_relay_token_spools(
     )?;
     during(phase, install_relay_token_spool(exit.runner, &exit_batch))?;
     Ok(())
+}
+
+/// The spool a minted token file belongs to, from the pair index in its name.
+/// `None` for a name the mint does not produce or an index outside the table:
+/// the caller refuses the file rather than guess a spool.
+fn relay_token_holder(file_name: &str) -> Option<RelayTokenHolder> {
+    let (_, pair, _) = parse_relay_token_name(file_name)?;
+    RELAY_TOKEN_PAIR_HOLDERS
+        .get(usize::try_from(pair).ok()?)
+        .copied()
 }
 
 /// Run the server-IP bypass validator and fold its verdicts in.
@@ -891,7 +1017,7 @@ mod provision_order_tests {
                 spool_environment_stdout(),
                 (
                     "ls -1".to_owned(),
-                    "1794137386-00-01.relay-token\n1794137386-00-02.relay-token\n1794137386-01-01.relay-token\n1794137386-01-02.relay-token".to_owned(),
+                    "1794137386-00-00.relay-token\n1794137386-00-01.relay-token\n1794137386-01-00.relay-token\n1794137386-01-01.relay-token\n1794137386-02-00.relay-token\n1794137386-02-01.relay-token\n1794137386-03-00.relay-token\n1794137386-03-01.relay-token".to_owned(),
                 ),
                 node_clock_stdout(),
             ],
@@ -1149,6 +1275,9 @@ mod provision_order_tests {
             "exit",
         );
         assert_recorded_once_containing(&client, &["e2e-enforce-host"], "client");
+        // The failure evidence captured BEFORE the restore asked the exit for
+        // its own address listing (its transit alias).
+        assert_recorded_once_containing(&exit, &["ip -o -4 addr show"], "exit");
         // The relay/entry node took part in the restore (E2): its direct
         // assignment and traversal bundles were installed on the relay guest
         // and the guest was re-enforced with the plain `client` role against
@@ -1189,9 +1318,14 @@ mod provision_order_tests {
     #[test]
     fn restore_failure_is_surfaced_not_swallowed() {
         let client = pubkey_runner();
-        // 2 = relay issuance fails; 6 = the RESTORE's direct issuance fails
-        // (4 = cat, 5 = env write sit between).
-        let exit = issuer_runner(vec![2, 6], "issuer refused: signing quota exceeded");
+        // 2 = relay issuance fails; 17 = the RESTORE's direct issuance fails.
+        // Between them on the exit: 3..=12 are the ten read-only probes of
+        // the relay-session failure evidence (status, daemon journal, daemon
+        // log, journal tail, UDP listeners, unit state, ip rules, route to the
+        // relay control address, packet view, spool listing), 13 = the read of
+        // its own address listing (for the exit's transit alias), then
+        // 14 = cat and 15, 16 = env write.
+        let exit = issuer_runner(vec![2, 17], "issuer refused: signing quota exceeded");
         let relay = relay_runner(ADDR_SHOW_WITH_TRANSIT_ALIAS, Vec::new());
         let inputs = inputs_for(&client, &exit, &relay);
         let relay_node = inputs.require_relay(SUITE).expect("relay present");
@@ -1255,6 +1389,433 @@ mod provision_order_tests {
             ),
             "failure summary: {}",
             outcome.failure_summary
+        );
+    }
+
+    /// The evidence artifact the relay-session failure capture writes.
+    const FAILURE_EVIDENCE_FILE: &str =
+        crate::vm_lab::orchestrator::stage::cross_network::scenario::RELAY_SESSION_FAILURE_EVIDENCE_FILE;
+
+    /// The client `netcheck` of a relay path that carries traffic.
+    const NETCHECK_RELAY_LIVE: &str = "path_mode=relay_active path_live_proven=true relay_session_state=live traversal_error=none traversal_alarm_state=ok dns_alarm_state=ok";
+    /// The client `netcheck` of katana-xnet-1471: no live relay session.
+    const NETCHECK_RELAY_DEAD: &str = "path_mode=direct_active path_live_proven=false relay_session_state=none traversal_error=none traversal_alarm_state=ok dns_alarm_state=ok";
+
+    /// Three runners that answer a whole `run`: every provisioning step, then
+    /// the steady-state reads. `client_netcheck` decides whether the steady
+    /// state passes (all other answers are the healthy ones).
+    fn steady_state_runners(
+        client_netcheck: &str,
+    ) -> (MockLeafRunner, MockLeafRunner, MockLeafRunner) {
+        let mut client = pubkey_runner();
+        client.stdout_by_match.extend([
+            ("rustynet netcheck".to_owned(), client_netcheck.to_owned()),
+            (
+                "rustynet status".to_owned(),
+                "node_id=katana-client-1 state=ExitActive exit_node=katana-relay-1".to_owned(),
+            ),
+            (
+                "ip -4 route get 1.1.1.1".to_owned(),
+                "1.1.1.1 dev rustynet0 src 100.64.0.9".to_owned(),
+            ),
+        ]);
+        let mut exit = issuer_runner(Vec::new(), "unused");
+        exit.stdout_by_match.push((
+            "rustynet status".to_owned(),
+            "node_id=katana-exit-1 state=ExitActive serving_exit_node=true".to_owned(),
+        ));
+        let mut relay = relay_runner(ADDR_SHOW_WITH_TRANSIT_ALIAS, Vec::new());
+        relay.stdout_by_match.extend([
+            (
+                "rustynet status".to_owned(),
+                "node_id=katana-relay-1 state=ExitActive exit_node=katana-exit-1 serving_exit_node=true"
+                    .to_owned(),
+            ),
+            (
+                "wg show rustynet0 endpoints".to_owned(),
+                "KEY1\t192.168.64.10:51820\nKEY2\t192.168.122.57:51820".to_owned(),
+            ),
+        ]);
+        (client, exit, relay)
+    }
+
+    /// A host whose bypass validator report says every check passed.
+    fn passing_bypass_host()
+    -> crate::vm_lab::orchestrator::stage::cross_network::scenario::host::recording::RecordingHost
+    {
+        let report = lab_context().artifact(BYPASS_REPORT_FILE);
+        let mut host = recording_host();
+        host.existing_reports.push(report.clone());
+        host.report_checks
+            .insert(report, vec!["pass".to_owned(); 4]);
+        host
+    }
+
+    /// The evidence artifacts a host was asked to write, in order, with the
+    /// position of each call among ALL the host's calls.
+    fn failure_evidence_writes(
+        host: &crate::vm_lab::orchestrator::stage::cross_network::scenario::host::recording::RecordingHost,
+    ) -> Vec<(usize, String)> {
+        use crate::vm_lab::orchestrator::stage::cross_network::scenario::host::recording::HostCall;
+        host.recorded()
+            .into_iter()
+            .enumerate()
+            .filter_map(|(position, call)| match call {
+                HostCall::WriteArtifact { path, contents }
+                    if path.to_string_lossy().ends_with(FAILURE_EVIDENCE_FILE) =>
+                {
+                    Some((position, contents))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// katana-xnet-1471: the relay stage failed in its steady-state checks
+    /// (the client daemon FailClosed), where nothing was captured. The failure
+    /// now writes the relay-session failure evidence, and ONLY adds evidence:
+    /// the error text is the unchanged one, the verdict is a failure, and the
+    /// capture ran after the steady-state verdicts and the bypass validator
+    /// (so it shows the nodes as the checks saw them), exactly once.
+    /// MUTANTS: the capture dropped from this path, run twice, or run before
+    /// the checks; the error text changed.
+    #[test]
+    fn a_steady_state_failure_captures_the_relay_session_evidence_and_keeps_the_error() {
+        use crate::vm_lab::orchestrator::stage::cross_network::scenario::host::recording::HostCall;
+        let (client, exit, relay) = steady_state_runners(NETCHECK_RELAY_DEAD);
+        let inputs = inputs_for(&client, &exit, &relay);
+        let host = passing_bypass_host();
+
+        let outcome = super::run(&host, &inputs, &lab_context());
+
+        assert!(!outcome.is_pass(), "the stage must fail");
+        assert_eq!(
+            outcome.failure_summary,
+            "relay remote-exit steady-state checks did not all pass"
+        );
+        let writes = failure_evidence_writes(&host);
+        assert_eq!(writes.len(), 1, "exactly one failure evidence artifact");
+        let (position, contents) = &writes[0];
+        assert!(
+            contents.contains("relay_transport_endpoint=198.18.10.4:4500"),
+            "{contents}"
+        );
+        assert!(
+            contents.contains("## client route to the relay control address"),
+            "{contents}"
+        );
+        // After the bypass validator's report was read (the last steady-state
+        // step), never before it.
+        let bypass_read = host
+            .recorded()
+            .iter()
+            .position(|call| matches!(call, HostCall::ReadReport { .. }))
+            .expect("the bypass report was read");
+        assert!(
+            *position > bypass_read,
+            "the capture runs after the steady-state checks: capture at {position}, bypass read at {bypass_read}"
+        );
+        // The probes ran on all three nodes.
+        for (label, runner) in [("client", &client), ("exit", &exit), ("relay", &relay)] {
+            assert!(
+                runner
+                    .recorded()
+                    .iter()
+                    .any(|call| call.join(" ").contains("ip rule show")),
+                "{label} was probed by the capture"
+            );
+        }
+        // The EXIT was asked for its own address listing (its transit alias),
+        // once, by the capture: nothing else in the stage reads it there.
+        assert_eq!(
+            exit.recorded()
+                .iter()
+                .filter(|call| call.join(" ").contains("ip -o -4 addr show"))
+                .count(),
+            1,
+            "exit calls: {:?}",
+            exit.recorded()
+        );
+    }
+
+    /// The capture is best-effort: an artifact that cannot be written adds a
+    /// note to the report and changes neither the error text nor the verdict.
+    /// MUTANT: the note is dropped, or the write failure replaces the error.
+    #[test]
+    fn a_failed_evidence_write_at_the_steady_state_failure_only_adds_a_note() {
+        let (client, exit, relay) = steady_state_runners(NETCHECK_RELAY_DEAD);
+        let inputs = inputs_for(&client, &exit, &relay);
+        let mut host = passing_bypass_host();
+        host.artifact_write_errors
+            .push(lab_context().artifact(FAILURE_EVIDENCE_FILE));
+
+        let outcome = super::run(&host, &inputs, &lab_context());
+
+        assert!(!outcome.is_pass(), "the stage must fail");
+        assert_eq!(
+            outcome.failure_summary,
+            "relay remote-exit steady-state checks did not all pass"
+        );
+        assert_eq!(
+            outcome.evidence_notes.len(),
+            1,
+            "notes: {:?}",
+            outcome.evidence_notes
+        );
+        assert!(
+            outcome.evidence_notes[0].contains("relay-session failure evidence write failed"),
+            "{:?}",
+            outcome.evidence_notes
+        );
+    }
+
+    /// A passing steady state captures nothing: the evidence is for failures.
+    /// MUTANT: the capture moved out of the failing branch.
+    #[test]
+    fn a_passing_steady_state_writes_no_failure_evidence() {
+        let (client, exit, relay) = steady_state_runners(NETCHECK_RELAY_LIVE);
+        let inputs = inputs_for(&client, &exit, &relay);
+        let host = passing_bypass_host();
+
+        let outcome = super::run(&host, &inputs, &lab_context());
+
+        assert!(
+            outcome.is_pass(),
+            "the healthy mocks must pass: {} / {:?}",
+            outcome.failure_summary,
+            outcome.checks
+        );
+        assert!(failure_evidence_writes(&host).is_empty());
+        assert!(
+            !relay
+                .recorded()
+                .iter()
+                .any(|call| call.join(" ").contains("journalctl -u rustynet-relay")),
+            "no failure probe ran on the relay"
+        );
+    }
+
+    use crate::vm_lab::orchestrator::stage::cross_network::substrate::{LeafOutput, NetLeafRunner};
+
+    /// The exact script the hello-time packet view is started with.
+    const HELLO_VIEW_START_SCRIPT_GOLDEN: &str = r#"umask 077; set -C; rm -f -- "$1"; if ! command -v tcpdump >/dev/null 2>&1; then echo "tcpdump is not installed on this node" > "$1"; exit 0; fi; nohup timeout "$3" tcpdump -i any -p -nn -q -l -s 42 -c "$4" udp port "$2" > "$1" 2>&1 < /dev/null &"#;
+
+    /// One node's runner for the ordering tests: every argv goes into a log
+    /// shared by the three nodes, in the order the stage issued it, and is
+    /// then answered by the scripted mock; a call containing `fail_containing`
+    /// fails instead (`true` = transport failure, `false` = non-zero exit).
+    struct OrderedRunner<'a> {
+        label: &'static str,
+        inner: MockLeafRunner,
+        log: &'a std::sync::Mutex<Vec<String>>,
+        fail_containing: Option<(&'static str, bool)>,
+    }
+
+    impl NetLeafRunner for OrderedRunner<'_> {
+        fn run(&self, argv: &[&str]) -> Result<LeafOutput, String> {
+            let joined = argv.join(" ");
+            self.log
+                .lock()
+                .expect("order log")
+                .push(format!("{}: {joined}", self.label));
+            if let Some((_, transport)) = self
+                .fail_containing
+                .filter(|(needle, _)| joined.contains(needle))
+            {
+                return if transport {
+                    Err("mock transport failure".to_owned())
+                } else {
+                    Ok(LeafOutput {
+                        success: false,
+                        stdout: String::new(),
+                        stderr: "mock start failure".to_owned(),
+                    })
+                };
+            }
+            self.inner.run(argv)
+        }
+    }
+
+    /// `NODES_SPEC`, `ALLOW_SPEC` and `ASSIGNMENTS_SPEC` of the three-node chain
+    /// the mocks stand for (the same specs the entry-posture test builds).
+    fn chain_specs(inputs: &ScenarioInputs<'_>) -> (String, String, String) {
+        let relay = inputs.require_relay(SUITE).expect("relay present");
+        let (exit, client) = (&inputs.exit, &inputs.client);
+        let node = |node: &ScenarioNode<'_>| {
+            super::NodeSpec::new(
+                node.node_id.as_str(),
+                &node.address,
+                super::WIREGUARD_PORT,
+                "QUFB",
+            )
+            .expect("node spec")
+        };
+        let nodes = super::provisioning::nodes_spec(&[node(exit), node(relay), node(client)])
+            .expect("nodes spec");
+        let allow = super::AllowSpec::new()
+            .allow(&client.node_id, &relay.node_id)
+            .and_then(|a| a.allow(&relay.node_id, &client.node_id))
+            .and_then(|a| a.allow(&client.node_id, &exit.node_id))
+            .and_then(|a| a.allow(&exit.node_id, &client.node_id))
+            .and_then(|a| a.allow(&relay.node_id, &exit.node_id))
+            .and_then(|a| a.allow(&exit.node_id, &relay.node_id))
+            .and_then(|a| a.render())
+            .expect("allow spec");
+        let assignments = super::AssignmentsSpec::new()
+            .assign(&exit.node_id, None)
+            .and_then(|a| a.assign(&relay.node_id, Some(&exit.node_id)))
+            .and_then(|a| a.assign(&client.node_id, Some(&relay.node_id)))
+            .and_then(|a| a.render())
+            .expect("assignments spec");
+        (nodes, allow, assignments)
+    }
+
+    /// Run `apply_signed_topology` against three [`OrderedRunner`]s and return
+    /// the shared log and the evidence notes it produced.
+    fn apply_with_ordered_runners(
+        fail_containing: [Option<(&'static str, bool)>; 3],
+    ) -> (Vec<String>, Vec<String>) {
+        let log = std::sync::Mutex::new(Vec::new());
+        let [client_fail, exit_fail, relay_fail] = fail_containing;
+        let client = OrderedRunner {
+            label: "client",
+            inner: pubkey_runner(),
+            log: &log,
+            fail_containing: client_fail,
+        };
+        let exit = OrderedRunner {
+            label: "exit",
+            inner: issuer_runner(Vec::new(), "unused"),
+            log: &log,
+            fail_containing: exit_fail,
+        };
+        let relay = OrderedRunner {
+            label: "relay",
+            inner: relay_runner(ADDR_SHOW_WITH_TRANSIT_ALIAS, Vec::new()),
+            log: &log,
+            fail_containing: relay_fail,
+        };
+        let inputs = ScenarioInputs {
+            client: ScenarioNode::new(&client, "katana-client-1", "192.168.64.10"),
+            exit: ScenarioNode::new(&exit, "katana-exit-1", "192.168.122.57"),
+            relay: Some(ScenarioNode::new(
+                &relay,
+                "katana-relay-1",
+                "192.168.122.99",
+            )),
+            probe: None,
+            nat_profile: NatProfileId::parse("baseline_lan").expect("known profile"),
+            impairment_profile: String::new(),
+        };
+        let relay_node = inputs.require_relay(SUITE).expect("relay present");
+        let (nodes, allow, assignments) = chain_specs(&inputs);
+        let topology = RelayTopology {
+            nodes: nodes.as_str(),
+            allow: allow.as_str(),
+            assignments: assignments.as_str(),
+            relay_spec: "katana-relay-1|relay|198.18.10.4:4500",
+            transport_endpoint: "198.18.10.4:4500",
+        };
+        let mut evidence = Vec::new();
+        apply_signed_topology(
+            &recording_host(),
+            &inputs,
+            &lab_context(),
+            relay_node,
+            "/srv/rustynet-relay",
+            &topology,
+            &mut evidence,
+        )
+        .expect("a failed hello-time packet view must not fail the topology apply");
+        let log = log.lock().expect("order log").clone();
+        (log, evidence)
+    }
+
+    /// katana-xnet-1471: the hello-time packet view is started on ALL THREE
+    /// nodes, once each with the exact command, AFTER the last relay-token
+    /// spool step and BEFORE the first enforce call (the enforce step restarts
+    /// the daemons whose hellos it is for). MUTANTS: the start dropped on a
+    /// node, run twice, moved before the token spools or behind the enforce
+    /// step, another command.
+    #[test]
+    fn the_hello_view_starts_on_all_three_nodes_after_the_token_spool_and_before_the_first_enforce()
+    {
+        let (log, evidence) = apply_with_ordered_runners([None, None, None]);
+        let command = format!(
+            "sudo -n sh -c {HELLO_VIEW_START_SCRIPT_GOLDEN} sh /tmp/rn_relay_hello_view.txt 4500 150 600"
+        );
+        let first_enforce = log
+            .iter()
+            .position(|line| line.contains("e2e-enforce-host"))
+            .expect("the enforce step ran");
+        let last_spool_step = log
+            .iter()
+            .rposition(|line| line.contains("rn_relay_tok_stage_"))
+            .expect("the token spools were installed");
+        for label in ["exit", "relay", "client"] {
+            let wanted = format!("{label}: {command}");
+            let positions: Vec<usize> = log
+                .iter()
+                .enumerate()
+                .filter(|(_, line)| **line == wanted)
+                .map(|(position, _)| position)
+                .collect();
+            assert_eq!(positions.len(), 1, "{label}: one start, got {positions:?}");
+            assert!(
+                last_spool_step < positions[0],
+                "{label}: the start is after the token spool step ({last_spool_step}): {positions:?}"
+            );
+            assert!(
+                positions[0] < first_enforce,
+                "{label}: the start is before the first enforce call ({first_enforce}): {positions:?}"
+            );
+        }
+        assert_eq!(
+            log.iter().filter(|line| line.contains("tcpdump")).count(),
+            3,
+            "tcpdump is started three times and nowhere else"
+        );
+        assert!(
+            !evidence
+                .iter()
+                .any(|note| note.contains("hello-time packet view not started")),
+            "{evidence:?}"
+        );
+    }
+
+    /// A start that fails (transport failure on two nodes, a non-zero exit on
+    /// the third) costs one report note each and nothing else: the apply
+    /// still succeeds and the enforce step still runs on every node.
+    /// MUTANTS: the start made fatal (`?`), the note dropped.
+    #[test]
+    fn a_failed_hello_view_start_does_not_fail_the_stage() {
+        let (log, evidence) = apply_with_ordered_runners([
+            Some(("tcpdump", true)),
+            Some(("tcpdump", true)),
+            Some(("tcpdump", false)),
+        ]);
+        for (label, node_id) in [
+            ("exit", "katana-exit-1"),
+            ("relay", "katana-relay-1"),
+            ("client", "katana-client-1"),
+        ] {
+            let prefix =
+                format!("relay hello-time packet view not started on the {label} ({node_id}): ");
+            assert_eq!(
+                evidence
+                    .iter()
+                    .filter(|note| note.starts_with(&prefix))
+                    .count(),
+                1,
+                "{label}: {evidence:?}"
+            );
+        }
+        assert_eq!(
+            log.iter()
+                .filter(|line| line.contains("e2e-enforce-host"))
+                .count(),
+            3,
+            "the enforce step still ran on every node"
         );
     }
 
@@ -1367,5 +1928,108 @@ mod provision_order_tests {
                 .ends_with("cross_network_entry_posture_evidence_relay_stage_enforced.txt")),
             "the pinned evidence basename is missing, got: {capture_paths:?}"
         );
+    }
+
+    const MINT_TEST_NODES: &str = "lab-client|192.168.122.11:51820|000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f|client;\
+lab-exit|192.168.123.12:51820|1f1e1d1c1b1a191817161514131211100f0e0d0c0b0a09080706050403020100|client;\
+lab-relay|192.168.123.13:51820|0f0e0d0c0b0a090807060504030201000f0e0d0c0b0a09080706050403020100|client";
+    const MINT_TEST_ALLOW: &str = "lab-client|lab-exit;lab-exit|lab-client;lab-client|lab-relay;lab-relay|lab-client;lab-exit|lab-relay;lab-relay|lab-exit";
+
+    /// katana-xnet-1461: the first lab run to reach "minting relay session
+    /// tokens" failed there, because the harness named the relay LABEL as the
+    /// peer of each pair. This hands the env file the harness really writes to
+    /// the REAL env parser, request parser and control-plane mint, and checks
+    /// that every spool-holding node gets a token for every peer its daemon
+    /// will open a relay session to.
+    #[test]
+    fn the_relay_token_env_the_harness_writes_is_accepted_by_the_real_mint() {
+        let env = super::relay_token_mint_env(
+            "lab-client",
+            "lab-exit",
+            "lab-relay",
+            MINT_TEST_NODES,
+            MINT_TEST_ALLOW,
+        )
+        .expect("env builds");
+        let minted =
+            crate::ops_e2e::mint_relay_tokens_from_env_text_for_test(&env.render(), 1_791_000_000)
+                .expect("the real mint must accept the pairs the harness writes");
+        assert_eq!(minted.len(), 8, "4 directed pairs x 2 tokens");
+        let mut client_peers = std::collections::BTreeSet::new();
+        let mut exit_peers = std::collections::BTreeSet::new();
+        for (file_name, node, peer) in &minted {
+            // Each file must land in the spool of the node that HOLDS it.
+            match super::relay_token_holder(file_name).expect("minted names route to a spool") {
+                super::RelayTokenHolder::Client => {
+                    assert_eq!(node, "lab-client", "{file_name}");
+                    client_peers.insert(peer.as_str());
+                }
+                super::RelayTokenHolder::Exit => {
+                    assert_eq!(node, "lab-exit", "{file_name}");
+                    exit_peers.insert(peer.as_str());
+                }
+            }
+        }
+        // The client and the exit each reach the relay node and each other.
+        assert_eq!(
+            client_peers.into_iter().collect::<Vec<_>>(),
+            ["lab-exit", "lab-relay"]
+        );
+        assert_eq!(
+            exit_peers.into_iter().collect::<Vec<_>>(),
+            ["lab-client", "lab-relay"]
+        );
+    }
+
+    /// The shape that failed live: the relay label in the peer position is not
+    /// a node, and the mint says so. Kept as a test so the reason the old
+    /// shape was wrong stays executable.
+    #[test]
+    fn a_relay_label_in_the_peer_position_is_refused_by_the_real_mint() {
+        let env = EnvFile::new()
+            .set("NODES_SPEC", MINT_TEST_NODES)
+            .and_then(|env| env.set("ALLOW_SPEC", MINT_TEST_ALLOW))
+            .and_then(|env| env.set("RELAY_ID", RELAY_ID_LABEL))
+            .and_then(|env| {
+                env.set(
+                    "RELAY_TOKEN_PAIRS",
+                    &format!("lab-client|{RELAY_ID_LABEL};lab-exit|{RELAY_ID_LABEL}"),
+                )
+            })
+            .and_then(|env| env.set("RELAY_TOKENS_PER_PAIR", "2"))
+            .and_then(|env| env.set("RELAY_TOKEN_TTL_SECS", "120"))
+            .expect("env builds");
+        let err =
+            crate::ops_e2e::mint_relay_tokens_from_env_text_for_test(&env.render(), 1_791_000_000)
+                .expect_err("a relay label is not a peer node");
+        assert!(
+            err.contains("relay token peer node does not exist"),
+            "unexpected refusal: {err}"
+        );
+    }
+
+    #[test]
+    fn relay_token_pairs_name_nodes_never_the_relay_label_and_match_the_holder_table() {
+        let spec = super::relay_token_pairs_spec("c-1", "e-1", "r-1");
+        assert_eq!(spec, "c-1|r-1;c-1|e-1;e-1|r-1;e-1|c-1");
+        assert!(!spec.contains(RELAY_ID_LABEL));
+        let holders: Vec<&str> = spec
+            .split(';')
+            .map(|pair| pair.split_once('|').expect("pair").0)
+            .collect();
+        assert_eq!(holders.len(), super::RELAY_TOKEN_PAIR_HOLDERS.len());
+        for (holder, expected) in holders.iter().zip(super::RELAY_TOKEN_PAIR_HOLDERS) {
+            let expected = match expected {
+                super::RelayTokenHolder::Client => "c-1",
+                super::RelayTokenHolder::Exit => "e-1",
+            };
+            assert_eq!(*holder, expected);
+        }
+        // A name outside the table, or not a mint name, routes nowhere.
+        assert_eq!(
+            super::relay_token_holder("1700000000-04-00.relay-token"),
+            None
+        );
+        assert_eq!(super::relay_token_holder("not-a-token"), None);
     }
 }

@@ -25,6 +25,7 @@ pub mod enrollment_secret_custody;
 pub mod enrollment_token;
 pub mod exit_codes;
 pub mod fetcher;
+mod freshness_anchor;
 pub mod gossip_revoked_readmit_audit;
 pub mod gossip_runtime;
 pub mod gossip_transport;

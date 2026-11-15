@@ -27,6 +27,10 @@ use sha2::{Digest, Sha256};
 const CHECK_PASS: &str = "pass";
 const CHECK_FAIL: &str = "fail";
 const CHECK_SKIPPED: &str = "skipped";
+/// A check the CALLER declared does not apply to this topology. Only the
+/// reboot-recovery two-hop checks accept it ([`parse_two_hop_check`]); like
+/// `skipped` it is not a failure and is not counted as evidence of a pass.
+const CHECK_NOT_APPLICABLE: &str = "not_applicable";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CheckLocalFileModeConfig {
@@ -705,6 +709,21 @@ fn parse_pass_fail_skip(value: &str, label: &str) -> Result<String, String> {
         Err(format!(
             "{label} must be pass, fail, or skipped (got: {value:?})"
         ))
+    }
+}
+
+/// A reboot-recovery two-hop check value: `pass`, `fail`, `skipped`, or the
+/// typed `not_applicable` (the orchestrator stage declared that the topology
+/// has no entry hop and second client). Every other check keeps the stricter
+/// three-value [`parse_pass_fail_skip`], so `not_applicable` cannot be used to
+/// wave through a reboot, boot-id or refresh check.
+fn parse_two_hop_check(value: &str, label: &str) -> Result<String, String> {
+    if value.trim() == CHECK_NOT_APPLICABLE {
+        Ok(CHECK_NOT_APPLICABLE.to_owned())
+    } else {
+        parse_pass_fail_skip(value, label).map_err(|_| {
+            format!("{label} must be pass, fail, skipped, or not_applicable (got: {value:?})")
+        })
     }
 }
 
@@ -1928,7 +1947,7 @@ pub fn execute_ops_write_live_linux_reboot_recovery_report(
         "--post-exit-dns-refresh",
     )?;
     let post_exit_twohop =
-        parse_pass_fail_skip(config.post_exit_twohop.as_str(), "--post-exit-twohop")?;
+        parse_two_hop_check(config.post_exit_twohop.as_str(), "--post-exit-twohop")?;
     let client_return = parse_pass_fail_skip(config.client_return.as_str(), "--client-return")?;
     let client_boot_change =
         parse_pass_fail_skip(config.client_boot_change.as_str(), "--client-boot-change")?;
@@ -1937,8 +1956,8 @@ pub fn execute_ops_write_live_linux_reboot_recovery_report(
         "--post-client-dns-refresh",
     )?;
     let post_client_twohop =
-        parse_pass_fail_skip(config.post_client_twohop.as_str(), "--post-client-twohop")?;
-    let salvage_twohop = parse_pass_fail_skip(config.salvage_twohop.as_str(), "--salvage-twohop")?;
+        parse_two_hop_check(config.post_client_twohop.as_str(), "--post-client-twohop")?;
+    let salvage_twohop = parse_two_hop_check(config.salvage_twohop.as_str(), "--salvage-twohop")?;
     let observations = fs::read(observations_path.as_path())
         .map(|bytes| String::from_utf8_lossy(bytes.as_slice()).to_string())
         .unwrap_or_default();
@@ -1963,7 +1982,9 @@ pub fn execute_ops_write_live_linux_reboot_recovery_report(
 
     let relevant = checks
         .iter()
-        .filter(|(_, value)| value.as_str() != CHECK_SKIPPED)
+        .filter(|(_, value)| {
+            value.as_str() != CHECK_SKIPPED && value.as_str() != CHECK_NOT_APPLICABLE
+        })
         .collect::<Vec<_>>();
     let status = if !relevant.is_empty()
         && relevant
@@ -4109,15 +4130,14 @@ pub fn execute_ops_e2e_http_probe_server(
         let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
         let mut request_buf = [0u8; 1024];
         let _ = stream.read(&mut request_buf);
-        let body = response_body.as_bytes();
-        let header = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-            body.len()
-        );
-        if stream.write_all(header.as_bytes()).is_err() {
+        // Header and body leave in ONE write. Two writes are two TCP
+        // segments, and a reader that takes the first one sees a complete
+        // status line and no body (katana-xnet-1461: the post-soak self-test
+        // read only the header and reported "probe marker missing").
+        let response = http_probe_response(response_body.as_str());
+        if stream.write_all(response.as_bytes()).is_err() {
             continue;
         }
-        let _ = stream.write_all(body);
         let _ = stream.flush();
     }
     Err("HTTP probe server listener terminated unexpectedly".to_owned())
@@ -4149,16 +4169,60 @@ pub fn execute_ops_e2e_http_probe_client(
     stream
         .write_all(b"GET / HTTP/1.0\r\nHost: probe\r\n\r\n")
         .map_err(|err| format!("TCP probe write failed: {err}"))?;
-    let mut response = vec![0u8; 4096];
-    let read_size = stream
-        .read(response.as_mut_slice())
-        .map_err(|err| format!("TCP probe read failed: {err}"))?;
-    let response_text =
-        String::from_utf8_lossy(response.get(..read_size).unwrap_or_default()).to_string();
+    let response_text = read_http_probe_response(&mut stream, config.expect_marker.as_str())?;
     if !response_text.contains(config.expect_marker.as_str()) {
         return Err("probe marker missing from response".to_owned());
     }
     Ok(config.expect_marker)
+}
+
+/// The probe server's whole response, as one buffer.
+fn http_probe_response(body: &str) -> String {
+    format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+}
+
+/// Upper bound on what the probe client reads. The probe response is a few
+/// dozen bytes; a peer that keeps sending is cut off here.
+const HTTP_PROBE_RESPONSE_MAX_BYTES: usize = 16 * 1024;
+
+/// Read the probe response until the marker has arrived, the peer closes, or
+/// the bound is reached.
+///
+/// One `read` is not "the response": TCP delivers whatever segment arrived
+/// first, so a single read can return the header alone and a correct server
+/// is then reported as "probe marker missing". That verdict is also the one
+/// the BLOCKED-probe checks read as "the connection got through", so a short
+/// read must never produce it. The verdict itself is unchanged: a response
+/// that ends (or times out, or hits the bound) without the marker is still
+/// "missing", and a read error before any byte arrived is still an error.
+fn read_http_probe_response(stream: &mut impl Read, marker: &str) -> Result<String, String> {
+    let mut collected: Vec<u8> = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(size) => {
+                collected.extend_from_slice(chunk.get(..size).unwrap_or_default());
+                if String::from_utf8_lossy(&collected).contains(marker)
+                    || collected.len() >= HTTP_PROBE_RESPONSE_MAX_BYTES
+                {
+                    break;
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+            // A timeout or reset AFTER part of a response arrived ends the
+            // read; what arrived is judged. With nothing received it is the
+            // read failure it always was.
+            Err(err) if collected.is_empty() => {
+                return Err(format!("TCP probe read failed: {err}"));
+            }
+            Err(_) => break,
+        }
+    }
+    Ok(String::from_utf8_lossy(&collected).to_string())
 }
 
 /// Typed view for the per-check verdicts inside the active-network
@@ -4832,6 +4896,143 @@ mod tests {
             "report should not be emitted when check-state parsing fails"
         );
 
+        let _ = fs::remove_file(observations_path.as_path());
+    }
+
+    fn reboot_report_config(
+        report_path: &std::path::Path,
+        observations_path: &std::path::Path,
+    ) -> WriteLiveLinuxRebootRecoveryReportConfig {
+        WriteLiveLinuxRebootRecoveryReportConfig {
+            report_path: report_path.to_path_buf(),
+            observations_path: observations_path.to_path_buf(),
+            exit_pre: "a".to_owned(),
+            exit_post: "b".to_owned(),
+            client_pre: "c".to_owned(),
+            client_post: "d".to_owned(),
+            exit_return: "pass".to_owned(),
+            exit_boot_change: "pass".to_owned(),
+            post_exit_dns_refresh: "pass".to_owned(),
+            post_exit_twohop: "pass".to_owned(),
+            client_return: "pass".to_owned(),
+            client_boot_change: "pass".to_owned(),
+            post_client_dns_refresh: "pass".to_owned(),
+            post_client_twohop: "pass".to_owned(),
+            salvage_twohop: "skipped".to_owned(),
+        }
+    }
+
+    /// C2: a two-hop check the stage declared not applicable is recorded as
+    /// the typed `not_applicable`, not `skipped`, and neither fails nor is
+    /// counted toward the pass. A FAILED two-hop check still fails the report.
+    #[test]
+    fn reboot_recovery_report_records_a_declared_not_applicable_two_hop() {
+        let report_path = temp_path("reboot-report-twohop-na");
+        let observations_path = temp_path("reboot-observations-twohop-na");
+        fs::write(
+            observations_path.as_path(),
+            "two_hop_expectation=not_applicable\n",
+        )
+        .expect("write observations");
+        let mut config = reboot_report_config(report_path.as_path(), observations_path.as_path());
+        config.post_exit_twohop = "not_applicable".to_owned();
+        config.post_client_twohop = "not_applicable".to_owned();
+        let status = execute_ops_write_live_linux_reboot_recovery_report(config)
+            .expect("not_applicable two-hop checks do not fail the report");
+        assert_eq!(status, "pass");
+        let body = fs::read_to_string(report_path.as_path()).expect("report present");
+        assert!(
+            body.contains("\"post_exit_reboot_twohop\": \"not_applicable\""),
+            "{body}"
+        );
+        assert!(
+            body.contains("\"post_client_reboot_twohop\": \"not_applicable\""),
+            "{body}"
+        );
+        assert!(
+            body.contains("two_hop_expectation=not_applicable"),
+            "{body}"
+        );
+        let _ = fs::remove_file(report_path.as_path());
+
+        // The required path: a failed two-hop check fails the whole report.
+        let mut failing = reboot_report_config(report_path.as_path(), observations_path.as_path());
+        failing.post_client_twohop = "fail".to_owned();
+        let err = execute_ops_write_live_linux_reboot_recovery_report(failing)
+            .expect_err("a failed required two-hop check must fail the report");
+        assert!(err.contains("status is fail"), "{err}");
+
+        let _ = fs::remove_file(report_path.as_path());
+        let _ = fs::remove_file(observations_path.as_path());
+    }
+
+    /// `not_applicable` is accepted for the two-hop checks ONLY: it cannot be
+    /// used to wave through a reboot, boot-id or refresh check, and a report
+    /// whose every check is skipped or not applicable has proven nothing.
+    #[test]
+    fn reboot_recovery_report_refuses_not_applicable_outside_the_two_hop_checks() {
+        let report_path = temp_path("reboot-report-na-misuse");
+        let observations_path = temp_path("reboot-observations-na-misuse");
+        fs::write(observations_path.as_path(), "").expect("write observations");
+        type Setter = fn(&mut WriteLiveLinuxRebootRecoveryReportConfig);
+        let misuses: [(&str, Setter); 6] = [
+            ("--exit-return", |c| {
+                c.exit_return = "not_applicable".to_owned()
+            }),
+            ("--exit-boot-change", |c| {
+                c.exit_boot_change = "not_applicable".to_owned();
+            }),
+            ("--post-exit-dns-refresh", |c| {
+                c.post_exit_dns_refresh = "not_applicable".to_owned();
+            }),
+            ("--client-return", |c| {
+                c.client_return = "not_applicable".to_owned();
+            }),
+            ("--client-boot-change", |c| {
+                c.client_boot_change = "not_applicable".to_owned();
+            }),
+            ("--post-client-dns-refresh", |c| {
+                c.post_client_dns_refresh = "not_applicable".to_owned();
+            }),
+        ];
+        for (flag, set) in misuses {
+            let mut config =
+                reboot_report_config(report_path.as_path(), observations_path.as_path());
+            set(&mut config);
+            let err = execute_ops_write_live_linux_reboot_recovery_report(config)
+                .expect_err("not_applicable is a two-hop-only value");
+            assert!(err.contains(flag), "{flag}: {err}");
+            assert!(
+                !report_path.exists(),
+                "{flag}: no report on a refused value"
+            );
+        }
+        // A misspelt two-hop value is still refused.
+        let mut config = reboot_report_config(report_path.as_path(), observations_path.as_path());
+        config.post_exit_twohop = "not-applicable".to_owned();
+        let err = execute_ops_write_live_linux_reboot_recovery_report(config)
+            .expect_err("only the exact token is accepted");
+        assert!(err.contains("--post-exit-twohop"), "{err}");
+
+        // Nothing but skipped / not_applicable: no evidence, so not a pass.
+        let mut empty = reboot_report_config(report_path.as_path(), observations_path.as_path());
+        for field in [
+            &mut empty.exit_return,
+            &mut empty.exit_boot_change,
+            &mut empty.post_exit_dns_refresh,
+            &mut empty.client_return,
+            &mut empty.client_boot_change,
+            &mut empty.post_client_dns_refresh,
+        ] {
+            *field = "skipped".to_owned();
+        }
+        empty.post_exit_twohop = "not_applicable".to_owned();
+        empty.post_client_twohop = "not_applicable".to_owned();
+        let err = execute_ops_write_live_linux_reboot_recovery_report(empty)
+            .expect_err("a report with no executed check is not a pass");
+        assert!(err.contains("status is fail"), "{err}");
+
+        let _ = fs::remove_file(report_path.as_path());
         let _ = fs::remove_file(observations_path.as_path());
     }
 
@@ -9278,5 +9479,120 @@ mod hijack_evidence_honesty_tests {
         );
         assert_eq!(untied["checks"]["hijack_drives_fail_closed"], "fail");
         assert_eq!(untied["status"], "fail");
+    }
+}
+
+#[cfg(test)]
+mod http_probe_tests {
+    use super::*;
+    use std::net::TcpListener;
+
+    /// Serve one connection: `first`, a pause, then `second` (if any), close.
+    fn serve_once(
+        first: &'static str,
+        second: Option<&'static str>,
+    ) -> (u16, std::thread::JoinHandle<()>) {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut request = [0u8; 1024];
+            let _ = stream.read(&mut request);
+            stream.write_all(first.as_bytes()).expect("first write");
+            stream.flush().expect("flush");
+            if let Some(second) = second {
+                std::thread::sleep(Duration::from_millis(300));
+                stream.write_all(second.as_bytes()).expect("second write");
+            }
+        });
+        (port, handle)
+    }
+
+    fn probe(port: u16) -> Result<String, String> {
+        execute_ops_e2e_http_probe_client(E2eHttpProbeClientConfig {
+            host: "127.0.0.1".to_owned(),
+            port,
+            timeout_ms: 3000,
+            expect_marker: "probe-ok".to_owned(),
+        })
+    }
+
+    /// katana-xnet-1461, `cross_network_remote_exit_soak`: the header and the
+    /// body arrived as two segments and the client judged the first one.
+    #[test]
+    fn a_body_that_arrives_after_the_header_is_still_read() {
+        let (port, server) = serve_once(
+            "HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\n",
+            Some("probe-ok"),
+        );
+        assert_eq!(probe(port).as_deref(), Ok("probe-ok"));
+        server.join().expect("server thread");
+    }
+
+    /// The verdict is not weakened: a complete response without the marker is
+    /// still "missing", which the blocked-probe checks depend on.
+    #[test]
+    fn a_response_that_ends_without_the_marker_is_still_missing() {
+        let (port, server) = serve_once(
+            "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nother",
+            None,
+        );
+        assert_eq!(
+            probe(port),
+            Err("probe marker missing from response".to_owned())
+        );
+        server.join().expect("server thread");
+    }
+
+    #[test]
+    fn the_read_is_bounded_and_a_marker_split_across_reads_is_found() {
+        struct Chunks(Vec<Vec<u8>>);
+        impl Read for Chunks {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                if self.0.is_empty() {
+                    return Ok(0);
+                }
+                let next = self.0.remove(0);
+                buf[..next.len()].copy_from_slice(&next);
+                Ok(next.len())
+            }
+        }
+        let mut split = Chunks(vec![
+            b"HTTP/1.1 200 OK\r\n\r\npro".to_vec(),
+            b"be-ok".to_vec(),
+        ]);
+        assert!(
+            read_http_probe_response(&mut split, "probe-ok")
+                .expect("read")
+                .contains("probe-ok")
+        );
+        // A peer that keeps sending without the marker is cut off at the
+        // bound. The flood is finite (1 MiB) on purpose: if the bound is ever
+        // removed this test fails on the length instead of eating memory.
+        struct Flood {
+            left: usize,
+        }
+        impl Read for Flood {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                let size = buf.len().min(self.left);
+                buf[..size].fill(b'x');
+                self.left -= size;
+                Ok(size)
+            }
+        }
+        let mut flood = Flood { left: 1024 * 1024 };
+        let text = read_http_probe_response(&mut flood, "probe-ok").expect("bounded read");
+        assert!(text.len() >= HTTP_PROBE_RESPONSE_MAX_BYTES);
+        assert!(text.len() <= HTTP_PROBE_RESPONSE_MAX_BYTES + 4096);
+        assert!(flood.left > 0, "the reader stopped before the flood ended");
+        assert!(!text.contains("probe-ok"));
+    }
+
+    #[test]
+    fn the_server_response_is_one_buffer_with_the_body() {
+        let response = http_probe_response("probe-ok");
+        assert!(response.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(response.contains("Content-Length: 8\r\n"));
+        assert!(response.ends_with("\r\n\r\nprobe-ok"));
     }
 }

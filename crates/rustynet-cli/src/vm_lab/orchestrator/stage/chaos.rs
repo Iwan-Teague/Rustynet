@@ -10,6 +10,12 @@ use std::process::Command;
 #[derive(Clone, Copy)]
 enum ChaosTargets {
     Offline,
+    /// An offline bin with one live slice against the exit guest. The exit
+    /// target is passed ONLY when the exit is a Linux guest; on any other
+    /// topology the bin gets no target, runs its offline slice and reports
+    /// the live slice as skipped with the reason. The stage is never skipped
+    /// as a whole for a non-Linux exit (the offline slice has no guest).
+    OfflineAndLinuxExit,
     Exit,
     ExitAndClient,
 }
@@ -64,12 +70,18 @@ macro_rules! chaos_stage {
     };
 }
 
+// C1: the clock bin runs ONE stage per invocation unless told otherwise, and
+// with no `--stage` that stage is jump-forward. `--stage all` makes it sweep
+// jump-forward, jump-backward and slow-drift in one invocation; the report is
+// then held to `CLOCK_ATTACK_REQUIRED_SUBSTAGES` below, so a bin that quietly
+// ran fewer cannot pass.
 chaos_stage!(
     ChaosClockAttackStage,
     ChaosClockAttack,
     "chaos_clock_attack",
     "live_chaos_clock_attack_test",
     Exit,
+    "--stage" => "all",
 );
 chaos_stage!(
     ChaosCrashRecoveryStage,
@@ -112,7 +124,7 @@ chaos_stage!(
     ChaosPrivilegedBoundary,
     "chaos_privileged_boundary",
     "live_chaos_privileged_boundary_test",
-    Offline,
+    OfflineAndLinuxExit,
 );
 chaos_stage!(
     ChaosResourceExhaustionStage,
@@ -143,7 +155,10 @@ fn run_chaos_bin(ctx: &OrchestrationContext, spec: &ChaosBinSpec) -> StageOutcom
     // The chaos bins drive systemd, nft, tc and libfaketime on the guest:
     // Linux-only by construction. A mac/win target is a platform gap to
     // report (review F, 2026-09-11), not a failure.
-    if !matches!(spec.targets, ChaosTargets::Offline) {
+    if !matches!(
+        spec.targets,
+        ChaosTargets::Offline | ChaosTargets::OfflineAndLinuxExit
+    ) {
         let non_linux: Vec<String> = ctx
             .assignments
             .iter()
@@ -185,6 +200,18 @@ fn run_chaos_bin(ctx: &OrchestrationContext, spec: &ChaosBinSpec) -> StageOutcom
 
     match spec.targets {
         ChaosTargets::Offline => {}
+        ChaosTargets::OfflineAndLinuxExit => {
+            if exit_guest_is_linux(ctx) {
+                // A Linux exit whose ssh parameters cannot be resolved is a
+                // harness failure, not a reason to quietly drop the live
+                // slice: fail closed.
+                let exit = match ssh_params_for_role(ctx, "exit") {
+                    Ok(params) => params,
+                    Err(err) => return StageOutcome::Failed(err),
+                };
+                add_single_target_args(&mut cmd, &exit);
+            }
+        }
         ChaosTargets::Exit => {
             let exit = match ssh_params_for_role(ctx, "exit") {
                 Ok(params) => params,
@@ -266,7 +293,70 @@ fn verify_chaos_report_artifact(report_dir: &Path, stage_name: &str) -> Result<(
     let raw = std::fs::read_to_string(&path)
         .map_err(|err| format!("chaos report witness {}: {err}", path.display()))?;
     verify_chaos_report_shape(&raw)
+        .map_err(|err| format!("chaos report witness {}: {err}", path.display()))?;
+    verify_required_substages(&raw, required_substages(stage_name))
         .map_err(|err| format!("chaos report witness {}: {err}", path.display()))
+}
+
+/// The sub-stages `chaos_clock_attack` claims: every one must be reported
+/// `pass` for the stage to pass. These are the bin's canonical stage names
+/// (`live_chaos_clock_attack_test::clock_attack_stages`).
+const CLOCK_ATTACK_REQUIRED_SUBSTAGES: &[&str] = &[
+    "chaos_clock_jump_forward_past_max_age",
+    "chaos_clock_jump_backward_past_replay_window",
+    "chaos_clock_skew_slow_drift",
+];
+
+/// The sub-stages a chaos stage must show as individually `pass` in its
+/// report. Empty for a stage that makes no per-sub-stage claim yet (its bin
+/// still declares unimplemented slices `skipped`; that is finding C6 and is
+/// reported as vacuity, it is not silently required here).
+fn required_substages(stage_name: &str) -> &'static [&'static str] {
+    match stage_name {
+        "chaos_clock_attack" => CLOCK_ATTACK_REQUIRED_SUBSTAGES,
+        _ => &[],
+    }
+}
+
+/// Content check behind a chaos PASS: each `required` sub-stage must appear in
+/// the report's `stages` array with `status` exactly `"pass"`. `overall_status
+/// == "pass"` alone is the bin's own summary; a report that says `pass` while
+/// a claimed sub-stage is `skipped`, `fail`, duplicated with a non-pass entry,
+/// or absent is not evidence that the sub-stage's defence was exercised. Pure
+/// so it is unit-testable.
+fn verify_required_substages(raw: &str, required: &[&str]) -> Result<(), String> {
+    if required.is_empty() {
+        return Ok(());
+    }
+    let value: serde_json::Value =
+        serde_json::from_str(raw).map_err(|err| format!("not valid JSON: {err}"))?;
+    let stages = value
+        .get("stages")
+        .and_then(|stages| stages.as_array())
+        .ok_or_else(|| "report has no `stages` array to check the claimed sub-stages".to_owned())?;
+    for name in required {
+        let statuses: Vec<&str> = stages
+            .iter()
+            .filter(|stage| stage.get("name").and_then(|v| v.as_str()) == Some(name))
+            .map(|stage| {
+                stage
+                    .get("status")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("<no status>")
+            })
+            .collect();
+        if statuses.is_empty() {
+            return Err(format!(
+                "claimed sub-stage `{name}` is absent from the report; it was not exercised"
+            ));
+        }
+        if let Some(not_pass) = statuses.iter().find(|status| **status != "pass") {
+            return Err(format!(
+                "claimed sub-stage `{name}` is {not_pass:?}, not \"pass\"; an unexercised or failed sub-stage is not evidence"
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Pure shape check on a chaos report: JSON object whose `overall_status` is
@@ -302,6 +392,15 @@ fn chaos_report_precondition_skip(raw: &str) -> Option<String> {
     } else {
         Some(reason)
     }
+}
+
+/// Whether the node assigned the exit role is a Linux guest.
+fn exit_guest_is_linux(ctx: &OrchestrationContext) -> bool {
+    ctx.assignments
+        .iter()
+        .find(|assignment| matches!(assignment.role, NodeRole::Exit))
+        .and_then(|assignment| ctx.adapters.get(assignment.alias.as_str()))
+        .is_some_and(|adapter| adapter.platform() == VmGuestPlatform::Linux)
 }
 
 fn add_single_target_args(cmd: &mut Command, params: &ResolvedParams) {
@@ -430,6 +529,138 @@ mod tests {
         // Non-string values are rejected too.
         assert!(verify_chaos_report_shape(r#"{"overall_status":1}"#).is_err());
         assert!(verify_chaos_report_shape(r#"{"overall_status":null}"#).is_err());
+    }
+
+    /// C1: the clock stage asks the bin for the whole sweep. MUTANT: drop the
+    /// `"--stage" => "all"` argument and this test fails.
+    #[test]
+    fn chaos_clock_attack_asks_the_bin_for_every_clock_stage() {
+        assert_eq!(
+            ChaosClockAttackStage::SPEC.extra_args,
+            &[("--stage", "all")]
+        );
+        assert_eq!(
+            required_substages(ChaosClockAttackStage::SPEC.name),
+            &[
+                "chaos_clock_jump_forward_past_max_age",
+                "chaos_clock_jump_backward_past_replay_window",
+                "chaos_clock_skew_slow_drift",
+            ]
+        );
+        // Stages with no per-sub-stage claim are unaffected.
+        assert!(required_substages("chaos_crash_recovery").is_empty());
+    }
+
+    fn clock_report(statuses: [&str; 3]) -> String {
+        format!(
+            r#"{{"overall_status":"pass","stages":[
+                {{"name":"chaos_clock_jump_forward_past_max_age","status":"{}"}},
+                {{"name":"chaos_clock_jump_backward_past_replay_window","status":"{}"}},
+                {{"name":"chaos_clock_skew_slow_drift","status":"{}"}}]}}"#,
+            statuses[0], statuses[1], statuses[2]
+        )
+    }
+
+    /// The pre-fix live report: `overall_status: pass` with jump-backward and
+    /// slow-drift `skipped`. It must no longer be a pass witness. MUTANT:
+    /// remove the `verify_required_substages` call and the artifact check
+    /// accepts it again.
+    #[test]
+    fn a_clock_report_with_an_unexercised_sub_stage_is_not_a_pass_witness() {
+        let dir = chaos_witness_temp_dir("clock-substages");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("chaos_clock_attack_report.json");
+
+        std::fs::write(&path, clock_report(["pass", "skipped", "skipped"])).unwrap();
+        let err = verify_chaos_report_artifact(&dir, "chaos_clock_attack")
+            .expect_err("jump-forward alone must not pass the clock stage");
+        assert!(
+            err.contains("chaos_clock_jump_backward_past_replay_window")
+                && err.contains("\"skipped\""),
+            "{err}"
+        );
+
+        // The real PASS path: all three exercised and passed.
+        std::fs::write(&path, clock_report(["pass", "pass", "pass"])).unwrap();
+        verify_chaos_report_artifact(&dir, "chaos_clock_attack")
+            .expect("a complete sweep is a pass witness");
+
+        // The same partially-skipped shape is still accepted for a stage that
+        // makes no per-sub-stage claim (C6 is reported as vacuity, not here).
+        std::fs::write(
+            dir.join("chaos_crash_recovery_report.json"),
+            clock_report(["pass", "skipped", "skipped"]),
+        )
+        .unwrap();
+        verify_chaos_report_artifact(&dir, "chaos_crash_recovery")
+            .expect("stages without a sub-stage claim keep their overall_status rule");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn required_substages_must_each_be_present_and_pass() {
+        let required = CLOCK_ATTACK_REQUIRED_SUBSTAGES;
+        assert!(
+            verify_required_substages(&clock_report(["pass", "pass", "pass"]), required).is_ok()
+        );
+        for statuses in [
+            ["fail", "pass", "pass"],
+            ["pass", "fail", "pass"],
+            ["pass", "pass", "skipped"],
+            ["pass", "pass", "PASS"],
+            ["pass", "pass", ""],
+        ] {
+            assert!(
+                verify_required_substages(&clock_report(statuses), required).is_err(),
+                "{statuses:?}"
+            );
+        }
+        // absent sub-stage, missing/odd `stages`, non-JSON
+        let absent = r#"{"overall_status":"pass","stages":[
+            {"name":"chaos_clock_jump_forward_past_max_age","status":"pass"}]}"#;
+        let err = verify_required_substages(absent, required).expect_err("absent sub-stage");
+        assert!(err.contains("absent"), "{err}");
+        assert!(verify_required_substages(r#"{"overall_status":"pass"}"#, required).is_err());
+        assert!(
+            verify_required_substages(r#"{"overall_status":"pass","stages":{}}"#, required)
+                .is_err()
+        );
+        assert!(verify_required_substages("not json", required).is_err());
+        // a duplicate entry that is not pass cannot hide behind a passing one
+        let duplicate = r#"{"overall_status":"pass","stages":[
+            {"name":"chaos_clock_jump_forward_past_max_age","status":"pass"},
+            {"name":"chaos_clock_jump_forward_past_max_age","status":"skipped"},
+            {"name":"chaos_clock_jump_backward_past_replay_window","status":"pass"},
+            {"name":"chaos_clock_skew_slow_drift","status":"pass"}]}"#;
+        assert!(verify_required_substages(duplicate, required).is_err());
+        // a status that is not a string
+        let non_string = r#"{"overall_status":"pass","stages":[
+            {"name":"chaos_clock_jump_forward_past_max_age","status":true},
+            {"name":"chaos_clock_jump_backward_past_replay_window","status":"pass"},
+            {"name":"chaos_clock_skew_slow_drift","status":"pass"}]}"#;
+        assert!(verify_required_substages(non_string, required).is_err());
+        // No claim, no requirement (and no parse of the body).
+        assert!(verify_required_substages("not json", &[]).is_ok());
+    }
+
+    #[test]
+    fn privileged_boundary_gets_the_exit_guest_for_its_setuid_inspection() {
+        // The setuid inspection is the stage's one live slice. With the
+        // target back at `Offline` the bin is never given a guest and the
+        // slice is skipped on every run.
+        assert!(matches!(
+            ChaosPrivilegedBoundaryStage::SPEC.targets,
+            ChaosTargets::OfflineAndLinuxExit
+        ));
+        // The offline stages stay offline.
+        assert!(matches!(
+            ChaosSignedStateAdversarialStage::SPEC.targets,
+            ChaosTargets::Offline
+        ));
+        assert!(matches!(
+            ChaosMembershipAdversarialStage::SPEC.targets,
+            ChaosTargets::Offline
+        ));
     }
 
     #[test]

@@ -329,6 +329,58 @@ pub fn render_floor_remove_batch() -> String {
     batch
 }
 
+/// Privileged-helper program name of the floor builtin (slice 2, helper
+/// admission). The daemon can ask the root helper for exactly one of the
+/// three [`FloorOp`]s and nothing else: it supplies no table name, no rule
+/// text, no interface, no address and no file. The helper renders the batch
+/// from [`render_floor_install_batch`] / [`render_floor_remove_batch`] and
+/// verifies with [`assert_effective_floor`] inside the root process, so a
+/// compromised daemon can neither weaken the floor's rules nor obtain an nft
+/// primitive wider than "the reviewed floor, present or absent".
+pub const PROTECTED_DNS_FLOOR_PROGRAM: &str = "protected-dns-floor";
+
+/// The complete operation set of the floor builtin, one fixed selector each.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FloorOp {
+    /// Install or replace the floor (one atomic nft transaction), then list
+    /// it and require the effective listing to be exactly the reviewed floor.
+    Install,
+    /// List the floor and require it to be exactly the reviewed floor. An
+    /// absent table is a failure, never "nothing to verify".
+    Verify,
+    /// Remove the floor: ONLY for a successful, intentional transition to
+    /// unprotected operation (see [`render_floor_remove_batch`]).
+    Remove,
+}
+
+impl FloorOp {
+    /// Every operation, for exhaustive tests of the selector grammar.
+    pub const ALL: [FloorOp; 3] = [FloorOp::Install, FloorOp::Verify, FloorOp::Remove];
+
+    /// The fixed selector that crosses the privileged boundary.
+    pub fn selector(self) -> &'static str {
+        match self {
+            FloorOp::Install => "install",
+            FloorOp::Verify => "verify",
+            FloorOp::Remove => "remove",
+        }
+    }
+
+    /// Exact-match parse; anything else (case, whitespace, a prefix, an nft
+    /// keyword) is `None`.
+    pub fn parse(selector: &str) -> Option<Self> {
+        FloorOp::ALL
+            .into_iter()
+            .find(|op| op.selector() == selector)
+    }
+}
+
+/// The `nft` argv that lists the floor table for verification. Built only
+/// from the fixed table identity.
+pub fn floor_list_argv() -> [&'static str; 4] {
+    ["list", "table", FLOOR_TABLE_FAMILY, FLOOR_TABLE]
+}
+
 /// True ONLY for the fixed floor table identity
 /// ([`FLOOR_TABLE_FAMILY`], [`FLOOR_TABLE`]) — an exact match, never a
 /// prefix. `rustynet_g1`-style generation tables are NOT the floor; the
@@ -660,6 +712,39 @@ fn classify_rule_mismatch(got: &str) -> FloorViolation {
 
 #[cfg(test)]
 mod tests {
+    /// The helper builtin's selector grammar: exactly three fixed words, each
+    /// round-tripping, everything else refused.
+    #[test]
+    fn floor_op_selectors_are_fixed_and_exact() {
+        use super::{FloorOp, PROTECTED_DNS_FLOOR_PROGRAM, floor_list_argv};
+        assert_eq!(PROTECTED_DNS_FLOOR_PROGRAM, "protected-dns-floor");
+        let selectors: Vec<&str> = FloorOp::ALL.iter().map(|op| op.selector()).collect();
+        assert_eq!(selectors, ["install", "verify", "remove"]);
+        for op in FloorOp::ALL {
+            assert_eq!(FloorOp::parse(op.selector()), Some(op));
+        }
+        for refused in [
+            "",
+            "Install",
+            "install ",
+            " install",
+            "installx",
+            "inst",
+            "flush",
+            "delete",
+            "install;remove",
+            "install\n",
+            "table inet rustynet_protected_dns",
+            "-f",
+        ] {
+            assert_eq!(FloorOp::parse(refused), None, "{refused:?}");
+        }
+        assert_eq!(
+            floor_list_argv(),
+            ["list", "table", "inet", "rustynet_protected_dns"]
+        );
+    }
+
     use super::*;
 
     const GOLDEN_INSTALL_BATCH: &str = "table inet rustynet_protected_dns\n\

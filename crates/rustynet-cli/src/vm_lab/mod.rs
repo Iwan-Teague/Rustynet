@@ -10360,14 +10360,28 @@ fn materialize_orchestration_staging_dir(
     })
 }
 
+/// The command's overall status, written to `orchestrate_result.json` and
+/// turned into the process result by the finalizer (`Fail` is the only status
+/// that returns `Err`).
+///
+/// `NotProven` is a blocking non-pass exactly like `Fail`. Before it was named
+/// here a run whose only non-pass was a `not_proven` stage got
+/// `overall_status: pass` (or `partial`) and exit status 0, while the same
+/// run's `report_state.json` said `run_passed=false` and its result line said
+/// `not_proven=1`: three verdicts for one run, and the one a wrapper script
+/// reads (the exit status) was the wrong one.
+///
+/// The match names every status, so a new one does not compile until someone
+/// decides whether it blocks.
 fn orchestrated_command_status(
     outcomes: &[VmLabStageOutcome],
     warnings: &[String],
 ) -> VmLabCommandOverallStatus {
-    if outcomes
-        .iter()
-        .any(|outcome| outcome.status == VmLabStageStatus::Fail)
-    {
+    let blocking = outcomes.iter().any(|outcome| match outcome.status {
+        VmLabStageStatus::Fail | VmLabStageStatus::NotProven => true,
+        VmLabStageStatus::Pass | VmLabStageStatus::Skipped => false,
+    });
+    if blocking {
         VmLabCommandOverallStatus::Fail
     } else if !warnings.is_empty()
         || outcomes
@@ -10429,6 +10443,74 @@ fn reconcile_barrier_exempt_outcomes(report_dir: &Path, outcomes: &mut Vec<VmLab
         })
         .collect();
     outcomes.extend(synthesized);
+}
+
+#[cfg(test)]
+mod orchestrated_command_status_tests {
+    use super::{
+        VmLabCommandOverallStatus, VmLabStageOutcome, VmLabStageStatus, orchestrated_command_status,
+    };
+
+    fn outcome(status: VmLabStageStatus) -> VmLabStageOutcome {
+        VmLabStageOutcome {
+            stage: "stage".to_owned(),
+            status,
+            summary: String::new(),
+            artifacts: Vec::new(),
+        }
+    }
+
+    /// MUTANT: drop `NotProven` from the blocking arm and the first assertion
+    /// reads `Pass` (the run would exit 0 with `overall_status: pass`).
+    #[test]
+    fn a_not_proven_stage_fails_the_command_like_a_failed_stage() {
+        let status = |statuses: &[VmLabStageStatus], warnings: &[&str]| {
+            let outcomes: Vec<_> = statuses.iter().cloned().map(outcome).collect();
+            let warnings: Vec<String> = warnings.iter().map(|w| (*w).to_owned()).collect();
+            orchestrated_command_status(&outcomes, &warnings)
+        };
+        use VmLabStageStatus::{Fail, NotProven, Pass, Skipped};
+        assert_eq!(
+            status(&[Pass, NotProven], &[]),
+            VmLabCommandOverallStatus::Fail,
+            "not_proven is a blocking non-pass"
+        );
+        assert_eq!(
+            status(&[Pass, Skipped, NotProven], &["w"]),
+            VmLabCommandOverallStatus::Fail,
+            "a skip or a warning beside it does not soften it to partial"
+        );
+        assert_eq!(status(&[Pass, Fail], &[]), VmLabCommandOverallStatus::Fail);
+        // The real pass paths are untouched.
+        assert_eq!(status(&[Pass, Pass], &[]), VmLabCommandOverallStatus::Pass);
+        assert_eq!(
+            status(&[Pass, Skipped], &[]),
+            VmLabCommandOverallStatus::Partial
+        );
+        assert_eq!(status(&[Pass], &["w"]), VmLabCommandOverallStatus::Partial);
+        assert_eq!(status(&[], &[]), VmLabCommandOverallStatus::Pass);
+    }
+
+    /// The finalizer turns `Fail`, and only `Fail`, into the process error.
+    /// If that mapping changes, the test above stops meaning "exit non-zero".
+    #[test]
+    fn the_finalizer_returns_err_exactly_for_the_fail_status() {
+        let source = crate::vm_lab::implementation_source_slice(include_str!("mod.rs"))
+            .expect("mod.rs has an implementation slice");
+        let body = source
+            .split("fn finalize_vm_lab_orchestration_result_with_inventory(")
+            .nth(1)
+            .and_then(|rest| rest.split("\nfn ").next())
+            .expect("finalizer body");
+        assert!(
+            body.contains("orchestrated_command_status(outcomes.as_slice(), warnings.as_slice())"),
+            "the finalizer must take its status from orchestrated_command_status"
+        );
+        assert!(
+            body.contains("VmLabCommandOverallStatus::Fail => Err(rendered),"),
+            "a Fail status must be the process error"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -30502,7 +30584,11 @@ fn summarize_live_lab_report(
         let [name, _, status, _, log_path, ..] = columns.as_slice() else {
             continue;
         };
-        if *status == "fail" {
+        // `fail` AND `not_proven`: the run matrix's one failure predicate. A
+        // literal `fail` here made `ops live-lab diagnose` (and the diff)
+        // report `pass` for a run whose only non-pass was a `not_proven`
+        // stage, while the run summary of the same run said `fail`.
+        if crate::live_lab_run_matrix::is_failure_status(status) {
             first_failed_stage = Some(name.to_string());
             key_log_path = Some(resolve_report_relative_path(
                 log_path,
@@ -47693,6 +47779,44 @@ directory = "vendor"
         cleanup_temp_inventory(inventory.as_path());
     }
 
+    /// `ops live-lab diagnose` and the report diff read a run through this
+    /// summary. A `not_proven` stage is a blocking non-pass: the summary must
+    /// say `fail` and name it. MUTANT: compare the status with the literal
+    /// `fail` again and this run reads `pass` with no failed stage.
+    #[test]
+    fn summarize_live_lab_report_counts_a_not_proven_stage_as_the_failure() {
+        let report_dir = write_temp_report_dir();
+        let np_log = report_dir.join("logs/chaos_crash_recovery.log");
+        fs::write(
+            &np_log,
+            "[stage:chaos_crash_recovery] not_proven\nrequired_capability_absent\n",
+        )
+        .expect("log should write");
+        fs::write(
+            report_dir.join("state/stages.tsv"),
+            format!(
+                "preflight\thard\tpass\t0\t{dir}/logs/preflight.log\tverify local prerequisites\t2026-04-03T20:00:00Z\t2026-04-03T20:00:01Z\n\
+                 chaos_crash_recovery\thard\tnot_proven\t\t{log}\trequired_capability_absent\t2026-04-03T20:00:02Z\t2026-04-03T20:00:03Z\n\
+                 cleanup\thard\tpass\t0\t{dir}/logs/cleanup.log\tcleanup\t2026-04-03T20:00:04Z\t2026-04-03T20:00:05Z\n",
+                dir = report_dir.display(),
+                log = np_log.display()
+            ),
+        )
+        .expect("stages should write");
+        fs::write(report_dir.join("failure_digest.md"), "# digest\n").expect("digest should write");
+
+        let summary = summarize_live_lab_report(report_dir.as_path(), false, 5)
+            .expect("summary should build");
+        assert_eq!(summary.overall_status, "fail");
+        assert_eq!(
+            summary.first_failed_stage.as_deref(),
+            Some("chaos_crash_recovery")
+        );
+        assert_eq!(summary.key_log_path.as_deref(), Some(np_log.as_path()));
+
+        let _ = fs::remove_dir_all(report_dir);
+    }
+
     #[test]
     fn summarize_live_lab_report_handles_success_without_failed_stage() {
         let report_dir = write_temp_report_dir();
@@ -57545,9 +57669,11 @@ EF63D4C9-0E3D-4155-95C2-E758316CC8BA stopping debian-headless-3
             &node_targets,
             &node_ids,
             "net-test",
-            1,
-            1,
-            0,
+            super::orchestrator::evidence::RunTally {
+                passed: 1,
+                failed: 1,
+                ..Default::default()
+            },
             2,
             100,
             "2026-01-01T00:00:00Z",
@@ -57594,6 +57720,105 @@ EF63D4C9-0E3D-4155-95C2-E758316CC8BA stopping debian-headless-3
         fs::remove_dir_all(&tmp).ok();
     }
 
+    /// A run whose only non-pass is a `not_proven` stage used to write
+    /// `overall_status: "pass"` (or `partial`) and a note saying `failed=0`,
+    /// and its failure digest named no stage. MUTANT: compute `overall_status`
+    /// from `failed` alone again, or filter the digest on `fail` only, and
+    /// this test fails.
+    #[test]
+    fn a_not_proven_only_run_is_summarised_as_fail_and_digested() {
+        let unique = super::unique_suffix();
+        let tmp = std::env::temp_dir().join(format!("rustynet-rust-notproven-{unique}.dir"));
+        let state = tmp.join("state");
+        let logs = tmp.join("logs");
+        fs::create_dir_all(&state).expect("tmp state dir");
+        fs::create_dir_all(&logs).expect("tmp logs dir");
+        let pass_log = logs.join("preflight.log");
+        let np_log = logs.join("live_lan_toggle_validation.log");
+        fs::write(&pass_log, "[stage:preflight] pass\n").expect("pass log");
+        fs::write(
+            &np_log,
+            "[stage:live_lan_toggle_validation] not_proven\nmissing_witness (report absent)\n",
+        )
+        .expect("not_proven log");
+        fs::write(
+            state.join("stages.tsv"),
+            format!(
+                "preflight\thard\tpass\t0\t{}\tok\t2026-01-01T00:00:00Z\t2026-01-01T00:00:01Z\n\
+                 live_lan_toggle_validation\thard\tnot_proven\t\t{}\tmissing_witness (report absent)\t2026-01-01T00:00:02Z\t2026-01-01T00:00:03Z\n",
+                pass_log.display(),
+                np_log.display()
+            ),
+        )
+        .expect("write stages.tsv");
+        let node_targets = vec![(
+            "debian-1".to_owned(),
+            "debian@10.0.0.1".to_owned(),
+            "exit".to_owned(),
+            "linux".to_owned(),
+        )];
+        super::write_rust_native_run_summary(
+            &tmp,
+            &node_targets,
+            &std::collections::HashMap::new(),
+            "net-test",
+            super::orchestrator::evidence::RunTally {
+                passed: 1,
+                not_proven: 1,
+                ..Default::default()
+            },
+            2,
+            100,
+            "2026-01-01T00:00:00Z",
+            "working-tree",
+            None,
+            &std::collections::HashMap::new(),
+            None,
+        )
+        .expect("run summary must write");
+        let summary: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(tmp.join("run_summary.json")).expect("run_summary.json"),
+        )
+        .expect("valid json");
+        assert_eq!(
+            summary["overall_status"], "fail",
+            "an unproven stage is a non-pass run"
+        );
+        let note = summary["run_note"].as_str().unwrap_or_default();
+        assert!(
+            note.contains("passed=1 failed=0 skipped=0 blocked=0 not_proven=1"),
+            "run_note: {note}"
+        );
+
+        super::write_rust_native_failure_digest(&tmp, "rust-test", "net-test", "fail")
+            .expect("digest");
+        let digest: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(tmp.join("failure_digest.json")).expect("digest json"),
+        )
+        .expect("digest is json");
+        assert_eq!(digest["failed_stage_count"], 1);
+        assert_eq!(
+            digest["first_failure"]["stage"],
+            "live_lan_toggle_validation"
+        );
+        assert_eq!(digest["first_failure"]["status"], "not_proven");
+        // The Markdown digest is what a person opens first: it must name the
+        // same stage as the JSON. MUTANT: look for the literal `fail` in the
+        // Markdown writer again and it says "no failed stage recorded".
+        let md = fs::read_to_string(tmp.join("failure_digest.md")).expect("digest md");
+        assert!(
+            md.contains("- first_failed_stage: `live_lan_toggle_validation`"),
+            "{md}"
+        );
+        assert!(md.contains("- status: `not_proven`"), "{md}");
+        assert!(
+            md.contains("- likely_reason: missing_witness (report absent)"),
+            "{md}"
+        );
+        assert!(!md.contains("no failed stage recorded"), "{md}");
+        fs::remove_dir_all(&tmp).ok();
+    }
+
     #[test]
     fn rust_native_failure_digest_satisfies_artifact_completeness() {
         let unique = super::unique_suffix();
@@ -57634,9 +57859,11 @@ EF63D4C9-0E3D-4155-95C2-E758316CC8BA stopping debian-headless-3
             &node_targets,
             &node_ids,
             "net-test",
-            1,
-            1,
-            0,
+            super::orchestrator::evidence::RunTally {
+                passed: 1,
+                failed: 1,
+                ..Default::default()
+            },
             2,
             100,
             "2026-01-01T00:00:00Z",

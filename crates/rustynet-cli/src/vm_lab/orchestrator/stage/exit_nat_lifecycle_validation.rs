@@ -19,6 +19,20 @@ const REPORTED_SKIPS_FILENAME: &str = "exit_nat_lifecycle_validation.reported_sk
 /// Runs after `exit_dns_failclosed_validation` while the assigned exit is still
 /// active. After proving stop-time teardown, it restarts/reactivates the exit so
 /// the following demotion-residue proof starts from a non-vacuous active state.
+///
+/// Edges. The TRUTH prerequisite is `active_exit`: this stage snapshots the NAT
+/// table of an exit that is actively serving, and nothing else. The edge to
+/// `exit_dns_failclosed_validation` is ORDERING ONLY: that stage must run first
+/// because this one stops and restarts the daemon, which would destroy the live
+/// exit state the DNS leak proof observes. It is not a truth edge, for two
+/// reasons checked in the code: the DNS stage's capture helper
+/// (`rustynetd linux-exit-dns-failclosed-capture`) only observes (it lists the
+/// nft table, runs tcpdump and one dig probe, and takes read-only snapshots), so
+/// its failure leaves the exit exactly as `active_exit` left it; and this stage
+/// reads no result, artifact or context of the DNS stage. While the edge was a
+/// truth edge, one exit-DNS failure blocked this stage and, through the chain
+/// behind it, 22 stages of a run (lenovo-lab-968). The DNS stage still fails
+/// the run by itself; it just no longer hides everything after it.
 pub struct ExitNatLifecycleValidationStage;
 
 impl OrchestrationStage for ExitNatLifecycleValidationStage {
@@ -29,6 +43,9 @@ impl OrchestrationStage for ExitNatLifecycleValidationStage {
         "exit_nat_lifecycle_validation"
     }
     fn dependencies(&self) -> &[StageId] {
+        &[StageId::ActiveExit]
+    }
+    fn ordering_after(&self) -> &[StageId] {
         &[StageId::ExitDnsFailclosedValidation]
     }
     fn applies_to_roles(&self) -> &[NodeRole] {
@@ -210,6 +227,26 @@ fn write_reported_skips_note(ctx: &OrchestrationContext, reported_skips: &[(Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The exit must be active (truth); the DNS leak proof only has to run
+    /// first (ordering). MUTANT: put `ExitDnsFailclosedValidation` back into
+    /// `dependencies` and this test fails.
+    #[test]
+    fn active_exit_is_the_truth_prerequisite_and_exit_dns_is_ordering_only() {
+        let stage = ExitNatLifecycleValidationStage;
+        assert_eq!(stage.dependencies(), &[StageId::ActiveExit]);
+        assert_eq!(
+            stage.ordering_after(),
+            &[StageId::ExitDnsFailclosedValidation]
+        );
+        // The DNS stage itself is unchanged: it still requires an active exit.
+        use crate::vm_lab::orchestrator::stage::exit_dns_failclosed_validation::ExitDnsFailclosedValidationStage;
+        assert_eq!(
+            ExitDnsFailclosedValidationStage.dependencies(),
+            &[StageId::ActiveExit]
+        );
+        assert!(ExitDnsFailclosedValidationStage.ordering_after().is_empty());
+    }
 
     #[test]
     fn stage_evidence_is_scoped_to_assigned_exit() {

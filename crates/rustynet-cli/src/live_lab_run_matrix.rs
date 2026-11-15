@@ -2727,7 +2727,12 @@ fn earlier_non_empty(a: &str, b: &str) -> String {
 ///
 /// Measured before widening: `not_proven` appears in 0 of 14,695 recorded stage
 /// rows, so no existing verdict changes.
-fn is_failure_status(status: &str) -> bool {
+///
+/// `pub(crate)`: the triage ledger's stub writer and its prior-attempts reader
+/// use this same predicate (`live_lab_stage_triage`). They used the literal
+/// `"fail"`, so a `not_proven` stage failed the run and got no triage stub,
+/// and a remedy the launch gate asks for could never be recorded against it.
+pub(crate) fn is_failure_status(status: &str) -> bool {
     matches!(normalize_status(status), "fail" | "not_proven")
 }
 

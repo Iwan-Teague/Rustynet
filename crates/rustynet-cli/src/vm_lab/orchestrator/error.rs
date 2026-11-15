@@ -300,7 +300,51 @@ pub enum StageOutcome {
     },
 }
 
+/// The runner's dependency-cascade skip reason, as two literals around the
+/// blocking dependency's stage id:
+/// ``dependency `<stage>` did not pass, so this stage never ran``.
+///
+/// This text is a CONTRACT, not prose. The fleet run report
+/// (`shared/rustysuite-mcp`, `run_report.rs::cascade_parent`) parses exactly
+/// these two literals out of the `[stage] ... skipped: ...` line to tell a
+/// cascade (the stage was selected and never exercised because something
+/// upstream failed) from a topology skip (the scenario is outside this shape).
+/// Before the parse existed the report filed 22 cascade skips of one run under
+/// "topology/not-applicable". Change the wording only together with that
+/// parser; `cascade_skip_reason_literal_is_the_fleet_contract` fails otherwise.
+pub(crate) const CASCADE_SKIP_REASON_PREFIX: &str = "dependency `";
+pub(crate) const CASCADE_SKIP_REASON_SUFFIX: &str = "` did not pass, so this stage never ran";
+
 impl StageOutcome {
+    /// The outcome of a stage the runner never executed because `dependency`
+    /// (a truth prerequisite) did not pass. The ONLY constructor of the cascade
+    /// reason, so producer and parser ([`Self::cascade_dependency`]) cannot
+    /// drift apart.
+    pub fn blocked_by_dependency(dependency: &str) -> Self {
+        StageOutcome::Skipped(format!(
+            "{CASCADE_SKIP_REASON_PREFIX}{dependency}{CASCADE_SKIP_REASON_SUFFIX}"
+        ))
+    }
+
+    /// The dependency a cascade skip names, or `None` for every other outcome
+    /// and for a `Skipped` whose reason is not exactly the runner's cascade
+    /// statement. Strict on purpose: a topology skip that merely mentions a
+    /// dependency must never be counted as "blocked by a failure". The named
+    /// dependency must look like a stage id (`[a-z0-9_]+`).
+    pub fn cascade_dependency(&self) -> Option<&str> {
+        let StageOutcome::Skipped(reason) = self else {
+            return None;
+        };
+        let name = reason
+            .strip_prefix(CASCADE_SKIP_REASON_PREFIX)?
+            .strip_suffix(CASCADE_SKIP_REASON_SUFFIX)?;
+        let is_stage_id = !name.is_empty()
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
+        is_stage_id.then_some(name)
+    }
+
     pub fn is_blocking(&self) -> bool {
         matches!(
             self,
@@ -345,6 +389,67 @@ mod tests {
         // with it — a regression that made NotProven non-blocking would let an
         // evidence gap silently satisfy a truth prerequisite.
         assert!(!StageOutcome::Skipped("out of profile".into()).is_blocking());
+    }
+
+    /// The cascade reason is parsed by the fleet run report; its exact wording
+    /// is pinned here so a rewording fails a test instead of silently turning
+    /// every cascade back into a "topology" skip in the report.
+    #[test]
+    fn cascade_skip_reason_literal_is_the_fleet_contract() {
+        assert_eq!(
+            StageOutcome::blocked_by_dependency("exit_dns_failclosed_validation"),
+            StageOutcome::Skipped(
+                "dependency `exit_dns_failclosed_validation` did not pass, so this stage never ran"
+                    .to_owned()
+            )
+        );
+        assert_eq!(CASCADE_SKIP_REASON_PREFIX, "dependency `");
+        assert_eq!(
+            CASCADE_SKIP_REASON_SUFFIX,
+            "` did not pass, so this stage never ran"
+        );
+    }
+
+    #[test]
+    fn cascade_dependency_round_trips_and_refuses_everything_else() {
+        assert_eq!(
+            StageOutcome::blocked_by_dependency("live_two_hop_validation").cascade_dependency(),
+            Some("live_two_hop_validation")
+        );
+        // A cascade skip is still a non-blocking `Skipped` by itself: the
+        // runner, not the outcome, marks the cascade-skipped stage blocked.
+        assert!(!StageOutcome::blocked_by_dependency("a").is_blocking());
+        for not_a_cascade in [
+            StageOutcome::Passed,
+            StageOutcome::NotRun,
+            StageOutcome::Failed(
+                "dependency `a` did not pass, so this stage never ran".to_owned(),
+            ),
+            StageOutcome::Skipped(String::new()),
+            StageOutcome::Skipped("no node in this topology is assigned the aux role".to_owned()),
+            // wording drift, a non-stage name, trailing or leading text
+            StageOutcome::Skipped("dependency `a` did not pass".to_owned()),
+            StageOutcome::Skipped("dependency `` did not pass, so this stage never ran".to_owned()),
+            StageOutcome::Skipped(
+                "dependency `Not-A-Stage` did not pass, so this stage never ran".to_owned(),
+            ),
+            StageOutcome::Skipped(
+                "dependency `a` did not pass, so this stage never ran; and more".to_owned(),
+            ),
+            StageOutcome::Skipped(
+                "aux role absent; dependency `a` did not pass, so this stage never ran".to_owned(),
+            ),
+            StageOutcome::Skipped(
+                "dependency `a` did not pass, so this stage never ran` did not pass, so this stage never ran"
+                    .to_owned(),
+            ),
+        ] {
+            assert_eq!(
+                not_a_cascade.cascade_dependency(),
+                None,
+                "must not read as a cascade: {not_a_cascade:?}"
+            );
+        }
     }
 
     #[test]

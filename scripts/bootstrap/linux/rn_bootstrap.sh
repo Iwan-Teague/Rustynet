@@ -154,6 +154,50 @@ clear_residual_rustynet_state() {
   fi
 }
 
+# The processes that match a package-manager pattern AND can hold the
+# package locks, one `pid command line` per line; empty when there is none.
+#
+# One match is never a holder: `unattended-upgrade-shutdown
+# --wait-for-signal`, the long-lived helper of unattended-upgrades.service.
+# It sleeps until logind announces a shutdown and takes no apt/dpkg lock
+# before that, and it is alive for the whole uptime of every Debian/Ubuntu
+# guest that has the package. Counted as a holder it made every wait expire
+# and no package could ever be installed on such a guest
+# (katana-xnet-1454, all four guests: "apt/dpkg remained busy after waiting
+# 120s ... current holder(s): <pid> /usr/bin/python3
+# /usr/share/unattended-upgrades/unattended-upgrade-shutdown
+# --wait-for-signal"). Only that exact command line is left out, matched
+# whole: the packaged helper path, optionally run by /usr/bin/python3, with
+# `--wait-for-signal` as its only argument. The upgrade run itself
+# (`unattended-upgrade`, comm `unattended-upgr`), the helper in any other
+# mode, the helper at any other path, and any other command that merely
+# ends in the helper's name (a `flock <lock> ...` wrapper) still count.
+#
+# pgrep's output is captured first and filtered with shell builtins only: a
+# filter process in a pipeline would carry this pattern in its own command
+# line and be matched by the very pgrep it reads from. pgrep exits 1 for "no
+# match"; any higher status means it could not answer (bad pattern, no -a
+# support), and then idle cannot be told from busy: a holder line is
+# reported so the wait fails closed.
+package_manager_holders() {
+  local pattern="$1"
+  local idle_helper_re='^[0-9]+[[:space:]]+(/usr/bin/python3[0-9.]*[[:space:]]+)?/usr/share/unattended-upgrades/unattended-upgrade-shutdown[[:space:]]+--wait-for-signal[[:space:]]*$'
+  local found line rc
+  found="$(pgrep -af "$pattern" 2>/dev/null)" && rc=0 || rc=$?
+  if [[ "${rc}" -ge 2 ]]; then
+    printf 'pgrep failed (exit %s): cannot tell whether the package manager is idle\n' "${rc}"
+    return 0
+  fi
+  while IFS= read -r line; do
+    [[ -n "${line}" ]] || continue
+    if [[ "${line}" =~ ${idle_helper_re} ]]; then
+      continue
+    fi
+    printf '%s\n' "${line}"
+  done <<<"${found}"
+  return 0
+}
+
 wait_for_package_manager_idle() {
   local pattern="$1"
   local label="$2"
@@ -163,14 +207,18 @@ wait_for_package_manager_idle() {
   # uplink (rz1-r2, linux-x86-client-1: held ~2h by pid 3515).
   local max_attempts="${3:-60}"
   local attempt
+  local holders=""
   for attempt in $(seq 1 "${max_attempts}"); do
-    if ! pgrep -f "$pattern" >/dev/null 2>&1; then
+    holders="$(package_manager_holders "$pattern")"
+    if [[ -z "${holders}" ]]; then
       return 0
     fi
     sleep 2
   done
+  # The holders named are the ones the LAST check saw: a second look could
+  # come back empty and leave the failure unexplained.
   echo "${label} remained busy after waiting $((max_attempts * 2))s for the package manager to go idle; current holder(s):" >&2
-  pgrep -af "$pattern" >&2 || true
+  printf '%s\n' "${holders}" >&2
   exit 1
 }
 
@@ -241,7 +289,7 @@ build_bootstrap_prereqs_present() {
   local cmd
   local llvm_found=0
   local ca_bundle_found=0
-  for cmd in curl git make pkg-config clang nft wg rustup tar gzip tcpdump ping ip tc; do
+  for cmd in curl git make pkg-config clang nft conntrack wg rustup tar gzip tcpdump ping ip tc; do
     if ! command -v "${cmd}" >/dev/null 2>&1; then
       echo "[bootstrap] missing prerequisite command: ${cmd}" >&2
       missing=1
@@ -385,7 +433,7 @@ install_prereqs() {
     run_root_timed 1800 dnf install -y \
       ca-certificates curl git gcc gcc-c++ make pkgconf-pkg-config openssl-devel \
       sqlite-devel clang llvm llvm-devel nftables wireguard-tools tar gzip tcpdump iputils \
-      iproute iproute-tc
+      iproute iproute-tc conntrack-tools
     # libfaketime runs as its OWN transaction so it can never fail the core
     # prerequisites: on Fedora this succeeds and the strict post-install
     # verification below keeps it REQUIRED there; on EL it may fail, which
@@ -403,7 +451,7 @@ install_prereqs() {
     run_apt_install_hardened \
       ca-certificates curl git build-essential pkg-config libssl-dev libsqlite3-dev \
       clang llvm nftables wireguard-tools openssl systemd-resolved libnss-resolve tar gzip \
-      tcpdump iputils-ping iproute2 libfaketime
+      tcpdump iputils-ping iproute2 libfaketime conntrack
   else
     echo "unsupported package manager; expected apt-get or dnf" >&2
     exit 1
