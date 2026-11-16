@@ -27,9 +27,26 @@ mod live_lab_support;
 
 use std::path::PathBuf;
 use std::process::{Command, Output};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use live_lab_support::{LiveLabContext, Logger, repo_root, run_cargo_ops};
+
+/// Post-reboot wait: probe the guest every `BOOT_POLL_SLEEP_SECS` seconds, at
+/// most `BOOT_POLL_ATTEMPTS` times. The product is the wait ceiling and it is
+/// the SAME 480 s the former 96 attempts x 5 s gave (pinned by a test); only
+/// the grain changed, so a guest that is back is noticed 3 s sooner on average.
+const BOOT_POLL_SLEEP_SECS: u64 = 2;
+const BOOT_POLL_ATTEMPTS: u32 = 240;
+
+/// Outer wall clock for ONE ssh call of the boot-id probe. A guest in its
+/// shutdown or early-boot phase can accept TCP while sshd never completes the
+/// banner or auth, and `ConnectTimeout` does not bound that (see
+/// `live_lab_support::SSH_CALL_TIMEOUT_SECS`). This context never opted into
+/// any outer wall, so such a probe could block for minutes (katana-xnet-1090
+/// spent 698 s in this stage). A healthy `cat` over an established session is
+/// sub-second; 30 s is a wide margin, and a probe that hits the wall is just a
+/// failed attempt: the loop still retries on its unchanged attempt budget.
+const BOOT_ID_PROBE_WALL_SECS: u64 = 30;
 
 fn main() {
     if let Err(err) = run() {
@@ -228,16 +245,23 @@ fn run() -> Result<(), String> {
 
     // ── Pre-reboot boot IDs ───────────────────────────────────────────────────
     logger.line("[reboot-recovery] capturing pre-reboot boot IDs")?;
-    let exit_pre = capture_boot_id(&mut ctx, &exit_host).unwrap_or_default();
-    let client_pre = capture_boot_id(&mut ctx, &client_host).unwrap_or_default();
+    let exit_pre = capture_boot_id(&ctx, &exit_host).unwrap_or_default();
+    let client_pre = capture_boot_id(&ctx, &client_host).unwrap_or_default();
     observations.push_str(&format!("exit_pre={exit_pre}\nclient_pre={client_pre}\n"));
 
     // ── Reboot exit ───────────────────────────────────────────────────────────
     logger.line(format!("[reboot-recovery] rebooting exit {exit_host}"))?;
     let _ = ctx.run_root_allow_failure(&exit_host, &["systemctl", "reboot"]);
-    let exit_returned = poll_for_new_boot(&mut ctx, &exit_host, &exit_pre, 96, 5, &logger)?;
+    let exit_returned = poll_for_new_boot(
+        &ctx,
+        &exit_host,
+        &exit_pre,
+        BOOT_POLL_ATTEMPTS,
+        BOOT_POLL_SLEEP_SECS,
+        &logger,
+    )?;
     let exit_post = if exit_returned {
-        capture_boot_id(&mut ctx, &exit_host).unwrap_or_default()
+        capture_boot_id(&ctx, &exit_host).unwrap_or_default()
     } else {
         String::new()
     };
@@ -279,9 +303,16 @@ fn run() -> Result<(), String> {
     // ── Reboot client ─────────────────────────────────────────────────────────
     logger.line(format!("[reboot-recovery] rebooting client {client_host}"))?;
     let _ = ctx.run_root_allow_failure(&client_host, &["systemctl", "reboot"]);
-    let client_returned = poll_for_new_boot(&mut ctx, &client_host, &client_pre, 96, 5, &logger)?;
+    let client_returned = poll_for_new_boot(
+        &ctx,
+        &client_host,
+        &client_pre,
+        BOOT_POLL_ATTEMPTS,
+        BOOT_POLL_SLEEP_SECS,
+        &logger,
+    )?;
     let client_post = if client_returned {
-        capture_boot_id(&mut ctx, &client_host).unwrap_or_default()
+        capture_boot_id(&ctx, &client_host).unwrap_or_default()
     } else {
         String::new()
     };
@@ -380,8 +411,15 @@ fn run() -> Result<(), String> {
     Ok(())
 }
 
-fn capture_boot_id(ctx: &mut LiveLabContext, target: &str) -> Result<String, String> {
+fn capture_boot_id(ctx: &LiveLabContext, target: &str) -> Result<String, String> {
     ctx.capture_root_allow_failure(target, &["cat", "/proc/sys/kernel/random/boot_id"])
+}
+
+/// A copy of `ctx` whose ssh calls carry an outer wall clock of `wall`. The
+/// original is untouched, so every other call in this binary (the reboot
+/// itself, the refresh, the sub-checks) keeps its existing behaviour.
+fn boot_id_probe_context(ctx: &LiveLabContext, wall: Duration) -> LiveLabContext {
+    ctx.clone().with_ssh_call_timeout(wall)
 }
 
 /// Wait until `target` answers with a boot ID other than `pre_boot_id`.
@@ -391,30 +429,60 @@ fn capture_boot_id(ctx: &mut LiveLabContext, target: &str) -> Result<String, Str
 /// When the pre-reboot capture itself failed (empty ID), any answering boot
 /// ends the wait and the boot-ID-change check then fails closed as before.
 fn poll_for_new_boot(
-    ctx: &mut LiveLabContext,
+    ctx: &LiveLabContext,
     target: &str,
     pre_boot_id: &str,
     attempts: u32,
     sleep_secs: u64,
     logger: &Logger,
 ) -> Result<bool, String> {
-    let pre = pre_boot_id.trim();
-    for attempt in 1..=attempts {
-        std::thread::sleep(std::time::Duration::from_secs(sleep_secs));
-        let Ok(boot_id) = capture_boot_id(ctx, target) else {
-            continue;
-        };
-        if is_new_boot(pre, boot_id.trim()) {
+    let probe_ctx = boot_id_probe_context(ctx, Duration::from_secs(BOOT_ID_PROBE_WALL_SECS));
+    match poll_until_new_boot(
+        pre_boot_id,
+        attempts,
+        Duration::from_secs(sleep_secs),
+        std::thread::sleep,
+        || capture_boot_id(&probe_ctx, target),
+    ) {
+        Some(attempt) => {
             logger.line(format!(
                 "[reboot-recovery] {target} up on a new boot after attempt {attempt}"
             ))?;
-            return Ok(true);
+            Ok(true)
+        }
+        None => {
+            logger.line(format!(
+                "[reboot-recovery] {target} did not return after {attempts} attempts"
+            ))?;
+            Ok(false)
         }
     }
-    logger.line(format!(
-        "[reboot-recovery] {target} did not return after {attempts} attempts"
-    ))?;
-    Ok(false)
+}
+
+/// The wait loop itself, with the sleep and the probe injected so the budget
+/// and the early exit are unit-tested without a guest. Sleeps BEFORE every
+/// probe (the guest needs the time to go down first); `Some(n)` is the attempt
+/// that saw a new boot, `None` means every attempt was used up. A probe that
+/// fails (ssh error, wall-clock timeout) is not a new boot, only a lost
+/// attempt.
+fn poll_until_new_boot(
+    pre_boot_id: &str,
+    attempts: u32,
+    interval: Duration,
+    mut sleep: impl FnMut(Duration),
+    mut probe: impl FnMut() -> Result<String, String>,
+) -> Option<u32> {
+    let pre = pre_boot_id.trim();
+    for attempt in 1..=attempts {
+        sleep(interval);
+        let Ok(boot_id) = probe() else {
+            continue;
+        };
+        if is_new_boot(pre, boot_id.trim()) {
+            return Some(attempt);
+        }
+    }
+    None
 }
 
 /// Whether `current` is a boot other than `pre` (an empty current ID means
@@ -844,7 +912,9 @@ fn print_usage() {
 #[cfg(test)]
 mod tests {
     use super::{
-        CheckResult, TwoHopMode, USAGE, deferred_refresh_outcome, is_new_boot, stronger_check,
+        BOOT_ID_PROBE_WALL_SECS, BOOT_POLL_ATTEMPTS, BOOT_POLL_SLEEP_SECS, CheckResult, Duration,
+        LiveLabContext, TwoHopMode, USAGE, boot_id_probe_context, deferred_refresh_outcome,
+        is_new_boot, poll_until_new_boot, stronger_check,
     };
 
     /// The production half of this file (everything above the test module).
@@ -1004,6 +1074,46 @@ mod tests {
         assert!(USAGE.contains("[--defer-post-reboot-refresh]"), "{USAGE}");
     }
 
+    /// N7 of the follow-up review: this binary writes the declared two-hop
+    /// expectation into the observations, and the report writer in the
+    /// library (`ops_live_lab_orchestrator`) refuses a `not_applicable`
+    /// two-hop check unless the observations carry its own constant. They are
+    /// two literals in two files, so a rename of either side made every
+    /// legitimate report refuse itself (fail closed, but only found live).
+    /// This reads the writer's constant out of its source and requires that
+    /// the line this binary writes for `--two-hop not-applicable` is exactly
+    /// that text. MUTANTS: the mode's text renamed here, the key of the line
+    /// renamed here, the constant renamed in the writer.
+    #[test]
+    fn the_declared_not_applicable_line_is_the_text_the_report_writer_requires() {
+        assert_eq!(
+            production_source()
+                .matches(
+                    "observations.push_str(&format!(\"two_hop_expectation={}\\n\", two_hop_mode.as_str()));"
+                )
+                .count(),
+            1,
+            "the observations line is the key and the mode's own text"
+        );
+        let writer = include_str!("../ops_live_lab_orchestrator.rs");
+        let marker = "const TWO_HOP_NOT_APPLICABLE_DECLARATION: &str = \"";
+        assert_eq!(
+            writer.matches(marker).count(),
+            1,
+            "one constant in the writer"
+        );
+        let required = writer
+            .split(marker)
+            .nth(1)
+            .and_then(|rest| rest.split('"').next())
+            .expect("the writer's constant is a string literal");
+        assert_eq!(
+            format!("two_hop_expectation={}", TwoHopMode::NotApplicable.as_str()),
+            required,
+            "the producer and the report writer must name the declaration alike"
+        );
+    }
+
     /// Source pins on the plumbing a unit test cannot reach (the binary needs
     /// live guests). Each assertion is one way to make a plain lab skip the
     /// refresh, or to lose the deferral the stage asked for: a deferral
@@ -1071,6 +1181,211 @@ mod tests {
         assert!(
             branch < early_return && early_return < probe,
             "decision ({branch}) then return ({early_return}) then probe ({probe})"
+        );
+    }
+
+    // ── B2 patch 0302: boot-id probe wall and poll grain ────────────────────
+
+    /// The wait ceiling is the 480 s the former 96 x 5 s gave. MUTATION caught:
+    /// changing either constant without the other (a shorter ceiling would fail
+    /// a slow-rebooting guest that used to pass).
+    #[test]
+    fn the_boot_wait_ceiling_is_still_480_seconds_at_a_2_second_grain() {
+        assert_eq!(BOOT_POLL_SLEEP_SECS, 2);
+        assert_eq!(u64::from(BOOT_POLL_ATTEMPTS) * BOOT_POLL_SLEEP_SECS, 480);
+    }
+
+    /// The probe wall is the 25-30 s the design asks for: far below the generic
+    /// 150 s ssh wall, far above a healthy `cat`. MUTATION caught: raising it to
+    /// the generic wall, or dropping it so low a slow-but-healthy login fails.
+    #[test]
+    fn the_boot_id_probe_wall_is_between_25_and_30_seconds() {
+        assert!((25..=30).contains(&BOOT_ID_PROBE_WALL_SECS));
+    }
+
+    /// The probe context carries the wall; the caller's own context (used for
+    /// the reboot, the refresh and the sub-checks) does not. MUTATION caught:
+    /// returning the context unchanged (probe stays unbounded).
+    #[cfg(unix)]
+    #[test]
+    fn the_probe_context_carries_its_own_wall_and_leaves_the_original_alone() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!(
+            "reboot_probe_wall_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.subsec_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let identity = dir.join("identity");
+        std::fs::write(&identity, "not-a-real-key\n").expect("identity");
+        std::fs::set_permissions(&identity, std::fs::Permissions::from_mode(0o600))
+            .expect("identity mode");
+        let pinned = dir.join("pinned_known_hosts");
+        std::fs::write(&pinned, "").expect("known_hosts");
+        std::fs::set_permissions(&pinned, std::fs::Permissions::from_mode(0o600))
+            .expect("known_hosts mode");
+        let ctx = LiveLabContext::new_with_pinned_known_hosts(
+            "reboot-probe-wall-test",
+            &identity,
+            Some(&pinned),
+        )
+        .expect("context");
+        assert_eq!(
+            ctx.ssh_call_timeout(),
+            None,
+            "the binary's own context is unbounded"
+        );
+        let wall = Duration::from_secs(BOOT_ID_PROBE_WALL_SECS);
+        let probe = boot_id_probe_context(&ctx, wall);
+        assert_eq!(probe.ssh_call_timeout(), Some(wall));
+        assert_eq!(
+            ctx.ssh_call_timeout(),
+            None,
+            "the original must stay as it was"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The live wrapper builds the walled context from the constant and probes
+    /// through it, and both callers use the named budget (no literal 96 / 5).
+    /// Source pin: the wrapper needs live guests, so this is the only way to
+    /// see that the probe really runs on the walled context.
+    #[test]
+    fn the_live_wait_probes_through_the_walled_context_with_the_named_budget() {
+        let source = production_source();
+        let start = source
+            .find("fn poll_for_new_boot(")
+            .expect("the wait wrapper exists");
+        let end = start
+            + source[start..]
+                .find("\n}\n")
+                .expect("the wrapper body ends");
+        let body = &source[start..end];
+        assert!(
+            body.contains(
+                "boot_id_probe_context(ctx, Duration::from_secs(BOOT_ID_PROBE_WALL_SECS))"
+            ),
+            "the wrapper must build the probe context from the named wall"
+        );
+        assert!(
+            body.contains("|| capture_boot_id(&probe_ctx, target)"),
+            "the probe must run on the walled context, not the caller's"
+        );
+        assert_eq!(
+            source
+                .matches("BOOT_POLL_ATTEMPTS,\n        BOOT_POLL_SLEEP_SECS,\n")
+                .count(),
+            2,
+            "both the exit and the client wait use the named budget"
+        );
+        assert!(
+            !source.contains("96, 5"),
+            "no literal old budget may remain"
+        );
+    }
+
+    /// The first probe that answers with a new boot ends the wait, and the wait
+    /// sleeps before every probe including the first. MUTATION caught: probing
+    /// before the first sleep, or not returning on success.
+    #[test]
+    fn a_new_boot_ends_the_wait_and_every_probe_is_preceded_by_a_sleep() {
+        let interval = Duration::from_secs(BOOT_POLL_SLEEP_SECS);
+        let mut events = Vec::new();
+        let answers = ["old", "old", "new"];
+        let mut next = 0usize;
+        let attempt = poll_until_new_boot(
+            "old",
+            BOOT_POLL_ATTEMPTS,
+            interval,
+            |slept| events.push(format!("sleep {}", slept.as_secs())),
+            || {
+                let answer = answers[next];
+                next += 1;
+                Ok(answer.to_owned())
+            },
+        );
+        assert_eq!(attempt, Some(3));
+        assert_eq!(next, 3, "no probe after the new boot was seen");
+        assert_eq!(events, ["sleep 2", "sleep 2", "sleep 2"]);
+    }
+
+    /// A guest that never changes boot uses every attempt and the whole 480 s
+    /// of sleep, then reports failure. MUTATIONS caught: a shorter budget,
+    /// returning success on exhaustion.
+    #[test]
+    fn a_guest_that_never_changes_boot_uses_every_attempt_and_the_full_ceiling() {
+        let mut slept = Duration::ZERO;
+        let mut probes = 0u32;
+        let attempt = poll_until_new_boot(
+            "boot-a",
+            BOOT_POLL_ATTEMPTS,
+            Duration::from_secs(BOOT_POLL_SLEEP_SECS),
+            |d| slept += d,
+            || {
+                probes += 1;
+                Ok("boot-a\n".to_owned())
+            },
+        );
+        assert_eq!(attempt, None);
+        assert_eq!(probes, BOOT_POLL_ATTEMPTS);
+        assert_eq!(slept, Duration::from_secs(480));
+    }
+
+    /// A probe that fails (ssh error, or the new wall-clock timeout) is a lost
+    /// attempt, never a new boot, and never ends the wait early. MUTATION
+    /// caught: treating a probe error as a new boot.
+    #[test]
+    fn a_failed_probe_is_a_lost_attempt_not_a_new_boot() {
+        let mut probes = 0u32;
+        let attempt = poll_until_new_boot(
+            "boot-a",
+            BOOT_POLL_ATTEMPTS,
+            Duration::from_secs(BOOT_POLL_SLEEP_SECS),
+            |_| {},
+            || {
+                probes += 1;
+                Err("harness_ssh_timeout target=x elapsed=30s argv=cat".to_owned())
+            },
+        );
+        assert_eq!(attempt, None);
+        assert_eq!(probes, BOOT_POLL_ATTEMPTS);
+        // A stall followed by a real new boot still ends the wait.
+        let mut answers = vec![
+            Err("harness_ssh_timeout".to_owned()),
+            Ok("boot-b".to_owned()),
+        ]
+        .into_iter();
+        assert_eq!(
+            poll_until_new_boot(
+                "boot-a",
+                BOOT_POLL_ATTEMPTS,
+                Duration::from_secs(BOOT_POLL_SLEEP_SECS),
+                |_| {},
+                || answers.next().expect("two answers")
+            ),
+            Some(2)
+        );
+    }
+
+    /// An empty pre-reboot id accepts any answering boot (the downstream
+    /// boot-id-change check still fails closed on it); an empty answer never
+    /// counts. Unchanged behaviour, pinned through the extracted loop.
+    #[test]
+    fn an_empty_pre_boot_accepts_any_answering_boot_but_an_empty_answer_never_counts() {
+        let interval = Duration::from_secs(BOOT_POLL_SLEEP_SECS);
+        let mut answers = ["", "  ", "boot-x"].into_iter();
+        assert_eq!(
+            poll_until_new_boot(
+                "",
+                BOOT_POLL_ATTEMPTS,
+                interval,
+                |_| {},
+                || Ok(answers.next().expect("three answers").to_owned())
+            ),
+            Some(3)
         );
     }
 }

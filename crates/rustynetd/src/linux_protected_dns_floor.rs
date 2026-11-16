@@ -329,6 +329,19 @@ pub fn render_floor_remove_batch() -> String {
     batch
 }
 
+/// The operator command that removes the floor after rustynetd was stopped for
+/// good. Nothing runs it automatically (a crash, a restart or an upgrade must
+/// never open DNS); the daemon names it in its stop notice.
+pub const FLOOR_RELEASE_OPERATOR_COMMAND: &str = "rustynet ops release-dns-floor";
+
+/// What the daemon logs when it stops on a signal: the floor stays, what that
+/// means for the host's DNS, and the one deliberate way to remove it.
+pub fn floor_stop_notice() -> String {
+    format!(
+        "rustynetd stopped; the origin DNS floor (table {FLOOR_TABLE_FAMILY} {FLOOR_TABLE}) stays installed on purpose, so that a crash, a restart or an upgrade never opens DNS. Until rustynetd starts again, DNS from this host to a non-loopback resolver is dropped. To leave protected operation for good, run as root: {FLOOR_RELEASE_OPERATOR_COMMAND}"
+    )
+}
+
 /// Privileged-helper program name of the floor builtin (slice 2, helper
 /// admission). The daemon can ask the root helper for exactly one of the
 /// three [`FloorOp`]s and nothing else: it supplies no table name, no rule

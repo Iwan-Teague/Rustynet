@@ -1160,14 +1160,81 @@ fn wait_for_daemon_socket_with_runner(
     sleep_secs: u64,
     run_argv: impl Fn(&[&str]) -> Result<(), String>,
 ) -> Result<(), String> {
+    wait_for_daemon_socket_with_runner_interval(
+        socket_path,
+        attempts,
+        Duration::from_secs(sleep_secs),
+        run_argv,
+    )
+}
+
+/// [`wait_for_daemon_socket_with_runner`] with a sub-second-capable poll
+/// interval. The whole-second form delegates here, so every existing caller is
+/// byte-identical; a caller that wants a finer grain at the SAME deadline
+/// passes `attempts x interval` equal to its old `attempts x sleep_secs`.
+fn wait_for_daemon_socket_with_runner_interval(
+    socket_path: &str,
+    attempts: u32,
+    interval: Duration,
+    run_argv: impl Fn(&[&str]) -> Result<(), String>,
+) -> Result<(), String> {
     let status_argv = daemon_status_probe_argv(socket_path);
     let status_argv: Vec<&str> = status_argv.iter().map(String::as_str).collect();
     wait_for_daemon_socket_ready(
         attempts,
         || run_argv(&["test", "-S", socket_path]),
         || run_argv(&status_argv),
-        || sleep(Duration::from_secs(sleep_secs)),
+        || sleep(interval),
     )
+}
+
+/// Apply `operation` to every item with at most `max_workers` scoped threads
+/// at once; results keep INPUT order. Same contract as the orchestrator's
+/// `vm_lab::orchestrator::parallel::bounded_parallel_map` (this binary cannot
+/// reach it: `vm_lab` is a private, feature-gated module of the library). A
+/// worker panic is propagated, never swallowed.
+pub fn bounded_parallel_map<T, R, F>(items: &[T], max_workers: usize, operation: F) -> Vec<R>
+where
+    T: Sync,
+    R: Send,
+    F: Fn(&T) -> R + Sync,
+{
+    let limit = max_workers.max(1);
+    let mut results = Vec::with_capacity(items.len());
+    for batch in items.chunks(limit) {
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = batch
+                .iter()
+                .map(|item| scope.spawn(|| operation(item)))
+                .collect();
+            for handle in handles {
+                results.push(handle.join().unwrap_or_else(|panic| {
+                    std::panic::resume_unwind(panic);
+                }));
+            }
+        });
+    }
+    results
+}
+
+/// Workers to use for a per-host fan-out: `bound`, or 1 (serial) when two
+/// items name the same host. Every per-host step stages files at FIXED paths
+/// on the guest (`/tmp/rn-dns-zone.bundle`, ...), so two concurrent steps on
+/// one host would overwrite each other.
+pub fn parallel_workers_for_hosts(hosts: &[&str], bound: usize) -> usize {
+    let mut seen = HashSet::new();
+    if hosts.iter().all(|host| seen.insert(*host)) {
+        bound.max(1)
+    } else {
+        1
+    }
+}
+
+/// Collapse the per-item results of a fan-out the way the serial loop it
+/// replaced behaved: the FIRST failure in input order is the failure (its text
+/// unchanged), otherwise every value in input order.
+pub fn first_error_in_order<R>(results: Vec<Result<R, String>>) -> Result<Vec<R>, String> {
+    results.into_iter().collect()
 }
 
 #[derive(Debug, Clone)]
@@ -1394,6 +1461,12 @@ impl LiveLabContext {
     pub fn with_ssh_call_timeout(mut self, timeout: Duration) -> Self {
         self.ssh_call_timeout = Some(timeout);
         self
+    }
+
+    /// The outer per-call ssh wall clock this context carries, `None` when it
+    /// never opted in (the pre-fix unbounded path).
+    pub fn ssh_call_timeout(&self) -> Option<Duration> {
+        self.ssh_call_timeout
     }
 
     /// Explicit, immediate removal of the work dir. Calls on a context whose
@@ -1902,6 +1975,20 @@ impl LiveLabContext {
         sleep_secs: u64,
     ) -> Result<(), String> {
         wait_for_daemon_socket_with_runner(socket_path, attempts, sleep_secs, |argv| {
+            self.run_root(target, argv)
+        })
+    }
+
+    /// [`Self::wait_for_daemon_socket`] with a sub-second-capable interval, for
+    /// a caller that keeps its deadline (`attempts x interval`) and polls finer.
+    pub fn wait_for_daemon_socket_with_interval(
+        &self,
+        target: &str,
+        socket_path: &str,
+        attempts: u32,
+        interval: Duration,
+    ) -> Result<(), String> {
+        wait_for_daemon_socket_with_runner_interval(socket_path, attempts, interval, |argv| {
             self.run_root(target, argv)
         })
     }
@@ -2515,8 +2602,10 @@ mod tests {
         render_remote_argv, resolved_known_hosts_candidates, resolved_target_address_from_ssh_g,
         run_idempotent_ssh_retry_loop, scp_failure_is_transient, set_path_mode, ssh_timeout_error,
         stat_mode_argv, strip_host_port, target_port, terminate_process_group,
-        wait_for_daemon_socket_ready, wait_for_daemon_socket_with_runner, wg_encrypted_key_paths,
+        wait_for_daemon_socket_ready, wait_for_daemon_socket_with_runner,
+        wait_for_daemon_socket_with_runner_interval, wg_encrypted_key_paths,
     };
+    use super::{bounded_parallel_map, first_error_in_order, parallel_workers_for_hosts};
 
     /// The probe must be a full IPC round trip, bounded in the guest by the
     /// coreutils `timeout` at the fixed 15 s bound: `timeout`, the bound, then
@@ -4181,5 +4270,118 @@ AAAAC3NzaC1lZDI1NTE5AAAAIHaDU9pi11/BAvWNTqDiDD9hbS2Hl3gnRcKCx6lWl3mS w11-test-ve
         assert!(!is_ssh_timeout_error(
             "remote command exited non-zero without output"
         ));
+    }
+
+    // ── B2 patch 0303: finer poll interval and per-host fan-out helpers ─────
+
+    /// The sub-second interval form really sleeps its interval between
+    /// attempts (and only between them), and consumes the same attempt budget.
+    /// MUTATIONS caught: ignoring the interval (no sleep), sleeping after the
+    /// last attempt, a shorter attempt budget.
+    #[test]
+    fn interval_form_of_the_socket_wait_sleeps_between_attempts_only() {
+        let probes = std::cell::RefCell::new(0usize);
+        let started = Instant::now();
+        let err = wait_for_daemon_socket_with_runner_interval(
+            "/run/rustynet/rustynetd.sock",
+            4,
+            Duration::from_millis(60),
+            |argv: &[&str]| {
+                if argv.first() == Some(&"test") {
+                    *probes.borrow_mut() += 1;
+                }
+                Err("remote command failed on host-a: no such file".to_owned())
+            },
+        )
+        .expect_err("a socket that never appears must fail");
+        let elapsed = started.elapsed();
+        assert_eq!(*probes.borrow(), 4, "every attempt is consumed");
+        assert!(err.contains("after 4 attempts"), "{err}");
+        assert!(
+            elapsed >= Duration::from_millis(3 * 60),
+            "three sleeps of the interval are required between four attempts: {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(4 * 60 + 400),
+            "no sleep after the last attempt, nothing slower than the interval: {elapsed:?}"
+        );
+    }
+
+    /// The whole-second form still means whole seconds (delegation unchanged).
+    #[test]
+    fn whole_second_socket_wait_is_unchanged_for_existing_callers() {
+        let started = Instant::now();
+        let result = wait_for_daemon_socket_with_runner(
+            "/run/rustynet/rustynetd.sock",
+            2,
+            0,
+            |_argv: &[&str]| Ok(()),
+        );
+        assert!(result.is_ok());
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    /// The fan-out helper keeps input order and respects its bound. MUTATIONS
+    /// caught: unbounded workers, results in completion order.
+    #[test]
+    fn bounded_parallel_map_keeps_input_order_and_the_bound() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let active = AtomicUsize::new(0);
+        let peak = AtomicUsize::new(0);
+        let items: Vec<u64> = (0..6).collect();
+        let values = bounded_parallel_map(&items, 3, |value| {
+            let now = active.fetch_add(1, Ordering::SeqCst) + 1;
+            peak.fetch_max(now, Ordering::SeqCst);
+            // Earlier items finish LAST, so completion order differs from input
+            // order and an order-losing implementation shows.
+            std::thread::sleep(Duration::from_millis(40 - 5 * *value));
+            active.fetch_sub(1, Ordering::SeqCst);
+            value * 10
+        });
+        assert_eq!(values, vec![0, 10, 20, 30, 40, 50]);
+        assert_eq!(
+            peak.load(Ordering::SeqCst),
+            3,
+            "bound reached and respected"
+        );
+        assert_eq!(
+            bounded_parallel_map(&[1, 2], 0, |value| value + 1),
+            vec![2, 3],
+            "a zero bound is serial, not a hang"
+        );
+    }
+
+    /// Two nodes on one host must never run concurrently: they stage files at
+    /// the same fixed guest paths. MUTATION caught: ignoring duplicates.
+    #[test]
+    fn a_shared_host_forces_the_fan_out_serial() {
+        assert_eq!(parallel_workers_for_hosts(&["a@h1", "b@h2", "c@h3"], 4), 4);
+        assert_eq!(parallel_workers_for_hosts(&["a@h1", "b@h2", "a@h1"], 4), 1);
+        assert_eq!(parallel_workers_for_hosts(&[], 4), 4);
+        assert_eq!(parallel_workers_for_hosts(&["a@h1"], 0), 1);
+    }
+
+    /// The collapsed fan-out result is the first failure IN INPUT ORDER with its
+    /// text unchanged, exactly what the serial loop returned. MUTATIONS caught:
+    /// last failure, dropping failures, reporting by completion order.
+    #[test]
+    fn the_first_failure_in_input_order_is_the_failure() {
+        let ok: Vec<Result<u32, String>> = vec![Ok(1), Ok(2), Ok(3)];
+        assert_eq!(first_error_in_order(ok), Ok(vec![1, 2, 3]));
+        let one_failed: Vec<Result<u32, String>> =
+            vec![Ok(1), Err("second node failed".to_owned()), Ok(3)];
+        assert_eq!(
+            first_error_in_order(one_failed),
+            Err("second node failed".to_owned())
+        );
+        let two_failed: Vec<Result<u32, String>> = vec![
+            Ok(1),
+            Err("second node failed".to_owned()),
+            Err("third node failed".to_owned()),
+        ];
+        assert_eq!(
+            first_error_in_order(two_failed),
+            Err("second node failed".to_owned())
+        );
     }
 }

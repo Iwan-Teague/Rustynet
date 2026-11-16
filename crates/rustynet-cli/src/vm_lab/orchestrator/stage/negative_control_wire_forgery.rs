@@ -1278,17 +1278,39 @@ echo "wf_log_sha=$(hash_file "$mlog")"
             },
             &outcome,
         );
-        if !outcome.pass {
-            return non_pass_outcome(outcome.finding, target_alias, &transcript);
+        conclude(&outcome, target_alias, &transcript, &mut |transcript| {
+            std::fs::create_dir_all(workdir)
+                .map_err(|e| format!("create {}: {e}", workdir.display()))
+                .and_then(|_| {
+                    std::fs::write(workdir.join(WIRE_FORGERY_TRANSCRIPT_FILE), transcript)
+                        .map_err(|e| format!("write transcript: {e}"))
+                })
+        })
+    }
+
+    /// The stage's verdict from the adjudicated outcome: the tail of the
+    /// stage body as a pure function, so the line that keeps a non-pass from
+    /// being recorded as a pass is tested (F-9 of the 41-patch review).
+    ///
+    /// The ONLY pass path: the adjudication passed AND its finding is
+    /// `Rejected` AND the witness transcript was written. Everything else
+    /// goes to [`non_pass_outcome`], which never returns a pass, and the
+    /// witness is not written. `pass` and `finding` always agree when they
+    /// come from [`adjudicate`]; requiring both means a disagreement can only
+    /// fail.
+    pub(crate) fn conclude(
+        outcome: &WireForgeryOutcome,
+        target_alias: &str,
+        transcript: &str,
+        write_witness: &mut dyn FnMut(&str) -> Result<(), String>,
+    ) -> StageOutcome {
+        if !outcome.pass || outcome.finding != WireForgeryFinding::Rejected {
+            return non_pass_outcome(outcome.finding, target_alias, transcript);
         }
-        if let Err(err) = std::fs::create_dir_all(workdir)
-            .map_err(|e| format!("create {}: {e}", workdir.display()))
-            .and_then(|_| {
-                std::fs::write(workdir.join(WIRE_FORGERY_TRANSCRIPT_FILE), &transcript)
-                    .map_err(|e| format!("write transcript: {e}"))
-            })
-        {
-            return fail(format!("witness write failed (pass unwitnessed): {err}"));
+        if let Err(err) = write_witness(transcript) {
+            return StageOutcome::Failed(format!(
+                "wire-forgery negative control [target {target_alias}]: witness write failed (pass unwitnessed): {err}"
+            ));
         }
         StageOutcome::Passed
     }
@@ -2012,6 +2034,144 @@ wf_udp_forged_sent=0\nwf_udp_superseded_sent=0\nwf_mid_ts=5\n"
             let mut silent = all_pass_artifacts();
             silent.1.udp_forged_hits = 0;
             assert_eq!(finding_of(&silent), WireForgeryFinding::NotWitnessed);
+        }
+
+        /// F-9 of the 41-patch review: what the stage RETURNS for each
+        /// adjudicated outcome, and when the witness is written. MUTANT H19c
+        /// (an undelivered attack falls through to the pass path) now fails
+        /// here.
+        #[test]
+        fn the_stage_passes_only_a_rejected_outcome_and_writes_its_witness_only_then() {
+            let adjudicated = |artifacts: &(TargetProbe, TargetPost, NodeStateHashes, AuxPost)| {
+                let (probe, target_post, aux_pre, aux_post) = artifacts;
+                adjudicate(
+                    "signer is not authorized",
+                    "epoch chain mismatch",
+                    probe,
+                    target_post,
+                    aux_pre,
+                    aux_post,
+                )
+            };
+            // Returns the stage outcome and how often the witness was written.
+            let concluded = |outcome: &WireForgeryOutcome, witness: Result<(), String>| {
+                let mut writes = 0usize;
+                let result = conclude(outcome, "exit-1", "T", &mut |transcript| {
+                    assert_eq!(transcript, "T");
+                    writes += 1;
+                    witness.clone()
+                });
+                (result, writes)
+            };
+
+            let rejected = adjudicated(&all_pass_artifacts());
+            assert_eq!(concluded(&rejected, Ok(())), (StageOutcome::Passed, 1));
+            match concluded(&rejected, Err("disk full".to_owned())) {
+                (StageOutcome::Failed(reason), 1) => {
+                    assert!(
+                        reason.contains("witness write failed (pass unwitnessed): disk full"),
+                        "{reason}"
+                    );
+                }
+                other => panic!("an unwitnessed pass is a failure: {other:?}"),
+            }
+
+            let undelivered = adjudicated(&undelivered_artifacts());
+            match concluded(&undelivered, Ok(())) {
+                (StageOutcome::NotProven { reason, .. }, 0) => {
+                    assert_eq!(reason, ReasonCode::FaultUnverified);
+                }
+                other => panic!("an undelivered attack is not proven, unwitnessed: {other:?}"),
+            }
+
+            let mut moved = undelivered_artifacts();
+            moved.1.hashes = hashes("moved");
+            match concluded(&adjudicated(&moved), Ok(())) {
+                (StageOutcome::Failed(reason), 0) => {
+                    assert!(reason.contains("control inverted"), "{reason}");
+                }
+                other => panic!("an accepted forgery is a failure, unwitnessed: {other:?}"),
+            }
+
+            // `pass` and `finding` that disagree can only fail.
+            let mut pass_without_rejection = adjudicated(&undelivered_artifacts());
+            pass_without_rejection.pass = true;
+            let (result, writes) = concluded(&pass_without_rejection, Ok(()));
+            assert!(
+                !matches!(result, StageOutcome::Passed) && writes == 0,
+                "{result:?}"
+            );
+            let mut rejection_without_pass = adjudicated(&all_pass_artifacts());
+            rejection_without_pass.pass = false;
+            let (result, writes) = concluded(&rejection_without_pass, Ok(()));
+            assert!(
+                matches!(result, StageOutcome::Failed(_)) && writes == 0,
+                "{result:?}"
+            );
+        }
+
+        /// N07c of the follow-up review (GLM B MEDIUM-1): `conclude` is tested
+        /// as a function, but nothing checked that the stage body CALLS it and
+        /// RETURNS what it says. The body cannot be driven without guests, so
+        /// this reads it: the outcome comes from `adjudicate`, the transcript
+        /// is rendered from the facts, and `conclude` is called once with that
+        /// outcome, the target alias and that transcript, as the last
+        /// expression of the body (its result is the stage's result, not
+        /// discarded). The writer closure hands the transcript it is given to
+        /// the witness file. MUTANTS: `let _ = conclude(..)` followed by a
+        /// pass; an empty transcript; the writer writing something else.
+        #[test]
+        fn the_control_body_returns_the_verdict_of_conclude_on_its_rendered_transcript() {
+            // The implementation slice only: a search of the whole file would
+            // be satisfied by this test's own text.
+            let source = crate::vm_lab::implementation_source_slice(include_str!(
+                "negative_control_wire_forgery.rs"
+            ))
+            .expect("the file has an implementation slice");
+            let body = source
+                .split("\n    pub(crate) fn run_wire_forgery_control(")
+                .nth(1)
+                .and_then(|rest| rest.split("\n    }\n").next())
+                .expect("run_wire_forgery_control body");
+            // Comment-free and whitespace-free, so wrapping cannot change the
+            // match and a comment cannot satisfy it.
+            let code: String = body
+                .lines()
+                .filter(|line| !line.trim_start().starts_with("//"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let compact: String = code.split_whitespace().collect();
+            let adjudicated_at = compact
+                .find("letoutcome=adjudicate(")
+                .expect("the outcome comes from the adjudication");
+            let rendered_at = compact
+                .find("lettranscript=render_transcript(&TranscriptFacts{")
+                .expect("the transcript is rendered from the facts");
+            let call = "},&outcome,);conclude(&outcome,target_alias,&transcript,&mut|transcript|{";
+            let call_at = compact.find(call).expect(
+                "conclude is called with the adjudicated outcome, the target alias and the \
+                 rendered transcript, right after the render",
+            );
+            assert!(
+                adjudicated_at < rendered_at && rendered_at < call_at,
+                "adjudicate, then render, then conclude"
+            );
+            assert_eq!(
+                compact.matches("conclude(").count(),
+                1,
+                "one call site in the stage"
+            );
+            assert!(
+                compact.ends_with("})"),
+                "the call is the last expression of the body, so its result is the stage's \
+                 result: {compact}"
+            );
+            assert!(
+                compact.contains(
+                    "std::fs::write(workdir.join(WIRE_FORGERY_TRANSCRIPT_FILE),transcript)"
+                ),
+                "the witness file gets the transcript the writer is handed"
+            );
         }
 
         #[test]

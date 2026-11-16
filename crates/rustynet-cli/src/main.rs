@@ -63,6 +63,7 @@ mod ops_release_manifest;
 mod ops_security_audit;
 // Product security-audit tooling; its live-lab-flavored `OpsCommand`
 // surface is gated behind `vm-lab`, leaving some items dead by default.
+mod ops_dns_floor;
 #[cfg_attr(not(feature = "vm-lab"), allow(dead_code))]
 mod ops_security_audit_workflows;
 mod ops_write_daemon_env;
@@ -840,6 +841,7 @@ enum OpsCommand {
     BootstrapTunnelCustody,
     RefreshAssignment,
     StateRefreshIfSocketPresent,
+    ReleaseDnsFloor,
     CollectPhase1MeasuredInput,
     RunPhase1Baseline,
     PrepareAdvisoryDb {
@@ -2486,6 +2488,12 @@ fn parse_ops_command(args: &[String]) -> Result<OpsCommand, String> {
                 );
             }
             Ok(OpsCommand::StateRefreshIfSocketPresent)
+        }
+        ops_dns_floor::RELEASE_DNS_FLOOR_SUBCOMMAND => {
+            if args.len() != 1 {
+                return Err("ops release-dns-floor does not accept options".to_owned());
+            }
+            Ok(OpsCommand::ReleaseDnsFloor)
         }
         "collect-phase1-measured-input" => {
             if args.len() != 1 {
@@ -7118,7 +7126,11 @@ fn execute_assignment(command: AssignmentCommand) -> Result<String, String> {
                     .collect::<Vec<_>>(),
             };
 
-            let core = ControlPlaneCore::new((*signing_secret).clone(), policy);
+            let core = ops_e2e::validated_control_plane_core(
+                (*signing_secret).clone(),
+                policy,
+                "assignment policy refused: ",
+            )?;
             for node in nodes {
                 core.nodes
                     .upsert(NodeMetadata {
@@ -7225,7 +7237,11 @@ fn execute_dns_zone_issue(command: DnsZoneIssueCommand) -> Result<String, String
             .collect::<Vec<_>>(),
     };
 
-    let core = ControlPlaneCore::new((*signing_secret).clone(), policy);
+    let core = ops_e2e::validated_control_plane_core(
+        (*signing_secret).clone(),
+        policy,
+        "policy refused: ",
+    )?;
     for node in nodes {
         core.nodes
             .upsert(NodeMetadata {
@@ -7316,7 +7332,11 @@ fn execute_traversal_issue(command: TraversalIssueCommand) -> Result<String, Str
             .collect::<Vec<_>>(),
     };
 
-    let core = ControlPlaneCore::new((*signing_secret).clone(), policy);
+    let core = ops_e2e::validated_control_plane_core(
+        (*signing_secret).clone(),
+        policy,
+        "policy refused: ",
+    )?;
     for node in nodes {
         core.nodes
             .upsert(NodeMetadata {
@@ -9118,6 +9138,7 @@ fn execute_ops(command: OpsCommand) -> Result<String, String> {
         OpsCommand::BootstrapTunnelCustody => execute_ops_bootstrap_wireguard_custody(),
         OpsCommand::RefreshAssignment => execute_ops_refresh_assignment(),
         OpsCommand::StateRefreshIfSocketPresent => execute_ops_state_refresh_if_socket_present(),
+        OpsCommand::ReleaseDnsFloor => execute_ops_release_dns_floor(),
         OpsCommand::CollectPhase1MeasuredInput => {
             ops_phase1::execute_ops_collect_phase1_measured_input()
         }
@@ -10331,7 +10352,7 @@ fn enforce_refresh_assignment_authority_gate(
     };
     let signing_secret =
         load_assignment_signing_secret(signing_secret_path, signing_secret_passphrase_path)?;
-    let local_verifier_key_hex = ops_e2e::assignment_verifier_key_hex(signing_secret.as_slice());
+    let local_verifier_key_hex = ops_e2e::assignment_verifier_key_hex(signing_secret.as_slice())?;
     match assignment_refresh_authority_decision(
         existing_pub_contents.as_str(),
         local_verifier_key_hex.as_str(),
@@ -10938,6 +10959,15 @@ fn execute_ops_state_refresh_if_socket_present() -> Result<String, String> {
     } else {
         Err(response.message)
     }
+}
+
+/// `ops release-dns-floor`: remove the origin DNS floor after rustynetd was
+/// stopped for good (see `ops_dns_floor`). Root only; refused while the
+/// daemon answers on its control socket.
+fn execute_ops_release_dns_floor() -> Result<String, String> {
+    require_root_execution()?;
+    let socket_path = env_path_or_default("RUSTYNET_SOCKET", DEFAULT_SOCKET_PATH)?;
+    ops_dns_floor::execute_ops_release_dns_floor(socket_path.as_path())
 }
 
 fn execute_ops_verify_runtime_binary_custody() -> Result<String, String> {
@@ -22230,6 +22260,9 @@ fn help_text() -> String {
         "  ops bootstrap-wireguard-custody",
         "  ops refresh-assignment",
         "  ops state-refresh-if-socket-present",
+        "  ops release-dns-floor",
+        "      Root only. Removes the origin DNS floor (nft table inet rustynet_protected_dns) after rustynetd was stopped for good. Refused while rustynetd answers on the RUSTYNET_SOCKET path or on the default control socket.",
+        "      The check and the removal are two steps: a daemon started between them is not seen (its next apply installs the floor again), and a daemon that has not bound its socket yet reads as not answering.",
         "  ops collect-phase1-measured-input",
         "  ops run-phase1-baseline",
         "  ops generate-attack-matrix --attacks <csv> --nodes <csv> --output <path> [--format <md|json>]",
@@ -25163,6 +25196,108 @@ mod tests {
         with_kept_bundle_context, with_plan_context, write_encrypted_key_file,
         write_json_pretty_file,
     };
+
+    // ── RN-28 (X48 first half): the CLI's control-plane core gate ──────────
+
+    #[test]
+    fn rn28_control_plane_core_gate_refuses_allow_all() {
+        let error = super::ops_e2e::validated_control_plane_core(
+            vec![0x11_u8; 32],
+            super::PolicySet {
+                rules: vec![super::PolicyRule {
+                    src: "*".to_owned(),
+                    dst: "*".to_owned(),
+                    protocol: super::Protocol::Tcp,
+                    action: super::RuleAction::Allow,
+                }],
+            },
+            "assignment policy refused: ",
+        )
+        .expect_err("an allow-all policy must be refused before any core is built");
+        assert!(error.starts_with("assignment policy refused: "), "{error}");
+        assert!(error.contains("allow-all"), "{error}");
+    }
+
+    /// RN-28 review MED-1: the three commands that issue signed material
+    /// around a candidate policy (assignment issue, dns-zone issue, traversal
+    /// issue) build their `ControlPlaneCore` through
+    /// `ops_e2e::validated_control_plane_core` with the policy they just built
+    /// and propagate its refusal, and none of them constructs a core itself.
+    /// The gate is tested as a function above; this reads each command's body
+    /// (the commands need signing secrets and files), one body at a time, not
+    /// the whole file. MUTANTS: one site reverting to a raw
+    /// `ControlPlaneCore::new`; one site handing the gate another policy.
+    #[test]
+    fn rn28_the_issue_commands_build_their_core_through_the_allow_all_gate() {
+        let source = include_str!("main.rs");
+        for (command, signature, next, prefix) in [
+            (
+                "assignment issue",
+                "\nfn execute_assignment(command: AssignmentCommand) -> Result<String, String> {",
+                "\nfn execute_dns_zone_issue(",
+                "assignment policy refused: ",
+            ),
+            (
+                "dns-zone issue",
+                "\nfn execute_dns_zone_issue(command: DnsZoneIssueCommand) -> Result<String, String> {",
+                "\nfn execute_traversal_issue(",
+                "policy refused: ",
+            ),
+            (
+                "traversal issue",
+                "\nfn execute_traversal_issue(command: TraversalIssueCommand) -> Result<String, String> {",
+                "\nfn execute_assignment_verify(",
+                "policy refused: ",
+            ),
+        ] {
+            let start = source
+                .find(signature)
+                .unwrap_or_else(|| panic!("{command}: the command function exists"));
+            let end = source[start..]
+                .find(next)
+                .map(|offset| start + offset)
+                .unwrap_or_else(|| panic!("{command}: the next function marks its end"));
+            let code: String = source[start..end]
+                .lines()
+                .filter(|line| !line.trim_start().starts_with("//"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let compact: String = code.split_whitespace().collect();
+            assert!(
+                !compact.contains("ControlPlaneCore::new("),
+                "{command}: no raw constructor"
+            );
+            let gate: String = format!(
+                "ops_e2e::validated_control_plane_core((*signing_secret).clone(),policy,{prefix:?},)?;"
+            )
+            .split_whitespace()
+            .collect();
+            assert_eq!(
+                compact.matches(gate.as_str()).count(),
+                1,
+                "{command}: the core is built through the gate, from its own policy, and a \
+                 refusal is returned"
+            );
+        }
+    }
+
+    #[test]
+    fn rn28_control_plane_core_gate_builds_narrow_policies() {
+        let core = super::ops_e2e::validated_control_plane_core(
+            vec![0x11_u8; 32],
+            super::PolicySet {
+                rules: vec![super::PolicyRule {
+                    src: "node:client".to_owned(),
+                    dst: "node:exit".to_owned(),
+                    protocol: super::Protocol::Any,
+                    action: super::RuleAction::Allow,
+                }],
+            },
+            "policy refused: ",
+        )
+        .expect("a narrow node-pair policy must build the core");
+        assert_eq!(core.policy.rules.len(), 1);
+    }
     use rustynetd::ipc::IpcCommand;
     use serde_json::Value;
     use std::fs;
@@ -30328,7 +30463,8 @@ mod tests {
         let foreign_pub = format!("{}\n", "cd".repeat(32));
         assert_ne!(
             foreign_pub.trim(),
-            super::ops_e2e::assignment_verifier_key_hex(&secret_bytes),
+            super::ops_e2e::assignment_verifier_key_hex(&secret_bytes)
+                .expect("assignment verifier key"),
             "fixture pub must differ from the local secret's verifier key"
         );
         fs::write(&pub_path, &foreign_pub).expect("write foreign pub fixture");
@@ -30369,6 +30505,7 @@ mod tests {
         let local_pub = format!(
             "{}\n",
             super::ops_e2e::assignment_verifier_key_hex(&secret_bytes)
+                .expect("assignment verifier key")
         );
         fs::write(&pub_path, &local_pub).expect("write matched pub fixture");
 
@@ -30611,7 +30748,8 @@ mod tests {
         let foreign_pub = format!("{}\n", "cd".repeat(32));
         assert_ne!(
             foreign_pub.trim(),
-            super::ops_e2e::assignment_verifier_key_hex(&secret_bytes),
+            super::ops_e2e::assignment_verifier_key_hex(&secret_bytes)
+                .expect("assignment verifier key"),
             "fixture pub must differ from the local secret's verifier key"
         );
         fs::write(&pub_path, &foreign_pub).expect("write foreign pub fixture");
@@ -30783,6 +30921,7 @@ mod tests {
                     format!(
                         "{}\n",
                         super::ops_e2e::assignment_verifier_key_hex(&secret_bytes)
+                            .expect("assignment verifier key")
                     ),
                 )
                 .expect("write local pub");

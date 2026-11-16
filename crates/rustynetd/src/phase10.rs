@@ -693,6 +693,15 @@ pub trait DataplaneSystem {
     ) -> Result<(), SystemError> {
         Ok(())
     }
+    /// The relay control addresses this node talks to as a relay CLIENT, taken
+    /// from SIGNED traversal bundles. A system that pins peer endpoints in the
+    /// tunnel's route table pins these with them (same host route, same
+    /// self-check), so the relay hello leaves on the underlay like the relayed
+    /// WireGuard traffic that follows it, and the relay sees this node's real
+    /// address instead of the address of whatever exit it tunnels through.
+    /// The default ignores them (systems without such pins: the dry run keeps
+    /// them for tests, macOS and Windows route peer traffic by other means).
+    fn set_relay_control_bypass_endpoints(&mut self, _endpoints: &[IpAddr]) {}
     fn apply_routes(&mut self, routes: &[Route]) -> Result<(), SystemError>;
     fn rollback_routes(&mut self) -> Result<(), SystemError>;
     fn apply_firewall_killswitch(&mut self) -> Result<(), SystemError>;
@@ -1147,6 +1156,9 @@ enum RollbackIntent {
 #[derive(Debug, Default)]
 pub struct DryRunSystem {
     pub operations: Vec<String>,
+    /// What the controller last declared through
+    /// `set_relay_control_bypass_endpoints` (recorded, not applied).
+    pub relay_control_bypass_endpoints: Vec<IpAddr>,
     fail_operation: Option<String>,
     /// The error the armed `fail_operation` fails with. `None` (the default,
     /// and what `fail_on`/`fail_on_from_now` arm) preserves the historic
@@ -1245,6 +1257,10 @@ impl DataplaneSystem for DryRunSystem {
         _peers: &[PeerConfig],
     ) -> Result<(), SystemError> {
         self.step("apply_peer_endpoint_bypass_routes")
+    }
+
+    fn set_relay_control_bypass_endpoints(&mut self, endpoints: &[IpAddr]) {
+        self.relay_control_bypass_endpoints = endpoints.to_vec();
     }
 
     fn apply_routes(&mut self, _routes: &[Route]) -> Result<(), SystemError> {
@@ -1483,6 +1499,20 @@ pub struct LinuxCommandSystem {
     full_tunnel_engaged: bool,
     traversal_bootstrap_allow_endpoints: Vec<SocketAddr>,
     wg_listen_port: u16,
+    /// The relay service that runs on this host, when there is one
+    /// (`linux_relay_bypass`): its two exact policy rules are installed with
+    /// the routes, cleared with them, and checked by `assert_exit_policy`.
+    /// `None` = no relay here; then no rule at the bypass priority may exist.
+    local_relay_bypass: Option<crate::linux_relay_bypass::RelayBypassSpec>,
+    /// Set when the policy-rule self-check failed on a node WITHOUT a relay:
+    /// the cause may be a bypass rule left by an earlier configuration or a
+    /// crashed daemon. The next route rollback or apply then runs the clear
+    /// once. A node without a relay and without such a failure sends no
+    /// bypass command at all.
+    relay_bypass_residue_suspected: bool,
+    /// Signed relay control addresses to pin with the peer endpoints (see
+    /// `DataplaneSystem::set_relay_control_bypass_endpoints`).
+    relay_control_bypass_endpoints: BTreeSet<IpAddr>,
     /// Port the rustynet resolver binds on loopback (default 53535). The
     /// protected-mode DNS redirect maps loopback `:53` to this port; 0 means
     /// "not configured" and loopback DNS ownership refuses to apply.
@@ -1581,6 +1611,9 @@ impl LinuxCommandSystem {
             full_tunnel_engaged: false,
             traversal_bootstrap_allow_endpoints: Vec::new(),
             wg_listen_port: 0,
+            local_relay_bypass: None,
+            relay_bypass_residue_suspected: false,
+            relay_control_bypass_endpoints: BTreeSet::new(),
             dns_resolver_port: 0,
             dns_protected: false,
             exit_egress_dns_drop: false,
@@ -1590,6 +1623,75 @@ impl LinuxCommandSystem {
             #[cfg(all(target_os = "linux", feature = "lab-substrate"))]
             substrate_transit: None,
         })
+    }
+
+    /// Declare the relay service that runs on this host (`None` = none), so
+    /// its own traffic bypasses the full-tunnel rule. See
+    /// `linux_relay_bypass`.
+    pub fn with_local_relay_bypass(
+        mut self,
+        spec: Option<crate::linux_relay_bypass::RelayBypassSpec>,
+    ) -> Self {
+        self.local_relay_bypass = spec;
+        self
+    }
+
+    /// Delete every rule at the relay-bypass priority that looks up `main`
+    /// (the rules of this or of any earlier configuration, including what a
+    /// crashed daemon left behind). Bounded; a failed delete means "no such
+    /// rule left" and ends the pass. Whether the result is right is not
+    /// decided here but by [`Self::assert_relay_bypass_rules`].
+    fn clear_relay_bypass_rules(&self) {
+        let argv = crate::linux_relay_bypass::clear_rule_argv();
+        for _ in 0..crate::linux_relay_bypass::RELAY_BYPASS_CLEAR_ATTEMPTS {
+            if self.run(PrivilegedCommandProgram::Ip, &argv).is_err() {
+                break;
+            }
+        }
+    }
+
+    /// Run the clear once when a leftover is suspected (see
+    /// `relay_bypass_residue_suspected`).
+    fn clear_relay_bypass_residue_if_suspected(&mut self) {
+        if std::mem::take(&mut self.relay_bypass_residue_suspected) {
+            self.clear_relay_bypass_rules();
+        }
+    }
+
+    /// The policy-rule self-check of `assert_exit_policy`, remembering a
+    /// failure on a node without a relay so the next rollback or apply can
+    /// clear a leftover bypass rule. The verdict itself is unchanged.
+    fn assert_policy_rules(&mut self, expected_full_tunnel: bool) -> Result<(), SystemError> {
+        let verdict = self.assert_rule_lookup_51820(expected_full_tunnel);
+        if verdict.is_err() && self.local_relay_bypass.is_none() {
+            self.relay_bypass_residue_suspected = true;
+        }
+        verdict
+    }
+
+    /// Clear, then install the two exact rules of the configured relay. A
+    /// rule that cannot be installed (a kernel without the `ipproto`/`sport`
+    /// selectors, a helper without the arm) fails the apply: a relay host in
+    /// full-tunnel mode without its bypass silently loses every relay answer.
+    fn apply_relay_bypass_rules(&mut self) -> Result<(), SystemError> {
+        let Some(spec) = self.local_relay_bypass else {
+            // No relay here: nothing is sent, unless the self-check has seen
+            // something at the bypass priority that should not be there.
+            self.clear_relay_bypass_residue_if_suspected();
+            return Ok(());
+        };
+        self.clear_relay_bypass_rules();
+        for argv in spec.add_rule_argvs() {
+            let arg_refs = argv.iter().map(String::as_str).collect::<Vec<_>>();
+            self.run(PrivilegedCommandProgram::Ip, &arg_refs)
+                .map_err(|err| {
+                    SystemError::RouteApplyFailed(format!(
+                        "relay bypass rule failed ({}): {err}",
+                        argv.join(" ")
+                    ))
+                })?;
+        }
+        Ok(())
     }
 
     pub fn with_traversal_bootstrap_allow_endpoints(mut self, endpoints: Vec<SocketAddr>) -> Self {
@@ -3492,6 +3594,16 @@ impl LinuxCommandSystem {
                 output.stderr.trim()
             )));
         }
+        // Same listing, no extra command: every rule at the relay-bypass
+        // priority must be exactly what is configured (the two rules of the
+        // declared relay, or none). A wider rule, a missing one, a duplicate
+        // or a leftover fails the check. The presence test below is loose on
+        // purpose (any `lookup 51820` line); this one is exact.
+        crate::linux_relay_bypass::check_rule_listing(
+            output.stdout.as_str(),
+            self.local_relay_bypass.as_ref(),
+        )
+        .map_err(SystemError::KillSwitchAssertionFailed)?;
         let present = output
             .stdout
             .lines()
@@ -4290,6 +4402,10 @@ impl DataplaneSystem for LinuxCommandSystem {
         for peer in peers {
             endpoints.insert(peer.endpoint.addr);
         }
+        // Signed relay control addresses are pinned exactly like a peer
+        // endpoint: same resolver (refuses a tunnel answer), same host route,
+        // same entry in the expected set the self-check verifies.
+        endpoints.extend(self.relay_control_bypass_endpoints.iter().copied());
         for endpoint in endpoints {
             let route = self.resolve_route_for_ip(endpoint)?;
             let args = Self::peer_endpoint_bypass_route_args(
@@ -4323,6 +4439,7 @@ impl DataplaneSystem for LinuxCommandSystem {
 
     fn apply_routes(&mut self, routes: &[Route]) -> Result<(), SystemError> {
         self.apply_fail_closed_management_bypass_routes()?;
+        self.apply_relay_bypass_rules()?;
         for route in routes {
             self.run(
                 PrivilegedCommandProgram::Ip,
@@ -4352,9 +4469,18 @@ impl DataplaneSystem for LinuxCommandSystem {
             PrivilegedCommandProgram::Ip,
             &["-6", "route", "flush", "table", "51820"],
         );
+        if self.local_relay_bypass.is_some() {
+            self.clear_relay_bypass_rules();
+        } else {
+            self.clear_relay_bypass_residue_if_suspected();
+        }
         self.expected_management_bypass_routes.clear();
         self.expected_peer_endpoint_bypass_routes.clear();
         Ok(())
+    }
+
+    fn set_relay_control_bypass_endpoints(&mut self, endpoints: &[IpAddr]) {
+        self.relay_control_bypass_endpoints = endpoints.iter().copied().collect();
     }
 
     fn apply_firewall_killswitch(&mut self) -> Result<(), SystemError> {
@@ -4962,12 +5088,12 @@ impl DataplaneSystem for LinuxCommandSystem {
         let route_table_v4 = self.route_table_output(RouteTableFamily::V4)?;
         match exit_mode {
             ExitMode::Off => {
-                self.assert_rule_lookup_51820(false)?;
+                self.assert_policy_rules(false)?;
                 self.assert_default_route_absent_from_tunnel(route_table_v4.as_str())?;
                 self.assert_probe_route_avoids_interface(self.interface_name.as_str())?;
             }
             ExitMode::FullTunnel => {
-                self.assert_rule_lookup_51820(true)?;
+                self.assert_policy_rules(true)?;
                 self.assert_default_route_via_tunnel(route_table_v4.as_str())?;
                 self.assert_probe_route_uses_interface(self.interface_name.as_str())?;
             }
@@ -8598,6 +8724,17 @@ impl DataplaneSystem for RuntimeSystem {
         }
     }
 
+    fn set_relay_control_bypass_endpoints(&mut self, endpoints: &[IpAddr]) {
+        match self {
+            RuntimeSystem::DryRun(system) => system.set_relay_control_bypass_endpoints(endpoints),
+            RuntimeSystem::Linux(system) => system.set_relay_control_bypass_endpoints(endpoints),
+            RuntimeSystem::Macos(system) => system.set_relay_control_bypass_endpoints(endpoints),
+            RuntimeSystem::Windows(system) => {
+                system.set_relay_control_bypass_endpoints(endpoints);
+            }
+        }
+    }
+
     fn apply_peer_endpoint_bypass_routes(
         &mut self,
         peers: &[PeerConfig],
@@ -8901,6 +9038,9 @@ pub struct Phase10Controller<B: TunnelBackend, S: DataplaneSystem> {
     advertised_lan_routes: HashMap<NodeId, BTreeSet<String>>,
     lan_route_acl: HashMap<(String, String), bool>,
     managed_peers: BTreeMap<NodeId, ManagedPeer>,
+    /// The relay control addresses currently declared to the system and, when
+    /// a generation is applied, pinned (see `set_relay_control_endpoints`).
+    relay_control_endpoints: BTreeSet<IpAddr>,
     active_stages: Vec<StageMarker>,
     /// QH-52 residual: whether this process still owes its one-time
     /// crash-restart firewalld probe (see
@@ -8968,6 +9108,7 @@ impl<B: TunnelBackend, S: DataplaneSystem> Phase10Controller<B, S> {
             current_routes: Vec::new(),
             current_exit_mode: ExitMode::Off,
             current_serve_exit_node: false,
+            relay_control_endpoints: BTreeSet::new(),
             direct_stability_window_ms: 3_000,
             relay_stability_window_ms: 5_000,
             membership,
@@ -10479,6 +10620,47 @@ impl<B: TunnelBackend, S: DataplaneSystem> Phase10Controller<B, S> {
         self.refresh_peer_endpoint_routes_and_attest()?;
         self.managed_peers.insert(node_id.clone(), peer);
         Ok(())
+    }
+
+    /// Declare the relay control addresses this node uses as a relay client
+    /// (the selected relay candidate of each peer's SIGNED traversal bundle)
+    /// and pin them outside the tunnel with the peer endpoints.
+    ///
+    /// Why (P3, "3a"): the relay hello is sent from the WireGuard socket to
+    /// an address that is not a peer endpoint, so on a full-tunnel node it
+    /// followed the default route into the tunnel. The relay then saw the
+    /// hello arrive from the node's exit (or, when the relay host IS the
+    /// exit, from the node's mesh address) and bound the session to that
+    /// address, while the relayed WireGuard packets that follow go to a
+    /// pinned peer endpoint and arrive from the node's real address. Pinning
+    /// the control address makes both use the same path and the same source,
+    /// and it is what lets a relay host that bypasses the tunnel for its own
+    /// answers (`linux_relay_bypass`) reach the node at all.
+    ///
+    /// A changed set rebuilds the pins through the same refresh a peer
+    /// endpoint change uses (flush, pin, routes, self-check), so a withdrawn
+    /// relay's pin is gone after it. Unchanged set: nothing happens. Before a
+    /// generation is applied the set is only declared; the apply pins it. A
+    /// failed refresh is an error and is retried by the next call.
+    pub fn set_relay_control_endpoints(
+        &mut self,
+        endpoints: BTreeSet<IpAddr>,
+    ) -> Result<(), Phase10Error> {
+        if self.relay_control_endpoints == endpoints {
+            return Ok(());
+        }
+        let declared = endpoints.iter().copied().collect::<Vec<_>>();
+        self.system.set_relay_control_bypass_endpoints(&declared);
+        if self.ensure_started().is_ok() {
+            self.refresh_peer_endpoint_routes_and_attest()?;
+        }
+        self.relay_control_endpoints = endpoints;
+        Ok(())
+    }
+
+    /// The relay control addresses currently declared (for status and tests).
+    pub fn relay_control_endpoints(&self) -> &BTreeSet<IpAddr> {
+        &self.relay_control_endpoints
     }
 
     fn refresh_peer_endpoint_routes_and_attest(&mut self) -> Result<(), Phase10Error> {
@@ -19386,6 +19568,697 @@ Persistent Routes:
                 .count(),
             1,
             "one call site, and it passes only the selector"
+        );
+    }
+
+    // ── P3 ("3a"): signed relay control addresses are pinned with the peers ───
+
+    /// A changed set of relay control addresses is declared to the system
+    /// and, once a generation is applied, pinned by the same refresh a peer
+    /// endpoint change uses; an unchanged set does nothing; before an apply
+    /// the set is only declared; a failed refresh is retried. MUTANTS: skip
+    /// the refresh, or remember the set before the refresh succeeded, and
+    /// this test fails.
+    #[test]
+    fn relay_control_addresses_are_declared_and_pinned_by_a_route_refresh() {
+        let relay: IpAddr = "203.0.113.36".parse().expect("ip");
+        let other: IpAddr = "203.0.113.37".parse().expect("ip");
+        let set = |ips: &[IpAddr]| ips.iter().copied().collect::<BTreeSet<IpAddr>>();
+        // The refresh a peer endpoint change runs: flush, pin, routes, and
+        // the exit-policy self-check (which the dry run records as two ops).
+        const REFRESH: [&str; 5] = [
+            "rollback_routes",
+            "apply_peer_endpoint_bypass_routes",
+            "apply_routes",
+            "assert_exit_policy:off",
+            "assert_killswitch",
+        ];
+
+        // Before any generation: declared, nothing applied.
+        let mut fresh = floor_test_controller(DryRunSystem::default());
+        fresh
+            .set_relay_control_endpoints(set(&[relay]))
+            .expect("declare before start");
+        assert!(
+            fresh.system.operations.is_empty(),
+            "{:?}",
+            fresh.system.operations
+        );
+        assert_eq!(fresh.system.relay_control_bypass_endpoints, vec![relay]);
+        assert_eq!(fresh.relay_control_endpoints(), &set(&[relay]));
+
+        let mut controller = floor_test_controller(DryRunSystem::default());
+        floor_test_apply(&mut controller, ApplyOptions::default()).expect("apply");
+        let before = controller.system.operations.len();
+        controller
+            .set_relay_control_endpoints(set(&[relay]))
+            .expect("pin");
+        assert_eq!(&controller.system.operations[before..], REFRESH);
+        assert_eq!(
+            controller.system.relay_control_bypass_endpoints,
+            vec![relay]
+        );
+
+        let before = controller.system.operations.len();
+        controller
+            .set_relay_control_endpoints(set(&[relay]))
+            .expect("unchanged");
+        assert_eq!(
+            controller.system.operations.len(),
+            before,
+            "unchanged set: no op"
+        );
+
+        controller
+            .set_relay_control_endpoints(set(&[other]))
+            .expect("changed");
+        assert_eq!(&controller.system.operations[before..], REFRESH);
+        assert_eq!(
+            controller.system.relay_control_bypass_endpoints,
+            vec![other]
+        );
+
+        let before = controller.system.operations.len();
+        controller
+            .set_relay_control_endpoints(BTreeSet::new())
+            .expect("withdrawn");
+        assert_eq!(&controller.system.operations[before..], REFRESH);
+        assert!(controller.system.relay_control_bypass_endpoints.is_empty());
+
+        // A failed refresh is an error, and the same set is tried again.
+        let mut failing = floor_test_controller(DryRunSystem::default());
+        floor_test_apply(&mut failing, ApplyOptions::default()).expect("apply");
+        failing.system =
+            std::mem::take(&mut failing.system).fail_on("apply_peer_endpoint_bypass_routes");
+        failing
+            .set_relay_control_endpoints(set(&[relay]))
+            .expect_err("a pin that cannot be applied is an error");
+        assert!(failing.relay_control_endpoints().is_empty());
+        let before = failing.system.operations.len();
+        failing
+            .set_relay_control_endpoints(set(&[relay]))
+            .expect_err("still failing, and tried again");
+        assert!(failing.system.operations.len() > before, "the retry ran");
+    }
+
+    /// P3 review L3: a set of relay control addresses declared while the
+    /// dataplane is NOT applied (never applied, or failed closed since) is
+    /// handed to the system and remembered, with no refresh; the next apply
+    /// is what pins it, and keeps the declaration it pins. MUTANTS: refresh
+    /// anyway, hand the system the set only when started, forget the set
+    /// when not started, or let the apply drop the declaration, and this
+    /// test fails.
+    #[test]
+    fn a_relay_control_set_declared_while_not_started_is_pinned_by_the_next_apply() {
+        let relay: IpAddr = "203.0.113.36".parse().expect("ip");
+        let other: IpAddr = "203.0.113.37".parse().expect("ip");
+        let set = |ips: &[IpAddr]| ips.iter().copied().collect::<BTreeSet<IpAddr>>();
+
+        // Never applied: declared and remembered, nothing run.
+        let mut controller = floor_test_controller(DryRunSystem::default());
+        controller
+            .set_relay_control_endpoints(set(&[relay]))
+            .expect("declare before the first apply");
+        assert!(
+            controller.system.operations.is_empty(),
+            "no refresh before an apply: {:?}",
+            controller.system.operations
+        );
+        assert_eq!(
+            controller.system.relay_control_bypass_endpoints,
+            vec![relay]
+        );
+        assert_eq!(controller.relay_control_endpoints(), &set(&[relay]));
+
+        // The first apply runs the pin pass, and the system still holds the
+        // declaration that pass pins.
+        floor_test_apply(&mut controller, ApplyOptions::default()).expect("apply");
+        assert!(
+            controller
+                .system
+                .operations
+                .iter()
+                .any(|op| op == "apply_peer_endpoint_bypass_routes"),
+            "the apply pins: {:?}",
+            controller.system.operations
+        );
+        assert_eq!(
+            controller.system.relay_control_bypass_endpoints,
+            vec![relay],
+            "the apply keeps the declaration it pins"
+        );
+        // It was remembered: declaring the same set again does nothing.
+        let before = controller.system.operations.len();
+        controller
+            .set_relay_control_endpoints(set(&[relay]))
+            .expect("unchanged");
+        assert_eq!(controller.system.operations.len(), before);
+
+        // Not started again (the dataplane failed closed): a CHANGED set is
+        // recorded without a refresh, and the next apply pins the new one.
+        controller.force_fail_closed("test").expect("fail closed");
+        let before = controller.system.operations.len();
+        controller
+            .set_relay_control_endpoints(set(&[other]))
+            .expect("declare while failed closed");
+        assert_eq!(
+            controller.system.operations.len(),
+            before,
+            "no refresh while not started: {:?}",
+            &controller.system.operations[before..]
+        );
+        assert_eq!(
+            controller.system.relay_control_bypass_endpoints,
+            vec![other]
+        );
+        assert_eq!(controller.relay_control_endpoints(), &set(&[other]));
+        floor_test_apply(&mut controller, ApplyOptions::default()).expect("recovery apply");
+        assert!(
+            controller.system.operations[before..]
+                .iter()
+                .any(|op| op == "apply_peer_endpoint_bypass_routes"),
+            "the recovery apply pins: {:?}",
+            &controller.system.operations[before..]
+        );
+        assert_eq!(
+            controller.system.relay_control_bypass_endpoints,
+            vec![other],
+            "the recovery apply keeps the new declaration"
+        );
+    }
+
+    /// The runtime wrapper forwards the declaration to the system it wraps
+    /// (the trait has a default that ignores it, so a missing arm would
+    /// compile and silently pin nothing).
+    #[test]
+    fn the_runtime_system_forwards_relay_control_addresses() {
+        let relay: IpAddr = "203.0.113.36".parse().expect("ip");
+        let mut runtime = RuntimeSystem::DryRun(DryRunSystem::default());
+        DataplaneSystem::set_relay_control_bypass_endpoints(&mut runtime, &[relay]);
+        match &runtime {
+            RuntimeSystem::DryRun(system) => {
+                assert_eq!(system.relay_control_bypass_endpoints, vec![relay]);
+            }
+            _ => panic!("dry-run system expected"),
+        }
+        let source = include_str!("phase10.rs");
+        let code = &source[..source.find("\nmod tests {").unwrap_or(source.len())];
+        assert!(code.contains(
+            "RuntimeSystem::Linux(system) => system.set_relay_control_bypass_endpoints(endpoints),"
+        ));
+    }
+
+    /// The Linux system pins a declared relay control address exactly like a
+    /// peer endpoint: resolve the underlay route, then one host route in
+    /// table 51820. MUTANT: leave the declared addresses out of the pin pass
+    /// and no command is sent.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_linux_system_pins_a_declared_relay_control_address_like_a_peer_endpoint() {
+        let (result, log) = with_relay_bypass_system(
+            "rc1",
+            false,
+            |command: &str, _seen: usize| {
+                if command == "ip route get 198.18.10.4" {
+                    Ok("198.18.10.4 dev enp0s9 src 192.168.0.5 uid 0\n    cache\n".to_owned())
+                } else {
+                    Ok(String::new())
+                }
+            },
+            |system| {
+                let relay: IpAddr = "198.18.10.4".parse().expect("ip");
+                DataplaneSystem::set_relay_control_bypass_endpoints(system, &[relay]);
+                let pinned = DataplaneSystem::apply_peer_endpoint_bypass_routes(system, &[]);
+                let expected = system.expected_peer_endpoint_bypass_routes.len();
+                (pinned, expected)
+            },
+        );
+        let (pinned, expected) = result;
+        pinned.expect("the pin pass");
+        assert_eq!(
+            log,
+            [
+                "ip route get 198.18.10.4",
+                "ip route replace 198.18.10.4/32 dev enp0s9 table 51820"
+            ]
+        );
+        assert_eq!(expected, 1, "recorded for the bypass-route self-check");
+    }
+
+    /// F-2 of the 41-patch review: the controller tests above run on
+    /// `DryRunSystem`, so nothing checked what the LINUX system asks the
+    /// helper for. Each of its three floor methods must send the floor builtin
+    /// exactly its own selector, and a helper that cannot be reached must be
+    /// an error (fail closed), never a silent Ok. MUTANTS M12e (install sends
+    /// `remove`) and M12f (assert returns Ok without asking) now fail here.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_linux_system_asks_the_helper_for_each_dns_floor_operation_by_its_own_selector() {
+        let socket_path = phase10_test_socket_path("fl");
+        let (commands, stop, helper_thread) = spawn_privileged_capture_helper(&socket_path);
+        let client = PrivilegedCommandClient::new(socket_path.clone(), Duration::from_secs(2))
+            .expect("privileged client should initialize");
+        let mut system = LinuxCommandSystem::new(
+            "rustynet0",
+            "enp0s9",
+            LinuxDataplaneMode::HybridNative,
+            Some(client),
+            false,
+            Vec::new(),
+        )
+        .expect("linux command system should initialize");
+        let sent = || commands.lock().expect("command log should lock").clone();
+
+        DataplaneSystem::install_protected_dns_floor(&mut system).expect("install");
+        let after_install = sent();
+        DataplaneSystem::assert_protected_dns_floor(&mut system).expect("assert");
+        let after_assert = sent();
+        DataplaneSystem::remove_protected_dns_floor(&mut system).expect("remove");
+        let after_remove = sent();
+
+        stop.store(true, Ordering::Relaxed);
+        helper_thread
+            .join()
+            .expect("helper thread should join cleanly");
+        let _ = std::fs::remove_file(&socket_path);
+
+        assert_eq!(after_install, ["protected-dns-floor install"]);
+        assert_eq!(
+            after_assert,
+            ["protected-dns-floor install", "protected-dns-floor verify"]
+        );
+        assert_eq!(
+            after_remove,
+            [
+                "protected-dns-floor install",
+                "protected-dns-floor verify",
+                "protected-dns-floor remove"
+            ]
+        );
+
+        // The helper is gone now: every operation is a DNS-protection error.
+        let install = DataplaneSystem::install_protected_dns_floor(&mut system);
+        let assert_floor = DataplaneSystem::assert_protected_dns_floor(&mut system);
+        let remove = DataplaneSystem::remove_protected_dns_floor(&mut system);
+        for (label, result) in [
+            ("install", install),
+            ("assert", assert_floor),
+            ("remove", remove),
+        ] {
+            let err = result.expect_err(label);
+            assert!(
+                matches!(err, SystemError::DnsApplyFailed(_)),
+                "{label} without a helper must fail closed: {err:?}"
+            );
+        }
+    }
+
+    // ── P3: relay bypass rules on the Linux system ─────────────────────────────
+
+    /// A helper whose answers the test scripts: `respond(command, seen)` gets
+    /// the command line (`<program> <args>`) and how often that exact command
+    /// was sent before, and returns its stdout or a helper error.
+    #[cfg(target_os = "linux")]
+    fn spawn_privileged_closure_helper(
+        socket_path: &Path,
+        respond: impl Fn(&str, usize) -> Result<String, String> + Send + 'static,
+    ) -> (
+        Arc<Mutex<Vec<String>>>,
+        Arc<AtomicBool>,
+        std::thread::JoinHandle<()>,
+    ) {
+        if socket_path.exists() {
+            let _ = std::fs::remove_file(socket_path);
+        }
+        let listener = UnixListener::bind(socket_path).expect("test helper socket should bind");
+        std::fs::set_permissions(socket_path, std::fs::Permissions::from_mode(0o600))
+            .expect("test helper socket permissions");
+        listener
+            .set_nonblocking(true)
+            .expect("test helper socket should be non-blocking");
+        let commands = Arc::new(Mutex::new(Vec::new()));
+        let commands_clone = Arc::clone(&commands);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_clone = Arc::clone(&stop);
+        let handle = thread::spawn(move || {
+            while !stop_clone.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _addr)) => {
+                        if stream.set_nonblocking(false).is_err() {
+                            continue;
+                        }
+                        let Ok(request) = crate::privileged_helper::read_request(&mut stream)
+                        else {
+                            continue;
+                        };
+                        let command = format!("{} {}", request.program, request.args.join(" "));
+                        let seen = {
+                            let mut log = commands_clone.lock().expect("command log should lock");
+                            let seen = log.iter().filter(|sent| **sent == command).count();
+                            log.push(command.clone());
+                            seen
+                        };
+                        let response = match respond(command.as_str(), seen) {
+                            Ok(stdout) => crate::privileged_helper::HelperResponse::success(
+                                0,
+                                stdout,
+                                String::new(),
+                            ),
+                            Err(err) => crate::privileged_helper::HelperResponse::error(err),
+                        };
+                        let _ = crate::privileged_helper::write_response(&mut stream, response);
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        (commands, stop, handle)
+    }
+
+    #[cfg(target_os = "linux")]
+    const RELAY_BYPASS_CLEAR: &str = "ip rule del priority 9990 table main";
+    #[cfg(target_os = "linux")]
+    const RELAY_BYPASS_CONTROL: &str =
+        "ip rule add priority 9990 from 198.18.10.4 ipproto udp sport 4500 lookup main";
+    #[cfg(target_os = "linux")]
+    const RELAY_BYPASS_RANGE: &str =
+        "ip rule add priority 9990 from 198.18.10.4 ipproto udp sport 40000-49999 lookup main";
+    /// `ip rule show` as measured (iproute2 6.1, kernel 6.8) with both rules.
+    #[cfg(target_os = "linux")]
+    const RELAY_BYPASS_LISTING: &str = "0:\tfrom all lookup local\n\
+9990:\tfrom 198.18.10.4 ipproto udp sport 4500 lookup main\n\
+9990:\tfrom 198.18.10.4 ipproto udp sport 40000-49999 lookup main\n\
+10000:\tfrom all lookup 51820\n\
+32766:\tfrom all lookup main\n";
+
+    /// One Linux system on a scripted helper; returns what the body returns
+    /// and the commands the helper saw.
+    #[cfg(target_os = "linux")]
+    fn with_relay_bypass_system<T>(
+        prefix: &str,
+        configured: bool,
+        respond: impl Fn(&str, usize) -> Result<String, String> + Send + 'static,
+        body: impl FnOnce(&mut LinuxCommandSystem) -> T,
+    ) -> (T, Vec<String>) {
+        let socket_path = phase10_test_socket_path(prefix);
+        let (commands, stop, helper_thread) =
+            spawn_privileged_closure_helper(&socket_path, respond);
+        let client = PrivilegedCommandClient::new(socket_path.clone(), Duration::from_secs(2))
+            .expect("privileged client should initialize");
+        let spec = configured.then(|| {
+            crate::linux_relay_bypass::RelayBypassSpec::parse("198.18.10.4:4500,40000-49999", 51820)
+                .expect("valid setting")
+        });
+        let mut system = LinuxCommandSystem::new(
+            "rustynet0",
+            "enp0s9",
+            LinuxDataplaneMode::HybridNative,
+            Some(client),
+            false,
+            Vec::new(),
+        )
+        .expect("linux command system should initialize")
+        .with_local_relay_bypass(spec);
+        let result = body(&mut system);
+        let log = commands.lock().expect("command log should lock").clone();
+        stop.store(true, Ordering::Relaxed);
+        helper_thread
+            .join()
+            .expect("helper thread should join cleanly");
+        let _ = std::fs::remove_file(&socket_path);
+        (result, log)
+    }
+
+    /// Two leftover rules exist; the third delete finds none.
+    #[cfg(target_os = "linux")]
+    fn two_leftover_rules(command: &str, seen: usize) -> Result<String, String> {
+        if command == RELAY_BYPASS_CLEAR && seen >= 2 {
+            return Err("RTNETLINK answers: No such file or directory".to_owned());
+        }
+        Ok(String::new())
+    }
+
+    /// With a relay configured, applying routes first clears whatever is at
+    /// the bypass priority and then installs exactly the two rules, in that
+    /// order; a rollback clears them again. MUTANTS: skip the clear, install
+    /// before clearing, or drop the range rule, and this test fails.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_configured_relay_gets_its_two_bypass_rules_after_a_clear_and_loses_them_on_rollback() {
+        let (result, log) = with_relay_bypass_system("rb1", true, two_leftover_rules, |system| {
+            DataplaneSystem::apply_routes(system, &[])
+        });
+        result.expect("apply_routes");
+        let rule_commands: Vec<&str> = log
+            .iter()
+            .map(String::as_str)
+            .filter(|command| command.starts_with("ip rule "))
+            .collect();
+        assert_eq!(
+            rule_commands,
+            [
+                RELAY_BYPASS_CLEAR,
+                RELAY_BYPASS_CLEAR,
+                RELAY_BYPASS_CLEAR,
+                RELAY_BYPASS_CONTROL,
+                RELAY_BYPASS_RANGE
+            ],
+            "two leftovers deleted, the third delete ends the pass, then both rules"
+        );
+
+        let (result, log) = with_relay_bypass_system("rb2", true, two_leftover_rules, |system| {
+            DataplaneSystem::rollback_routes(system)
+        });
+        result.expect("rollback_routes");
+        assert_eq!(
+            log.iter()
+                .filter(|command| command.as_str() == RELAY_BYPASS_CLEAR)
+                .count(),
+            3,
+            "rollback clears the rules: {log:?}"
+        );
+        assert!(
+            !log.iter()
+                .any(|command| command.contains("rule add priority 9990")),
+            "rollback installs nothing: {log:?}"
+        );
+    }
+
+    /// A node without a relay sends NOTHING for the bypass, at apply and at
+    /// rollback (a default node's privileged commands are unchanged). The
+    /// one exception: after the policy-rule self-check failed there, the
+    /// next rollback clears the bypass priority once (a rule left by an
+    /// earlier configuration or a crashed daemon), and only once.
+    /// MUTANT: never clear on a node without a relay and the leftover stays
+    /// for ever; always clear and the first assertion fails.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_node_without_a_relay_sends_no_bypass_command_until_a_leftover_is_seen() {
+        let (result, log) = with_relay_bypass_system("rb3", false, two_leftover_rules, |system| {
+            DataplaneSystem::apply_routes(system, &[])?;
+            DataplaneSystem::rollback_routes(system)
+        });
+        result.expect("apply and rollback");
+        assert!(
+            !log.iter().any(|command| command.starts_with("ip rule ")),
+            "no bypass command on a node without a relay: {log:?}"
+        );
+
+        let (result, log) = with_relay_bypass_system(
+            "rb4",
+            false,
+            |command: &str, seen: usize| {
+                if command == "ip rule show" {
+                    Ok(RELAY_BYPASS_LISTING.to_owned())
+                } else {
+                    two_leftover_rules(command, seen)
+                }
+            },
+            |system| {
+                let verdict = system.assert_policy_rules(true);
+                let suspected = system.relay_bypass_residue_suspected;
+                DataplaneSystem::rollback_routes(system).expect("rollback");
+                let after_first = system.relay_bypass_residue_suspected;
+                DataplaneSystem::rollback_routes(system).expect("second rollback");
+                (verdict, suspected, after_first)
+            },
+        );
+        let (verdict, suspected, after_first) = result;
+        let err = verdict.expect_err("leftover bypass rules fail the self-check");
+        assert!(
+            matches!(err, SystemError::KillSwitchAssertionFailed(_)),
+            "{err:?}"
+        );
+        assert!(suspected && !after_first);
+        assert_eq!(
+            log.iter()
+                .filter(|command| command.as_str() == RELAY_BYPASS_CLEAR)
+                .count(),
+            3,
+            "one clear pass (two leftovers, then no rule left), not two: {log:?}"
+        );
+
+        // The clear is bounded even when every delete "succeeds".
+        let (_, log) = with_relay_bypass_system(
+            "rbb",
+            true,
+            |_command, _seen| Ok(String::new()),
+            DataplaneSystem::rollback_routes,
+        );
+        assert_eq!(
+            log.iter()
+                .filter(|command| command.as_str() == RELAY_BYPASS_CLEAR)
+                .count(),
+            crate::linux_relay_bypass::RELAY_BYPASS_CLEAR_ATTEMPTS
+        );
+    }
+
+    /// A rule the kernel or the helper refuses fails the apply (fail closed);
+    /// it is not skipped. MUTANT: ignore the add result and this passes as Ok.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_bypass_rule_that_cannot_be_installed_fails_the_apply() {
+        for refused in [RELAY_BYPASS_CONTROL, RELAY_BYPASS_RANGE] {
+            let (result, _log) = with_relay_bypass_system(
+                "rb5",
+                true,
+                move |command, _seen| {
+                    if command == RELAY_BYPASS_CLEAR {
+                        Err("no such rule".to_owned())
+                    } else if command == refused {
+                        Err("Error: argument \"ipproto\" is wrong: invalid".to_owned())
+                    } else {
+                        Ok(String::new())
+                    }
+                },
+                |system| DataplaneSystem::apply_routes(system, &[]),
+            );
+            let err = result.expect_err("an uninstallable bypass rule fails the apply");
+            assert!(
+                matches!(&err, SystemError::RouteApplyFailed(text) if text.contains("relay bypass rule failed")),
+                "{refused}: {err:?}"
+            );
+        }
+    }
+
+    /// The self-check judges every rule at the bypass priority: exactly the
+    /// two rules with a relay, none without; a wider rule next to the right
+    /// ones fails. MUTANT: make the check presence-only and the wide listing
+    /// passes.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_bypass_self_check_accepts_exactly_the_configured_rules() {
+        let listing = |text: &'static str| {
+            move |command: &str, _seen: usize| {
+                if command == "ip rule show" {
+                    Ok(text.to_owned())
+                } else {
+                    Ok(String::new())
+                }
+            }
+        };
+        let (result, _) =
+            with_relay_bypass_system("rb6", true, listing(RELAY_BYPASS_LISTING), |system| {
+                system.assert_rule_lookup_51820(true)
+            });
+        result.expect("the measured listing verifies");
+
+        let (result, _) =
+            with_relay_bypass_system("rb7", false, listing(RELAY_BYPASS_LISTING), |system| {
+                system.assert_rule_lookup_51820(true)
+            });
+        let err = result.expect_err("leftover rules without a relay");
+        assert!(
+            matches!(err, SystemError::KillSwitchAssertionFailed(_)),
+            "{err:?}"
+        );
+
+        let (result, _) = with_relay_bypass_system(
+            "rb8",
+            true,
+            listing("10000:\tfrom all lookup 51820\n32766:\tfrom all lookup main\n"),
+            |system| system.assert_rule_lookup_51820(true),
+        );
+        result.expect_err("a configured relay without its rules");
+
+        const WIDE: &str = "9990:\tfrom all lookup main\n\
+9990:\tfrom 198.18.10.4 ipproto udp sport 4500 lookup main\n\
+9990:\tfrom 198.18.10.4 ipproto udp sport 40000-49999 lookup main\n\
+10000:\tfrom all lookup 51820\n";
+        let (result, _) = with_relay_bypass_system("rb9", true, listing(WIDE), |system| {
+            system.assert_rule_lookup_51820(true)
+        });
+        result.expect_err("a from-all rule at the bypass priority");
+
+        let (result, _) = with_relay_bypass_system(
+            "rba",
+            true,
+            |command: &str, _seen: usize| {
+                if command == "ip rule show" {
+                    Err("helper down".to_owned())
+                } else {
+                    Ok(String::new())
+                }
+            },
+            |system| system.assert_rule_lookup_51820(true),
+        );
+        result.expect_err("a listing that cannot be read is not a pass");
+    }
+
+    /// Source pins for the three call sites the scripted tests cannot reach
+    /// through one call: routes are applied with the rules, the rollback
+    /// clears them, and the exit-policy self-check includes the rule check.
+    #[test]
+    fn the_relay_bypass_is_applied_cleared_and_checked_with_the_routes() {
+        let source = include_str!("phase10.rs");
+        let code = &source[..source.find("\nmod tests {").unwrap_or(source.len())];
+        let body_of = |signature: &str| {
+            let start = code
+                .find(signature)
+                .unwrap_or_else(|| panic!("{signature}"));
+            let rest = &code[start..];
+            &rest[..rest.find("\n    }\n").expect("end of function")]
+        };
+        let apply = body_of(
+            "    fn apply_routes(&mut self, routes: &[Route]) -> Result<(), SystemError> {\n        self.apply_fail_closed_management_bypass_routes()?;",
+        );
+        assert!(
+            apply.contains("self.apply_relay_bypass_rules()?;"),
+            "{apply}"
+        );
+        let rollback = body_of(
+            "    fn rollback_routes(&mut self) -> Result<(), SystemError> {\n        // `ip route flush table 51820` exits non-zero",
+        );
+        assert!(
+            rollback.contains("if self.local_relay_bypass.is_some() {\n            self.clear_relay_bypass_rules();\n        } else {\n            self.clear_relay_bypass_residue_if_suspected();"),
+            "{rollback}"
+        );
+        // The exact rule check rides on the policy-rule listing that
+        // `assert_exit_policy` reads in both exit modes.
+        let listing_check = body_of(
+            "    fn assert_rule_lookup_51820(&self, expected: bool) -> Result<(), SystemError> {",
+        );
+        assert!(
+            listing_check.contains("crate::linux_relay_bypass::check_rule_listing(")
+                && listing_check.contains("self.local_relay_bypass.as_ref(),")
+                && listing_check.contains(".map_err(SystemError::KillSwitchAssertionFailed)?;"),
+            "{listing_check}"
+        );
+        let policy = body_of(
+            "    fn assert_exit_policy(&mut self, exit_mode: ExitMode) -> Result<(), SystemError> {\n        self.assert_killswitch()?;",
+        );
+        assert!(
+            policy.contains("self.assert_policy_rules(false)?;")
+                && policy.contains("self.assert_policy_rules(true)?;")
+                && !policy.contains("self.assert_rule_lookup_51820("),
+            "{policy}"
+        );
+        assert_eq!(
+            code.matches("fn clear_relay_bypass_rules(&self)").count(),
+            1
         );
     }
 

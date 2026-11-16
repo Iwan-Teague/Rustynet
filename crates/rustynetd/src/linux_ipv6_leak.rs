@@ -43,6 +43,8 @@ use crate::killswitch_precedence::{
     ContainedInterfaces, RuleDisposition, nft_chain_rules_in_evaluation_order,
     terminator_is_reachable,
 };
+#[cfg(target_os = "linux")]
+use crate::privileged_helper::PrivilegedCommandProgram;
 use serde::{Deserialize, Serialize};
 #[cfg(target_os = "linux")]
 use std::fs;
@@ -500,7 +502,10 @@ fn capture_proc_flag(_path: &str) -> String {
 
 #[cfg(target_os = "linux")]
 fn capture_nft_ruleset() -> String {
-    let output = Command::new("nft").args(["list", "ruleset"]).output();
+    let Ok(nft) = PrivilegedCommandProgram::Nft.resolve_binary() else {
+        return String::new();
+    };
+    let output = Command::new(nft).args(["list", "ruleset"]).output();
     match output {
         Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout).into_owned(),
         _ => String::new(),

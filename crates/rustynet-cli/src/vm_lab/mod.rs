@@ -30588,7 +30588,9 @@ fn summarize_live_lab_report(
         // literal `fail` here made `ops live-lab diagnose` (and the diff)
         // report `pass` for a run whose only non-pass was a `not_proven`
         // stage, while the run summary of the same run said `fail`.
-        if crate::live_lab_run_matrix::is_failure_status(status) {
+        // ...and `timed_out` / `aborted`: every blocking non-pass, or a run
+        // whose only non-pass is a stage the watchdog ended reads `pass`.
+        if crate::live_lab_run_matrix::is_blocking_non_pass_status(status) {
             first_failed_stage = Some(name.to_string());
             key_log_path = Some(resolve_report_relative_path(
                 log_path,
@@ -47817,6 +47819,47 @@ directory = "vendor"
         let _ = fs::remove_dir_all(report_dir);
     }
 
+    /// A stage the watchdog ended is recorded `timed_out`, not `fail`. The
+    /// summary must still say `fail` and name it (and the same for an
+    /// `aborted` row). MUTANT: use the `fail | not_proven` predicate here
+    /// again and these runs read `pass` with no failed stage.
+    #[test]
+    fn summarize_live_lab_report_counts_a_timed_out_or_aborted_stage_as_the_failure() {
+        for status in ["timed_out", "aborted"] {
+            let report_dir = write_temp_report_dir();
+            let log = report_dir.join("logs/live_exit_handoff.log");
+            fs::write(
+                &log,
+                format!("[stage:live_exit_handoff] {status} (rust --node engine)\nwatchdog\n"),
+            )
+            .expect("log should write");
+            fs::write(
+                report_dir.join("state/stages.tsv"),
+                format!(
+                    "preflight\thard\tpass\t0\t{dir}/logs/preflight.log\tverify local prerequisites\t2026-04-03T20:00:00Z\t2026-04-03T20:00:01Z\n\
+                     live_exit_handoff\thard\t{status}\t124\t{log}\twatchdog\t2026-04-03T20:00:02Z\t2026-04-03T20:00:03Z\n\
+                     cleanup\thard\tpass\t0\t{dir}/logs/cleanup.log\tcleanup\t2026-04-03T20:00:04Z\t2026-04-03T20:00:05Z\n",
+                    dir = report_dir.display(),
+                    log = log.display()
+                ),
+            )
+            .expect("stages should write");
+            fs::write(report_dir.join("failure_digest.md"), "# digest\n")
+                .expect("digest should write");
+
+            let summary = summarize_live_lab_report(report_dir.as_path(), false, 5)
+                .expect("summary should build");
+            assert_eq!(summary.overall_status, "fail", "{status}");
+            assert_eq!(
+                summary.first_failed_stage.as_deref(),
+                Some("live_exit_handoff"),
+                "{status}"
+            );
+            assert_eq!(summary.key_log_path.as_deref(), Some(log.as_path()));
+            let _ = fs::remove_dir_all(report_dir);
+        }
+    }
+
     #[test]
     fn summarize_live_lab_report_handles_success_without_failed_stage() {
         let report_dir = write_temp_report_dir();
@@ -57816,6 +57859,79 @@ EF63D4C9-0E3D-4155-95C2-E758316CC8BA stopping debian-headless-3
             "{md}"
         );
         assert!(!md.contains("no failed stage recorded"), "{md}");
+        fs::remove_dir_all(&tmp).ok();
+    }
+
+    /// Both digests name a stage the watchdog ended. The JSON digest filtered
+    /// on the literal `fail | not_proven` and the Markdown one on the failure
+    /// predicate, so a `timed_out` stage was in neither. MUTANT: either
+    /// filter back and this test fails.
+    #[test]
+    fn a_timed_out_stage_is_named_by_both_failure_digests() {
+        let unique = super::unique_suffix();
+        let tmp = std::env::temp_dir().join(format!("rustynet-rust-timedout-{unique}.dir"));
+        let state = tmp.join("state");
+        let logs = tmp.join("logs");
+        fs::create_dir_all(&state).expect("tmp state dir");
+        fs::create_dir_all(&logs).expect("tmp logs dir");
+        let pass_log = logs.join("preflight.log");
+        let timed_out_log = logs.join("live_exit_handoff.log");
+        fs::write(&pass_log, "[stage:preflight] pass\n").expect("pass log");
+        fs::write(
+            &timed_out_log,
+            "[stage:live_exit_handoff] timed_out (rust --node engine)\nwatchdog: 900 s\n",
+        )
+        .expect("timed_out log");
+        fs::write(
+            state.join("stages.tsv"),
+            format!(
+                "preflight\thard\tpass\t0\t{}\tok\t2026-01-01T00:00:00Z\t2026-01-01T00:00:01Z\n\
+                 live_exit_handoff\thard\ttimed_out\t124\t{}\twatchdog: 900 s\t2026-01-01T00:00:02Z\t2026-01-01T00:00:03Z\n",
+                pass_log.display(),
+                timed_out_log.display()
+            ),
+        )
+        .expect("write stages.tsv");
+        let node_targets = vec![(
+            "debian-1".to_owned(),
+            "debian@10.0.0.1".to_owned(),
+            "exit".to_owned(),
+            "linux".to_owned(),
+        )];
+        super::write_rust_native_run_summary(
+            &tmp,
+            &node_targets,
+            &std::collections::HashMap::new(),
+            "net-test",
+            super::orchestrator::evidence::RunTally {
+                passed: 1,
+                failed: 1,
+                ..Default::default()
+            },
+            2,
+            100,
+            "2026-01-01T00:00:00Z",
+            "working-tree",
+            None,
+            &std::collections::HashMap::new(),
+            None,
+        )
+        .expect("run summary must write");
+        super::write_rust_native_failure_digest(&tmp, "rust-test", "net-test", "fail")
+            .expect("digest");
+        let digest: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(tmp.join("failure_digest.json")).expect("digest json"),
+        )
+        .expect("digest is json");
+        assert_eq!(digest["failed_stage_count"], 1);
+        assert_eq!(digest["first_failure"]["stage"], "live_exit_handoff");
+        assert_eq!(digest["first_failure"]["status"], "timed_out");
+        let markdown = fs::read_to_string(tmp.join("failure_digest.md")).expect("digest md");
+        assert!(
+            markdown.contains("- first_failed_stage: `live_exit_handoff`")
+                && markdown.contains("- status: `timed_out`"),
+            "{markdown}"
+        );
         fs::remove_dir_all(&tmp).ok();
     }
 

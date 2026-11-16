@@ -5,7 +5,7 @@ use std::fmt;
 use std::fs;
 use std::io::Write;
 #[cfg(unix)]
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -2874,47 +2874,46 @@ fn parse_membership_update_payload(
 /// Make sure the parent directory of a membership artifact exists, without
 /// taking access away from whoever already shares it.
 ///
-/// A MISSING parent is created private (0700), as before. An EXISTING parent
-/// is usually the daemon's state directory, shared between the daemon (which
-/// runs unprivileged) and root-run tooling. Both writers in this file used to
-/// force every parent to 0700 on every write. When root tooling ran
-/// (`ops init-membership` sets the directory to root:<daemon group> 0750 by
-/// design, so the daemon keeps group access), that chmod removed the group's
-/// search bit, and the running daemon lost every path under the directory:
-/// `stat(.../rustynetd.trust.watermark): Permission denied`, seen in 887 of
-/// 1105 lab exit diagnostics, within three seconds of the `membership_init`
-/// stage in 886 of them, until a later stage re-owned the directory.
+/// This applies the one parent-directory rule of
+/// [`crate::state_parent_dir`]: a MISSING parent is created private (0700); an
+/// EXISTING parent is only verified and is never chmodded; a parent that group
+/// or other can WRITE to is refused with an error naming the directory.
 ///
-/// So an existing parent is tightened only for the thing the chmod was there
-/// to prevent: a parent that is writable by group or other (anyone in that
-/// set could replace a membership file) is still forced to 0700. A parent
-/// with no group/other write bit is left exactly as it is. Nothing is ever
-/// widened. This is the rule the daemon already follows for its trust
-/// watermark ("an existing directory is only verified, never chmodded").
+/// An existing parent is usually the daemon's state directory, shared between
+/// the daemon (which runs unprivileged) and root-run tooling. Both writers in
+/// this file used to force every parent to 0700 on every write. When root
+/// tooling ran (`ops init-membership` sets the directory to
+/// root:<daemon group> 0750 by design, so the daemon keeps group access), that
+/// chmod removed the group's search bit, and the running daemon lost every path
+/// under the directory: `stat(.../rustynetd.trust.watermark): Permission
+/// denied`, seen in 887 of 1105 lab exit diagnostics, within three seconds of
+/// the `membership_init` stage in 886 of them, until a later stage re-owned the
+/// directory. A parent with no group/other write bit is therefore left exactly
+/// as it is; nothing is ever widened.
+///
+/// A parent that group or other can write to used to be forced to 0700 here.
+/// That silently overrode an operator's deliberate share and chmodded a
+/// directory this process may not own, while every sibling writer refused such
+/// a parent; it is now refused here too, so the same directory gets the same
+/// answer from every writer. (The installers create the state directory 0700
+/// and the config directory 0750; neither is group-writable.)
+///
+/// The owner is NOT checked (`ParentOwner::Any`): root-run tooling writes into
+/// a state directory owned by the unprivileged daemon user (macOS
+/// `init-membership` keeps the directory's owner, and the bootstrap creates it
+/// `rustynetd:rustynetd`), and membership files are signed and verified on
+/// load. That is what this writer did before and it is kept.
 ///
 /// The mode that is judged is the mode of the directory the path RESOLVES to
 /// (`fs::metadata`, which follows a symlink), because that is also what
 /// `create_dir_all` and `set_permissions` act on. A state directory that is a
 /// symlink to another volume is therefore treated exactly like a plain one.
 fn prepare_membership_parent_dir(parent: &Path) -> std::io::Result<()> {
-    let existing = match fs::metadata(parent) {
-        Ok(metadata) => Some(metadata),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
-        Err(err) => return Err(err),
-    };
-    if existing.is_none() {
-        fs::create_dir_all(parent)?;
-    }
-    #[cfg(unix)]
-    {
-        let writable_by_group_or_other = existing
-            .as_ref()
-            .is_some_and(|metadata| metadata.mode() & 0o022 != 0);
-        if existing.is_none() || writable_by_group_or_other {
-            fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
-        }
-    }
-    Ok(())
+    crate::state_parent_dir::prepare_state_parent_dir(
+        parent,
+        crate::state_parent_dir::ParentOwner::Any,
+    )
+    .map_err(std::io::Error::from)
 }
 
 fn atomic_write(path: &Path, body: &[u8], _mode: u32) -> Result<(), MembershipError> {
@@ -3473,6 +3472,55 @@ mod tests {
         snapshot_bytes_have_bundle_pull_capability, snapshot_bytes_have_capability,
         write_membership_audit_log,
     };
+    /// MED-5/MED-7 (hardening review): the membership writers are the ONE
+    /// place that waives the parent owner check (`ParentOwner::Any`: root-run
+    /// tooling writes into a state directory owned by the unprivileged daemon
+    /// user, and membership files are signed and verified on load). A
+    /// foreign-owned parent cannot be staged without root, so the single
+    /// call of the shared rule is pinned in the source, comments and
+    /// whitespace aside, and nothing else in the file waives the check.
+    /// MUTANT: require the owner here (`EffectiveUser`) and root-run
+    /// `init-membership` is refused.
+    #[test]
+    fn the_membership_writers_waive_the_parent_owner_check_in_one_place_only() {
+        let source = include_str!("membership.rs");
+        let code = &source[..source.find("\nmod tests {").expect("test module")];
+        let code_lines = || {
+            code.lines()
+                .filter(|line| !line.trim_start().starts_with("//"))
+        };
+        let start = code
+            .find("\nfn prepare_membership_parent_dir(")
+            .expect("prepare_membership_parent_dir must exist");
+        let body = &code[start..];
+        let body = &body[..body.find("\n}\n").expect("end of function")];
+        let compact: String = body
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .flat_map(str::split_whitespace)
+            .collect();
+        assert!(
+            compact.contains(
+                "crate::state_parent_dir::prepare_state_parent_dir(parent,crate::state_parent_dir::ParentOwner::Any,)"
+            ),
+            "{compact}"
+        );
+        assert_eq!(
+            code_lines()
+                .filter(|line| line.contains("prepare_state_parent_dir("))
+                .count(),
+            1,
+            "the rule is called from this one function"
+        );
+        assert_eq!(
+            code_lines()
+                .filter(|line| line.contains("ParentOwner::"))
+                .count(),
+            1,
+            "the owner policy is named in this one place"
+        );
+    }
+
     // The size-cap constants are only exercised by the `#[cfg(unix)]` oversized-file
     // tests below; gate the import to match so Windows does not see them as unused.
     #[cfg(unix)]
@@ -8323,16 +8371,38 @@ mod tests {
             .expect("atomic write");
         assert_eq!(mode_of(&shared), 0o700);
 
-        // What the chmod was for is kept: a parent that group or other can
-        // WRITE to is still forced private.
-        for writable in [0o770, 0o777, 0o702] {
+        // What the chmod was for is kept, now by REFUSING (MED-7): a parent
+        // that group or other can WRITE to is not silently rewritten to 0700
+        // (that would override an operator's deliberate share with no error,
+        // and would chmod a directory this process may not own); the write
+        // fails with an error naming the directory, and the mode stays.
+        for writable in [0o770, 0o777, 0o702, 0o720] {
             let open = temp_dir.join(format!("open-{writable:o}"));
             std::fs::create_dir_all(&open).expect("mkdir");
             std::fs::set_permissions(&open, std::fs::Permissions::from_mode(writable))
                 .expect("chmod writable");
-            persist_membership_watermark(&open.join("membership.watermark"), &watermark)
-                .expect("persist watermark");
-            assert_eq!(mode_of(&open), 0o700, "mode {writable:o} must be tightened");
+            let err = persist_membership_watermark(&open.join("membership.watermark"), &watermark)
+                .expect_err("a group/other-writable parent must be refused");
+            assert!(
+                err.contains(&open.display().to_string()),
+                "the refusal names the directory: {err}"
+            );
+            let err = super::atomic_write(&open.join("membership.snapshot"), b"body", 0o600)
+                .expect_err("the snapshot writer refuses it too");
+            assert!(
+                err.to_string().contains(&open.display().to_string()),
+                "the refusal names the directory: {err}"
+            );
+            assert_eq!(
+                mode_of(&open),
+                writable,
+                "mode {writable:o} must be left as it is"
+            );
+            assert_eq!(
+                std::fs::read_dir(&open).expect("list").count(),
+                0,
+                "nothing is written into a refused parent"
+            );
         }
 
         // A parent reached through a symlink is judged by the directory it

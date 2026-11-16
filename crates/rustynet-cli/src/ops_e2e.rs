@@ -4046,14 +4046,40 @@ struct TwoNodeTraversalArtifacts {
     client_bundle_wire: String,
 }
 
-pub(crate) fn assignment_verifier_key_hex(signing_secret: &[u8]) -> String {
-    ControlPlaneCore::new(signing_secret.to_vec(), PolicySet::default())
-        .assignment_verifier_key_hex()
+pub(crate) fn assignment_verifier_key_hex(signing_secret: &[u8]) -> Result<String, String> {
+    Ok(verifier_key_core(signing_secret)?.assignment_verifier_key_hex())
 }
 
-fn traversal_verifier_key_hex(signing_secret: &[u8]) -> String {
-    ControlPlaneCore::new(signing_secret.to_vec(), PolicySet::default())
-        .endpoint_hint_verifier_key_hex()
+fn traversal_verifier_key_hex(signing_secret: &[u8]) -> Result<String, String> {
+    Ok(verifier_key_core(signing_secret)?.endpoint_hint_verifier_key_hex())
+}
+
+/// The core the two verifier-key readers ask. Its policy is empty and never
+/// refused, but it is built through [`validated_control_plane_core`] like every
+/// other core of this module, so there is no raw constructor left to drift
+/// from the gate (RN-28 review LOW-1).
+fn verifier_key_core(signing_secret: &[u8]) -> Result<ControlPlaneCore, String> {
+    validated_control_plane_core(
+        signing_secret.to_vec(),
+        PolicySet::default(),
+        "verifier key policy refused: ",
+    )
+}
+
+/// RN-28 (X48 first half): every CLI path that builds a `ControlPlaneCore`
+/// around a candidate policy passes it through the allow-all guard first. A
+/// refused policy returns `Err` here and no core is built. It lives in this
+/// module because `ops_e2e` is compiled into both the library and the binary
+/// (main.rs calls it as `ops_e2e::validated_control_plane_core`).
+pub(crate) fn validated_control_plane_core(
+    signing_secret: Vec<u8>,
+    policy: PolicySet,
+    refusal_prefix: &str,
+) -> Result<ControlPlaneCore, String> {
+    policy
+        .validate_safety()
+        .map_err(|error| format!("{refusal_prefix}{error}"))?;
+    Ok(ControlPlaneCore::new(signing_secret, policy))
 }
 
 fn issue_two_node_traversal_artifacts(
@@ -4084,7 +4110,11 @@ fn issue_two_node_traversal_artifacts(
             },
         ],
     };
-    let core = ControlPlaneCore::new(signing_secret.to_vec(), policy);
+    let core = validated_control_plane_core(
+        signing_secret.to_vec(),
+        policy,
+        "traversal policy refused: ",
+    )?;
     core.nodes
         .upsert(NodeMetadata {
             node_id: exit_node_id.to_owned(),
@@ -4185,7 +4215,7 @@ fn control_plane_core_from_generic_specs(
             })
             .collect::<Vec<_>>(),
     };
-    let core = ControlPlaneCore::new(signing_secret.to_vec(), policy);
+    let core = validated_control_plane_core(signing_secret.to_vec(), policy, "policy refused: ")?;
     let now_unix = unix_now();
     for node in nodes {
         core.nodes
@@ -4245,7 +4275,7 @@ fn issue_assignment_bundle_artifacts(
             })
         })
         .collect::<Result<Vec<_>, _>>()?;
-    Ok((assignment_verifier_key_hex(signing_secret), bundles))
+    Ok((assignment_verifier_key_hex(signing_secret)?, bundles))
 }
 
 /// Parse `SRFLX_SPEC` -- `node_id|ip:port` entries joined by `;`.
@@ -4530,7 +4560,7 @@ fn issue_traversal_bundle_artifacts(
     }
 
     Ok(IssuedTraversalArtifacts {
-        verifier_key_hex: traversal_verifier_key_hex(signing_secret),
+        verifier_key_hex: traversal_verifier_key_hex(signing_secret)?,
         pair_bundles,
         aggregate_bundles,
     })
@@ -8972,8 +9002,8 @@ mod tests {
     fn assignment_and_traversal_verifier_keys_differ_for_one_secret() {
         let secret = [3u8; 32];
         assert_ne!(
-            assignment_verifier_key_hex(&secret),
-            traversal_verifier_key_hex(&secret),
+            assignment_verifier_key_hex(&secret).expect("assignment verifier key"),
+            traversal_verifier_key_hex(&secret).expect("traversal verifier key"),
             "assignment and endpoint-hint verifiers must be domain-separated"
         );
     }
@@ -9034,12 +9064,12 @@ node-c|192.168.64.26:51820|0f0e0d0c0b0a090807060504030201000f0e0d0c0b0a090807060
         assert_eq!(artifacts.tokens.len(), 6, "2 pairs x 3 tokens");
         assert_eq!(
             artifacts.verifier_key_hex,
-            traversal_verifier_key_hex(&[7u8; 32]),
+            traversal_verifier_key_hex(&[7u8; 32]).expect("traversal verifier key"),
             "tokens verify under the traversal (endpoint-hint) key"
         );
         assert_ne!(
             artifacts.verifier_key_hex,
-            assignment_verifier_key_hex(&[7u8; 32])
+            assignment_verifier_key_hex(&[7u8; 32]).expect("assignment verifier key")
         );
         let verifying_key = ed25519_dalek::VerifyingKey::from_bytes(
             &decode_hex_32(&artifacts.verifier_key_hex).expect("verifier hex"),
@@ -9131,7 +9161,10 @@ node-c|192.168.64.26:51820|0f0e0d0c0b0a090807060504030201000f0e0d0c0b0a090807060
         let (dir, verifier) = spool_dir_with_minted_tokens(crate::secret_material::unix_now());
         // Seed [7;32] is the test secret: the traversal verifier is what the
         // daemon is configured with (RUSTYNET_TRAVERSAL_VERIFIER_KEY).
-        assert_eq!(verifier, traversal_verifier_key_hex(&[7u8; 32]));
+        assert_eq!(
+            verifier,
+            traversal_verifier_key_hex(&[7u8; 32]).expect("traversal verifier key")
+        );
         real_spool_issue(&dir, &verifier).expect("accepted under the traversal key");
         // One-use: the consumed file is gone, the other 2 node-a tokens remain.
         let left = fs::read_dir(&dir).expect("ls").count();
@@ -9143,8 +9176,11 @@ node-c|192.168.64.26:51820|0f0e0d0c0b0a090807060504030201000f0e0d0c0b0a090807060
     fn the_real_daemon_spool_reader_rejects_tokens_under_the_assignment_key() {
         // B5 end to end: the key the lab used to pin the relay to.
         let (dir, _) = spool_dir_with_minted_tokens(crate::secret_material::unix_now());
-        let err = real_spool_issue(&dir, &assignment_verifier_key_hex(&[7u8; 32]))
-            .expect_err("assignment key must not verify relay tokens");
+        let err = real_spool_issue(
+            &dir,
+            &assignment_verifier_key_hex(&[7u8; 32]).expect("assignment verifier key"),
+        )
+        .expect_err("assignment key must not verify relay tokens");
         assert!(err.contains("signature invalid"), "{err}");
         fs::remove_dir_all(&dir).ok();
     }
@@ -9294,11 +9330,53 @@ node-c|192.168.64.26:51820|0f0e0d0c0b0a090807060504030201000f0e0d0c0b0a090807060
         assert!(artifacts.client_bundle_wire.contains("signature="));
     }
 
+    /// RN-28 review LOW-1: the production half of this module builds a
+    /// `ControlPlaneCore` in exactly one place, inside the allow-all gate, and
+    /// the gate validates the policy before it builds. A raw constructor added
+    /// for a new helper, or one of the two verifier-key readers reverting to
+    /// one, fails here. (Test helpers below the test marker are not read.)
+    /// MUTANTS: a reader with a raw constructor; the gate without its check.
+    #[test]
+    fn the_only_production_core_constructor_of_this_module_is_the_allow_all_gate() {
+        let source = include_str!("ops_e2e.rs");
+        let production = &source[..source
+            .find("\n#[cfg(test)]\nmod tests {")
+            .expect("the test module marker exists")];
+        let code: String = production
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(
+            code.matches("ControlPlaneCore::new(").count(),
+            1,
+            "one production constructor"
+        );
+        let gate = code
+            .split("pub(crate) fn validated_control_plane_core(")
+            .nth(1)
+            .and_then(|rest| rest.split("\n}\n").next())
+            .expect("the gate body");
+        let compact: String = gate.split_whitespace().collect();
+        let validate = compact
+            .find("policy.validate_safety()")
+            .expect("the gate validates the policy");
+        let build = compact
+            .find("Ok(ControlPlaneCore::new(signing_secret,policy))")
+            .expect("the gate builds the core from the validated policy");
+        assert!(validate < build, "validate, then build");
+        assert!(
+            compact.contains("?;Ok(ControlPlaneCore::new"),
+            "a refusal returns before the core is built"
+        );
+    }
+
     #[test]
     fn assignment_verifier_key_helper_matches_control_plane_core() {
         let signing_secret = [11u8; 32];
         assert_eq!(
-            assignment_verifier_key_hex(signing_secret.as_slice()),
+            assignment_verifier_key_hex(signing_secret.as_slice())
+                .expect("assignment verifier key"),
             ControlPlaneCore::new(signing_secret.to_vec(), PolicySet::default())
                 .assignment_verifier_key_hex()
         );
@@ -9308,7 +9386,7 @@ node-c|192.168.64.26:51820|0f0e0d0c0b0a090807060504030201000f0e0d0c0b0a090807060
     fn traversal_verifier_key_helper_matches_control_plane_core() {
         let signing_secret = [12u8; 32];
         assert_eq!(
-            traversal_verifier_key_hex(signing_secret.as_slice()),
+            traversal_verifier_key_hex(signing_secret.as_slice()).expect("traversal verifier key"),
             ControlPlaneCore::new(signing_secret.to_vec(), PolicySet::default())
                 .endpoint_hint_verifier_key_hex()
         );

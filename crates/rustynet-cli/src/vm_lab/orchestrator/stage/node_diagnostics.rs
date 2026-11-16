@@ -60,8 +60,9 @@ const PROBE_ARGV: &[&str] = &["timeout", "10", "true"];
 const MAX_LINES_PER_COMMAND: usize = 600;
 /// Per-line cap (characters); nft rules and journal lines can be very long.
 const MAX_LINE_CHARS: usize = 1000;
-/// Workers used when capturing several nodes at once.
-const CAPTURE_PARALLELISM: usize = 4;
+/// Workers used when capturing several nodes at once (also the width of the
+/// `collect_pubkeys` collect pass).
+pub(crate) const CAPTURE_PARALLELISM: usize = 4;
 
 /// Ports whose conntrack entries matter: tailscale (41641), WireGuard (51820)
 /// and DERP/HTTPS (443).

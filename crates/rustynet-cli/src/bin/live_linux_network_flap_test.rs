@@ -11,7 +11,7 @@
 //! 3. Wait 35s (exceeds WireGuard keepalive of 25s).
 //! 4. Assert no new handshake during blackout.
 //! 5. Remove nftables rule.
-//! 6. Poll for new handshake (up to 90s).
+//! 6. Poll for recovery (up to 180s of sleeping, on a 2s grain).
 //! 7. Assert tunnel active on exit node (rustynet status).
 //! 8. Assert membership state integrity passes.
 
@@ -25,6 +25,20 @@ use live_lab_support::{
     LINUX_MEMBERSHIP_LOG_PATH, LINUX_MEMBERSHIP_SNAPSHOT_PATH, LiveLabContext, Logger,
     MEMBERSHIP_VERIFY_PASS_PREFIX, REMOTE_MEMBERSHIP_AUDIT_PATH, repo_root, run_cargo_ops,
 };
+
+/// Baseline wait: the sleep ceiling is the former 60 x 5 s = 300 s, polled on
+/// a 2 s grain (150 x 2 s) so a tunnel that becomes ready mid-interval is seen
+/// sooner. The deadline, and the failure raised when it passes, are unchanged.
+const BASELINE_POLL_ATTEMPTS: u32 = 150;
+const BASELINE_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
+/// Attempts that dump nc-diag. The former 0/11/23 fired after 0 s / 55 s /
+/// 115 s of sleeping; 0/28/58 fire after 0 s / 56 s / 116 s on the new grain.
+const BASELINE_DIAG_ATTEMPTS: [u32; 3] = [0, 28, 58];
+
+/// Recovery wait: the sleep ceiling is the former 36 x 5 s = 180 s, polled on
+/// a 2 s grain (90 x 2 s). The sleep still precedes each probe, as before.
+const RECOVERY_POLL_ATTEMPTS: u32 = 90;
+const RECOVERY_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
 
 fn main() {
     if let Err(err) = run() {
@@ -191,7 +205,7 @@ fn run() -> Result<(), String> {
     logger.line("[network-flap] waiting for baseline WG handshake (up to 300s)")?;
     let mut baseline_age_s: Option<u64> = None;
     let mut baseline_data_crossed = false;
-    for attempt in 0..60u32 {
+    for attempt in 0..BASELINE_POLL_ATTEMPTS {
         let nc_result = ctx.capture_root_allow_failure(
             &client_host,
             &[live_lab_support::REMOTE_RUSTYNET_BIN, "netcheck"],
@@ -220,7 +234,7 @@ fn run() -> Result<(), String> {
             baseline_data_crossed = true;
             break;
         }
-        if attempt == 0 || attempt == 11 || attempt == 23 {
+        if BASELINE_DIAG_ATTEMPTS.contains(&attempt) {
             let client_nc: String = nc_out.chars().take(300).collect();
             let exit_nc_result = ctx.capture_root_allow_failure(
                 &exit_host,
@@ -241,7 +255,7 @@ fn run() -> Result<(), String> {
                  exit={exit_nc:?} exit-err={exit_err:?}"
             ))?;
         }
-        std::thread::sleep(std::time::Duration::from_secs(5));
+        std::thread::sleep(BASELINE_POLL_INTERVAL);
     }
     // An UNREADABLE baseline is a failure of this stage's own instrument, not a
     // property of the tunnel, and it must be reported as such rather than
@@ -443,8 +457,8 @@ fn run() -> Result<(), String> {
     // mid-blackout disruption probe); same command whose output format is
     // already proven (it resolved a target on run `qh51-datapath2-20260814n`).
 
-    for _ in 0..36 {
-        std::thread::sleep(std::time::Duration::from_secs(5));
+    for _ in 0..RECOVERY_POLL_ATTEMPTS {
+        std::thread::sleep(RECOVERY_POLL_INTERVAL);
         if let Some(target) = exit_mesh_ipv4.as_deref()
             && ctx
                 .capture_root_allow_failure(&client_host, &["ping", "-c", "2", "-W", "2", target])
@@ -750,9 +764,79 @@ fn print_usage() {
 #[cfg(test)]
 mod tests {
     use super::{
-        nft_delete_flap_table_command, parse_status_selected_exit_peer_endpoint_port,
-        parse_wg_peer_endpoint_port,
+        BASELINE_DIAG_ATTEMPTS, BASELINE_POLL_ATTEMPTS, BASELINE_POLL_INTERVAL,
+        RECOVERY_POLL_ATTEMPTS, RECOVERY_POLL_INTERVAL, nft_delete_flap_table_command,
+        parse_status_selected_exit_peer_endpoint_port, parse_wg_peer_endpoint_port,
     };
+    use std::time::Duration;
+
+    fn production_source() -> &'static str {
+        let source = include_str!("live_linux_network_flap_test.rs");
+        &source[..source
+            .find("#[cfg(test)]\nmod tests {")
+            .expect("the test module marker exists")]
+    }
+
+    // B2 patch 0304: finer polls at the SAME ceilings. A shorter ceiling would
+    // fail a slow-but-correct recovery; this pins the former 300 s / 180 s of
+    // sleeping and the finer 2 s grain.
+    // MUTATIONS caught: fewer attempts (shorter deadline), a different grain.
+    #[test]
+    fn the_baseline_and_recovery_ceilings_are_unchanged_at_a_two_second_grain() {
+        assert_eq!(BASELINE_POLL_INTERVAL, Duration::from_secs(2));
+        assert_eq!(RECOVERY_POLL_INTERVAL, Duration::from_secs(2));
+        assert_eq!(
+            BASELINE_POLL_INTERVAL * BASELINE_POLL_ATTEMPTS,
+            Duration::from_secs(300),
+            "the former 60 attempts x 5 s"
+        );
+        assert_eq!(
+            RECOVERY_POLL_INTERVAL * RECOVERY_POLL_ATTEMPTS,
+            Duration::from_secs(180),
+            "the former 36 attempts x 5 s"
+        );
+    }
+
+    // The nc-diag dumps keep their former wall-clock positions (0 s, ~55 s,
+    // ~115 s of sleeping) to within one new interval, and never fire past the
+    // attempt budget. MUTATIONS caught: diag attempts left at the old indices
+    // (they would now fire at 22 s / 46 s), or moved past the budget.
+    #[test]
+    fn the_baseline_diagnostic_dumps_keep_their_wall_clock_positions() {
+        let old_sleep_s = [0u64, 55, 115];
+        assert_eq!(BASELINE_DIAG_ATTEMPTS.len(), old_sleep_s.len());
+        for (attempt, old) in BASELINE_DIAG_ATTEMPTS.iter().zip(old_sleep_s) {
+            let new = BASELINE_POLL_INTERVAL.as_secs() * u64::from(*attempt);
+            assert!(
+                new.abs_diff(old) <= BASELINE_POLL_INTERVAL.as_secs(),
+                "diag at attempt {attempt} fires after {new} s, was {old} s"
+            );
+            assert!(*attempt < BASELINE_POLL_ATTEMPTS);
+        }
+    }
+
+    // The loops use the constants, the old literals are gone, and the 35 s
+    // blackout sleep is still a fixed sleep that outlasts the 25 s keepalive
+    // (it is the outage that must exceed the keepalive, not a settle time, so
+    // it is deliberately NOT turned into a probe). MUTATIONS caught: a loop
+    // left on or put back on the old 5 s literal; the blackout shortened.
+    #[test]
+    fn the_polls_use_the_shared_constants_and_the_blackout_is_still_thirty_five_seconds() {
+        let source = production_source();
+        assert!(source.contains("for attempt in 0..BASELINE_POLL_ATTEMPTS {"));
+        assert!(source.contains("for _ in 0..RECOVERY_POLL_ATTEMPTS {"));
+        assert!(source.contains("std::thread::sleep(BASELINE_POLL_INTERVAL);"));
+        assert!(source.contains("std::thread::sleep(RECOVERY_POLL_INTERVAL);"));
+        assert!(!source.contains("0..60u32"));
+        assert!(!source.contains("0..36 {"));
+        assert!(!source.contains("from_secs(5)"));
+        assert!(
+            source.contains(
+                "waiting 35s for keepalive to expire\")?;\n    std::thread::sleep(std::time::Duration::from_secs(35));"
+            ),
+            "the 35 s blackout must stay a fixed sleep: it is the outage, not a settle"
+        );
+    }
 
     // The nft drop rule on the client's WG port must be removed by the Drop
     // guard on any abort between add (Stage 2) and the happy-path delete

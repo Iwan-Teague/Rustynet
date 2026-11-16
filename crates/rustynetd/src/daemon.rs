@@ -155,6 +155,7 @@ use rustynet_control::membership::{
     replay_membership_snapshot_and_log, snapshot_bytes_relay_proto_max,
 };
 use rustynet_control::roles::{RoleCapability, parse_role_capability_csv};
+use rustynet_control::state_parent_dir::{ParentOwner, prepare_state_parent_dir};
 use rustynet_control::{
     RelayFleetNodeDescriptor, SignedRelayFleetBundle, SignedTraversalCoordinationRecord,
     canonical_relay_id_from_label, derive_endpoint_hint_signing_key, derive_gossip_signing_key,
@@ -431,6 +432,12 @@ const RELAY_FLEET_WATERMARK_PATH_ENV: &str = "RUSTYNET_RELAY_FLEET_WATERMARK_PAT
 /// path, but production deployments must set it via the systemd
 /// unit file).
 pub(crate) const GOSSIP_WATERMARK_PATH_ENV: &str = "RUSTYNET_GOSSIP_WATERMARK";
+/// Declares the relay service that runs on this host, so that its own traffic
+/// bypasses this node's full-tunnel rule (`linux_relay_bypass`):
+/// `<relay bind ipv4>:<control port>,<first>-<last allocated port>`. Written
+/// by the relay install step from the relay's own configuration; unset on a
+/// node without a relay.
+pub(crate) const LOCAL_RELAY_BYPASS_ENV: &str = "RUSTYNET_LOCAL_RELAY_BYPASS";
 /// I1b — env var matching the `--gossip-signing-secret` CLI flag: path to
 /// the encrypted-at-rest gossip signing secret. The daemon decrypts it with
 /// the passphrase file below and immediately one-way-derives the GOSSIP-ONLY
@@ -2792,6 +2799,10 @@ pub struct DaemonConfig {
     /// production daemons set this via `--gossip-watermark` or
     /// `RUSTYNET_GOSSIP_WATERMARK`.
     pub gossip_watermark_path: Option<PathBuf>,
+    /// The raw `RUSTYNET_LOCAL_RELAY_BYPASS` setting (`None` = no relay on
+    /// this host). Parsed and validated by [`local_relay_bypass_spec`]; an
+    /// invalid value refuses the start.
+    pub local_relay_bypass: Option<String>,
     /// I1b: path to the encrypted-at-rest gossip signing secret. When set
     /// (together with the passphrase path below), the daemon derives the
     /// GOSSIP-ONLY signing sub-key at construction and activates the D2.5
@@ -2959,6 +2970,9 @@ impl Default for DaemonConfig {
                 .and_then(|v| parse_bool(v.as_str()))
                 .unwrap_or(false),
             gossip_watermark_path: std::env::var_os(GOSSIP_WATERMARK_PATH_ENV).map(PathBuf::from),
+            local_relay_bypass: std::env::var(LOCAL_RELAY_BYPASS_ENV)
+                .ok()
+                .filter(|value| !value.trim().is_empty()),
             gossip_signing_secret_path: std::env::var_os(GOSSIP_SIGNING_SECRET_PATH_ENV)
                 .map(PathBuf::from),
             gossip_signing_secret_passphrase_path: std::env::var_os(
@@ -5700,6 +5714,11 @@ impl DaemonRuntime {
                 contexts: vec![TrafficContext::Mesh, TrafficContext::SharedExit],
             }],
         };
+        // RN-28: the local policy is a literal today; the guard makes a future
+        // edit that turns it into allow-all stop the daemon at start.
+        policy.validate_safety().map_err(|error| {
+            DaemonError::InvalidConfig(format!("local access policy refused: {error}"))
+        })?;
         let trust_policy = TrustPolicy {
             max_signed_data_age_secs: config.trust_max_age_secs.get(),
             max_clock_skew_secs: TrustPolicy::default().max_clock_skew_secs,
@@ -5952,19 +5971,34 @@ impl DaemonRuntime {
         // The wall-clock checks above passed. Judge the same generation by the
         // monotonic anchor too, BEFORE its watermark is persisted: a wall
         // clock moved backwards must not keep a stale generation alive.
+        self.judge_trust_freshness(envelope.watermark, unix_now(), Instant::now())?;
+        persist_trust_watermark(&self.trust_watermark_path, envelope.watermark)?;
+        Ok(envelope.evidence)
+    }
+
+    /// Judge one verified trust-evidence generation against THIS daemon's
+    /// monotonic anchor (`trust_freshness_anchor`) and the trust policy's max
+    /// age, and keep the anchor for the next check. The two clock readings
+    /// are parameters so the property that matters, that the anchor outlives
+    /// one check of one daemon, is tested on a real `DaemonRuntime` without
+    /// sleeping (F-3 of the 41-patch review: a slot reset around every check
+    /// passed every test).
+    fn judge_trust_freshness(
+        &self,
+        watermark: TrustWatermark,
+        wall_now_unix: u64,
+        mono_now: Instant,
+    ) -> Result<(), TrustBootstrapError> {
         let mut anchor = self.trust_freshness_anchor.lock().map_err(|_| {
             TrustBootstrapError::Io("trust freshness anchor lock is poisoned".to_owned())
         })?;
         enforce_anchored_trust_freshness(
             &mut anchor,
-            envelope.watermark,
+            watermark,
             self.trust_policy.max_signed_data_age_secs,
-            unix_now(),
-            Instant::now(),
-        )?;
-        drop(anchor);
-        persist_trust_watermark(&self.trust_watermark_path, envelope.watermark)?;
-        Ok(envelope.evidence)
+            wall_now_unix,
+            mono_now,
+        )
     }
 
     fn load_verified_membership(&self) -> Result<MembershipState, MembershipBootstrapError> {
@@ -8409,6 +8443,17 @@ impl DaemonRuntime {
             )));
         }
         self.refresh_local_host_candidates_for_traversal();
+        // P3 ("3a"): before any relay hello of this pass, the relay control
+        // addresses this node will talk to are pinned outside the tunnel
+        // (see `Phase10Controller::set_relay_control_endpoints`).
+        let relay_control_addrs = self.signed_relay_control_addrs(traversal_index.values());
+        self.controller
+            .set_relay_control_endpoints(relay_control_addrs)
+            .map_err(|err| {
+                TraversalSyncFailure::invalid(format!(
+                    "relay control address could not be pinned outside the tunnel: {err}"
+                ))
+            })?;
         let local_candidates = self.all_local_candidates();
         let previous_statuses = self.traversal_probe_statuses.clone();
         let mut statuses = BTreeMap::new();
@@ -8928,6 +8973,31 @@ impl DaemonRuntime {
         Ok(session.relay_addr != relay_candidate.endpoint
             || session.relay_id != relay_candidate.relay_id
             || session.token_refresh_due(now_unix, self.relay_session_refresh_margin_secs))
+    }
+
+    /// The relay control addresses this node may send a relay hello to: for
+    /// each peer's SIGNED traversal bundle, the relay candidate the relay
+    /// client would select (signed fleet check and self-relay refusal
+    /// included). Empty without a relay client or without a transport socket
+    /// the daemon owns, because then no hello is ever sent. A bundle whose
+    /// relay candidate is refused contributes nothing here; the sync loop
+    /// reports that refusal itself.
+    fn signed_relay_control_addrs<'a>(
+        &self,
+        bundles: impl Iterator<Item = &'a TraversalBundleEnvelope>,
+    ) -> BTreeSet<IpAddr> {
+        let mut addrs = BTreeSet::new();
+        if self.relay_client.is_none() || self.transport_socket_identity_blocker.is_some() {
+            return addrs;
+        }
+        for bundle in bundles {
+            if let Ok(Some(candidate)) =
+                self.select_relay_candidate_for_this_node(&bundle.bundle.candidates)
+            {
+                addrs.insert(candidate.endpoint.ip());
+            }
+        }
+        addrs
     }
 
     fn resolve_relay_client_endpoint(
@@ -12818,6 +12888,12 @@ fn daemon_system(config: &DaemonConfig) -> Result<RuntimeSystem, DaemonError> {
             })
             .transpose()
             .map_err(DaemonError::InvalidConfig)?;
+        // ONE derivation per start: the bypass the system is built with and
+        // the journal note come from the same read of the relay's file.
+        let (local_relay_bypass, relay_bypass_note) = local_relay_bypass_decision(config)?;
+        if let Some(note) = relay_bypass_note {
+            eprintln!("rustynetd: {note}");
+        }
         let system = LinuxCommandSystem::new(
             config.wg_interface.clone(),
             config.egress_interface.clone(),
@@ -12830,6 +12906,7 @@ fn daemon_system(config: &DaemonConfig) -> Result<RuntimeSystem, DaemonError> {
             system
                 .with_traversal_bootstrap_allow_endpoints(config.traversal_stun_servers.clone())
                 .with_wg_listen_port(config.wg_listen_port)
+                .with_local_relay_bypass(local_relay_bypass)
                 .with_dns_resolver_port(config.dns_resolver_bind_addr.port())
                 // CS3 fix: the gossip nft scope is installed only when the
                 // gossip transport is configured (signing secret present).
@@ -13638,6 +13715,12 @@ pub fn run_daemon(config: DaemonConfig) -> Result<(), DaemonError> {
                         &err.to_string(),
                     ));
                 }
+                // The floor is not part of the rollback above and stays
+                // installed (F-1 of the 41-patch review): say so, and name the
+                // operator command, instead of leaving a host without DNS and
+                // without a word about why.
+                #[cfg(target_os = "linux")]
+                log::warn!("{}", crate::linux_protected_dns_floor::floor_stop_notice());
                 break;
             }
 
@@ -14283,7 +14366,258 @@ fn prepare_runtime_wireguard_key_material(
     validate_private_key_permissions(runtime_path).map_err(|err| err.to_string())
 }
 
+/// The relay bypass this node must install, from its configuration. `None`
+/// when no relay is declared. An invalid declaration is an error (the daemon
+/// refuses to start): a relay host that silently runs without its bypass
+/// loses every relay answer the moment it engages full tunnel. Linux only:
+/// the bypass is a Linux policy rule, so the setting is refused elsewhere
+/// instead of being ignored.
+fn local_relay_bypass_spec(
+    config: &DaemonConfig,
+) -> Result<Option<crate::linux_relay_bypass::RelayBypassSpec>, DaemonError> {
+    local_relay_bypass_spec_from(
+        config,
+        Path::new(crate::linux_relay_bypass::RELAY_ENV_FILE),
+        0,
+    )
+}
+
+/// [`local_relay_bypass_spec`] with the relay environment file and its
+/// required owner as parameters (root's file in production; the tests pass
+/// their own).
+fn local_relay_bypass_spec_from(
+    config: &DaemonConfig,
+    relay_env_file: &Path,
+    relay_env_owner_uid: u32,
+) -> Result<Option<crate::linux_relay_bypass::RelayBypassSpec>, DaemonError> {
+    local_relay_bypass_decision_from(config, relay_env_file, relay_env_owner_uid)
+        .map(|(spec, _note)| spec)
+}
+
+/// What the start-up decided about the relay bypass: the bypass this node
+/// installs (or none) and the note for the journal saying how that was
+/// decided. The Linux system is built from this ONE decision, so the bypass
+/// it installs and the note the operator reads come from the same read of
+/// the relay's environment file (a second derivation could see a changed
+/// file and print a note about a bypass that is not the one installed).
+fn local_relay_bypass_decision(
+    config: &DaemonConfig,
+) -> Result<
+    (
+        Option<crate::linux_relay_bypass::RelayBypassSpec>,
+        Option<String>,
+    ),
+    DaemonError,
+> {
+    local_relay_bypass_decision_from(
+        config,
+        Path::new(crate::linux_relay_bypass::RELAY_ENV_FILE),
+        0,
+    )
+}
+
+/// [`local_relay_bypass_decision`] with the relay environment file and its
+/// required owner as parameters. A hand-written declaration wins, is
+/// validated, and needs no note; without one the relay's environment file
+/// decides ([`derived_local_relay_bypass`]), once.
+fn local_relay_bypass_decision_from(
+    config: &DaemonConfig,
+    relay_env_file: &Path,
+    relay_env_owner_uid: u32,
+) -> Result<
+    (
+        Option<crate::linux_relay_bypass::RelayBypassSpec>,
+        Option<String>,
+    ),
+    DaemonError,
+> {
+    let Some(setting) = config.local_relay_bypass.as_deref() else {
+        // Not declared by hand: the relay's own configuration decides.
+        return Ok(derived_local_relay_bypass(
+            relay_env_file,
+            relay_env_owner_uid,
+            config.wg_listen_port,
+        ));
+    };
+    if !cfg!(target_os = "linux") {
+        return Err(DaemonError::InvalidConfig(format!(
+            "{LOCAL_RELAY_BYPASS_ENV} is supported on Linux only"
+        )));
+    }
+    crate::linux_relay_bypass::RelayBypassSpec::parse(setting.trim(), config.wg_listen_port)
+        .map(|spec| (Some(spec), None))
+        .map_err(|err| DaemonError::InvalidConfig(format!("{LOCAL_RELAY_BYPASS_ENV}: {err}")))
+}
+
+/// Largest relay environment file the daemon reads.
+const RELAY_ENV_FILE_MAX_BYTES: u64 = 16 * 1024;
+
+/// Derive this node's relay bypass from the relay unit's environment file,
+/// so the relay's address is configured in ONE place (plug and play: an
+/// operator who binds the relay to an address gets the bypass with it, and
+/// one who removes the relay loses it at the next daemon start).
+///
+/// Returns the bypass, and a note for the journal saying what was decided and
+/// why. The file belongs to another service, so nothing here refuses the
+/// daemon's start: every doubt means NO bypass (everything keeps following
+/// the tunnel) and a note. The file is trusted only as a regular file that
+/// is not a symlink, owned by `required_uid` (root in production) and not
+/// group- or world-writable: whoever can write it can already reconfigure the
+/// relay. Linux only.
+///
+/// The file is opened ONCE (`O_NOFOLLOW`) and every judgement, the type, the
+/// owner, the mode, the size and the read itself, is made on that one
+/// descriptor, so the verdict cannot be about one file while the content
+/// comes from another (a swap of the path between a path-based check and a
+/// path-based read cannot change what is read).
+fn derived_local_relay_bypass(
+    path: &Path,
+    required_uid: u32,
+    wg_listen_port: u16,
+) -> (
+    Option<crate::linux_relay_bypass::RelayBypassSpec>,
+    Option<String>,
+) {
+    if !cfg!(target_os = "linux") {
+        return (None, None);
+    }
+    let file = match open_relay_env_file(path) {
+        Ok(file) => file,
+        // No relay configuration on this host: the common case, no note.
+        Err(err) if err.kind() == ErrorKind::NotFound => return (None, None),
+        // `O_NOFOLLOW` makes the open of a symbolic link fail with ELOOP.
+        #[cfg(unix)]
+        Err(err) if err.raw_os_error() == Some(nix::libc::ELOOP) => {
+            return relay_env_ignored(path, "not a regular file (a symbolic link)");
+        }
+        Err(err) => return relay_env_ignored(path, &format!("open failed: {err}")),
+    };
+    derived_local_relay_bypass_from_open_file(&file, path, required_uid, wg_listen_port)
+}
+
+/// The note and verdict for a relay environment file the daemon does not
+/// trust: no bypass, and the journal says why.
+fn relay_env_ignored(
+    path: &Path,
+    why: &str,
+) -> (
+    Option<crate::linux_relay_bypass::RelayBypassSpec>,
+    Option<String>,
+) {
+    (
+        None,
+        Some(format!(
+            "relay bypass: {} ignored ({why}); no bypass installed",
+            path.display()
+        )),
+    )
+}
+
+/// Open the relay environment file for the trust decision. Never through a
+/// symbolic link (`O_NOFOLLOW`: the open itself fails with ELOOP). Never
+/// waiting for a writer when a FIFO has been put in the slot
+/// (`O_NONBLOCK`: it opens at once and the regular-file check refuses it; a
+/// no-op for the regular file expected here). Not inherited by a child
+/// process (`O_CLOEXEC`).
+#[cfg(unix)]
+fn open_relay_env_file(path: &Path) -> std::io::Result<fs::File> {
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(
+            (nix::fcntl::OFlag::O_NOFOLLOW
+                | nix::fcntl::OFlag::O_NONBLOCK
+                | nix::fcntl::OFlag::O_CLOEXEC)
+                .bits(),
+        )
+        .open(path)
+}
+
+#[cfg(not(unix))]
+fn open_relay_env_file(path: &Path) -> std::io::Result<fs::File> {
+    fs::File::open(path)
+}
+
+/// The trust decision on an OPEN relay environment file. Type, owner, mode
+/// and size are `fstat` of this descriptor and the content is read from it;
+/// `path` is only named in the journal note.
+fn derived_local_relay_bypass_from_open_file(
+    file: &fs::File,
+    path: &Path,
+    required_uid: u32,
+    wg_listen_port: u16,
+) -> (
+    Option<crate::linux_relay_bypass::RelayBypassSpec>,
+    Option<String>,
+) {
+    use crate::linux_relay_bypass::{RelayBypassSpec, RelayEnvDeclaration};
+
+    let metadata = match file.metadata() {
+        Ok(metadata) => metadata,
+        Err(err) => return relay_env_ignored(path, &format!("fstat failed: {err}")),
+    };
+    if !metadata.file_type().is_file() {
+        return relay_env_ignored(path, "not a regular file");
+    }
+    #[cfg(unix)]
+    {
+        if metadata.uid() != required_uid {
+            return relay_env_ignored(
+                path,
+                &format!("owned by uid {}, not {required_uid}", metadata.uid()),
+            );
+        }
+        if metadata.mode() & 0o022 != 0 {
+            return relay_env_ignored(
+                path,
+                &format!(
+                    "group- or world-writable (mode {:04o})",
+                    metadata.mode() & 0o7777
+                ),
+            );
+        }
+    }
+    if metadata.len() > RELAY_ENV_FILE_MAX_BYTES {
+        return relay_env_ignored(
+            path,
+            &format!("larger than {RELAY_ENV_FILE_MAX_BYTES} bytes"),
+        );
+    }
+    let text = match read_relay_env_capped(file) {
+        Ok(text) => text,
+        Err(why) => return relay_env_ignored(path, &why),
+    };
+    match crate::linux_relay_bypass::declaration_from_relay_env(&text) {
+        RelayEnvDeclaration::NoBypass(why) => (None, Some(format!("relay bypass: none ({why})"))),
+        RelayEnvDeclaration::Bypass(setting) => {
+            match RelayBypassSpec::parse(&setting, wg_listen_port) {
+                Ok(spec) => (
+                    Some(spec),
+                    Some(format!("relay bypass: {setting} (from {})", path.display())),
+                ),
+                Err(err) => relay_env_ignored(path, &err),
+            }
+        }
+    }
+}
+
+/// Read the relay environment file's content with the size cap applied to
+/// the READ itself: the size `fstat` reported can be out of date by the time
+/// of the read (the file may have grown), so at most the cap plus one byte
+/// is ever consumed, and one byte over the cap is a refusal.
+fn read_relay_env_capped(reader: impl Read) -> Result<String, String> {
+    let mut bytes = Vec::new();
+    reader
+        .take(RELAY_ENV_FILE_MAX_BYTES.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|err| format!("read failed: {err}"))?;
+    if u64::try_from(bytes.len()).map_or(true, |len| len > RELAY_ENV_FILE_MAX_BYTES) {
+        return Err(format!("larger than {RELAY_ENV_FILE_MAX_BYTES} bytes"));
+    }
+    String::from_utf8(bytes).map_err(|_| "not valid UTF-8".to_owned())
+}
+
 fn validate_daemon_config(config: &DaemonConfig) -> Result<(), DaemonError> {
+    local_relay_bypass_spec(config)?;
     if matches!(config.backend_mode, DaemonBackendMode::InMemory) {
         return Err(DaemonError::InvalidConfig(
             "in-memory backend is disabled in production daemon paths".to_owned(),
@@ -17085,13 +17419,11 @@ fn persist_auto_tunnel_watermark(
     watermark: AutoTunnelWatermark,
 ) -> Result<(), AutoTunnelBootstrapError> {
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|err| AutoTunnelBootstrapError::Io(err.to_string()))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(parent, fs::Permissions::from_mode(0o700))
-                .map_err(|err| AutoTunnelBootstrapError::Io(err.to_string()))?;
-        }
+        // The one parent-directory rule (shared with the trust watermark and
+        // the control-plane writers): an existing parent is verified, never
+        // chmodded; a group/other-writable or foreign-owned one is refused.
+        prepare_state_parent_dir(parent, ParentOwner::EffectiveUser)
+            .map_err(|err| AutoTunnelBootstrapError::Io(err.to_string()))?;
     }
     let payload_digest = watermark
         .payload_digest
@@ -17321,13 +17653,11 @@ fn persist_dns_zone_watermark(
     watermark: DnsZoneWatermark,
 ) -> Result<(), DnsZoneBootstrapError> {
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|err| DnsZoneBootstrapError::Io(err.to_string()))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(parent, fs::Permissions::from_mode(0o700))
-                .map_err(|err| DnsZoneBootstrapError::Io(err.to_string()))?;
-        }
+        // The one parent-directory rule (shared with the trust watermark and
+        // the control-plane writers): an existing parent is verified, never
+        // chmodded; a group/other-writable or foreign-owned one is refused.
+        prepare_state_parent_dir(parent, ParentOwner::EffectiveUser)
+            .map_err(|err| DnsZoneBootstrapError::Io(err.to_string()))?;
     }
     let payload = format!(
         "version=2\ngenerated_at_unix={}\nnonce={}\npayload_digest_sha256={}\n",
@@ -18142,7 +18472,14 @@ fn validate_traversal_candidate_ip(
     // of the checks below, so `::ffff:127.0.0.1` or `::ffff:10.0.0.1` used
     // to pass every class rule a plain IPv4 candidate is held to.
     let ip = ip.to_canonical();
-    if ip.is_unspecified() || ip.is_loopback() || ip.is_multicast() {
+    // `to_canonical` unwraps only `::ffff:0:0/96`. The other IPv4-embedded
+    // spellings stay IPv6 and would pass every class rule below, so they are
+    // refused outright (MED-10).
+    if ip.is_unspecified()
+        || ip.is_loopback()
+        || ip.is_multicast()
+        || matches!(ip, std::net::IpAddr::V6(v6) if is_ipv4_embedded_ipv6_special_form(v6))
+    {
         return Err(TraversalBootstrapError::InvalidFormat(format!(
             "candidate index {index} uses disallowed special address"
         )));
@@ -18426,7 +18763,11 @@ pub fn validate_runtime_relay_candidate_endpoint(endpoint: SocketAddr) -> Result
     // Canonical address, for the same reason as `validate_traversal_candidate_ip`:
     // an IPv4-mapped IPv6 spelling must be held to the IPv4 rules.
     let ip = endpoint.ip().to_canonical();
-    if ip.is_unspecified() || ip.is_loopback() || ip.is_multicast() {
+    if ip.is_unspecified()
+        || ip.is_loopback()
+        || ip.is_multicast()
+        || matches!(ip, std::net::IpAddr::V6(v6) if is_ipv4_embedded_ipv6_special_form(v6))
+    {
         return Err("relay candidate must not use special transport address".to_owned());
     }
     match ip {
@@ -18555,6 +18896,41 @@ fn is_global_unicast_ipv4(value: std::net::Ipv4Addr) -> bool {
         return false;
     }
     true
+}
+
+/// True for an IPv6 address that embeds an IPv4 destination in a form
+/// `IpAddr::to_canonical` does not unwrap (it unwraps only the IPv4-mapped
+/// `::ffff:0:0/96`):
+///
+/// * `::/96`, the deprecated IPv4-compatible form (`::a.b.c.d`);
+/// * `64:ff9b::/96`, the NAT64 well-known prefix (RFC 6052), which a NAT64
+///   gateway translates to the embedded IPv4 address;
+/// * `64:ff9b:1::/48`, the local-use NAT64 prefix (RFC 8215), IPv4 embedded at
+///   any offset;
+/// * `2002::/16`, 6to4 (RFC 3056, deprecated by RFC 7526): the IPv4 address
+///   is bits 16 to 47;
+/// * `2001:0000::/32`, Teredo (RFC 4380): the server IPv4 address is bits 32
+///   to 63 and the client's is in the low 32 bits;
+/// * ISATAP (RFC 5214), whatever the 64-bit prefix: an interface identifier of
+///   `0000:5efe:a.b.c.d` (private IPv4) or `0200:5efe:a.b.c.d` (public IPv4),
+///   for example `::5efe:a.b.c.d` and `::200:5efe:a.b.c.d`.
+///
+/// Held to no IPv4 class rule as IPv6, each would carry a private or loopback
+/// IPv4 destination past the candidate guards. No legitimate host, reflexive or
+/// relay candidate of this mesh uses one of these spellings (a relay or host
+/// candidate is a real address; the translation happens below the endpoint, and
+/// the three tunnelling forms are deprecated), so callers refuse them outright.
+fn is_ipv4_embedded_ipv6_special_form(value: std::net::Ipv6Addr) -> bool {
+    matches!(
+        value.segments(),
+        [0, 0, 0, 0, 0, 0, _, _]
+            | [0x64, 0xff9b, 0, 0, 0, 0, _, _]
+            | [0x64, 0xff9b, 1, _, _, _, _, _]
+            | [0x2002, _, _, _, _, _, _, _]
+            | [0x2001, 0, _, _, _, _, _, _]
+            | [_, _, _, _, 0, 0x5efe, _, _]
+            | [_, _, _, _, 0x0200, 0x5efe, _, _]
+    )
 }
 
 fn is_shared_carrier_grade_nat_ipv4(value: std::net::Ipv4Addr) -> bool {
@@ -18706,13 +19082,11 @@ fn persist_traversal_watermark(
     watermark: TraversalWatermark,
 ) -> Result<(), TraversalBootstrapError> {
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|err| TraversalBootstrapError::Io(err.to_string()))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(parent, fs::Permissions::from_mode(0o700))
-                .map_err(|err| TraversalBootstrapError::Io(err.to_string()))?;
-        }
+        // The one parent-directory rule (shared with the trust watermark and
+        // the control-plane writers): an existing parent is verified, never
+        // chmodded; a group/other-writable or foreign-owned one is refused.
+        prepare_state_parent_dir(parent, ParentOwner::EffectiveUser)
+            .map_err(|err| TraversalBootstrapError::Io(err.to_string()))?;
     }
     let payload_digest = watermark
         .payload_digest
@@ -27278,6 +27652,23 @@ mod tests {
         );
     }
 
+    /// Write a test fixture with mode 0600 set explicitly. A plain
+    /// `std::fs::write` leaves the mode to the process umask; under
+    /// `umask 002` the file is 0664 and the loader under test refuses it for
+    /// its permissions before it reaches the case the test is about (F-12).
+    fn write_private_test_file(
+        path: &std::path::Path,
+        contents: impl AsRef<[u8]>,
+    ) -> std::io::Result<()> {
+        std::fs::write(path, contents)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+        }
+        Ok(())
+    }
+
     fn secure_test_dir(prefix: &str) -> std::path::PathBuf {
         let unique = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -27401,6 +27792,137 @@ mod tests {
              System32 path; a bare or relative name reintroduces CreateProcess \
              PATH resolution with the daemon's token",
         );
+    }
+
+    /// X53(b): the diagnostic and validator modules that run `nft` and `ip`
+    /// must resolve them from the audited absolute candidate list
+    /// (`PrivilegedCommandProgram::resolve_binary`: root-owned, not group- or
+    /// other-writable, root-owned ancestors), never by bare name. A bare name is
+    /// resolved through the PATH of whoever started the process, so a planted
+    /// `nft` or `ip` would run with this process's identity.
+    #[test]
+    fn nft_and_ip_invocations_in_diagnostic_modules_never_use_bare_program_name() {
+        let crate_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let sources = [
+            "src/linux_exit_dns_failclosed.rs",
+            "src/linux_exit_nat_lifecycle.rs",
+            "src/linux_ipv6_leak.rs",
+            "src/lab_substrate_transit.rs",
+        ];
+        // Needles are assembled so this test's own source never matches.
+        let bare = [
+            ["Command::new(\"n", "ft\")"].concat(),
+            ["Command::new(\"i", "p\")"].concat(),
+        ];
+        let mut offenders = Vec::new();
+        for relative in sources {
+            let body = std::fs::read_to_string(crate_root.join(relative))
+                .unwrap_or_else(|err| panic!("{relative} readable: {err}"));
+            // Production code only: every one of these files keeps its tests in
+            // a trailing `#[cfg(test)]` module.
+            let production = body
+                .split("#[cfg(test)]")
+                .next()
+                .expect("split always yields a first part");
+            for needle in &bare {
+                if production.contains(needle.as_str()) {
+                    offenders.push(format!("{relative}: bare-name `{needle}`"));
+                }
+            }
+            if !production.contains("PrivilegedCommandProgram::") {
+                offenders.push(format!("{relative}: no PrivilegedCommandProgram lookup"));
+            }
+        }
+        assert!(
+            offenders.is_empty(),
+            "nft and ip must be resolved through `PrivilegedCommandProgram::resolve_binary`, \
+             never by bare name: {offenders:#?}"
+        );
+    }
+
+    /// The resolver the four modules now share answers with an absolute path
+    /// or says which tool it could not find; it never falls back to a bare
+    /// name.
+    #[test]
+    fn nft_and_ip_resolve_to_absolute_paths_or_report_the_missing_tool() {
+        use crate::privileged_helper::PrivilegedCommandProgram;
+        for program in [PrivilegedCommandProgram::Nft, PrivilegedCommandProgram::Ip] {
+            match program.resolve_binary() {
+                Ok(path) => assert!(path.is_absolute(), "{program}: {}", path.display()),
+                Err(err) => assert!(err.contains(program.as_str()), "{program}: {err}"),
+            }
+        }
+    }
+
+    /// X53(b), per probe: the tripwire above only requires SOME
+    /// `PrivilegedCommandProgram::` lookup in each file, so a probe that
+    /// resolved the WRONG program (the route probe running `nft`, or an `nft`
+    /// capture running `ip`) passed it. Each probe is pinned to its own
+    /// program: that variant is resolved, the other is not mentioned, and the
+    /// one `Command::new` spawns the resolved path. Comments and whitespace
+    /// do not count. MUTANT: swap the variant in one of the four probes.
+    #[test]
+    fn each_diagnostic_probe_resolves_and_spawns_its_own_program() {
+        let crate_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        for (relative, signature, program, spawned) in [
+            (
+                "src/linux_exit_dns_failclosed.rs",
+                "\nfn run_ip_route(",
+                "Ip",
+                "Command::new(ip)",
+            ),
+            (
+                "src/linux_exit_nat_lifecycle.rs",
+                "\nfn capture_nft_nat_table(",
+                "Nft",
+                "Command::new(nft)",
+            ),
+            (
+                "src/linux_ipv6_leak.rs",
+                "\nfn capture_nft_ruleset(",
+                "Nft",
+                "Command::new(nft)",
+            ),
+            (
+                "src/lab_substrate_transit.rs",
+                "\nfn probe_link_details(",
+                "Ip",
+                "Command::new(ip)",
+            ),
+        ] {
+            let source = std::fs::read_to_string(crate_root.join(relative))
+                .unwrap_or_else(|err| panic!("{relative} readable: {err}"));
+            let start = source
+                .find(signature)
+                .unwrap_or_else(|| panic!("{relative}: {signature} must exist"));
+            let body = &source[start..];
+            let body = &body[..body.find("\n}\n").expect("end of function")];
+            let compact: String = body
+                .lines()
+                .filter(|line| !line.trim_start().starts_with("//"))
+                .flat_map(str::split_whitespace)
+                .collect();
+            let other = if program == "Ip" { "Nft" } else { "Ip" };
+            assert!(
+                compact.contains(&format!(
+                    "PrivilegedCommandProgram::{program}.resolve_binary()"
+                )),
+                "{relative}: the probe must resolve the {program} program: {compact}"
+            );
+            assert!(
+                !compact.contains(&format!("PrivilegedCommandProgram::{other}")),
+                "{relative}: the probe must not name the {other} program: {compact}"
+            );
+            assert_eq!(
+                compact.matches("Command::new(").count(),
+                1,
+                "{relative}: {compact}"
+            );
+            assert!(
+                compact.contains(spawned),
+                "{relative}: the probe must spawn the resolved path: {compact}"
+            );
+        }
     }
 
     /// Regression: the IPC mutation-authorization path must not silently
@@ -28469,7 +28991,7 @@ mod tests {
     fn load_trust_watermark_rejects_legacy_version_without_digest() {
         let test_dir = secure_test_dir("rustynetd-trust-watermark-v1");
         let watermark_path = test_dir.join("trust.watermark");
-        std::fs::write(&watermark_path, "version=1\nupdated_at_unix=100\nnonce=7\n")
+        write_private_test_file(&watermark_path, "version=1\nupdated_at_unix=100\nnonce=7\n")
             .expect("legacy watermark should be written");
         let err = load_trust_watermark(&watermark_path)
             .expect_err("legacy watermark format must fail closed");
@@ -28568,25 +29090,610 @@ mod tests {
             .find("fn load_verified_membership")
             .expect("next method exists")];
         let verify = body.find("load_trust_evidence(").expect("verifies first");
+        // The verdict must be propagated (`?`) with both real clocks: a call
+        // whose result is dropped would satisfy an order check alone. What
+        // the call does with the daemon's anchor slot and the policy's max
+        // age is tested on a runtime in
+        // `the_runtime_trust_anchor_outlives_one_check_of_one_daemon`.
         let enforce = body
-            .find("enforce_anchored_trust_freshness(")
-            .expect("applies the anchor");
+            .find("self.judge_trust_freshness(envelope.watermark, unix_now(), Instant::now())?;")
+            .expect("applies the anchor and returns its verdict");
         let persist = body
             .find("persist_trust_watermark(")
             .expect("persists the watermark");
         assert!(verify < enforce && enforce < persist);
-        // The verdict must be propagated (`?`), with the policy's own max age:
-        // a call whose result is dropped would satisfy the order check alone.
-        let call = &body[enforce..persist];
+        assert!(!body[enforce..persist].contains("let _ ="));
+    }
+
+    /// F-3 of the 41-patch review (open finding MED-4): the anchor must live
+    /// in the daemon between checks. One `DaemonRuntime`, one generation:
+    /// accepted, then refused once real time has passed its max age while the
+    /// wall clock is held, and still refused when the wall clock is moved
+    /// further back; a refreshed generation passes on the same runtime.
+    /// MUTANTS M14a (slot reset before every check) and M14d (slot cleared
+    /// after every accepted check) now fail here.
+    #[test]
+    fn the_runtime_trust_anchor_outlives_one_check_of_one_daemon() {
+        let relay_addr: SocketAddr = "203.0.113.10:40000".parse().expect("relay addr");
+        let (runtime, test_dir) = build_runtime_with_custom_relay(
+            "rustynetd-runtime-trust-anchor-outlives-a-check",
+            relay_addr,
+            "relay-eu-1",
+        );
+        let max_age = runtime.trust_policy.max_signed_data_age_secs;
+        assert!(max_age > 0 && max_age < u64::MAX / 4, "max_age={max_age}");
+        let issued = 1_000_000u64;
+        let generation = TrustWatermark {
+            updated_at_unix: issued,
+            nonce: 9,
+            payload_digest: None,
+        };
+        let t0 = Instant::now();
+        runtime
+            .judge_trust_freshness(generation, issued + 10, t0)
+            .expect("a fresh generation is accepted");
+        // Still inside its max age by both clocks.
+        runtime
+            .judge_trust_freshness(generation, issued + 11, t0 + Duration::from_secs(1))
+            .expect("still fresh one second later");
+        // Refresh blocked, wall clock held at +10 s, real time past max age.
+        let err = runtime
+            .judge_trust_freshness(generation, issued + 10, t0 + Duration::from_secs(max_age))
+            .expect_err("the held wall clock cannot keep the generation alive");
+        assert!(matches!(err, super::TrustBootstrapError::Stale), "{err:?}");
+        // Moving the wall clock back before the issue time does not help.
+        let err = runtime
+            .judge_trust_freshness(
+                generation,
+                issued - 60,
+                t0 + Duration::from_secs(max_age + 1),
+            )
+            .expect_err("a stale generation stays stale on the next check");
+        assert!(matches!(err, super::TrustBootstrapError::Stale), "{err:?}");
+        // The real pass path on the same daemon: a refreshed generation.
+        let refreshed = TrustWatermark {
+            updated_at_unix: issued + max_age,
+            nonce: 10,
+            payload_digest: None,
+        };
+        runtime
+            .judge_trust_freshness(
+                refreshed,
+                issued + max_age + 5,
+                t0 + Duration::from_secs(max_age + 2),
+            )
+            .expect("a refreshed generation gets a new anchor");
+        // The policy's own max age is the limit: one second inside it passes,
+        // and the same generation one second past it does not.
+        let edge = TrustWatermark {
+            updated_at_unix: issued + 2 * max_age,
+            nonce: 11,
+            payload_digest: None,
+        };
+        let t1 = t0 + Duration::from_secs(2 * max_age);
+        runtime
+            .judge_trust_freshness(edge, issued + 3 * max_age, t1)
+            .expect("exactly max age is fresh");
+        let err = runtime
+            .judge_trust_freshness(edge, issued + 3 * max_age, t1 + Duration::from_secs(1))
+            .expect_err("one second past max age is stale");
+        assert!(matches!(err, super::TrustBootstrapError::Stale), "{err:?}");
+        let _ = std::fs::remove_dir_all(test_dir);
+    }
+
+    /// T7 of the follow-up review: a panic while the anchor slot is held
+    /// poisons it, and the verdict is then the refusal this code has always
+    /// given (an `Io` error that names the poisoned lock), not a silent repair
+    /// that judges the next generation against whatever the dead holder left.
+    /// The generation is fresh: the same call is accepted before the slot is
+    /// poisoned. MUTANTS: `into_inner` on the poisoned lock (T7), another
+    /// error text, another error kind.
+    #[test]
+    fn a_poisoned_trust_anchor_lock_is_a_refusal_not_a_repair() {
+        let relay_addr: SocketAddr = "203.0.113.10:40000".parse().expect("relay addr");
+        let (runtime, test_dir) = build_runtime_with_custom_relay(
+            "rustynetd-runtime-trust-anchor-poisoned",
+            relay_addr,
+            "relay-eu-1",
+        );
+        let issued = 1_000_000u64;
+        let generation = TrustWatermark {
+            updated_at_unix: issued,
+            nonce: 9,
+            payload_digest: None,
+        };
+        let t0 = Instant::now();
+        runtime
+            .judge_trust_freshness(generation, issued + 10, t0)
+            .expect("the control: a fresh generation is accepted while the slot is healthy");
+
+        let slot = &runtime.trust_freshness_anchor;
+        let holder: Result<(), _> = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _held = slot.lock().expect("the slot is not poisoned yet");
+            panic!("poison the trust freshness anchor lock on purpose");
+        }));
+        assert!(holder.is_err(), "the holder panicked");
+        assert!(slot.is_poisoned(), "the panic poisoned the slot");
+
+        let err = runtime
+            .judge_trust_freshness(generation, issued + 11, t0 + Duration::from_secs(1))
+            .expect_err("a poisoned anchor lock is refused, however fresh the generation is");
         assert!(
-            call.contains("self.trust_policy.max_signed_data_age_secs,"),
-            "the anchor is judged against the trust policy's max age: {call}"
+            matches!(
+                &err,
+                super::TrustBootstrapError::Io(message)
+                    if message == "trust freshness anchor lock is poisoned"
+            ),
+            "{err:?}"
+        );
+        assert!(slot.is_poisoned(), "refusing does not repair the slot");
+        let _ = std::fs::remove_dir_all(test_dir);
+    }
+
+    /// The relay declaration: absent means no bypass, a valid one is parsed
+    /// against THIS node's WireGuard port, an invalid one is a configuration
+    /// error that names the setting (the daemon refuses to start). MUTANT:
+    /// return `Ok(None)` for an invalid value and the node runs without its
+    /// bypass.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_relay_bypass_declaration_is_parsed_or_refuses_the_start() {
+        // No relay environment file in these cases: only the hand-written
+        // setting decides.
+        let no_relay_env = std::path::Path::new("/nonexistent/rustynet-relay-env");
+        let spec_of =
+            |config: &DaemonConfig| super::local_relay_bypass_spec_from(config, no_relay_env, 0);
+        let config_with = |setting: Option<&str>, wg_listen_port: u16| DaemonConfig {
+            local_relay_bypass: setting.map(str::to_owned),
+            wg_listen_port,
+            ..DaemonConfig::default()
+        };
+        assert_eq!(spec_of(&config_with(None, 51820)).expect("no relay"), None);
+        let spec = spec_of(&config_with(Some(" 198.18.10.4:4500,40000-49999 "), 51820))
+            .expect("valid declaration")
+            .expect("a relay is declared");
+        assert_eq!(
+            spec.expected_rule_bodies(),
+            [
+                "from 198.18.10.4 ipproto udp sport 4500 lookup main",
+                "from 198.18.10.4 ipproto udp sport 40000-49999 lookup main"
+            ]
+        );
+        for (setting, wg_listen_port) in [
+            ("0.0.0.0:4500,40000-49999", 51820),
+            ("198.18.10.4:4500", 51820),
+            ("198.18.10.4:4500,49999-40000", 51820),
+            // the range covers this node's own WireGuard port
+            ("198.18.10.4:4500,40000-49999", 41000),
+        ] {
+            let err = spec_of(&config_with(Some(setting), wg_listen_port))
+                .expect_err("an invalid declaration is refused");
+            assert!(
+                matches!(&err, DaemonError::InvalidConfig(text) if text.starts_with("RUSTYNET_LOCAL_RELAY_BYPASS: ")),
+                "{setting}: {err:?}"
+            );
+        }
+
+        // Start-up validation runs it, and the Linux system is built with it.
+        let source = include_str!("daemon.rs");
+        let validate = &source[source
+            .find("fn validate_daemon_config(config: &DaemonConfig) -> Result<(), DaemonError> {")
+            .expect("validate_daemon_config")..];
+        assert!(
+            validate[..200].contains("local_relay_bypass_spec(config)?;"),
+            "start-up validation refuses an invalid declaration"
+        );
+        assert!(source.contains(
+            "let (local_relay_bypass, relay_bypass_note) = local_relay_bypass_decision(config)?;\n"
+        ));
+        assert!(source.contains(".with_local_relay_bypass(local_relay_bypass)\n"));
+    }
+
+    /// Without a hand-written declaration the relay's own environment file
+    /// decides, and only a file the daemon may trust: a regular file, not a
+    /// symlink, owned by the required uid, not group- or world-writable.
+    /// Every doubt is "no bypass" with a note, never an error and never a
+    /// bypass. MUTANT: skip the ownership or the mode check and a file
+    /// another user can write declares a bypass.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_relay_bypass_is_derived_from_a_trusted_relay_env_file_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = secure_test_dir("rustynetd-relay-env-derive");
+        let own_uid = nix::unistd::Uid::effective().as_raw();
+        let write = |name: &str, body: &str, mode: u32| {
+            let path = dir.join(name);
+            std::fs::write(&path, body).expect("write relay env");
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode))
+                .expect("chmod relay env");
+            path
+        };
+        const BOUND: &str = "RUSTYNET_RELAY_ID=relay-eu-1\nRUSTYNET_RELAY_BIND=198.18.10.4:4500\n";
+
+        let good = write("relay.env", BOUND, 0o644);
+        let (spec, note) = super::derived_local_relay_bypass(&good, own_uid, 51820);
+        assert_eq!(
+            spec.expect("a trusted file with a unicast bind declares the bypass")
+                .expected_rule_bodies(),
+            [
+                "from 198.18.10.4 ipproto udp sport 4500 lookup main",
+                "from 198.18.10.4 ipproto udp sport 40000-49999 lookup main"
+            ]
+        );
+        assert!(note.expect("note").contains("198.18.10.4:4500,40000-49999"));
+
+        // Absent: no relay, no note.
+        assert_eq!(
+            super::derived_local_relay_bypass(&dir.join("absent"), own_uid, 51820),
+            (None, None)
+        );
+        // Every doubt: no bypass, and the note says why.
+        let writable = write("writable.env", BOUND, 0o664);
+        let world = write("world.env", BOUND, 0o646);
+        let link = dir.join("link.env");
+        std::os::unix::fs::symlink(&good, &link).expect("symlink");
+        let loopback = write("loopback.env", "RUSTYNET_RELAY_ID=relay-local\n", 0o644);
+        let wildcard = write("wildcard.env", "RUSTYNET_RELAY_BIND=0.0.0.0:4500\n", 0o644);
+        let clash = write(
+            "clash.env",
+            "RUSTYNET_RELAY_BIND=198.18.10.4:4500\nRUSTYNET_RELAY_PORT_RANGE=51000-52000\n",
+            0o644,
+        );
+        for (path, uid, why) in [
+            (&writable, own_uid, "group- or world-writable"),
+            (&world, own_uid, "group- or world-writable"),
+            (&link, own_uid, "not a regular file"),
+            (&good, own_uid.wrapping_add(1), "owned by uid"),
+            (&dir, own_uid, "not a regular file"),
+            (&loopback, own_uid, "loopback"),
+            (&wildcard, own_uid, "exact rule cannot match"),
+            (&clash, own_uid, "WireGuard port"),
+        ] {
+            let (spec, note) = super::derived_local_relay_bypass(path, uid, 51820);
+            assert_eq!(spec, None, "{}", path.display());
+            let note = note.expect("a note says why");
+            assert!(note.contains(why), "{}: {note}", path.display());
+        }
+
+        // A hand-written declaration wins and the file is not consulted; an
+        // unset one falls back to the derivation (source pin of the wiring).
+        let source = include_str!("daemon.rs");
+        assert!(source.contains(
+            "    local_relay_bypass_spec_from(\n        config,\n        Path::new(crate::linux_relay_bypass::RELAY_ENV_FILE),\n        0,\n    )\n"
+        ));
+        let unset = DaemonConfig {
+            local_relay_bypass: None,
+            wg_listen_port: 51820,
+            ..DaemonConfig::default()
+        };
+        assert!(
+            super::local_relay_bypass_spec_from(&unset, &good, own_uid)
+                .expect("derived")
+                .is_some(),
+            "unset: the relay's file decides"
+        );
+        let by_hand = DaemonConfig {
+            local_relay_bypass: Some("203.0.113.9:4500,40000-49999".to_owned()),
+            ..unset.clone()
+        };
+        assert_eq!(
+            super::local_relay_bypass_spec_from(&by_hand, &good, own_uid)
+                .expect("by hand")
+                .expect("declared")
+                .bind_ip()
+                .to_string(),
+            "203.0.113.9",
+            "a hand-written declaration wins over the file"
+        );
+        let bad_by_hand = DaemonConfig {
+            local_relay_bypass: Some("0.0.0.0:4500,40000-49999".to_owned()),
+            ..unset
+        };
+        super::local_relay_bypass_spec_from(&bad_by_hand, &good, own_uid)
+            .expect_err("an invalid hand-written declaration is still an error");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The relay environment file is opened ONCE, without following a
+    /// symlink: a symlink at the path is refused even when it points at a
+    /// file that would be trusted, and so is a dangling one (it is not
+    /// "absent"). MUTANT: drop `O_NOFOLLOW` and the link to a trusted file
+    /// declares a bypass.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_symlink_to_a_trusted_relay_env_file_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = secure_test_dir("rustynetd-relay-env-symlink");
+        let own_uid = nix::unistd::Uid::effective().as_raw();
+        let target = dir.join("real.env");
+        std::fs::write(&target, "RUSTYNET_RELAY_BIND=198.18.10.4:4500\n").expect("write");
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).expect("chmod");
+        let (spec, note) = super::derived_local_relay_bypass(&target, own_uid, 51820);
+        assert!(
+            spec.is_some(),
+            "the control: the file itself is trusted: {note:?}"
+        );
+
+        let link = dir.join("link.env");
+        std::os::unix::fs::symlink(&target, &link).expect("symlink");
+        let dangling = dir.join("dangling.env");
+        std::os::unix::fs::symlink(dir.join("nowhere"), &dangling).expect("dangling symlink");
+        for path in [&link, &dangling] {
+            let (spec, note) = super::derived_local_relay_bypass(path, own_uid, 51820);
+            assert_eq!(spec, None, "{}", path.display());
+            let note = note.expect("a symlink is refused with a note, not treated as absent");
+            assert!(note.contains("symbolic link"), "{}: {note}", path.display());
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The trust verdict is that of the OPEN descriptor, not of whatever the
+    /// path names now: the same descriptor judged under a different path
+    /// gives the same answer. MUTANT: judge the path (`symlink_metadata`)
+    /// instead of the descriptor and a swapped path decides.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_relay_env_trust_verdict_is_that_of_the_open_descriptor_not_of_the_path() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = secure_test_dir("rustynetd-relay-env-fd");
+        let own_uid = nix::unistd::Uid::effective().as_raw();
+        let write = |name: &str, mode: u32| {
+            let path = dir.join(name);
+            std::fs::write(&path, "RUSTYNET_RELAY_BIND=198.18.10.4:4500\n").expect("write");
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).expect("chmod");
+            path
+        };
+        let trusted = write("trusted.env", 0o644);
+        let writable = write("writable.env", 0o664);
+        let open = |path: &std::path::Path| std::fs::File::open(path).expect("open");
+
+        // The descriptor is the trusted file; the path argument names a file
+        // that would be refused if the PATH were judged.
+        let (spec, note) = super::derived_local_relay_bypass_from_open_file(
+            &open(&trusted),
+            &writable,
+            own_uid,
+            51820,
+        );
+        assert!(spec.is_some(), "the descriptor decides: {note:?}");
+        // The descriptor is the writable file; the path names a trusted one.
+        let (spec, note) = super::derived_local_relay_bypass_from_open_file(
+            &open(&writable),
+            &trusted,
+            own_uid,
+            51820,
+        );
+        assert_eq!(spec, None);
+        assert!(
+            note.expect("note").contains("group- or world-writable"),
+            "mode of the descriptor"
+        );
+        // Owner and type are the descriptor's too.
+        let (spec, note) = super::derived_local_relay_bypass_from_open_file(
+            &open(&trusted),
+            &trusted,
+            own_uid.wrapping_add(1),
+            51820,
+        );
+        assert_eq!(spec, None);
+        assert!(note.expect("note").contains("owned by uid"));
+        let (spec, note) =
+            super::derived_local_relay_bypass_from_open_file(&open(&dir), &trusted, own_uid, 51820);
+        assert_eq!(spec, None);
+        assert!(note.expect("note").contains("not a regular file"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The size cap is applied to the READ: a file that grew after it was
+    /// judged is not read past the cap. MUTANT: read to the end and the
+    /// reader below is consumed far past the cap.
+    #[test]
+    fn the_relay_env_read_is_capped_on_the_read_itself() {
+        use std::io::Read;
+        struct Growing {
+            served: u64,
+        }
+        impl Read for Growing {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                // a file that keeps growing: a megabyte of comment text
+                let left = (1024 * 1024u64).saturating_sub(self.served);
+                let n = usize::try_from(left).unwrap_or(usize::MAX).min(buf.len());
+                buf[..n].fill(b'#');
+                self.served += u64::try_from(n).expect("fits");
+                Ok(n)
+            }
+        }
+        let mut growing = Growing { served: 0 };
+        let err = super::read_relay_env_capped(&mut growing).expect_err("over the cap is refused");
+        assert!(
+            err.contains(&format!(
+                "larger than {} bytes",
+                super::RELAY_ENV_FILE_MAX_BYTES
+            )),
+            "{err}"
         );
         assert!(
-            call.contains("        )?;\n"),
-            "a stale-by-anchor verdict must return from load_verified_trust: {call}"
+            growing.served <= super::RELAY_ENV_FILE_MAX_BYTES + 1,
+            "at most the cap plus one byte is consumed, got {}",
+            growing.served
         );
-        assert!(!call.contains("let _ ="), "{call}");
+        // Exactly at the cap is accepted, one byte over is not; the content
+        // must be text.
+        let cap = usize::try_from(super::RELAY_ENV_FILE_MAX_BYTES).expect("fits");
+        assert_eq!(
+            super::read_relay_env_capped(vec![b'#'; cap].as_slice())
+                .expect("exactly the cap")
+                .len(),
+            cap
+        );
+        super::read_relay_env_capped(vec![b'#'; cap + 1].as_slice()).expect_err("one over");
+        let err = super::read_relay_env_capped(&[0xff, 0xfe][..]).expect_err("not text");
+        assert!(err.contains("UTF-8"), "{err}");
+    }
+
+    /// A FIFO put into the slot is refused at once: the open must not wait
+    /// for a writer (the daemon's start would hang). MUTANT: drop
+    /// `O_NONBLOCK` and the open blocks; the watchdog turns the hang into a
+    /// failure.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_fifo_at_the_relay_env_path_is_refused_without_waiting_for_a_writer() {
+        let dir = secure_test_dir("rustynetd-relay-env-fifo");
+        let fifo = dir.join("relay.env");
+        nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::from_bits_truncate(0o600))
+            .expect("mkfifo");
+        let own_uid = nix::unistd::Uid::effective().as_raw();
+        let (done, finished) = std::sync::mpsc::channel();
+        let racing = fifo.clone();
+        std::thread::spawn(move || {
+            let _ = done.send(super::derived_local_relay_bypass(&racing, own_uid, 51820));
+        });
+        let verdict = finished.recv_timeout(Duration::from_secs(10));
+        if verdict.is_err() {
+            // Release an opener that is stuck waiting for a writer.
+            let _ = OpenOptions::new().read(true).write(true).open(&fifo);
+        }
+        let (spec, note) = verdict.expect("a FIFO must be refused, not waited on");
+        assert_eq!(spec, None);
+        assert!(
+            note.expect("a note says why")
+                .contains("not a regular file"),
+            "a FIFO is not a regular file"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The start-up decision about the relay bypass carries the bypass AND
+    /// the journal note of ONE derivation, and the spec-only entry point is
+    /// exactly its first half. MUTANT: return no note for a derived bypass
+    /// (or a note for a hand-written one) and this fails.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_relay_bypass_decision_carries_the_spec_and_the_note_of_one_derivation() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = secure_test_dir("rustynetd-relay-decision");
+        let own_uid = nix::unistd::Uid::effective().as_raw();
+        let write = |name: &str, body: &str, mode: u32| {
+            let path = dir.join(name);
+            std::fs::write(&path, body).expect("write relay env");
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode))
+                .expect("chmod relay env");
+            path
+        };
+        let trusted = write(
+            "trusted.env",
+            "RUSTYNET_RELAY_BIND=198.18.10.4:4500\n",
+            0o644,
+        );
+        let writable = write(
+            "writable.env",
+            "RUSTYNET_RELAY_BIND=198.18.10.4:4500\n",
+            0o664,
+        );
+        let loopback = write("loopback.env", "RUSTYNET_RELAY_ID=relay-local\n", 0o644);
+        let unset = DaemonConfig {
+            local_relay_bypass: None,
+            wg_listen_port: 51820,
+            ..DaemonConfig::default()
+        };
+        let by_hand = DaemonConfig {
+            local_relay_bypass: Some("203.0.113.9:4500,40000-49999".to_owned()),
+            ..unset.clone()
+        };
+
+        // Derived and trusted: the spec and the note that names its setting.
+        let (spec, note) =
+            super::local_relay_bypass_decision_from(&unset, &trusted, own_uid).expect("derived");
+        assert_eq!(
+            spec.expect("a trusted unicast bind declares the bypass")
+                .bind_ip()
+                .to_string(),
+            "198.18.10.4"
+        );
+        assert!(
+            note.expect("the note of the same derivation")
+                .contains("198.18.10.4:4500,40000-49999"),
+            "the note names the setting of the bypass installed"
+        );
+        // Derived, and not trusted / loopback / absent: no spec, and the
+        // note says why (nothing for an absent file).
+        let (spec, note) =
+            super::local_relay_bypass_decision_from(&unset, &writable, own_uid).expect("derived");
+        assert_eq!(spec, None);
+        assert!(note.expect("note").contains("group- or world-writable"));
+        let (spec, note) =
+            super::local_relay_bypass_decision_from(&unset, &loopback, own_uid).expect("derived");
+        assert_eq!(spec, None);
+        assert!(note.expect("note").contains("loopback"));
+        let (spec, note) =
+            super::local_relay_bypass_decision_from(&unset, &dir.join("absent"), own_uid)
+                .expect("derived");
+        assert_eq!((spec, note), (None, None));
+        // Hand-written: validated, no note, and the file is not consulted.
+        let (spec, note) =
+            super::local_relay_bypass_decision_from(&by_hand, &trusted, own_uid).expect("by hand");
+        assert_eq!(spec.expect("declared").bind_ip().to_string(), "203.0.113.9");
+        assert_eq!(note, None, "a hand-written declaration needs no note");
+        // The spec-only entry point is the first half of the decision.
+        for (config, file) in [
+            (&unset, &trusted),
+            (&unset, &writable),
+            (&by_hand, &trusted),
+        ] {
+            assert_eq!(
+                super::local_relay_bypass_spec_from(config, file, own_uid).expect("spec"),
+                super::local_relay_bypass_decision_from(config, file, own_uid)
+                    .expect("decision")
+                    .0
+            );
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The Linux system is built from ONE derivation of the relay bypass: the
+    /// start-up code takes the decision (bypass and note) in one call, and
+    /// the derivation runs in exactly one place. MUTANT: derive a second
+    /// time for the note (the old shape) and a changed file can make the
+    /// journal describe a bypass that is not the installed one.
+    #[test]
+    fn the_start_derives_the_relay_bypass_once() {
+        let source = include_str!("daemon.rs");
+        let code = &source[..source.find("\nmod tests {").expect("test module")];
+        let code = code
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let calls = |name: &str| {
+            code.lines()
+                .filter(|line| line.contains(name) && !line.contains(&format!("fn {name}")))
+                .map(str::trim)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            calls("derived_local_relay_bypass("),
+            ["return Ok(derived_local_relay_bypass("],
+            "the relay's file is derived in exactly one place, inside the decision"
+        );
+        assert_eq!(
+            calls("local_relay_bypass_decision("),
+            ["let (local_relay_bypass, relay_bypass_note) = local_relay_bypass_decision(config)?;"],
+            "the system is built from one decision, taken in one call"
+        );
+        // The note is the decision's, printed once, from that call.
+        let site = code
+            .find("let (local_relay_bypass, relay_bypass_note) = local_relay_bypass_decision(config)?;")
+            .expect("site");
+        let after = &code[site..];
+        let after = &after[..after
+            .find("LinuxCommandSystem::new(")
+            .expect("system built")];
+        assert!(
+            after.contains("if let Some(note) = relay_bypass_note {")
+                && after.contains("eprintln!(\"rustynetd: {note}\");"),
+            "{after}"
+        );
+        assert!(!after.contains("derived_local_relay_bypass("), "{after}");
     }
 
     /// The EACCES seen on 80% of lab exit diagnostics could not be explained
@@ -28894,6 +30001,202 @@ mod tests {
         let _ = std::fs::remove_dir_all(test_dir);
     }
 
+    /// The auto-tunnel, DNS-zone and traversal watermark writers behind one
+    /// fn-pointer shape, so the MED-5 tests drive all three through the same
+    /// fixture and the writers cannot drift apart again.
+    #[cfg(unix)]
+    type SiblingWatermarkWriter = fn(&std::path::Path) -> Result<(), String>;
+
+    #[cfg(unix)]
+    fn sibling_watermark_writers() -> [(&'static str, SiblingWatermarkWriter); 3] {
+        fn auto_tunnel(path: &std::path::Path) -> Result<(), String> {
+            persist_auto_tunnel_watermark(
+                path,
+                AutoTunnelWatermark {
+                    generated_at_unix: 5,
+                    nonce: 6,
+                    payload_digest: Some([0x31u8; 32]),
+                },
+            )
+            .map_err(|err| format!("{err:?}"))
+        }
+        fn dns_zone(path: &std::path::Path) -> Result<(), String> {
+            super::persist_dns_zone_watermark(
+                path,
+                rustynet_dns_zone::DnsZoneWatermark {
+                    version: 2,
+                    generated_at_unix: 5,
+                    nonce: 6,
+                    payload_digest: [0x32u8; 32],
+                },
+            )
+            .map_err(|err| format!("{err:?}"))
+        }
+        fn traversal(path: &std::path::Path) -> Result<(), String> {
+            persist_traversal_watermark(
+                path,
+                super::TraversalWatermark {
+                    generated_at_unix: 5,
+                    nonce: 6,
+                    payload_digest: Some([0x33u8; 32]),
+                },
+            )
+            .map_err(|err| format!("{err:?}"))
+        }
+        [
+            ("auto-tunnel", auto_tunnel),
+            ("dns-zone", dns_zone),
+            ("traversal", traversal),
+        ]
+    }
+
+    #[cfg(unix)]
+    fn watermark_parent_mode(dir: &std::path::Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(dir)
+            .expect("parent metadata should be readable")
+            .permissions()
+            .mode()
+            & 0o777
+    }
+
+    #[cfg(unix)]
+    fn watermark_parent_with_mode(
+        test_dir: &std::path::Path,
+        label: &str,
+        mode: u32,
+    ) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let parent = test_dir.join(format!("{label}-{mode:o}"));
+        std::fs::create_dir_all(&parent).expect("parent should create");
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(mode))
+            .expect("parent mode should be set");
+        parent
+    }
+
+    /// MED-5: the three sibling writers chmodded every parent to 0700 on every
+    /// persist, which removed the group's search bit from a deliberate
+    /// `root:<group> 0750` state directory (the class `persist_trust_watermark`
+    /// already fixed, F3). They must only VERIFY an existing parent. MUTANT:
+    /// put the unconditional `set_permissions(parent, 0o700)` back into any one
+    /// writer and this test fails naming that writer.
+    #[cfg(unix)]
+    #[test]
+    fn sibling_watermark_writers_leave_an_existing_parents_mode_alone() {
+        let test_dir = secure_test_dir("rustynetd-sibling-watermark-parent-mode");
+        for (name, persist) in sibling_watermark_writers() {
+            for mode in [0o750, 0o755, 0o700] {
+                let parent = watermark_parent_with_mode(&test_dir, name, mode);
+                let path = parent.join("state.watermark");
+                persist(&path).unwrap_or_else(|err| {
+                    panic!("{name}: persist into an existing {mode:o} parent failed: {err}")
+                });
+                assert_eq!(
+                    watermark_parent_mode(&parent),
+                    mode,
+                    "{name}: persist must not chmod a pre-existing {mode:o} parent"
+                );
+                assert!(path.is_file(), "{name}: the watermark must be written");
+            }
+        }
+        let _ = std::fs::remove_dir_all(test_dir);
+    }
+
+    /// MED-5/MED-6: a parent that group or other can WRITE to lets them
+    /// replace the watermark file (rollback protection defeated), so every
+    /// writer must refuse it with an error that names the directory, leave the
+    /// mode as the operator set it, and write nothing. MUTANT: flip the
+    /// `& 0o022` test in the shared rule and a writable parent is accepted.
+    #[cfg(unix)]
+    #[test]
+    fn sibling_watermark_writers_refuse_a_group_or_other_writable_parent() {
+        let test_dir = secure_test_dir("rustynetd-sibling-watermark-shared-parent");
+        for (name, persist) in sibling_watermark_writers() {
+            for mode in [0o770, 0o777, 0o702, 0o720] {
+                let parent = watermark_parent_with_mode(&test_dir, name, mode);
+                let path = parent.join("state.watermark");
+                let err = persist(&path).expect_err(&format!(
+                    "{name}: a {mode:o} parent must be refused, not chmodded"
+                ));
+                assert!(
+                    err.contains(&parent.display().to_string()),
+                    "{name}: the error must name the directory, got: {err}"
+                );
+                assert_eq!(
+                    watermark_parent_mode(&parent),
+                    mode,
+                    "{name}: a refused parent keeps the operator's mode"
+                );
+                assert_eq!(
+                    std::fs::read_dir(&parent)
+                        .expect("parent should list")
+                        .count(),
+                    0,
+                    "{name}: nothing may be written into a refused parent"
+                );
+            }
+        }
+        let _ = std::fs::remove_dir_all(test_dir);
+    }
+
+    /// A MISSING parent is still created private (0700), including through a
+    /// missing intermediate directory.
+    #[cfg(unix)]
+    #[test]
+    fn sibling_watermark_writers_create_a_missing_parent_private() {
+        let test_dir = secure_test_dir("rustynetd-sibling-watermark-fresh-parent");
+        for (name, persist) in sibling_watermark_writers() {
+            let parent = test_dir.join(name).join("nested");
+            let path = parent.join("state.watermark");
+            persist(&path).unwrap_or_else(|err| panic!("{name}: persist failed: {err}"));
+            assert_eq!(watermark_parent_mode(&parent), 0o700, "{name}");
+            assert!(path.is_file(), "{name}");
+        }
+        let _ = std::fs::remove_dir_all(test_dir);
+    }
+
+    /// MED-6: one parent-directory rule for every state writer. The trust
+    /// writer and the three siblings must accept and refuse exactly the same
+    /// parents: refuse iff group or other can write.
+    #[cfg(unix)]
+    #[test]
+    fn all_watermark_writers_apply_one_parent_mode_rule() {
+        let test_dir = secure_test_dir("rustynetd-watermark-one-parent-rule");
+        fn trust(path: &std::path::Path) -> Result<(), String> {
+            persist_trust_watermark(
+                path,
+                TrustWatermark {
+                    updated_at_unix: 5,
+                    nonce: 6,
+                    payload_digest: Some([0x34u8; 32]),
+                },
+            )
+            .map_err(|err| format!("{err:?}"))
+        }
+        let mut writers = sibling_watermark_writers().to_vec();
+        writers.push(("trust", trust as SiblingWatermarkWriter));
+        for mode in [
+            0o700, 0o750, 0o755, 0o770, 0o775, 0o777, 0o702, 0o720, 0o722,
+        ] {
+            let accepted_by_rule = mode & 0o022 == 0;
+            for (name, persist) in &writers {
+                let parent = watermark_parent_with_mode(&test_dir, name, mode);
+                let result = persist(&parent.join("state.watermark"));
+                assert_eq!(
+                    result.is_ok(),
+                    accepted_by_rule,
+                    "{name}: parent mode {mode:o} must be {} (got {result:?})",
+                    if accepted_by_rule {
+                        "accepted"
+                    } else {
+                        "refused"
+                    }
+                );
+            }
+        }
+        let _ = std::fs::remove_dir_all(test_dir);
+    }
+
     /// F7: `.ok()` on the numeric fields turned "invalid" into "missing";
     /// the loader must name the offending field and stay fail-closed.
     #[test]
@@ -28909,7 +30212,8 @@ mod tests {
         for (field, payload) in cases {
             let test_dir = secure_test_dir("rustynetd-trust-watermark-invalid-field");
             let watermark_path = test_dir.join("trust.watermark");
-            std::fs::write(&watermark_path, payload).expect("invalid watermark should be written");
+            write_private_test_file(&watermark_path, payload)
+                .expect("invalid watermark should be written");
             let err = load_trust_watermark(&watermark_path)
                 .expect_err("invalid numeric field must fail closed naming the field");
             let message = err.to_string();
@@ -29882,7 +31186,7 @@ mod tests {
     fn load_trust_watermark_refuses_oversized_file_before_read() {
         let test_dir = secure_test_dir("rustynetd-trust-watermark-oversize");
         let watermark_path = test_dir.join("trust.watermark");
-        std::fs::write(&watermark_path, vec![b'x'; 16 * 1024 + 1])
+        write_private_test_file(&watermark_path, vec![b'x'; 16 * 1024 + 1])
             .expect("oversized trust watermark should be written");
         let err = load_trust_watermark(&watermark_path)
             .expect_err("oversized trust watermark must fail closed");
@@ -29952,7 +31256,7 @@ mod tests {
         let watermark_path = test_dir.join("trust.watermark");
         // A tampered file must not be able to roll anti-replay state forward
         // (or back) by repeating a key; the last value would silently win.
-        std::fs::write(
+        write_private_test_file(
             &watermark_path,
             "version=2\nupdated_at_unix=5\nupdated_at_unix=999\nnonce=7\n",
         )
@@ -32518,6 +33822,154 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(test_dir);
+    }
+
+    /// F-7 of the 41-patch review: the rule of patch 0038 was tested on the
+    /// pure function and, at the call site, only WITH a relay client. The same
+    /// bundle (one direct and one relay candidate) on the same runtime: with
+    /// no relay client the relay candidate is the peer endpoint (it is a plain
+    /// forwarder and keeps its precedence), with a relay client the direct
+    /// candidate is. MUTANT M38c (the caller always says "relay client") now
+    /// fails on the first assertion.
+    #[test]
+    fn the_static_peer_endpoint_follows_whether_this_daemon_has_a_relay_client() {
+        let relay_addr: SocketAddr = "203.0.113.36:40026".parse().expect("relay addr");
+        let direct_addr: SocketAddr = "10.0.0.2:51820".parse().expect("direct addr");
+        let (mut runtime, test_dir) = build_runtime_with_custom_relay(
+            "rustynetd-runtime-static-endpoint-by-relay-client",
+            relay_addr,
+            "relay-eu-1",
+        );
+        let exit_node = NodeId::new("node-exit".to_owned()).expect("node id should parse");
+        let envelope = super::TraversalBundleEnvelope {
+            bundle: super::TraversalBundle {
+                source_node_id: "daemon-local".to_owned(),
+                target_node_id: "node-exit".to_owned(),
+                generated_at_unix: 1,
+                expires_at_unix: 2,
+                nonce: 1,
+                candidates: vec![
+                    TraversalCandidate {
+                        candidate_type: TraversalCandidateType::Host,
+                        endpoint: direct_addr,
+                        relay_id: None,
+                        priority: 10,
+                    },
+                    TraversalCandidate {
+                        candidate_type: TraversalCandidateType::Relay,
+                        endpoint: relay_addr,
+                        relay_id: Some("relay-eu-1".to_owned()),
+                        priority: 20,
+                    },
+                ],
+            },
+            watermark: super::TraversalWatermark {
+                generated_at_unix: 1,
+                nonce: 1,
+                payload_digest: None,
+            },
+        };
+        let endpoint_of = |addr: SocketAddr| SocketEndpoint {
+            addr: addr.ip(),
+            port: addr.port(),
+        };
+
+        assert!(runtime.relay_client.is_none());
+        assert_eq!(
+            runtime.static_traversal_endpoint(&envelope, &exit_node),
+            Ok(endpoint_of(relay_addr)),
+            "without a relay client the relay candidate keeps its precedence"
+        );
+        runtime.relay_client = Some(build_test_relay_client(
+            "daemon-local",
+            Duration::from_millis(200),
+            Duration::from_millis(50),
+            Vec::new(),
+        ));
+        assert_eq!(
+            runtime.static_traversal_endpoint(&envelope, &exit_node),
+            Ok(endpoint_of(direct_addr)),
+            "with a relay client the relay candidate is a control address, never a peer endpoint"
+        );
+        let _ = std::fs::remove_dir_all(test_dir);
+    }
+
+    /// P3 ("3a"): a node with a relay client declares the selected SIGNED
+    /// relay control address for pinning, in the sync pass and before the
+    /// peer loop that sends the hello; a node without a relay client declares
+    /// none. MUTANT: skip the declaration and the first assertion fails.
+    #[test]
+    fn a_relay_client_node_pins_the_signed_relay_control_address_before_its_hello() {
+        let relay_addr: SocketAddr = "203.0.113.36:40026".parse().expect("relay addr");
+        let authoritative_local_addr: SocketAddr =
+            "0.0.0.0:51820".parse().expect("local addr should parse");
+        let (mut runtime, test_dir) = build_runtime_with_custom_relay(
+            "rustynetd-runtime-relay-control-pin",
+            relay_addr,
+            "relay-eu-1",
+        );
+        configure_runtime_authoritative_transport(&mut runtime, authoritative_local_addr);
+        script_runtime_authoritative_relay_ack(
+            &mut runtime,
+            relay_addr,
+            authoritative_local_addr,
+            [0x49; 16],
+            61_049,
+        );
+        runtime.relay_client = Some(build_test_relay_client(
+            "daemon-local",
+            Duration::from_millis(200),
+            Duration::from_millis(50),
+            Vec::new(),
+        ));
+        runtime.bootstrap();
+        assert_ne!(
+            runtime.controller.state(),
+            DataplaneState::FailClosed,
+            "bootstrap error: {:?}",
+            runtime.bootstrap_error
+        );
+        assert_eq!(
+            runtime
+                .controller
+                .relay_control_endpoints()
+                .iter()
+                .copied()
+                .collect::<Vec<_>>(),
+            vec![relay_addr.ip()],
+            "the signed relay control address is declared for pinning"
+        );
+        let _ = std::fs::remove_dir_all(test_dir);
+
+        let (mut plain, plain_dir) = build_runtime_with_custom_relay(
+            "rustynetd-runtime-no-relay-client-no-pin",
+            relay_addr,
+            "relay-eu-1",
+        );
+        assert!(plain.relay_client.is_none());
+        plain.bootstrap();
+        assert!(
+            plain.controller.relay_control_endpoints().is_empty(),
+            "no relay client, no hello, no pin"
+        );
+        let _ = std::fs::remove_dir_all(plain_dir);
+
+        // The declaration is made once per sync pass, before the peer loop
+        // (and so before any hello of that pass).
+        let source = include_str!("daemon.rs");
+        let sync = &source[source
+            .find("fn sync_traversal_runtime_state_detailed(")
+            .expect("sync fn")..];
+        let declare = sync
+            .find("self.signed_relay_control_addrs(traversal_index.values());")
+            .expect("declares the relay control addresses");
+        let pin = sync
+            .find(".set_relay_control_endpoints(relay_control_addrs)")
+            .expect("pins them");
+        let peer_loop = sync
+            .find("for remote_node_id in managed_peer_ids {")
+            .expect("peer loop");
+        assert!(declare < pin && pin < peer_loop);
     }
 
     #[test]
@@ -39373,6 +40825,205 @@ mod tests {
         .expect("a global IPv6 relay stays acceptable");
     }
 
+    /// MED-5/MED-7 (hardening review): the three sibling watermark writers
+    /// judge their parent directory by the one shared rule WITH the owner
+    /// check (`ParentOwner::EffectiveUser`). A parent owned by another user
+    /// cannot be staged without root, so each call site is pinned in the
+    /// source, comments and whitespace aside: flip one to `ParentOwner::Any`
+    /// and a foreign-owned state directory is accepted by that writer only.
+    #[test]
+    fn the_sibling_watermark_writers_check_the_parent_owner() {
+        let source = include_str!("daemon.rs");
+        let code = &source[..source.find("\nmod tests {").expect("test module")];
+        for name in [
+            "persist_auto_tunnel_watermark",
+            "persist_dns_zone_watermark",
+            "persist_traversal_watermark",
+        ] {
+            let start = code
+                .find(&format!("\nfn {name}("))
+                .unwrap_or_else(|| panic!("{name} must exist"));
+            let body = &code[start..];
+            let body = &body[..body.find("\n}\n").expect("end of function")];
+            let compact: String = body
+                .lines()
+                .filter(|line| !line.trim_start().starts_with("//"))
+                .flat_map(str::split_whitespace)
+                .collect();
+            assert_eq!(
+                compact.matches("prepare_state_parent_dir(").count(),
+                1,
+                "{name}: one call of the shared rule"
+            );
+            assert!(
+                compact.contains("prepare_state_parent_dir(parent,ParentOwner::EffectiveUser)"),
+                "{name} must require the parent to be owned by the effective user: {compact}"
+            );
+            assert!(!compact.contains("ParentOwner::Any"), "{name}: {compact}");
+        }
+        // Nowhere in the daemon's production code is the owner check waived.
+        assert!(
+            !code
+                .lines()
+                .filter(|line| !line.trim_start().starts_with("//"))
+                .any(|line| line.contains("ParentOwner::Any")),
+            "the daemon never waives the parent owner check"
+        );
+    }
+
+    /// MED-10: `IpAddr::to_canonical` unwraps only the IPv4-MAPPED form
+    /// (`::ffff:0:0/96`). The other IPv4-embedded spellings survive as IPv6
+    /// and pass every class rule: the NAT64 well-known prefix
+    /// (`64:ff9b::a.b.c.d`, which routes to the embedded IPv4 wherever a NAT64
+    /// gateway exists), the local-use NAT64 prefix (`64:ff9b:1::/48`) and the
+    /// deprecated IPv4-compatible form (`::a.b.c.d`). A signed bundle could
+    /// therefore carry a private or loopback IPv4 destination past the guard.
+    /// No legitimate candidate uses these spellings, so every candidate type is
+    /// refused, by both validators. MUTANT: accept the embedded forms again
+    /// (drop the `is_ipv4_embedded_ipv6_special_form` check) and every case
+    /// below passes through.
+    #[test]
+    fn ipv4_embedded_ipv6_candidate_addresses_are_refused() {
+        for embedded in [
+            // NAT64 well-known prefix around a private, loopback and CGNAT IPv4.
+            "[64:ff9b::10.0.0.1]:443",
+            "[64:ff9b::7f00:1]:443",
+            "[64:ff9b::6440:a]:443",
+            // Even a public IPv4 behind NAT64 is not an address this mesh issues.
+            "[64:ff9b::203.0.113.77]:443",
+            // Local-use NAT64 prefix (RFC 8215), IPv4 embedded at any offset.
+            "[64:ff9b:1::a00:1]:443",
+            "[64:ff9b:1:0:0:0:a00:1]:443",
+            // Deprecated IPv4-compatible spelling.
+            "[::10.0.0.1]:443",
+            "[::127.0.0.2]:443",
+            "[::203.0.113.77]:443",
+        ] {
+            let endpoint: SocketAddr = embedded.parse().expect("embedded addr");
+            for candidate_type in [
+                TraversalCandidateType::Relay,
+                TraversalCandidateType::Host,
+                TraversalCandidateType::ServerReflexive,
+            ] {
+                super::validate_traversal_candidate_ip(candidate_type, endpoint.ip(), 0)
+                    .expect_err(&format!(
+                        "{embedded} must be refused at bundle parse as {candidate_type:?}"
+                    ));
+            }
+            super::validate_runtime_relay_candidate_endpoint(endpoint)
+                .expect_err("an IPv4-embedded IPv6 relay endpoint must be refused at runtime");
+        }
+        // The neighbouring native IPv6 space is untouched: just outside
+        // 64:ff9b::/96, outside the /48, and an ordinary global address.
+        for native in [
+            "[64:ff9a::1]:443",
+            "[64:ff9c::1]:443",
+            "[64:ff9b:2::1]:443",
+            "[2001:db8::1]:443",
+            "[2a00:1450:4001:80b::200e]:443",
+        ] {
+            let endpoint: SocketAddr = native.parse().expect("native addr");
+            super::validate_runtime_relay_candidate_endpoint(endpoint)
+                .unwrap_or_else(|err| panic!("{native} must stay acceptable: {err}"));
+            super::validate_traversal_candidate_ip(TraversalCandidateType::Relay, endpoint.ip(), 0)
+                .unwrap_or_else(|err| panic!("{native} must stay acceptable: {err:?}"));
+        }
+    }
+
+    /// Every form is refused by both validators, for every candidate type.
+    fn assert_candidates_refused(forms: &[&str]) {
+        for embedded in forms {
+            let endpoint: SocketAddr = embedded.parse().expect("embedded addr");
+            for candidate_type in [
+                TraversalCandidateType::Relay,
+                TraversalCandidateType::Host,
+                TraversalCandidateType::ServerReflexive,
+            ] {
+                super::validate_traversal_candidate_ip(candidate_type, endpoint.ip(), 0)
+                    .expect_err(&format!(
+                        "{embedded} must be refused at bundle parse as {candidate_type:?}"
+                    ));
+            }
+            super::validate_runtime_relay_candidate_endpoint(endpoint).expect_err(&format!(
+                "{embedded} must be refused as a runtime relay endpoint"
+            ));
+        }
+    }
+
+    /// MED-10, second half: 6to4 `2002::/16` carries the IPv4 address in bits
+    /// 16 to 47. MUTANT: drop the 6to4 range from
+    /// `is_ipv4_embedded_ipv6_special_form` and these pass through.
+    #[test]
+    fn six_to_four_candidate_addresses_are_refused() {
+        assert_candidates_refused(&[
+            // 6to4 of a private, a loopback and a public IPv4 address.
+            "[2002:a00:1::1]:443",
+            "[2002:7f00:1::1]:443",
+            "[2002:cb00:714d::1]:443",
+            // The edges of the /16.
+            "[2002::]:443",
+            "[2002:ffff:ffff:ffff:ffff:ffff:ffff:ffff]:443",
+        ]);
+    }
+
+    /// Teredo `2001:0000::/32` carries the server's and the client's IPv4
+    /// addresses. MUTANT: drop the Teredo range.
+    #[test]
+    fn teredo_candidate_addresses_are_refused() {
+        assert_candidates_refused(&[
+            // Teredo: server 65.54.227.120 (4136:e378), client obfuscated.
+            "[2001:0:4136:e378:8000:63bf:3fff:fdd2]:443",
+            "[2001:0:a00:1::1]:443",
+            // The edges of the /32.
+            "[2001::]:443",
+            "[2001:0:ffff:ffff:ffff:ffff:ffff:ffff]:443",
+        ]);
+    }
+
+    /// ISATAP carries the IPv4 address in the interface identifier
+    /// (`::5efe:a.b.c.d`, `::200:5efe:a.b.c.d`, and the same identifiers under
+    /// any prefix). MUTANT: drop either identifier form, or match it only
+    /// under the zero prefix.
+    #[test]
+    fn isatap_candidate_addresses_are_refused() {
+        assert_candidates_refused(&[
+            // The two interface-identifier forms under the zero prefix.
+            "[::5efe:10.0.0.1]:443",
+            "[::5efe:203.0.113.77]:443",
+            "[::200:5efe:10.0.0.1]:443",
+            "[::200:5efe:203.0.113.77]:443",
+            // ... and under a global prefix (the identifier is what marks it).
+            "[2a00:1450:4001:80b:0:5efe:a00:1]:443",
+            "[2a00:1450:4001:80b:200:5efe:cb00:714d]:443",
+        ]);
+    }
+
+    /// The tunnelling ranges are exact: ordinary public IPv6, the addresses
+    /// right outside each range and near-miss interface identifiers stay
+    /// acceptable.
+    #[test]
+    fn ordinary_public_ipv6_candidates_are_still_accepted_next_to_the_tunnelling_ranges() {
+        for native in [
+            "[2606:4700::1111]:443",
+            "[2a00:1450::1]:443",
+            "[2a00:1450:4001:80b::200e]:443",
+            // Just outside 2002::/16 and 2001:0000::/32.
+            "[2001:1::1]:443",
+            "[2003::1]:443",
+            "[2001:db8::1]:443",
+            // Interface identifiers that are not ISATAP's.
+            "[2a00:1450:4001:80b:1:5efe:a00:1]:443",
+            "[2a00:1450:4001:80b:0:5efd:a00:1]:443",
+            "[2a00:1450:4001:80b:100:5efe:a00:1]:443",
+        ] {
+            let endpoint: SocketAddr = native.parse().expect("native addr");
+            super::validate_runtime_relay_candidate_endpoint(endpoint)
+                .unwrap_or_else(|err| panic!("{native} must stay acceptable: {err}"));
+            super::validate_traversal_candidate_ip(TraversalCandidateType::Relay, endpoint.ip(), 0)
+                .unwrap_or_else(|err| panic!("{native} must stay acceptable: {err:?}"));
+        }
+    }
+
     #[test]
     fn runtime_relay_candidate_rejects_unsafe_transport_addresses() {
         for endpoint in [
@@ -43869,6 +45520,10 @@ mod lab_substrate_transit_wiring_tests {
     #[test]
     fn daemon_refuses_transit_on_blind_exit_and_on_an_egress_mismatch() {
         let dir = tempfile::tempdir().expect("tempdir");
+        // Mode set explicitly: under `umask 002` the tempdir is 0775 and the
+        // loader refuses it before the case under test is reached (F-12).
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))
+            .expect("chmod tempdir");
         let path = dir.path().join("substrate-transit");
         std::fs::write(&path, ATTESTATION).expect("write attestation");
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).expect("chmod");

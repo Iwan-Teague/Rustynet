@@ -1766,6 +1766,60 @@ mod tests {
 
     use super::*;
 
+    /// F-8 of the 41-patch review: the backend gate of patch 0017 was tested
+    /// as a function, but nothing checked that the stage RETURNS its outcome.
+    /// The stage body cannot be driven without guests, so this reads it: the
+    /// gate is called with the run's backend pin, its outcome is returned,
+    /// and that happens after the topology gate and before the first NAT
+    /// profile runs. MUTANT H17b (`let _ = outcome;` at the call site) now
+    /// fails here.
+    #[test]
+    fn the_scenario_stage_returns_the_backend_gate_outcome_before_any_profile_runs() {
+        // The implementation slice only: a search of the whole file would be
+        // satisfied by this test's own text.
+        let source = crate::vm_lab::implementation_source_slice(include_str!("cross_network.rs"))
+            .expect("cross_network.rs has an implementation slice");
+        let body = source
+            .split("\nfn run_ported_scenario_stage(")
+            .nth(1)
+            .and_then(|rest| rest.split("\nfn ").next())
+            .expect("run_ported_scenario_stage body");
+        // Whitespace-free, so line wrapping cannot change the match.
+        let compact: String = body.split_whitespace().collect();
+        let topology_at = compact
+            .find("prepare_scenario_stage(ctx,options,spec)")
+            .expect("the topology gate");
+        let gate_at = compact
+            .find(
+                "ifletSome(outcome)=cross_network_unprovable_on_pinned_backend(\
+                 ctx.linux_backend.as_deref(),has_linux_node,spec.name,){returnoutcome;}",
+            )
+            .expect("the backend gate is called with the run's pin and its outcome is returned");
+        let first_profile_at = compact
+            .find("for(idx,profile)inoptions.nat_profiles.iter().enumerate(){")
+            .expect("the profile loop");
+        assert!(
+            topology_at < gate_at && gate_at < first_profile_at,
+            "topology gate, then backend gate, then the profiles"
+        );
+        assert_eq!(
+            compact
+                .matches("cross_network_unprovable_on_pinned_backend(")
+                .count(),
+            1,
+            "one call site in the stage"
+        );
+        // The Linux-node input is computed from the adapters of this run.
+        assert!(
+            compact.contains(
+                "lethas_linux_node=ctx.assignments.iter().any(|assignment|{ctx.adapters\
+                 .get(assignment.alias.as_str()).is_some_and(|adapter|adapter.platform()==\
+                 VmGuestPlatform::Linux)});"
+            ),
+            "has_linux_node is derived from the run's adapters: {compact}"
+        );
+    }
+
     /// A run pinned to the kernel backend gets the typed, BLOCKING "not
     /// provable on this backend" outcome for a cross-network scenario: never
     /// a pass, never a skip. MUTANT: return `None` (run the scenario) or a

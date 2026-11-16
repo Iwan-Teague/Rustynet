@@ -25,6 +25,8 @@
 use crate::linux_dns_failclosed::{
     build_linux_dns_failclosed_report, collect_linux_dns_failclosed_snapshot,
 };
+#[cfg(target_os = "linux")]
+use crate::privileged_helper::PrivilegedCommandProgram;
 use serde::{Deserialize, Serialize};
 use std::fs;
 #[cfg(target_os = "linux")]
@@ -559,11 +561,12 @@ const LINUX_ROUTE_PROBE_DST: &str = "192.0.2.1";
 
 #[cfg(target_os = "linux")]
 fn run_ip_route(args: &[&str]) -> Result<String, String> {
-    let output = Command::new("/usr/sbin/ip")
+    let ip = PrivilegedCommandProgram::Ip
+        .resolve_binary()
+        .map_err(|err| format!("ip {} failed to start: {err}", args.join(" ")))?;
+    let output = Command::new(ip)
         .args(args)
         .output()
-        .or_else(|_| Command::new("/sbin/ip").args(args).output())
-        .or_else(|_| Command::new("ip").args(args).output())
         .map_err(|err| format!("ip {} failed to start: {err}", args.join(" ")))?;
     if !output.status.success() {
         return Err(format!(
@@ -981,6 +984,30 @@ table inet rustynet_g1 {
         );
         assert!(!leak_tcp.overall_ok);
         assert!(leak_tcp.tcp_response_received);
+    }
+
+    /// `run_ip_route` runs the `ip` program that the shared lookup resolves
+    /// and no other: whatever the resolved `ip` does with `-V` is exactly what
+    /// the route probe does. MUTANT: resolve the `nft` program instead and the
+    /// output (or the failure) differs from the resolved `ip`'s.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn run_ip_route_runs_the_resolved_ip_binary() {
+        let Ok(ip) = crate::privileged_helper::PrivilegedCommandProgram::Ip.resolve_binary() else {
+            eprintln!("skipping: no validated ip binary on this host");
+            return;
+        };
+        let direct = std::process::Command::new(&ip)
+            .arg("-V")
+            .output()
+            .expect("run the resolved ip");
+        match (direct.status.success(), super::run_ip_route(&["-V"])) {
+            (true, Ok(out)) => assert_eq!(out, String::from_utf8_lossy(&direct.stdout)),
+            (false, Err(_)) => {}
+            (ran, via) => panic!(
+                "run_ip_route must behave as the resolved ip does (direct ok={ran}, via run_ip_route={via:?})"
+            ),
+        }
     }
 
     #[test]

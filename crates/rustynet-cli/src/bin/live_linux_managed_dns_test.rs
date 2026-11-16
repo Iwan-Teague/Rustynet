@@ -7,10 +7,11 @@ use std::env;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::thread::sleep;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use live_lab_support::{
-    LiveLabContext, LiveLabPlatform, Logger, repo_root, shell_single_quote, write_secure_json,
+    LiveLabContext, LiveLabPlatform, Logger, bounded_parallel_map, first_error_in_order,
+    parallel_workers_for_hosts, repo_root, shell_single_quote, write_secure_json,
     write_secure_text,
 };
 use serde_json::json;
@@ -34,6 +35,16 @@ const REPLAY_PROBE_ALIAS: &str = "gatewayreplay";
 // glitches and slower-than-expected SSH restarts during the extended soak.
 const SOAK_SSH_RETRY_ATTEMPTS: u32 = 20;
 const SOAK_SSH_RETRY_SLEEP_SECS: u64 = 15;
+/// Convergence waits (`wait_for_dns_inspect_state`, `wait_for_daemon_socket`):
+/// 80 attempts x 500 ms is the SAME 40 s deadline as the former 20 x 2 s
+/// (pinned by a test); only the grain is finer, so a daemon that converged is
+/// noticed within half a second instead of up to two.
+const CONVERGENCE_POLL_ATTEMPTS: u32 = 80;
+const CONVERGENCE_POLL_INTERVAL: Duration = Duration::from_millis(500);
+/// Workers for the per-peer fan-outs (bundle install + stack restart, traversal
+/// re-push). Every item acts on a different guest; signer-side issuance stays
+/// serial (one issuer, one issue dir).
+const PEER_FANOUT_PARALLELISM: usize = 4;
 
 /// Canonical `install` argv for the `/etc/rustynet` config directory.
 ///
@@ -511,8 +522,8 @@ fn run() -> Result<(), String> {
         &config.client_host,
         config.platform,
         Some("valid"),
-        20,
-        2,
+        CONVERGENCE_POLL_ATTEMPTS,
+        CONVERGENCE_POLL_INTERVAL,
     )?;
     // Split-DNS / resolver-configuration inspection. Per-OS command:
     //   Linux   → `resolvectl status <iface>` (systemd-resolved)
@@ -583,102 +594,66 @@ fn run() -> Result<(), String> {
         dns_issue,
     };
 
-    let stale_case = exercise_invalid_bundle_case(
-        validation,
-        InvalidBundleCaseSpec {
-            bundle_local: &stale_bundle_local,
-            clear_watermark: true,
-            case_label: "stale",
-            expected_reason_fragments: &["stale"],
-        },
-    )?;
+    // The valid bundle is restored only where the NEXT case needs the daemon
+    // state a restore leaves behind (see `restore_needed_after_case`), and
+    // always after the last case. Each case installs its own invalid bundle
+    // and asserts its own fail-closed reason regardless.
+    let restore = || {
+        restore_valid_bundle_after_invalid_case(
+            validation,
+            RestoreValidBundleSpec {
+                valid_bundle_local: &valid_bundle_local,
+                output_name: "valid-restore.dns-zone",
+            },
+        )
+    };
 
-    restore_valid_bundle_after_invalid_case(
-        validation,
-        RestoreValidBundleSpec {
-            valid_bundle_local: &valid_bundle_local,
-            output_name: "valid-restore.dns-zone",
-        },
-    )?;
+    let stale_case =
+        exercise_invalid_bundle_case(validation, adversarial_case_spec(0, &stale_bundle_local))?;
+    // The replay case keeps the daemon's watermark, so it needs the one this
+    // restore writes: without it the replayed bundle would simply be accepted.
+    if restore_needed_after_case(0) {
+        restore()?;
+    }
 
-    let replay_case = exercise_invalid_bundle_case(
-        validation,
-        InvalidBundleCaseSpec {
-            bundle_local: &replay_bundle_local,
-            clear_watermark: false,
-            case_label: "replay",
-            expected_reason_fragments: &["replay detected"],
-        },
-    )?;
-    restore_valid_bundle_after_invalid_case(
-        validation,
-        RestoreValidBundleSpec {
-            valid_bundle_local: &valid_bundle_local,
-            output_name: "valid-restore.dns-zone",
-        },
-    )?;
+    let replay_case =
+        exercise_invalid_bundle_case(validation, adversarial_case_spec(1, &replay_bundle_local))?;
+    if restore_needed_after_case(1) {
+        restore()?;
+    }
 
-    let forged_case = exercise_invalid_bundle_case(
-        validation,
-        InvalidBundleCaseSpec {
-            bundle_local: &forged_bundle_local,
-            clear_watermark: true,
-            case_label: "forged",
-            expected_reason_fragments: &["signature verification failed"],
-        },
-    )?;
-    restore_valid_bundle_after_invalid_case(
-        validation,
-        RestoreValidBundleSpec {
-            valid_bundle_local: &valid_bundle_local,
-            output_name: "valid-restore.dns-zone",
-        },
-    )?;
+    let forged_case =
+        exercise_invalid_bundle_case(validation, adversarial_case_spec(2, &forged_bundle_local))?;
+    if restore_needed_after_case(2) {
+        restore()?;
+    }
 
-    let tampered_case = exercise_invalid_bundle_case(
-        validation,
-        InvalidBundleCaseSpec {
-            bundle_local: &tampered_bundle_local,
-            clear_watermark: true,
-            case_label: "tampered",
-            expected_reason_fragments: &["invalid format"],
-        },
-    )?;
-    restore_valid_bundle_after_invalid_case(
-        validation,
-        RestoreValidBundleSpec {
-            valid_bundle_local: &valid_bundle_local,
-            output_name: "valid-restore.dns-zone",
-        },
-    )?;
+    let tampered_case =
+        exercise_invalid_bundle_case(validation, adversarial_case_spec(3, &tampered_bundle_local))?;
+    if restore_needed_after_case(3) {
+        restore()?;
+    }
 
     let policy_invalid_case = exercise_invalid_bundle_case(
         validation,
-        InvalidBundleCaseSpec {
-            bundle_local: &policy_invalid_bundle_local,
-            clear_watermark: true,
-            case_label: "policy-invalid",
-            expected_reason_fragments: &["subject node id does not match local node"],
-        },
+        adversarial_case_spec(4, &policy_invalid_bundle_local),
     )?;
 
-    // Restore a fresh valid client bundle after the adversarial sequence.
-    restore_valid_bundle_after_invalid_case(
-        validation,
-        RestoreValidBundleSpec {
-            valid_bundle_local: &valid_bundle_local,
-            output_name: "valid-restore.dns-zone",
-        },
-    )?;
+    // Restore a fresh valid client bundle after the adversarial sequence, then
+    // prove it: `valid_bundle_restored` is read from this final convergence.
+    restore()?;
     let dns_inspect_restored = wait_for_dns_inspect_state(
         &ctx,
         &config.client_host,
         config.platform,
         Some("valid"),
-        20,
-        2,
+        CONVERGENCE_POLL_ATTEMPTS,
+        CONVERGENCE_POLL_INTERVAL,
     )?;
 
+    // Phase 1, serial: one issuer and one issue dir on the signer, so each
+    // peer's bundle is issued and fetched here, one after the other.
+    let mut staged_peers: Vec<StagedPeerBundle> = Vec::new();
     for (node_id, host) in managed_dns_distribution_targets(&host_by_node, &config.client_host) {
         let node_platform = platform_by_node
             .get(&node_id)
@@ -748,21 +723,34 @@ fn run() -> Result<(), String> {
         logger.line(
             format!("[managed-dns] propagating valid managed DNS bundle to {host}").as_str(),
         )?;
-        install_dns_bundle(
-            &ctx,
-            &host,
-            node_platform,
-            &verifier_local,
-            &peer_bundle_local,
-        )?;
-        if host == config.client_host {
-            continue;
-        }
-        if host == config.signer_host {
-            refresh_signer_trust_evidence(&ctx, &host)?;
-        }
-        restart_managed_dns_stack(&ctx, &host, node_platform)?;
+        staged_peers.push(StagedPeerBundle {
+            host,
+            platform: node_platform,
+            bundle_local: peer_bundle_local,
+        });
     }
+    // Phase 2, parallel: each peer's install and stack restart touch only that
+    // peer's guest, so they run on a bounded pool. The first failure in node
+    // order is the failure, exactly the error the serial loop stopped on.
+    let staged_hosts: Vec<&str> = staged_peers.iter().map(|peer| peer.host.as_str()).collect();
+    let results = bounded_parallel_map(
+        &staged_peers,
+        parallel_workers_for_hosts(&staged_hosts, PEER_FANOUT_PARALLELISM),
+        |peer| -> Result<(), String> {
+            install_dns_bundle(
+                &ctx,
+                &peer.host,
+                peer.platform,
+                &verifier_local,
+                &peer.bundle_local,
+            )?;
+            if peer.host == config.signer_host {
+                refresh_signer_trust_evidence(&ctx, &peer.host)?;
+            }
+            restart_managed_dns_stack(&ctx, &peer.host, peer.platform)
+        },
+    );
+    first_error_in_order(results)?;
 
     let check_zone_issue_verify = "pass";
     let mut check_dns_inspect_valid = "fail";
@@ -1121,6 +1109,14 @@ struct DnsBundleCaptureSpec<'a> {
     bundle_local: &'a Path,
 }
 
+/// A peer whose valid bundle has been issued and fetched, ready to install.
+#[derive(Debug, Clone)]
+struct StagedPeerBundle {
+    host: String,
+    platform: live_lab_support::LiveLabPlatform,
+    bundle_local: PathBuf,
+}
+
 #[derive(Debug, Clone, Copy)]
 struct ManagedDnsValidationContext<'a> {
     logger: &'a Logger,
@@ -1145,6 +1141,73 @@ struct InvalidBundleCaseSpec<'a> {
 struct RestoreValidBundleSpec<'a> {
     valid_bundle_local: &'a Path,
     output_name: &'a str,
+}
+
+/// One adversarial case: what it asserts and what it does to the daemon's
+/// DNS-zone watermark before the daemon starts with the case's bundle.
+#[derive(Debug, Clone, Copy)]
+struct AdversarialCase {
+    label: &'static str,
+    clear_watermark: bool,
+    expected_reason_fragments: &'static [&'static str],
+}
+
+/// The five adversarial cases, in execution order. This table is the single
+/// source of both each case's spec and the restore decision, so the two cannot
+/// drift apart.
+const ADVERSARIAL_CASES: [AdversarialCase; 5] = [
+    AdversarialCase {
+        label: "stale",
+        clear_watermark: true,
+        expected_reason_fragments: &["stale"],
+    },
+    AdversarialCase {
+        label: "replay",
+        clear_watermark: false,
+        expected_reason_fragments: &["replay detected"],
+    },
+    AdversarialCase {
+        label: "forged",
+        clear_watermark: true,
+        expected_reason_fragments: &["signature verification failed"],
+    },
+    AdversarialCase {
+        label: "tampered",
+        clear_watermark: true,
+        expected_reason_fragments: &["invalid format"],
+    },
+    AdversarialCase {
+        label: "policy-invalid",
+        clear_watermark: true,
+        expected_reason_fragments: &["subject node id does not match local node"],
+    },
+];
+
+fn adversarial_case_spec(index: usize, bundle_local: &Path) -> InvalidBundleCaseSpec<'_> {
+    let case = &ADVERSARIAL_CASES[index];
+    InvalidBundleCaseSpec {
+        bundle_local,
+        clear_watermark: case.clear_watermark,
+        case_label: case.label,
+        expected_reason_fragments: case.expected_reason_fragments,
+    }
+}
+
+/// Whether the valid bundle must be restored after case `index`.
+///
+/// A case that CLEARS the watermark is independent of the daemon's prior state:
+/// the daemon rejects stale, forged, malformed and wrong-subject bundles before
+/// it ever compares watermarks (`load_dns_zone_bundle`), and each case installs
+/// its own bundle and restarts the whole stack. The one case that KEEPS the
+/// watermark (replay) is rejected only because a previous valid bundle left a
+/// newer watermark behind, so the restore that writes it must run first. The
+/// end of the sequence always restores: the client must finish on a valid
+/// bundle, and `valid_bundle_restored` is proven from that final state.
+fn restore_needed_after_case(index: usize) -> bool {
+    match ADVERSARIAL_CASES.get(index + 1) {
+        Some(next) => !next.clear_watermark,
+        None => true,
+    }
 }
 
 fn issue_dns_bundle(issue: DnsIssueContext<'_>, bundle: DnsBundleSpec<'_>) -> Result<(), String> {
@@ -1315,6 +1378,7 @@ fn refresh_traversal_bundles(
                 TRAVERSAL_PUB_REMOTE,
                 &traversal_pub_local,
             )?;
+            let mut linux_peers: Vec<(String, String)> = Vec::new();
             for (node_id, host) in sorted_node_host_pairs(host_by_node) {
                 let node_platform = platform_by_node.get(&node_id).copied().ok_or_else(|| {
                     format!("missing platform mapping for traversal node {node_id}")
@@ -1333,16 +1397,29 @@ fn refresh_traversal_bundles(
                     ))?;
                     continue;
                 }
-                let traversal_remote = traversal_bundle_remote_path(node_id.as_str());
-                let traversal_local = workspace.join(format!("traversal-{node_id}.bundle"));
-                capture_remote_text(
-                    ctx,
-                    &config.signer_host,
-                    traversal_remote.as_str(),
-                    &traversal_local,
-                )?;
-                install_traversal_bundle(ctx, &host, &traversal_pub_local, &traversal_local)?;
+                linux_peers.push((node_id, host));
             }
+            // The signer issued every bundle above; fetching one and installing
+            // it on its peer touches only that peer and a per-node local file,
+            // so the per-peer re-push runs on a bounded pool. The first failure
+            // in node order fails the whole attempt, as the serial loop did.
+            let peer_hosts: Vec<&str> = linux_peers.iter().map(|(_, host)| host.as_str()).collect();
+            let results = bounded_parallel_map(
+                &linux_peers,
+                parallel_workers_for_hosts(&peer_hosts, PEER_FANOUT_PARALLELISM),
+                |(node_id, host)| -> Result<(), String> {
+                    let traversal_remote = traversal_bundle_remote_path(node_id.as_str());
+                    let traversal_local = workspace.join(format!("traversal-{node_id}.bundle"));
+                    capture_remote_text(
+                        ctx,
+                        &config.signer_host,
+                        traversal_remote.as_str(),
+                        &traversal_local,
+                    )?;
+                    install_traversal_bundle(ctx, host, &traversal_pub_local, &traversal_local)
+                },
+            );
+            first_error_in_order(results)?;
             ctx.run_root_allow_failure(&config.signer_host, &["rm", "-rf", TRAVERSAL_ISSUE_DIR])?;
             Ok(())
         },
@@ -1530,7 +1607,12 @@ fn restart_managed_dns_stack(
         2,
     )?;
     start_rustynetd_with_reset(ctx, client_host, platform, 5, 2)?;
-    ctx.wait_for_daemon_socket(client_host, "/run/rustynet/rustynetd.sock", 20, 2)?;
+    ctx.wait_for_daemon_socket_with_interval(
+        client_host,
+        "/run/rustynet/rustynetd.sock",
+        CONVERGENCE_POLL_ATTEMPTS,
+        CONVERGENCE_POLL_INTERVAL,
+    )?;
     ctx.retry_root(
         client_host,
         &[
@@ -1563,7 +1645,14 @@ fn restart_managed_dns_stack(
         15,
         2,
     )?;
-    wait_for_dns_inspect_state(ctx, client_host, platform, Some("valid"), 20, 2)?;
+    wait_for_dns_inspect_state(
+        ctx,
+        client_host,
+        platform,
+        Some("valid"),
+        CONVERGENCE_POLL_ATTEMPTS,
+        CONVERGENCE_POLL_INTERVAL,
+    )?;
     Ok(())
 }
 
@@ -1584,7 +1673,12 @@ fn restart_managed_dns_stack_macos(
     macos_await_launchd_active(ctx, client_host, DaemonUnit::PrivilegedHelper, 15, 2)?;
     start_rustynetd_with_reset(ctx, client_host, platform, 5, 2)?;
     let socket_path = daemon_socket_path(platform)?;
-    ctx.wait_for_daemon_socket(client_host, socket_path, 20, 2)?;
+    ctx.wait_for_daemon_socket_with_interval(
+        client_host,
+        socket_path,
+        CONVERGENCE_POLL_ATTEMPTS,
+        CONVERGENCE_POLL_INTERVAL,
+    )?;
     let socket_env = daemon_socket_env(platform)?;
     ctx.retry_root(
         client_host,
@@ -1593,7 +1687,14 @@ fn restart_managed_dns_stack_macos(
         2,
     )?;
     macos_await_launchd_active(ctx, client_host, DaemonUnit::Daemon, 15, 2)?;
-    wait_for_dns_inspect_state(ctx, client_host, platform, Some("valid"), 20, 2)?;
+    wait_for_dns_inspect_state(
+        ctx,
+        client_host,
+        platform,
+        Some("valid"),
+        CONVERGENCE_POLL_ATTEMPTS,
+        CONVERGENCE_POLL_INTERVAL,
+    )?;
     Ok(())
 }
 
@@ -2029,8 +2130,20 @@ fn restart_managed_dns_stack_allow_invalid_dns(
             systemd_unit_name(DaemonUnit::ManagedDns),
         ],
     )?;
-    ctx.wait_for_daemon_socket(client_host, "/run/rustynet/rustynetd.sock", 20, 2)?;
-    wait_for_dns_inspect_state(ctx, client_host, platform, None, 20, 2)
+    ctx.wait_for_daemon_socket_with_interval(
+        client_host,
+        "/run/rustynet/rustynetd.sock",
+        CONVERGENCE_POLL_ATTEMPTS,
+        CONVERGENCE_POLL_INTERVAL,
+    )?;
+    wait_for_dns_inspect_state(
+        ctx,
+        client_host,
+        platform,
+        None,
+        CONVERGENCE_POLL_ATTEMPTS,
+        CONVERGENCE_POLL_INTERVAL,
+    )
 }
 
 /// macOS arm of `restart_managed_dns_stack_allow_invalid_dns`: same allow-
@@ -2051,8 +2164,20 @@ fn restart_managed_dns_stack_allow_invalid_dns_macos(
         &["/bin/launchctl", "kickstart", "-k", daemon_target.as_str()],
     );
     let socket_path = daemon_socket_path(platform)?;
-    ctx.wait_for_daemon_socket(client_host, socket_path, 20, 2)?;
-    wait_for_dns_inspect_state(ctx, client_host, platform, None, 20, 2)
+    ctx.wait_for_daemon_socket_with_interval(
+        client_host,
+        socket_path,
+        CONVERGENCE_POLL_ATTEMPTS,
+        CONVERGENCE_POLL_INTERVAL,
+    )?;
+    wait_for_dns_inspect_state(
+        ctx,
+        client_host,
+        platform,
+        None,
+        CONVERGENCE_POLL_ATTEMPTS,
+        CONVERGENCE_POLL_INTERVAL,
+    )
 }
 
 fn restore_valid_bundle_after_invalid_case(
@@ -2141,34 +2266,71 @@ fn wait_for_dns_inspect_state(
     platform: live_lab_support::LiveLabPlatform,
     expected_state: Option<&str>,
     attempts: u32,
-    sleep_secs: u64,
+    interval: Duration,
 ) -> Result<String, String> {
     let socket_env = daemon_socket_env(platform)?;
+    match poll_until_ready(
+        attempts,
+        interval,
+        sleep,
+        || {
+            ctx.capture_root_allow_failure_with_retry(
+                client_host,
+                &["env", socket_env.as_str(), RUSTYNET_CLI, "dns", "inspect"],
+                SOAK_SSH_RETRY_ATTEMPTS,
+                SOAK_SSH_RETRY_SLEEP_SECS,
+            )
+        },
+        |output| {
+            dns_inspect_readback_ready(output)
+                && dns_inspect_matches_expected_state(output, expected_state)
+        },
+    ) {
+        Ok(output) => Ok(output),
+        Err(PollFailure::Probe(err)) => Err(err),
+        Err(PollFailure::Exhausted(last_output)) => Err(format!(
+            "managed DNS inspect did not converge on {client_host}: {}",
+            last_output
+                .map(|output| output.trim().to_owned())
+                .filter(|output| !output.is_empty())
+                .unwrap_or_else(|| "empty output".to_owned())
+        )),
+    }
+}
+
+/// Why a [`poll_until_ready`] wait ended without an accepted output.
+#[derive(Debug, PartialEq, Eq)]
+enum PollFailure {
+    /// The probe itself failed; the wait stops at once (the caller's `?`).
+    Probe(String),
+    /// Every attempt ran and none was accepted; carries the last output.
+    Exhausted(Option<String>),
+}
+
+/// The wait loop behind `wait_for_dns_inspect_state`, with the sleep, the probe
+/// and the acceptance test injected so the deadline arithmetic and the exit
+/// conditions are unit-tested without a guest. Probes up to `attempts` times,
+/// sleeping `interval` BETWEEN attempts only (never after the last), and
+/// returns the first accepted output.
+fn poll_until_ready(
+    attempts: u32,
+    interval: Duration,
+    mut sleep: impl FnMut(Duration),
+    mut probe: impl FnMut() -> Result<String, String>,
+    ready: impl Fn(&str) -> bool,
+) -> Result<String, PollFailure> {
     let mut last_output = None;
     for attempt in 1..=attempts {
-        let output = ctx.capture_root_allow_failure_with_retry(
-            client_host,
-            &["env", socket_env.as_str(), RUSTYNET_CLI, "dns", "inspect"],
-            SOAK_SSH_RETRY_ATTEMPTS,
-            SOAK_SSH_RETRY_SLEEP_SECS,
-        )?;
-        if dns_inspect_readback_ready(output.as_str())
-            && dns_inspect_matches_expected_state(output.as_str(), expected_state)
-        {
+        let output = probe().map_err(PollFailure::Probe)?;
+        if ready(output.as_str()) {
             return Ok(output);
         }
         last_output = Some(output);
         if attempt < attempts {
-            sleep(std::time::Duration::from_secs(sleep_secs));
+            sleep(interval);
         }
     }
-    Err(format!(
-        "managed DNS inspect did not converge on {client_host}: {}",
-        last_output
-            .map(|output| output.trim().to_owned())
-            .filter(|output| !output.is_empty())
-            .unwrap_or_else(|| "empty output".to_owned())
-    ))
+    Err(PollFailure::Exhausted(last_output))
 }
 
 fn dns_inspect_readback_ready(output: &str) -> bool {
@@ -3240,6 +3402,11 @@ fn print_usage() {
 mod tests {
     use super::live_lab_support::LiveLabPlatform;
     use super::{
+        ADVERSARIAL_CASES, CONVERGENCE_POLL_ATTEMPTS, CONVERGENCE_POLL_INTERVAL, Duration,
+        PEER_FANOUT_PARALLELISM, PollFailure, adversarial_case_spec, poll_until_ready,
+        restore_needed_after_case,
+    };
+    use super::{
         Config, DaemonUnit, ManagedDnsRecordTemplate, ManagedPeerSpec, assignment_bundle_path,
         daemon_socket_env, daemon_socket_path, dns_bundle_install_spec,
         dns_inspect_matches_expected_state, dns_inspect_readback_ready, dns_query_failed_closed,
@@ -4059,5 +4226,277 @@ com.rustynet.daemon = {
         ));
         // Empty (service absent) fails closed.
         assert!(!managed_dns_service_active(LiveLabPlatform::Windows, ""));
+    }
+
+    // ── B2 patch 0303: restore once, finer polls at the same deadline,
+    //    per-peer fan-out ────────────────────────────────────────────────────
+
+    /// The production half of this file; the run() wiring needs live guests, so
+    /// it is pinned by source the way this repo pins other live-only wiring.
+    fn production_source() -> &'static str {
+        let source = include_str!("live_linux_managed_dns_test.rs");
+        &source[..source
+            .find("#[cfg(test)]\nmod tests {")
+            .expect("the test module marker exists")]
+    }
+
+    /// The convergence deadline is the SAME 40 s the former 20 x 2 s gave, at a
+    /// finer grain. MUTATIONS caught: a shorter attempt budget (a slow-starting
+    /// daemon would fail), a coarser or finer interval without the budget.
+    #[test]
+    fn the_convergence_deadline_is_still_forty_seconds_at_a_half_second_grain() {
+        assert_eq!(CONVERGENCE_POLL_INTERVAL, Duration::from_millis(500));
+        assert_eq!(
+            CONVERGENCE_POLL_INTERVAL * CONVERGENCE_POLL_ATTEMPTS,
+            Duration::from_secs(40)
+        );
+    }
+
+    /// No call site may keep the old whole-second 20 x 2 budget, and every
+    /// convergence wait names the shared constants. MUTATION caught: a call
+    /// site left (or put back) on the old grain.
+    #[test]
+    fn every_convergence_wait_uses_the_shared_budget() {
+        let source = production_source();
+        assert!(!source.contains("20, 2)"), "an old-grain wait remains");
+        assert!(
+            !source.contains("        20,\n        2,\n"),
+            "an old-grain wait remains"
+        );
+        assert_eq!(
+            source.matches("CONVERGENCE_POLL_ATTEMPTS,").count(),
+            // 2 in run(), 4 stack restarts, 4 socket waits (the socket waits
+            // pass the attempts on their own line too).
+            10,
+            "every wait_for_dns_inspect_state / wait_for_daemon_socket call"
+        );
+        assert!(source.contains("wait_for_daemon_socket_with_interval("));
+        assert!(!source.contains(".wait_for_daemon_socket("));
+    }
+
+    /// The first accepted probe ends the wait; sleeps happen between attempts
+    /// only. MUTATIONS caught: probing past the success, sleeping first/last.
+    #[test]
+    fn poll_returns_the_first_accepted_output_and_sleeps_between_attempts_only() {
+        let mut sleeps = Vec::new();
+        let mut answers = ["booting", "booting", "state=valid", "never read"].into_iter();
+        let result = poll_until_ready(
+            CONVERGENCE_POLL_ATTEMPTS,
+            CONVERGENCE_POLL_INTERVAL,
+            |slept| sleeps.push(slept),
+            || Ok(answers.next().expect("answer").to_owned()),
+            |output| output.contains("state=valid"),
+        );
+        assert_eq!(result, Ok("state=valid".to_owned()));
+        assert_eq!(sleeps, vec![CONVERGENCE_POLL_INTERVAL; 2]);
+        assert_eq!(answers.next(), Some("never read"), "no probe after success");
+    }
+
+    /// Never accepted: every attempt runs, the sleeps total the old ceiling or
+    /// more, none follows the last attempt, and the failure carries the last
+    /// output. MUTATIONS caught: success on exhaustion, a shorter budget, a
+    /// sleep after the last attempt, dropping the last output.
+    #[test]
+    fn a_wait_that_never_converges_uses_the_whole_budget_and_reports_the_last_output() {
+        let mut probes = 0u32;
+        let mut slept = Duration::ZERO;
+        let mut sleeps = 0u32;
+        let result = poll_until_ready(
+            CONVERGENCE_POLL_ATTEMPTS,
+            CONVERGENCE_POLL_INTERVAL,
+            |d| {
+                slept += d;
+                sleeps += 1;
+            },
+            || {
+                probes += 1;
+                Ok(format!("state=invalid probe={probes}"))
+            },
+            |output| output.contains("state=valid"),
+        );
+        assert_eq!(
+            result,
+            Err(PollFailure::Exhausted(Some(format!(
+                "state=invalid probe={CONVERGENCE_POLL_ATTEMPTS}"
+            ))))
+        );
+        assert_eq!(probes, CONVERGENCE_POLL_ATTEMPTS);
+        assert_eq!(
+            sleeps,
+            CONVERGENCE_POLL_ATTEMPTS - 1,
+            "between attempts only"
+        );
+        assert!(
+            slept >= Duration::from_secs(38),
+            "never a shorter total wait than the former 19 sleeps x 2 s: {slept:?}"
+        );
+    }
+
+    /// A probe error stops the wait at once (the caller's `?`), and a zero
+    /// budget still fails closed. MUTATIONS caught: swallowing probe errors.
+    #[test]
+    fn a_probe_error_stops_the_wait_and_a_zero_budget_fails_closed() {
+        let mut probes = 0u32;
+        let result = poll_until_ready(
+            CONVERGENCE_POLL_ATTEMPTS,
+            CONVERGENCE_POLL_INTERVAL,
+            |_| {},
+            || {
+                probes += 1;
+                Err("ssh transport failed".to_owned())
+            },
+            |_| true,
+        );
+        assert_eq!(
+            result,
+            Err(PollFailure::Probe("ssh transport failed".to_owned()))
+        );
+        assert_eq!(probes, 1);
+        assert_eq!(
+            poll_until_ready(
+                0,
+                CONVERGENCE_POLL_INTERVAL,
+                |_| {},
+                || Ok("x".to_owned()),
+                |_| true
+            ),
+            Err(PollFailure::Exhausted(None))
+        );
+    }
+
+    /// Every adversarial case still runs, in the old order, with its own
+    /// watermark handling and its own fail-closed reason. MUTATIONS caught:
+    /// dropping or reordering a case, weakening or changing an expected reason.
+    #[test]
+    fn the_five_adversarial_cases_keep_their_order_flags_and_reasons() {
+        let table: Vec<(&str, bool, &[&str])> = ADVERSARIAL_CASES
+            .iter()
+            .map(|c| (c.label, c.clear_watermark, c.expected_reason_fragments))
+            .collect();
+        assert_eq!(
+            table,
+            vec![
+                ("stale", true, &["stale"][..]),
+                ("replay", false, &["replay detected"][..]),
+                ("forged", true, &["signature verification failed"][..]),
+                ("tampered", true, &["invalid format"][..]),
+                (
+                    "policy-invalid",
+                    true,
+                    &["subject node id does not match local node"][..]
+                ),
+            ]
+        );
+        for (index, case) in ADVERSARIAL_CASES.iter().enumerate() {
+            let spec = adversarial_case_spec(index, Path::new("/tmp/bundle"));
+            assert_eq!(spec.case_label, case.label);
+            assert_eq!(spec.clear_watermark, case.clear_watermark);
+            assert_eq!(
+                spec.expected_reason_fragments,
+                case.expected_reason_fragments
+            );
+            assert_eq!(spec.bundle_local, Path::new("/tmp/bundle"));
+        }
+    }
+
+    /// The valid bundle is restored after the stale case (the replay case needs
+    /// the watermark that restore writes) and after the last case, and nowhere
+    /// else. MUTATIONS caught: restoring after every case (the saving is lost),
+    /// dropping the restore the replay case depends on, dropping the final one.
+    #[test]
+    fn the_valid_bundle_is_restored_only_where_the_next_case_needs_it_and_at_the_end() {
+        let decisions: Vec<bool> = (0..ADVERSARIAL_CASES.len())
+            .map(restore_needed_after_case)
+            .collect();
+        assert_eq!(decisions, vec![true, false, false, false, true]);
+        // The rule behind it, derived from the table: a case that keeps the
+        // watermark must be preceded by a restore; the sequence ends restored.
+        for (index, case) in ADVERSARIAL_CASES.iter().enumerate() {
+            if !case.clear_watermark && index > 0 {
+                assert!(
+                    restore_needed_after_case(index - 1),
+                    "{} keeps the watermark, so a restore must precede it",
+                    case.label
+                );
+            }
+        }
+        assert!(restore_needed_after_case(ADVERSARIAL_CASES.len() - 1));
+    }
+
+    /// run() wiring: four guarded restores plus one UNCONDITIONAL final restore,
+    /// and `valid_bundle_restored` is read from the final valid-state wait that
+    /// follows it. MUTATIONS caught: removing the final restore or its wait,
+    /// reading the verdict from anything else.
+    #[test]
+    fn the_final_restore_and_its_valid_state_wait_still_prove_valid_bundle_restored() {
+        let source = production_source();
+        assert_eq!(source.matches("restore()?;").count(), 5);
+        assert_eq!(source.matches("if restore_needed_after_case(").count(), 4);
+        let last_case = source
+            .find("adversarial_case_spec(4, &policy_invalid_bundle_local)")
+            .expect("the last case runs");
+        let tail = &source[last_case..];
+        let final_restore = tail
+            .find("    restore()?;\n    let dns_inspect_restored = wait_for_dns_inspect_state(")
+            .expect("the final restore is unconditional and followed by the valid-state wait");
+        let wait = &tail[final_restore..];
+        assert!(
+            wait.contains("Some(\"valid\"),\n        CONVERGENCE_POLL_ATTEMPTS,"),
+            "the final wait must demand the valid state on the full budget"
+        );
+        assert!(
+            source.contains("if dns_inspect_restored.contains(\"dns inspect: state=valid\") {\n        check_valid_bundle_restored = \"pass\";"),
+            "the verdict is read from the final wait's output"
+        );
+    }
+
+    /// Fan-out wiring: signer-side issuance stays serial (it is outside the
+    /// parallel closure and before it), the per-peer install+restart and the
+    /// traversal re-push go through the bounded pool, and a shared host forces
+    /// the pool serial. MUTATIONS caught: moving issuance into the closure,
+    /// dropping the host guard, dropping the first-failure collapse, a pool
+    /// width of 1 (the fan-out silently serial again).
+    #[test]
+    fn peer_fan_out_keeps_issuance_serial_and_collapses_to_the_first_failure() {
+        assert!(
+            (2..=8).contains(&PEER_FANOUT_PARALLELISM),
+            "the per-peer fan-out must be concurrent at all, and bounded"
+        );
+        let source = production_source();
+        let pool = source
+            .find("bounded_parallel_map(\n        &staged_peers,")
+            .expect("the propagation loop fans out over the staged peers");
+        let issue = source
+            .rfind("issue_dns_bundle(\n            dns_issue,\n            DnsBundleSpec {\n                subject_node_id: &node_id,")
+            .expect("the per-peer issuance exists");
+        assert!(
+            issue < pool,
+            "issuance must finish before the parallel phase"
+        );
+        let closure_end = pool
+            + source[pool..]
+                .find("first_error_in_order(results)?;")
+                .expect("collapse");
+        let closure = &source[pool..closure_end];
+        assert!(
+            !closure.contains("issue_dns_bundle("),
+            "issuance must not run in parallel"
+        );
+        assert!(closure.contains("install_dns_bundle("));
+        assert!(closure.contains("restart_managed_dns_stack("));
+        assert!(closure.contains("refresh_signer_trust_evidence("));
+        assert_eq!(source.matches("first_error_in_order(results)?;").count(), 2);
+        assert_eq!(
+            source.matches("parallel_workers_for_hosts(").count(),
+            2,
+            "both fan-outs go through the shared-host guard"
+        );
+        let traversal = source
+            .find("fn refresh_traversal_bundles(")
+            .expect("traversal refresh exists");
+        assert!(
+            source[traversal..].contains("&linux_peers,"),
+            "the traversal re-push fans out over the Linux peers"
+        );
     }
 }

@@ -31,6 +31,7 @@ fn make_test_config(dir: &std::path::Path) -> DaemonConfig {
         membership_log_path: dir.join("membership.log"),
         membership_watermark_path: dir.join("membership.watermark"),
         gossip_watermark_path: None,
+        local_relay_bypass: None,
         gossip_signing_secret_path: None,
         gossip_signing_secret_passphrase_path: None,
         enrollment_secret_path: None,

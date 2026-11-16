@@ -1045,10 +1045,10 @@ pub(crate) fn write_rust_native_failure_digest(
     let failed_stages = stages
         .iter()
         .filter(|stage| {
-            matches!(
-                stage.get("status").and_then(Value::as_str),
-                Some("fail" | "not_proven")
-            )
+            stage
+                .get("status")
+                .and_then(Value::as_str)
+                .is_some_and(crate::live_lab_run_matrix::is_blocking_non_pass_status)
         })
         .cloned()
         .collect::<Vec<_>>();
@@ -1117,7 +1117,7 @@ pub(crate) fn write_rust_native_failure_digest(
     // `fail`, the recorded reason code and detail for a `not_proven`.
     if let Some(first) = records
         .iter()
-        .find(|record| crate::live_lab_run_matrix::is_failure_status(&record.status))
+        .find(|record| crate::live_lab_run_matrix::is_blocking_non_pass_status(&record.status))
     {
         lines.push(format!("- first_failed_stage: `{}`", first.name));
         lines.push(format!("- status: `{}`", first.status));

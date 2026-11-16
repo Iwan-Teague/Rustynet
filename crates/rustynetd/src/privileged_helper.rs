@@ -88,6 +88,10 @@ pub const DEFAULT_PRIVILEGED_HELPER_SOCKET_PATH: &str = DEFAULT_WINDOWS_PRIVILEG
 /// timeout, its write timeout, and the `run_privileged_subprocess` execution
 /// watchdog in `handle_request_with_timeout`. So the worst case a well-behaved
 /// client must wait for a response is bounded by this value plus the write.
+/// An in-helper builtin that runs external tools (the protected-DNS floor, the
+/// conntrack flush, the pf load, the firewalld bus calls) gets the same value
+/// as ONE budget for all its tool runs; only the helper-less direct path, which
+/// has no request to take a budget from, supplies this default itself.
 /// The exec path additionally bounds its post-exit pipe drain with a fixed
 /// deadline (`SUBPROCESS_DRAIN_DEADLINE`), so the exec worst case grows by
 /// that deadline.
@@ -440,7 +444,7 @@ impl PrivilegedCommandProgram {
     }
 
     #[cfg(not(windows))]
-    fn resolve_binary(self) -> Result<PathBuf, String> {
+    pub(crate) fn resolve_binary(self) -> Result<PathBuf, String> {
         if self.is_builtin() {
             return Err(format!(
                 "{self} is an in-helper builtin and has no external binary to execute"
@@ -887,8 +891,7 @@ pub fn run_privileged_helper(config: PrivilegedHelperConfig) -> Result<(), Strin
                 .set_write_timeout(Some(config.io_timeout))
                 .map_err(|err| format!("set privileged helper write-timeout failed: {err}"))?;
 
-            let authorized =
-                peer_uid(&stream).is_some_and(|uid| uid == config.allowed_uid || uid == 0);
+            let authorized = peer_is_authorized(peer_uid(&stream), config.allowed_uid);
             if !authorized {
                 let _ = write_response(
                     &mut stream,
@@ -1373,7 +1376,7 @@ fn handle_request_with_timeout(request: HelperRequest, timeout: Duration) -> Hel
     // their in-process handler after the same allowlist validation as every
     // exec'd command.
     if program.is_builtin() {
-        return match execute_builtin(program, &args) {
+        return match execute_builtin(program, &args, timeout) {
             Ok(output) => builtin_success_response(output),
             Err(err) => HelperResponse::error(err),
         };
@@ -1404,6 +1407,7 @@ fn handle_request_with_timeout(request: HelperRequest, timeout: Duration) -> Hel
 fn execute_builtin(
     program: PrivilegedCommandProgram,
     args: &[&str],
+    timeout: Duration,
 ) -> Result<PrivilegedCommandOutput, String> {
     match program {
         PrivilegedCommandProgram::DnsFailclosedFile => {
@@ -1427,13 +1431,15 @@ fn execute_builtin(
                 }
             })
         }
-        PrivilegedCommandProgram::MacosPfLoad => execute_macos_pf_load(args),
+        PrivilegedCommandProgram::MacosPfLoad => execute_macos_pf_load(args, timeout),
         #[cfg(not(windows))]
-        PrivilegedCommandProgram::LinuxConntrackFlush => execute_linux_conntrack_flush(args),
+        PrivilegedCommandProgram::LinuxConntrackFlush => {
+            execute_linux_conntrack_flush(args, timeout)
+        }
         #[cfg(not(windows))]
-        PrivilegedCommandProgram::ProtectedDnsFloor => execute_protected_dns_floor(args),
+        PrivilegedCommandProgram::ProtectedDnsFloor => execute_protected_dns_floor(args, timeout),
         #[cfg(not(windows))]
-        PrivilegedCommandProgram::LinuxFirewalldZone => execute_linux_firewalld_zone(args),
+        PrivilegedCommandProgram::LinuxFirewalldZone => execute_linux_firewalld_zone(args, timeout),
         PrivilegedCommandProgram::TerminateWireguardGo => {
             crate::wireguard_go_terminate::execute_terminate_wireguard_go(args)
         }
@@ -1468,11 +1474,14 @@ fn builtin_success_response(output: PrivilegedCommandOutput) -> HelperResponse {
 /// to a ROOT-OWNED temp in a root-only directory, and load it with `pfctl`.
 /// Nothing the daemon supplied — rule text, file path, or anchor — reaches
 /// `pfctl`.
-fn execute_macos_pf_load(args: &[&str]) -> Result<PrivilegedCommandOutput, String> {
+fn execute_macos_pf_load(
+    args: &[&str],
+    timeout: Duration,
+) -> Result<PrivilegedCommandOutput, String> {
     let spec = crate::macos_pf_load_spec::MacosPfLoadSpec::decode(args)?;
     let anchor = spec.anchor_name();
     let rules = spec.render()?;
-    load_macos_pf_anchor(&anchor, &rules)?;
+    load_macos_pf_anchor_with_timeout(&anchor, &rules, timeout)?;
     Ok(PrivilegedCommandOutput {
         status: 0,
         stdout: String::new(),
@@ -1501,13 +1510,18 @@ fn execute_macos_pf_load(args: &[&str]) -> Result<PrivilegedCommandOutput, Strin
 /// bound. The zone is always the empty string, which firewalld resolves to the
 /// effective default zone server-side, so no zone name is expressible at all.
 #[cfg(not(windows))]
-fn execute_linux_firewalld_zone(args: &[&str]) -> Result<PrivilegedCommandOutput, String> {
+fn execute_linux_firewalld_zone(
+    args: &[&str],
+    timeout: Duration,
+) -> Result<PrivilegedCommandOutput, String> {
     use crate::linux_firewalld_zone::{
         FirewalldPosture, FirewalldPresence, FirewalldZoneOp, FirewalldZoneSpec,
     };
 
     let spec = FirewalldZoneSpec::decode(args)?;
     let busctl = resolve_busctl_binary()?;
+    // One budget for the whole sequence (up to five bus calls), like the floor.
+    let deadline = Instant::now() + timeout;
 
     // 1. Presence. This is backend-independent: it asks the bus who owns the
     //    name, so it is correct whether firewalld drives nftables or iptables.
@@ -1522,6 +1536,7 @@ fn execute_linux_firewalld_zone(args: &[&str]) -> Result<PrivilegedCommandOutput
             "s",
             "org.fedoraproject.FirewallD1",
         ],
+        deadline,
     );
     let presence = match owner {
         Ok(out) if out.contains("true") => FirewalldPresence::Running,
@@ -1554,6 +1569,7 @@ fn execute_linux_firewalld_zone(args: &[&str]) -> Result<PrivilegedCommandOutput
             "org.fedoraproject.FirewallD1",
             "getDefaultZone",
         ],
+        deadline,
     )
     .ok()
     .and_then(|out| extract_busctl_string(out.as_str()));
@@ -1577,6 +1593,7 @@ fn execute_linux_firewalld_zone(args: &[&str]) -> Result<PrivilegedCommandOutput
                 "",
                 spec.interface.as_str(),
             ],
+            deadline,
         );
     } else if spec.op == FirewalldZoneOp::Unbind {
         let _ = run_busctl(
@@ -1591,6 +1608,7 @@ fn execute_linux_firewalld_zone(args: &[&str]) -> Result<PrivilegedCommandOutput
                 "",
                 spec.interface.as_str(),
             ],
+            deadline,
         );
     }
 
@@ -1609,6 +1627,7 @@ fn execute_linux_firewalld_zone(args: &[&str]) -> Result<PrivilegedCommandOutput
             "",
             spec.interface.as_str(),
         ],
+        deadline,
     )
     .ok()
     .and_then(|out| {
@@ -1668,13 +1687,27 @@ fn execute_linux_firewalld_zone(args: &[&str]) -> Result<PrivilegedCommandOutput
 /// its summary line is the success signal; the absence of that line is the
 /// failure signal.
 #[cfg(not(windows))]
-fn execute_linux_conntrack_flush(args: &[&str]) -> Result<PrivilegedCommandOutput, String> {
+fn execute_linux_conntrack_flush(
+    args: &[&str],
+    timeout: Duration,
+) -> Result<PrivilegedCommandOutput, String> {
+    run_linux_conntrack_flush(args, resolve_conntrack_binary, timeout)
+}
+
+/// The flush itself, with the `conntrack` lookup and the time budget injected
+/// so a test can run it against a stand-in binary.
+#[cfg(not(windows))]
+fn run_linux_conntrack_flush(
+    args: &[&str],
+    resolve: impl FnOnce() -> Option<PathBuf>,
+    timeout: Duration,
+) -> Result<PrivilegedCommandOutput, String> {
     use crate::linux_conntrack_flush::{
         ConntrackFlushOutcome, ConntrackFlushSpec, parse_deleted_entry_count,
     };
 
     let spec = ConntrackFlushSpec::decode(args)?;
-    let Some(conntrack) = resolve_conntrack_binary() else {
+    let Some(conntrack) = resolve() else {
         return Ok(PrivilegedCommandOutput {
             status: 0,
             stdout: ConntrackFlushOutcome::ToolAbsent.encode(),
@@ -1683,12 +1716,7 @@ fn execute_linux_conntrack_flush(args: &[&str]) -> Result<PrivilegedCommandOutpu
     };
 
     let argv = spec.conntrack_argv();
-    let output = run_privileged_subprocess(
-        &conntrack,
-        &argv,
-        Duration::from_millis(DEFAULT_PRIVILEGED_HELPER_TIMEOUT_MS),
-    )
-    .map_err(|err| {
+    let output = run_privileged_subprocess(&conntrack, &argv, timeout).map_err(|err| {
         format!(
             "conntrack flush execution failed ({}): {err}",
             conntrack.display()
@@ -1727,7 +1755,10 @@ fn execute_linux_conntrack_flush(args: &[&str]) -> Result<PrivilegedCommandOutpu
 /// The nft binary is the helper's own audited `nft` (same candidate paths and
 /// ownership checks as the `nft` program); the daemon names nothing.
 #[cfg(not(windows))]
-fn execute_protected_dns_floor(args: &[&str]) -> Result<PrivilegedCommandOutput, String> {
+fn execute_protected_dns_floor(
+    args: &[&str],
+    timeout: Duration,
+) -> Result<PrivilegedCommandOutput, String> {
     use crate::linux_protected_dns_floor::FloorOp;
 
     // `validate_request` has already refused everything but one fixed selector
@@ -1739,25 +1770,52 @@ fn execute_protected_dns_floor(args: &[&str]) -> Result<PrivilegedCommandOutput,
         _ => None,
     }
     .ok_or_else(|| PROTECTED_DNS_FLOOR_UNVALIDATED_ARGS.to_owned())?;
-    let nft = PrivilegedCommandProgram::Nft.resolve_binary()?;
-    let mut run_nft = |argv: &[String], stdin: Option<&[u8]>, timeout: Duration| {
+    // `nft` is resolved per call, after the sequence's budget check, so a spent
+    // budget refuses a call before anything is looked up or run.
+    let mut run_nft = |argv: &[String], stdin: Option<&[u8]>, remaining: Duration| {
+        let nft = PrivilegedCommandProgram::Nft.resolve_binary()?;
         match stdin {
-            Some(bytes) => run_privileged_subprocess_with_stdin(&nft, argv, bytes, timeout),
-            None => run_privileged_subprocess(&nft, argv, timeout),
+            Some(bytes) => run_privileged_subprocess_with_stdin(&nft, argv, bytes, remaining),
+            None => run_privileged_subprocess(&nft, argv, remaining),
         }
         .map_err(|err| format!("{}: {err}", nft.display()))
     };
-    run_protected_dns_floor_sequence(
-        op,
-        Duration::from_millis(DEFAULT_PRIVILEGED_HELPER_TIMEOUT_MS),
-        &mut run_nft,
-    )?;
+    run_protected_dns_floor_sequence(op, timeout, &mut run_nft)?;
     Ok(PrivilegedCommandOutput {
         status: 0,
         stdout: op.selector().to_owned(),
         stderr: String::new(),
     })
 }
+
+/// How the floor builtin's `verify` says that there is no floor table (the
+/// listing failed). `rustynet ops release-dns-floor` matches on it to confirm
+/// a removal, so it is one constant and not two spellings.
+pub const PROTECTED_DNS_FLOOR_NOT_INSTALLED: &str = "protected-dns-floor is not installed";
+
+/// Run one operation of the floor builtin in this process, as root, without
+/// the helper. For `rustynet ops release-dns-floor` when the helper service is
+/// stopped too: the operator is root already and the helper would run exactly
+/// this. The selector passes the same validation gate as a helper request
+/// first, and a caller that is not root is refused before anything runs.
+#[cfg(not(windows))]
+pub fn run_protected_dns_floor_as_root(selector: &str) -> Result<(), String> {
+    validate_request(PrivilegedCommandProgram::ProtectedDnsFloor, &[selector])?;
+    if !nix::unistd::Uid::effective().is_root() {
+        return Err(PROTECTED_DNS_FLOOR_IN_PROCESS_NEEDS_ROOT.to_owned());
+    }
+    // The helper-less in-process path has no request to take a budget from, so it
+    // supplies the helper's default, the same as `try_execute_builtin_program`.
+    execute_protected_dns_floor(
+        &[selector],
+        Duration::from_millis(DEFAULT_PRIVILEGED_HELPER_TIMEOUT_MS),
+    )
+    .map(|_| ())
+}
+
+#[cfg(not(windows))]
+const PROTECTED_DNS_FLOOR_IN_PROCESS_NEEDS_ROOT: &str =
+    "the protected-dns-floor builtin runs in process only as root";
 
 /// Error of the floor executor's own (second) argument check. Never the same
 /// text as the validation gate's, so a log tells the two apart.
@@ -1838,7 +1896,7 @@ fn run_protected_dns_floor_sequence(
             let output = self.nft("listing", &argv, None)?;
             if !output.status.success() {
                 return Err(format!(
-                    "protected-dns-floor is not installed: nft list status={} stderr={}",
+                    "{PROTECTED_DNS_FLOOR_NOT_INSTALLED}: nft list status={} stderr={}",
                     exit_status_code(output.status),
                     truncate_lossy(&output.stderr, 256)
                 ));
@@ -1899,12 +1957,14 @@ fn resolve_busctl_binary() -> Result<PathBuf, String> {
 }
 
 #[cfg(not(windows))]
-fn run_busctl(busctl: &Path, args: &[&str]) -> Result<String, String> {
-    let mut argv: Vec<&str> = vec!["--system", "--json=short"];
-    argv.extend_from_slice(args);
-    let output = std::process::Command::new(busctl)
-        .args(&argv)
-        .output()
+fn run_busctl(busctl: &Path, args: &[&str], deadline: Instant) -> Result<String, String> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err("busctl call not started: the operation's time budget is spent".to_owned());
+    }
+    let mut argv: Vec<String> = vec!["--system".to_owned(), "--json=short".to_owned()];
+    argv.extend(args.iter().map(|arg| (*arg).to_owned()));
+    let output = run_privileged_subprocess(busctl, &argv, remaining)
         .map_err(|err| format!("busctl invocation failed: {err}"))?;
     if !output.status.success() {
         return Err(format!(
@@ -1973,10 +2033,26 @@ const MACOS_PF_SPOOL_DIR: &str = "/var/run/rustynet-pf";
 /// deliberate: artifact custody for a root `pfctl -f` should have exactly one
 /// implementation, or the two drift and only the audited one stays correct.
 #[cfg(unix)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) fn load_macos_pf_anchor(anchor: &str, rules: &str) -> Result<(), String> {
+    load_macos_pf_anchor_with_timeout(
+        anchor,
+        rules,
+        Duration::from_millis(DEFAULT_PRIVILEGED_HELPER_TIMEOUT_MS),
+    )
+}
+
+/// [`load_macos_pf_anchor`] with the caller's time budget for the two `pfctl`
+/// runs (parse-check, then load), instead of the helper default.
+#[cfg(unix)]
+fn load_macos_pf_anchor_with_timeout(
+    anchor: &str,
+    rules: &str,
+    timeout: Duration,
+) -> Result<(), String> {
     let dir = ensure_macos_pf_spool_dir()?;
     let path = write_root_owned_pf_temp(&dir, rules)?;
-    let result = run_macos_pfctl_load(anchor, &path);
+    let result = run_macos_pfctl_load(anchor, &path, timeout);
     let _ = fs::remove_file(&path);
     result
 }
@@ -1985,6 +2061,16 @@ pub(crate) fn load_macos_pf_anchor(anchor: &str, rules: &str) -> Result<(), Stri
 pub(crate) fn load_macos_pf_anchor(anchor: &str, rules: &str) -> Result<(), String> {
     let _ = (anchor, rules);
     Err("macOS pf anchor load is only supported on Unix".to_owned())
+}
+
+#[cfg(not(unix))]
+fn load_macos_pf_anchor_with_timeout(
+    anchor: &str,
+    rules: &str,
+    timeout: Duration,
+) -> Result<(), String> {
+    let _ = timeout;
+    load_macos_pf_anchor(anchor, rules)
 }
 
 /// Create (if absent) and verify the root-only pf spool directory. Fails closed
@@ -2073,23 +2159,36 @@ fn write_root_owned_pf_temp(dir: &Path, rules: &str) -> Result<PathBuf, String> 
 /// trusted values and intentionally does NOT route through `validate_pfctl_args`
 /// (which no longer accepts `-f` from the boundary).
 #[cfg(unix)]
-fn run_macos_pfctl_load(anchor: &str, path: &Path) -> Result<(), String> {
+fn run_macos_pfctl_load(anchor: &str, path: &Path, timeout: Duration) -> Result<(), String> {
     let binary = PrivilegedCommandProgram::Pfctl.resolve_binary()?;
     let path_str = path
         .to_str()
         .ok_or_else(|| "pf rules temp path is not valid UTF-8".to_owned())?;
-    run_macos_pfctl(&binary, &["-n", "-a", anchor, "-f", path_str])?;
-    run_macos_pfctl(&binary, &["-a", anchor, "-f", path_str])
+    run_macos_pfctl_check_then_load(&binary, anchor, path_str, timeout)
+}
+
+/// The parse-check (`-n`) and then the load (`-f`) under ONE budget: the
+/// parse-check takes what it needs and the load gets what is left.
+#[cfg(unix)]
+fn run_macos_pfctl_check_then_load(
+    binary: &Path,
+    anchor: &str,
+    path_str: &str,
+    timeout: Duration,
+) -> Result<(), String> {
+    let deadline = Instant::now() + timeout;
+    run_macos_pfctl(binary, &["-n", "-a", anchor, "-f", path_str], timeout)?;
+    run_macos_pfctl(
+        binary,
+        &["-a", anchor, "-f", path_str],
+        deadline.saturating_duration_since(Instant::now()),
+    )
 }
 
 #[cfg(unix)]
-fn run_macos_pfctl(binary: &Path, args: &[&str]) -> Result<(), String> {
+fn run_macos_pfctl(binary: &Path, args: &[&str], timeout: Duration) -> Result<(), String> {
     let owned: Vec<String> = args.iter().map(|value| (*value).to_owned()).collect();
-    let output = run_privileged_subprocess(
-        binary,
-        &owned,
-        Duration::from_millis(DEFAULT_PRIVILEGED_HELPER_TIMEOUT_MS),
-    )?;
+    let output = run_privileged_subprocess(binary, &owned, timeout)?;
     if output.status.success() {
         return Ok(());
     }
@@ -2133,7 +2232,11 @@ pub(crate) fn try_execute_builtin_program(
     if let Err(err) = validate_request(program, args) {
         return Some(Err(err));
     }
-    Some(execute_builtin(program, args))
+    Some(execute_builtin(
+        program,
+        args,
+        Duration::from_millis(DEFAULT_PRIVILEGED_HELPER_TIMEOUT_MS),
+    ))
 }
 
 #[cfg(not(windows))]
@@ -3829,6 +3932,59 @@ fn validate_ip_args(args: &[&str]) -> Result<(), String> {
         ["rule", "del", "table", "51820"] => Ok(()),
         ["rule", "del", "priority", priority, "table", "51820"] if is_u32_token(priority) => Ok(()),
         ["rule", "add", "priority", priority, "table", "51820"] if is_u32_token(priority) => Ok(()),
+        // Relay bypass (`linux_relay_bypass`): exactly one rule shape, at one
+        // fixed priority, from ONE host address, UDP, one port or port range,
+        // to the main table. Every literal is matched; the two free tokens
+        // are validated (no prefix, no `all`, canonical ports). The delete
+        // arm names no selector on purpose: it is how rules of an earlier
+        // configuration are cleared, and it can only hit a rule at this
+        // priority that looks up `main`.
+        //
+        // Measured (private network namespace, kernel 6.8, P3 review F2):
+        // with an administrator's `9990: from all lookup main` and a bypass
+        // rule both present, ONE `rule del priority 9990 table main` removed
+        // the `from all` rule. The kernel matches only the attributes given,
+        // so the selector-free delete removes ANY rule at this priority that
+        // looks up `main`, one rule per call. That is the intent (the
+        // priority is reserved for the bypass, and the daemon's self-check
+        // treats every rule at it as its business), and it is bounded: the
+        // daemon clears in a loop of at most RELAY_BYPASS_CLEAR_ATTEMPTS (8)
+        // calls that stops at the first failure.
+        //
+        // The add arm checks the SHAPE of its two free tokens only. The
+        // helper does not know the relay's control port or this node's
+        // WireGuard port, so it admits any ordered non-zero port range from
+        // any unicast host address (`1-65535` included, as the token test
+        // asserts); the exclusions of `RelayBypassSpec::new` belong to the
+        // daemon. A caller that can talk to this helper is therefore trusted
+        // to send only the rules the daemon renders (P3 review F1: a tighter
+        // helper needs the daemon's ports as input).
+        [
+            "rule",
+            "add",
+            "priority",
+            crate::linux_relay_bypass::RELAY_BYPASS_RULE_PRIORITY_TOKEN,
+            "from",
+            source,
+            "ipproto",
+            "udp",
+            "sport",
+            ports,
+            "lookup",
+            "main",
+        ] if crate::linux_relay_bypass::is_valid_rule_source_token(source)
+            && crate::linux_relay_bypass::is_valid_rule_ports_token(ports) =>
+        {
+            Ok(())
+        }
+        [
+            "rule",
+            "del",
+            "priority",
+            crate::linux_relay_bypass::RELAY_BYPASS_RULE_PRIORITY_TOKEN,
+            "table",
+            "main",
+        ] => Ok(()),
         _ => Err("unsupported ip argument schema".to_owned()),
     }
 }
@@ -4185,6 +4341,17 @@ fn peer_uid(stream: &UnixStream) -> Option<u32> {
 
     #[allow(unreachable_code)]
     None
+}
+
+/// Whether a connected peer may use the helper: its uid must be the uid the
+/// helper was configured to serve (`--allowed-uid`), and no other. Root is NOT
+/// admitted on top of that. The installers configure the daemon's own uid, so
+/// root has no reason to be served, and a helper configured for uid 0 (the
+/// unit-file default) serves root because 0 IS the configured uid. A peer
+/// whose credential cannot be read is never authorized.
+#[cfg(not(windows))]
+fn peer_is_authorized(peer: Option<u32>, allowed_uid: u32) -> bool {
+    peer.is_some_and(|uid| uid == allowed_uid)
 }
 
 impl fmt::Display for PrivilegedCommandProgram {
@@ -4840,10 +5007,36 @@ mod tests {
         // And the executor's own check, reached without the gate, refuses too
         // and says which check it was.
         for bad in [&["delete"][..], &[][..], &["install", "verify"][..]] {
-            let err = super::execute_protected_dns_floor(bad)
+            let err = super::execute_protected_dns_floor(bad, Duration::from_secs(30))
                 .expect_err("the executor re-checks its argument");
             assert_eq!(err, super::PROTECTED_DNS_FLOOR_UNVALIDATED_ARGS);
         }
+    }
+
+    /// The in-process entry (for the operator command) applies the validation
+    /// gate first and then refuses a caller that is not root, before any nft
+    /// is resolved or run. MUTANT: drop the root check and the second
+    /// assertion sees an nft error instead.
+    #[test]
+    fn the_in_process_floor_entry_validates_and_then_requires_root() {
+        let err = super::run_protected_dns_floor_as_root("flush")
+            .expect_err("an unknown selector is refused");
+        assert!(
+            err.contains("unsupported protected-dns-floor argument schema"),
+            "{err}"
+        );
+        if nix::unistd::Uid::effective().is_root() {
+            return; // the refusal below cannot be staged as root
+        }
+        for selector in ["remove", "verify", "install"] {
+            let err = super::run_protected_dns_floor_as_root(selector)
+                .expect_err("a caller that is not root is refused");
+            assert_eq!(err, super::PROTECTED_DNS_FLOOR_IN_PROCESS_NEEDS_ROOT);
+        }
+        assert!(
+            "protected-dns-floor is not installed: nft list status=1"
+                .starts_with(super::PROTECTED_DNS_FLOOR_NOT_INSTALLED)
+        );
     }
 
     /// The floor sequence, against a recording nft runner: what is sent to
@@ -5080,6 +5273,179 @@ mod tests {
         )
         .expect_err("a child that outlives the deadline is killed");
         assert!(err.contains("timed out"), "{err}");
+    }
+
+    /// F-5 of the 41-patch review: a child that did not get the whole batch
+    /// must never report success, even when it exits 0. The child here closes
+    /// its stdin at once and exits 0; the payload is larger than a pipe
+    /// buffer, so the write fails with a broken pipe. MUTANT M11d (a failed
+    /// stdin write is ignored) returned this child's exit status as the
+    /// result; it now fails here.
+    #[test]
+    fn a_child_that_did_not_read_the_whole_stdin_batch_is_an_error_even_when_it_exits_zero() {
+        let sh = Path::new("/bin/sh");
+        if !sh.exists() {
+            return;
+        }
+        let payload = vec![b'x'; 1024 * 1024];
+        let err = super::run_privileged_subprocess_with_stdin(
+            sh,
+            &["-c".to_owned(), "exec 0<&-; sleep 0.3; exit 0".to_owned()],
+            &payload,
+            Duration::from_secs(10),
+        )
+        .expect_err("a batch the child did not read is not a success");
+        assert!(err.contains("stdin write failed"), "{err}");
+    }
+
+    /// The two relay-bypass arms of the `ip` allowlist: the exact argv the
+    /// daemon renders is admitted, and nothing near it is. MUTANT: drop the
+    /// source or the port validation, or match the priority loosely, and a
+    /// wide rule below is admitted.
+    #[test]
+    fn ip_rule_allowlist_admits_only_the_exact_relay_bypass_shapes() {
+        let spec = crate::linux_relay_bypass::RelayBypassSpec::parse(
+            "198.18.10.4:4500,40000-49999",
+            51820,
+        )
+        .expect("valid setting");
+        for argv in spec.add_rule_argvs() {
+            let argv: Vec<&str> = argv.iter().map(String::as_str).collect();
+            validate_request(PrivilegedCommandProgram::Ip, &argv)
+                .unwrap_or_else(|err| panic!("{argv:?} must be admitted: {err}"));
+        }
+        validate_request(
+            PrivilegedCommandProgram::Ip,
+            &crate::linux_relay_bypass::clear_rule_argv(),
+        )
+        .expect("the clear argv is admitted");
+
+        let add = |from: &'static str, proto: &'static str, ports: &'static str| {
+            vec![
+                "rule", "add", "priority", "9990", "from", from, "ipproto", proto, "sport", ports,
+                "lookup", "main",
+            ]
+        };
+        let refused: Vec<Vec<&str>> = vec![
+            add("all", "udp", "4500"),
+            add("0.0.0.0/0", "udp", "4500"),
+            add("198.18.0.0/16", "udp", "4500"),
+            add("198.18.10.4/32", "udp", "4500"),
+            add("127.0.0.1", "udp", "4500"),
+            add("2001:db8::1", "udp", "4500"),
+            add("198.18.10.4", "tcp", "4500"),
+            add("198.18.10.4", "udp", "0"),
+            add("198.18.10.4", "udp", "9-8"),
+            add("198.18.10.4", "udp", "04500"),
+            add("198.18.10.4", "udp", "4500,4501"),
+            // near misses of the shape itself
+            vec![
+                "rule",
+                "add",
+                "priority",
+                "9990",
+                "from",
+                "198.18.10.4",
+                "lookup",
+                "main",
+            ],
+            vec!["rule", "add", "priority", "9990", "lookup", "main"],
+            vec!["rule", "add", "priority", "9990", "table", "main"],
+            vec![
+                "rule",
+                "add",
+                "priority",
+                "9991",
+                "from",
+                "198.18.10.4",
+                "ipproto",
+                "udp",
+                "sport",
+                "4500",
+                "lookup",
+                "main",
+            ],
+            vec![
+                "rule",
+                "add",
+                "priority",
+                "9990",
+                "from",
+                "198.18.10.4",
+                "ipproto",
+                "udp",
+                "dport",
+                "4500",
+                "lookup",
+                "main",
+            ],
+            vec![
+                "rule",
+                "add",
+                "priority",
+                "9990",
+                "from",
+                "198.18.10.4",
+                "ipproto",
+                "udp",
+                "sport",
+                "4500",
+                "lookup",
+                "local",
+            ],
+            vec![
+                "rule",
+                "add",
+                "priority",
+                "9990",
+                "from",
+                "198.18.10.4",
+                "ipproto",
+                "udp",
+                "sport",
+                "4500",
+                "lookup",
+                "main",
+                "suppress_prefixlength",
+                "0",
+            ],
+            vec![
+                "rule",
+                "add",
+                "priority",
+                "9990",
+                "not",
+                "from",
+                "198.18.10.4",
+                "ipproto",
+                "udp",
+                "sport",
+                "4500",
+                "lookup",
+                "main",
+            ],
+            // deletes: only the bypass priority, only the main table
+            vec!["rule", "del", "priority", "32766", "table", "main"],
+            vec!["rule", "del", "priority", "0", "table", "local"],
+            vec!["rule", "del", "priority", "9990", "table", "local"],
+            vec!["rule", "del", "table", "main"],
+            vec!["rule", "del", "priority", "9990"],
+            vec!["rule", "flush"],
+        ];
+        for argv in refused {
+            assert!(
+                validate_request(PrivilegedCommandProgram::Ip, &argv).is_err(),
+                "{argv:?} must be refused"
+            );
+        }
+        // The full-tunnel arms are untouched.
+        for argv in [
+            &["rule", "add", "priority", "10000", "table", "51820"][..],
+            &["rule", "del", "priority", "10000", "table", "51820"][..],
+            &["rule", "del", "table", "51820"][..],
+        ] {
+            validate_request(PrivilegedCommandProgram::Ip, argv).expect("existing arm");
+        }
     }
 
     #[test]
@@ -9089,6 +9455,247 @@ mod tests {
                 err.contains("unsupported nft add rule argument schema"),
                 "{label}: {err}"
             );
+        }
+    }
+
+    // MED-12: the helper's configured request timeout reaches every in-helper
+    // builtin that runs an external tool, instead of each builtin falling back
+    // to the 2 s default. The stand-in tool sleeps far longer than any budget
+    // used here, so a call that does not honour the budget is visible as a
+    // wrong "timed out after N ms" text or as a slow test.
+    mod builtin_time_budget {
+        use super::super::{
+            HelperRequest, handle_request_with_timeout, run_busctl, run_linux_conntrack_flush,
+            run_macos_pfctl, run_macos_pfctl_check_then_load,
+        };
+        use std::os::unix::fs::PermissionsExt;
+        use std::path::{Path, PathBuf};
+        use std::time::{Duration, Instant};
+
+        /// A tool that exits at once for `--probe`, runs 1 s for `-n` (the pf
+        /// parse-check) and otherwise sleeps for 4 s (`exec`, so killing it
+        /// leaves no orphan holding the pipes).
+        fn stand_in_tool(tag: &str) -> PathBuf {
+            let dir = std::env::temp_dir().join(format!("rn-a7-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("scratch dir");
+            let path = dir.join("tool");
+            std::fs::write(
+                &path,
+                "#!/bin/sh\n[ \"$1\" = --probe ] && exit 0\n[ \"$1\" = -n ] && exec sleep 1\nexec sleep 4\n",
+            )
+            .expect("write stand-in tool");
+            std::fs::set_permissions(&path, PermissionsExt::from_mode(0o755))
+                .expect("chmod stand-in tool");
+            // A fork in another test thread can briefly hold a copy of the
+            // write fd, which makes the first exec fail with ETXTBSY: probe
+            // until the tool runs.
+            for _ in 0..200 {
+                if std::process::Command::new(&path)
+                    .arg("--probe")
+                    .status()
+                    .is_ok()
+                {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            path
+        }
+
+        fn remove_stand_in(tool: &Path) {
+            if let Some(dir) = tool.parent() {
+                let _ = std::fs::remove_dir_all(dir);
+            }
+        }
+
+        /// The text of one function: from its signature to the closing brace at
+        /// column 0 (or the file's end).
+        fn fn_text<'a>(source: &'a str, signature: &str) -> &'a str {
+            let start = source
+                .find(signature)
+                .unwrap_or_else(|| panic!("{signature} must exist"));
+            let rest = &source[start..];
+            &rest[..rest.find("\n}\n").unwrap_or(rest.len())]
+        }
+
+        #[test]
+        fn floor_builtin_runs_inside_the_request_timeout() {
+            // A spent budget refuses the first nft call before anything is
+            // resolved or executed, so this needs no nft on the host. The floor
+            // used to take the 2 s default whatever the request carried.
+            let response = handle_request_with_timeout(
+                HelperRequest {
+                    program: crate::linux_protected_dns_floor::PROTECTED_DNS_FLOOR_PROGRAM
+                        .to_owned(),
+                    args: vec!["verify".to_owned()],
+                },
+                Duration::ZERO,
+            );
+            assert!(!response.ok, "a spent budget must fail the request");
+            let err = response.error.unwrap_or_default();
+            assert!(
+                err.contains("time budget (0 ms) is spent"),
+                "the floor must run inside the request's timeout: {err}"
+            );
+        }
+
+        #[test]
+        fn conntrack_flush_is_bounded_by_the_request_timeout() {
+            let tool = stand_in_tool("conntrack");
+            let started = Instant::now();
+            let err = run_linux_conntrack_flush(
+                &["family=ipv4", "orig-src=100.64.0.0/10"],
+                || Some(tool.clone()),
+                Duration::from_millis(150),
+            )
+            .expect_err("a hung conntrack must time out");
+            remove_stand_in(&tool);
+            assert!(
+                err.contains("timed out after 150 ms"),
+                "the flush must use the request's timeout: {err}"
+            );
+            assert!(started.elapsed() < Duration::from_secs(3));
+        }
+
+        #[test]
+        fn pfctl_run_is_bounded_by_the_request_timeout() {
+            let tool = stand_in_tool("pfctl");
+            let started = Instant::now();
+            let err = run_macos_pfctl(&tool, &["-n"], Duration::from_millis(150))
+                .expect_err("a hung pfctl must time out");
+            remove_stand_in(&tool);
+            assert!(
+                err.contains("timed out after 150 ms"),
+                "pfctl must use the request's timeout: {err}"
+            );
+            assert!(started.elapsed() < Duration::from_secs(3));
+        }
+
+        #[test]
+        fn pf_parse_check_and_load_share_one_budget() {
+            // The parse-check runs 1 s of a 2.4 s budget, so the load may only
+            // have what is left (about 1.4 s). With a full budget for each run
+            // the load would time out at 2400 ms instead; if the parse-check
+            // were given no time it would fail first, at 0 ms.
+            let tool = stand_in_tool("pfpair");
+            let err = run_macos_pfctl_check_then_load(
+                &tool,
+                "anchor",
+                "/nonexistent/rules",
+                Duration::from_millis(2400),
+            )
+            .expect_err("the load run hangs, so the pair must time out");
+            remove_stand_in(&tool);
+            let waited_ms: u64 = err
+                .strip_prefix("timed out after ")
+                .and_then(|rest| rest.strip_suffix(" ms"))
+                .and_then(|ms| ms.parse().ok())
+                .unwrap_or_else(|| panic!("unexpected error shape: {err}"));
+            assert!(
+                (600..2000).contains(&waited_ms),
+                "the load run must get what the parse-check left, about 1400 ms: {err}"
+            );
+        }
+
+        #[test]
+        fn busctl_call_is_bounded_by_the_deadline_it_is_given() {
+            // busctl used to run with no time limit at all.
+            let tool = stand_in_tool("busctl");
+            let started = Instant::now();
+            let err = run_busctl(
+                &tool,
+                &["call"],
+                Instant::now() + Duration::from_millis(150),
+            )
+            .expect_err("a hung busctl must time out");
+            assert!(err.contains("timed out after"), "{err}");
+            assert!(started.elapsed() < Duration::from_secs(3));
+
+            // A deadline that has passed refuses the call without starting it.
+            let started = Instant::now();
+            let err = run_busctl(&tool, &["call"], Instant::now())
+                .expect_err("a spent budget must refuse the call");
+            remove_stand_in(&tool);
+            assert!(err.contains("time budget"), "{err}");
+            assert!(started.elapsed() < Duration::from_secs(1));
+        }
+
+        #[test]
+        fn builtin_executors_take_their_budget_from_the_request_not_the_default() {
+            // Tripwire for the sites no test can drive on every platform (the
+            // dispatcher arms, the pf load, the firewalld sequence): none of
+            // these functions may name the 2 s default again. The helper-less
+            // direct path (`try_execute_builtin_program`) is the one place that
+            // supplies the default, because it has no request to take one from.
+            let source = include_str!("privileged_helper.rs");
+            for signature in [
+                "fn execute_builtin(",
+                "fn execute_macos_pf_load(",
+                "fn load_macos_pf_anchor_with_timeout(",
+                "fn run_macos_pfctl_load(",
+                "fn run_macos_pfctl_check_then_load(",
+                "fn run_macos_pfctl(",
+                "fn execute_linux_conntrack_flush(",
+                "fn run_linux_conntrack_flush(",
+                "fn execute_protected_dns_floor(",
+                "fn execute_linux_firewalld_zone(",
+                "fn run_busctl(",
+            ] {
+                assert!(
+                    !fn_text(source, signature).contains("DEFAULT_PRIVILEGED_HELPER_TIMEOUT_MS"),
+                    "{signature} must take its budget from the request, not the default"
+                );
+            }
+            assert!(
+                fn_text(source, "pub(crate) fn try_execute_builtin_program(")
+                    .contains("DEFAULT_PRIVILEGED_HELPER_TIMEOUT_MS"),
+                "the helper-less direct path has no request, so it supplies the default"
+            );
+            assert!(
+                fn_text(source, "pub fn run_protected_dns_floor_as_root(")
+                    .contains("DEFAULT_PRIVILEGED_HELPER_TIMEOUT_MS"),
+                "the in-process root release path has no request, so it supplies the default"
+            );
+        }
+    }
+
+    // X53(a): the helper serves exactly the uid it was configured for. Root is
+    // not special-cased on top of that (a configured uid of 0 still serves root).
+    mod peer_authorization {
+        use super::super::peer_is_authorized;
+
+        #[test]
+        fn helper_authorizes_only_the_configured_uid_not_root() {
+            assert!(peer_is_authorized(Some(1000), 1000));
+            assert!(
+                !peer_is_authorized(Some(0), 1000),
+                "root is not authorized just because it is root"
+            );
+            assert!(!peer_is_authorized(Some(1001), 1000));
+            assert!(
+                !peer_is_authorized(None, 1000),
+                "an unreadable peer credential never authorizes"
+            );
+            // A helper configured for root serves root (the unit-file default).
+            assert!(peer_is_authorized(Some(0), 0));
+            assert!(!peer_is_authorized(Some(1000), 0));
+            assert!(!peer_is_authorized(None, 0));
+        }
+
+        #[test]
+        fn the_serve_loop_decides_through_peer_is_authorized() {
+            // Tripwire: the accept loop must not grow its own uid expression
+            // again. Needles are assembled so this test cannot count itself.
+            let source = include_str!("privileged_helper.rs");
+            let decision = [
+                "peer_is_authorized(peer_uid(&stream), ",
+                "config.allowed_uid)",
+            ]
+            .concat();
+            assert_eq!(source.matches(decision.as_str()).count(), 1);
+            let root_clause = ["config.allowed_uid", " || uid == 0"].concat();
+            assert_eq!(source.matches(root_clause.as_str()).count(), 0);
         }
     }
 

@@ -2736,6 +2736,34 @@ pub(crate) fn is_failure_status(status: &str) -> bool {
     matches!(normalize_status(status), "fail" | "not_proven")
 }
 
+/// A stage row the watchdog ended: the stage RAN, exceeded its limit, and the
+/// recorder wrote `timed_out` instead of `fail`
+/// (`vm_lab/orchestrator/diagnostics.rs`, the timed-out terminal row).
+pub(crate) fn is_timed_out_status(status: &str) -> bool {
+    normalize_status(status) == "timed_out"
+}
+
+/// Every status that means "this stage is a blocking non-pass": the two
+/// failure statuses, plus `timed_out` (ran and was killed by the watchdog)
+/// and `aborted` (planned and never recorded).
+///
+/// For the readers that NAME what went wrong in a run: the diagnose summary
+/// and both failure digests. They used [`is_failure_status`], so a run whose
+/// only non-pass was a `timed_out` stage read `pass` with no failed stage
+/// (found by a GLM paper review of 0031/0032, 2026-11-16).
+///
+/// Deliberately NOT used by [`overall_result`]: a run with such a stage is
+/// already the non-pass `aborted` there, and that verdict does not change.
+/// Measured before adding it: `timed_out` and `aborted` appear in 0 of 120,210
+/// stage rows of the 1,704 `state/stages.tsv` files recorded on the hub, so no
+/// recorded summary or digest changes.
+pub(crate) fn is_blocking_non_pass_status(status: &str) -> bool {
+    matches!(
+        normalize_status(status),
+        "fail" | "not_proven" | "timed_out" | "aborted"
+    )
+}
+
 fn overall_result(report_state: &Option<Value>, stages: &[StageEvidence]) -> String {
     // Terminal stage failure always dominates a claimed report-state pass.
     if stages
@@ -2809,10 +2837,19 @@ fn overall_result(report_state: &Option<Value>, stages: &[StageEvidence]) -> Str
 /// forward-only. 90 of the 106 rows extant at the fix are in that state, so the
 /// column carries mixed semantics across the boundary commit: do not compare
 /// this field across it, and do not read a pre-fix row as chronological.
+///
+/// A stage the watchdog ended (`timed_out`: it ran and was killed) is named
+/// like a failure. It used to be left out, so a run whose only non-pass was
+/// such a stage had no first failed stage here while the diagnose summary and
+/// the failure digests already named it (GLM review of patch 0109). `aborted`
+/// (planned, never recorded) and `skipped` stay unnamed: nothing ran. The
+/// run verdict is not touched.
 fn first_failed_stage(stages: &[StageEvidence]) -> Option<String> {
     stages
         .iter()
-        .filter(|stage| is_failure_status(stage.status.as_str()))
+        .filter(|stage| {
+            is_failure_status(stage.status.as_str()) || is_timed_out_status(stage.status.as_str())
+        })
         .min_by(|a, b| {
             is_blank(a.started_at.as_str())
                 .cmp(&is_blank(b.started_at.as_str()))
@@ -6506,6 +6543,39 @@ mod conclusion_barrier_tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// The blocking-non-pass predicate adds `timed_out` and `aborted` for the
+    /// readers that name a failure; the run verdict keeps its own rules.
+    /// MUTANT: drop `timed_out` from the predicate and this test fails.
+    #[test]
+    fn a_timed_out_or_aborted_stage_is_a_blocking_non_pass_and_the_run_verdict_is_unchanged() {
+        for status in [
+            "fail",
+            "failed",
+            "error",
+            "not_proven",
+            "timed_out",
+            "timeout",
+            " Timed_Out ",
+            "aborted",
+            "abort",
+        ] {
+            assert!(super::is_blocking_non_pass_status(status), "{status:?}");
+        }
+        for status in [
+            "pass", "skipped", "reused", "blocked", "not_run", "running", "unknown", "",
+        ] {
+            assert!(!super::is_blocking_non_pass_status(status), "{status:?}");
+        }
+        assert!(super::is_timed_out_status("timed_out") && super::is_timed_out_status("timeout"));
+        assert!(!super::is_timed_out_status("aborted") && !super::is_timed_out_status("fail"));
+        // `overall_result` semantics are untouched: its failure predicate is
+        // still `fail | not_proven`, and a timed-out stage still makes the
+        // run `aborted`, never `fail` and never `pass`.
+        assert!(!super::is_failure_status("timed_out") && !super::is_failure_status("aborted"));
+        let stages = vec![evidence("a", "pass"), evidence("b", "timed_out")];
+        assert_eq!(overall_result(&None, &stages), "aborted");
+    }
+
     #[test]
     fn overall_result_demotes_runs_with_aborted_stages() {
         use serde_json::json;
@@ -7128,6 +7198,52 @@ mod conclusion_barrier_tests {
         ];
         assert_eq!(first_failed_stage(&stages).as_deref(), Some("late_fail"));
         assert_eq!(first_failed_stage(&[ev("ok", "pass", "")]), None);
+    }
+
+    /// GLM review of patch 0109 (LOW-1): the first failed stage names a stage
+    /// the watchdog ended like a `fail` one, in chronological order with the
+    /// failures, and still names nothing for `aborted` (planned, never
+    /// recorded) or `skipped`. MUTANTS: the old filter (`fail` and
+    /// `not_proven` only); the blocking-non-pass filter (which names
+    /// `aborted`).
+    #[test]
+    fn first_failed_stage_names_a_watchdog_ended_stage_but_not_an_aborted_or_skipped_one() {
+        // Alone, under both spellings the recorder normalises.
+        for status in ["timed_out", "timeout"] {
+            assert_eq!(
+                first_failed_stage(&[ev("slow", status, "2026-07-25T18:00:00Z")]).as_deref(),
+                Some("slow"),
+                "{status}"
+            );
+        }
+        // Chronological against a failure, in either order.
+        let stages = [
+            ev("late_fail", "fail", "2026-07-25T19:00:00Z"),
+            ev("early_timeout", "timed_out", "2026-07-25T18:00:00Z"),
+        ];
+        assert_eq!(
+            first_failed_stage(&stages).as_deref(),
+            Some("early_timeout")
+        );
+        let stages = [
+            ev("early_fail", "fail", "2026-07-25T18:00:00Z"),
+            ev("late_timeout", "timed_out", "2026-07-25T19:00:00Z"),
+        ];
+        assert_eq!(first_failed_stage(&stages).as_deref(), Some("early_fail"));
+        // Nothing ran for these: never named, however early.
+        for status in ["aborted", "skipped"] {
+            assert_eq!(
+                first_failed_stage(&[ev("never_ran", status, "2026-07-25T17:00:00Z")]),
+                None,
+                "{status}"
+            );
+        }
+        let stages = [
+            ev("never_ran", "aborted", "2026-07-25T17:00:00Z"),
+            ev("skipped_one", "skipped", "2026-07-25T17:30:00Z"),
+            ev("slow", "timed_out", "2026-07-25T18:00:00Z"),
+        ];
+        assert_eq!(first_failed_stage(&stages).as_deref(), Some("slow"));
     }
 
     #[test]

@@ -160,6 +160,23 @@ pub struct PolicySet {
 }
 
 impl PolicySet {
+    /// RN-28 (X48, first half): the allow-all guard for a `PolicySet` that is
+    /// ingested directly, without passing through
+    /// [`PolicyRolloutController::stage_revision`]. The rule is the rollout
+    /// rule unchanged: any `*` → `*` `Allow` is refused, whatever its protocol
+    /// and wherever it sits in the rule list (an earlier `*` → `*` `Deny` does
+    /// not make it acceptable). On `Err` the caller must not use the policy.
+    pub fn validate_safety(&self) -> Result<(), PolicySafetyError> {
+        if self
+            .rules
+            .iter()
+            .any(|rule| is_allow_all_shape(&rule.src, &rule.dst, rule.action))
+        {
+            return Err(PolicySafetyError::UnsafeAllowAll);
+        }
+        Ok(())
+    }
+
     pub fn evaluate(&self, request: &AccessRequest) -> Decision {
         for rule in &self.rules {
             if !selector_matches(&rule.src, &request.src) {
@@ -229,6 +246,22 @@ pub struct ContextualPolicySet {
 }
 
 impl ContextualPolicySet {
+    /// RN-28 (X48, first half): the same allow-all guard the rollout path
+    /// runs, exposed so a caller that builds a `ContextualPolicySet` without
+    /// the rollout controller runs the identical check. Any `*` → `*` `Allow`
+    /// is refused, whatever its protocol, contexts or position. On `Err` the
+    /// caller must keep the policy it had and apply none of the refused one.
+    pub fn validate_safety(&self) -> Result<(), PolicySafetyError> {
+        if self
+            .rules
+            .iter()
+            .any(|rule| is_allow_all_shape(&rule.src, &rule.dst, rule.action))
+        {
+            return Err(PolicySafetyError::UnsafeAllowAll);
+        }
+        Ok(())
+    }
+
     pub fn evaluate(&self, request: &ContextualAccessRequest) -> Decision {
         for rule in &self.rules {
             if !selector_matches(&rule.src, &request.src) {
@@ -573,16 +606,43 @@ impl PolicyRolloutController {
 /// coverage — a rule pair that names every selector in the fleet individually is
 /// still equivalent to allow-all and still stages. Closing that needs a
 /// membership-aware coverage analysis, which this function does not attempt.
+///
+/// The rule itself lives in [`ContextualPolicySet::validate_safety`] so the
+/// rollout path and every direct-ingestion path (RN-28) can never disagree.
 fn validate_policy_safety(policy: &ContextualPolicySet) -> Result<(), RolloutError> {
-    let contains_allow_all = policy
-        .rules
-        .iter()
-        .any(|rule| rule.src == "*" && rule.dst == "*" && rule.action == RuleAction::Allow);
-    if contains_allow_all {
-        return Err(RolloutError::UnsafeAllowAll);
-    }
-    Ok(())
+    policy
+        .validate_safety()
+        .map_err(|PolicySafetyError::UnsafeAllowAll| RolloutError::UnsafeAllowAll)
 }
+
+/// The one shape the allow-all guard refuses: `*` → `*` with `Allow`. Only the
+/// exact spelling `"*"` is the everything-selector (`parse_selector`); every
+/// other spelling is a literal.
+fn is_allow_all_shape(src: &str, dst: &str, action: RuleAction) -> bool {
+    src == "*" && dst == "*" && action == RuleAction::Allow
+}
+
+/// RN-28: the policy-domain refusal returned by
+/// [`PolicySet::validate_safety`] and [`ContextualPolicySet::validate_safety`].
+/// The rollout path maps it to [`RolloutError::UnsafeAllowAll`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PolicySafetyError {
+    /// The policy holds a `*` → `*` `Allow` rule.
+    UnsafeAllowAll,
+}
+
+impl std::fmt::Display for PolicySafetyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            PolicySafetyError::UnsafeAllowAll => write!(
+                f,
+                "policy rejected: a rule allows every source to every destination (allow-all)"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for PolicySafetyError {}
 
 fn selector_matches(rule_value: &str, candidate: &str) -> bool {
     // POL-03: an empty selector is absent trust state, not a harmless literal, so
@@ -808,8 +868,8 @@ mod tests {
     use super::{
         AccessRequest, ContextualAccessRequest, ContextualPolicyRule, ContextualPolicySet,
         Decision, LlmAccessScope, LlmScopePolicy, MembershipDirectory, MembershipStatus,
-        PolicyRolloutController, PolicyRule, PolicySet, Protocol, RolloutError, RuleAction,
-        TrafficContext, selector_membership_allowed,
+        PolicyRolloutController, PolicyRule, PolicySafetyError, PolicySet, Protocol, RolloutError,
+        RuleAction, TrafficContext, selector_membership_allowed,
     };
 
     /// POL-01, verbatim from the review's confirmed exploit table.
@@ -3514,5 +3574,242 @@ mod tests {
             set.evaluate_with_membership(&listed, &membership),
             Decision::Allow
         );
+    }
+
+    // ── RN-28 (X48 first half): direct-ingestion allow-all guard ──────────
+
+    fn plain_rule(src: &str, dst: &str, protocol: Protocol, action: RuleAction) -> PolicyRule {
+        PolicyRule {
+            src: src.to_owned(),
+            dst: dst.to_owned(),
+            protocol,
+            action,
+        }
+    }
+
+    fn contextual_rule(
+        src: &str,
+        dst: &str,
+        protocol: Protocol,
+        action: RuleAction,
+        contexts: Vec<TrafficContext>,
+    ) -> ContextualPolicyRule {
+        ContextualPolicyRule {
+            src: src.to_owned(),
+            dst: dst.to_owned(),
+            protocol,
+            action,
+            contexts,
+        }
+    }
+
+    #[test]
+    fn rn28_plain_validate_safety_refuses_every_allow_all_shape() {
+        let shapes = [
+            vec![plain_rule("*", "*", Protocol::Any, RuleAction::Allow)],
+            vec![plain_rule("*", "*", Protocol::Tcp, RuleAction::Allow)],
+            vec![plain_rule("*", "*", Protocol::Icmp, RuleAction::Allow)],
+            // Behind a carve-out Deny: still allow-all for everyone else.
+            vec![
+                plain_rule("node:a", "*", Protocol::Any, RuleAction::Deny),
+                plain_rule("*", "*", Protocol::Any, RuleAction::Allow),
+            ],
+            // Behind a `*`/`*` Deny: refused too. The guard is a shape rule,
+            // not a reachability analysis; an operator never needs this rule.
+            vec![
+                plain_rule("*", "*", Protocol::Any, RuleAction::Deny),
+                plain_rule("*", "*", Protocol::Any, RuleAction::Allow),
+            ],
+        ];
+        for rules in shapes {
+            let policy = PolicySet {
+                rules: rules.clone(),
+            };
+            assert_eq!(
+                policy.validate_safety(),
+                Err(PolicySafetyError::UnsafeAllowAll),
+                "must refuse {rules:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn rn28_plain_validate_safety_accepts_narrow_and_literal_selectors() {
+        let accepted = [
+            Vec::new(),
+            vec![plain_rule(
+                "node:a",
+                "node:b",
+                Protocol::Any,
+                RuleAction::Allow,
+            )],
+            vec![plain_rule(
+                "user:local",
+                "*",
+                Protocol::Any,
+                RuleAction::Allow,
+            )],
+            vec![plain_rule("*", "*", Protocol::Any, RuleAction::Deny)],
+            // Only the exact spelling `*` is the everything-selector.
+            vec![plain_rule("**", "*", Protocol::Any, RuleAction::Allow)],
+            vec![plain_rule(" *", "*", Protocol::Any, RuleAction::Allow)],
+            vec![plain_rule("node:*", "*", Protocol::Any, RuleAction::Allow)],
+        ];
+        for rules in accepted {
+            let policy = PolicySet {
+                rules: rules.clone(),
+            };
+            assert_eq!(policy.validate_safety(), Ok(()), "must accept {rules:?}");
+        }
+    }
+
+    #[test]
+    fn rn28_contextual_validate_safety_refuses_allow_all_in_every_context() {
+        let contexts = [
+            Vec::new(),
+            vec![TrafficContext::Mesh],
+            vec![TrafficContext::SharedExit],
+            vec![TrafficContext::NasService],
+            vec![TrafficContext::LlmService],
+        ];
+        for context in contexts {
+            for protocol in [Protocol::Any, Protocol::Tcp, Protocol::Udp, Protocol::Icmp] {
+                let policy = ContextualPolicySet {
+                    rules: vec![contextual_rule(
+                        "*",
+                        "*",
+                        protocol,
+                        RuleAction::Allow,
+                        context.clone(),
+                    )],
+                };
+                assert_eq!(
+                    policy.validate_safety(),
+                    Err(PolicySafetyError::UnsafeAllowAll),
+                    "must refuse */* Allow {protocol:?} in {context:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn rn28_contextual_validate_safety_accepts_the_daemon_local_policy_shape() {
+        let policy = ContextualPolicySet {
+            rules: vec![contextual_rule(
+                "user:local",
+                "*",
+                Protocol::Any,
+                RuleAction::Allow,
+                vec![TrafficContext::Mesh, TrafficContext::SharedExit],
+            )],
+        };
+        assert_eq!(policy.validate_safety(), Ok(()));
+    }
+
+    #[test]
+    fn rn28_rollout_and_direct_ingestion_agree() {
+        let refused = ContextualPolicySet {
+            rules: vec![
+                contextual_rule("node:a", "*", Protocol::Any, RuleAction::Deny, Vec::new()),
+                contextual_rule("*", "*", Protocol::Udp, RuleAction::Allow, Vec::new()),
+            ],
+        };
+        let accepted = ContextualPolicySet {
+            rules: vec![contextual_rule(
+                "node:a",
+                "node:b",
+                Protocol::Any,
+                RuleAction::Allow,
+                Vec::new(),
+            )],
+        };
+        assert_eq!(
+            refused.validate_safety(),
+            Err(PolicySafetyError::UnsafeAllowAll)
+        );
+        assert_eq!(
+            super::validate_policy_safety(&refused),
+            Err(RolloutError::UnsafeAllowAll)
+        );
+        assert_eq!(accepted.validate_safety(), Ok(()));
+        assert_eq!(super::validate_policy_safety(&accepted), Ok(()));
+    }
+
+    #[test]
+    fn rn28_policy_safety_error_names_allow_all() {
+        let text = PolicySafetyError::UnsafeAllowAll.to_string();
+        assert!(text.contains("allow-all"), "{text}");
+    }
+
+    /// RN-28 review LOW-3: an allow-all in FIRST position is refused like one
+    /// behind a carve-out: the guard looks at every rule, not at the tail.
+    /// MUTANT: inspect only the last rule.
+    #[test]
+    fn rn28_plain_validate_safety_refuses_an_allow_all_in_first_position() {
+        let shapes = [
+            vec![
+                plain_rule("*", "*", Protocol::Any, RuleAction::Allow),
+                plain_rule("node:a", "node:b", Protocol::Any, RuleAction::Deny),
+            ],
+            vec![
+                plain_rule("*", "*", Protocol::Tcp, RuleAction::Allow),
+                plain_rule("node:a", "*", Protocol::Any, RuleAction::Allow),
+                plain_rule("*", "*", Protocol::Any, RuleAction::Deny),
+            ],
+        ];
+        for rules in shapes {
+            let policy = PolicySet {
+                rules: rules.clone(),
+            };
+            assert_eq!(
+                policy.validate_safety(),
+                Err(PolicySafetyError::UnsafeAllowAll),
+                "must refuse {rules:?}"
+            );
+        }
+    }
+
+    /// RN-28 review LOW-3: a `*` to `*` Deny is not an allow-all, in any
+    /// context or protocol, alone or beside a narrow Allow in either order:
+    /// the guard must keep accepting it (a default-deny line is a legitimate
+    /// rule). MUTANT: the contextual guard ignores the action.
+    #[test]
+    fn rn28_contextual_validate_safety_accepts_a_deny_all_in_every_context() {
+        let contexts = [
+            Vec::new(),
+            vec![TrafficContext::Mesh],
+            vec![TrafficContext::SharedExit],
+            vec![TrafficContext::NasService],
+            vec![TrafficContext::LlmService],
+        ];
+        for context in contexts {
+            for protocol in [Protocol::Any, Protocol::Tcp, Protocol::Udp, Protocol::Icmp] {
+                let deny_all =
+                    || contextual_rule("*", "*", protocol, RuleAction::Deny, context.clone());
+                let narrow_allow = || {
+                    contextual_rule(
+                        "node:a",
+                        "node:b",
+                        Protocol::Any,
+                        RuleAction::Allow,
+                        context.clone(),
+                    )
+                };
+                for rules in [
+                    vec![deny_all()],
+                    vec![narrow_allow(), deny_all()],
+                    vec![deny_all(), narrow_allow()],
+                ] {
+                    let policy = ContextualPolicySet {
+                        rules: rules.clone(),
+                    };
+                    assert_eq!(
+                        policy.validate_safety(),
+                        Ok(()),
+                        "must accept */* Deny {protocol:?} in {context:?}: {rules:?}"
+                    );
+                }
+            }
+        }
     }
 }
