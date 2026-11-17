@@ -1387,6 +1387,14 @@ kill "$tcpdump_pid" >/dev/null 2>&1 || true
 wait "$tcpdump_pid" >/dev/null 2>&1 || true
 tcpdump_pid=""
 {leak_tally}
+# The shared tally only SETS these on the pass path (it prints them only on
+# its error path, exit 3), so the exit output must re-emit them here or
+# ImpairmentStageObservation::parse can never see them and the stage can
+# never pass (lenovo-lab-1002 chaos_network_impairment). plaintext_error is
+# deliberately NOT printed: passed() requires plaintext_error.is_none() on
+# the pass path (live_chaos_network_impairment_test.rs passed()).
+printf 'tcpdump_lines=%s\n' "$tcpdump_lines"
+printf 'plaintext_leak_check=%s\n' "$plaintext_leak_check"
 "#
     ))
 }
@@ -2549,6 +2557,12 @@ if [ -n "$capture_pid" ]; then
   capture_pid=""
 fi
 {tally}
+# Same tally/parse contract as the impairment script tail above: the shared
+# tally only sets dns_leak_lines/dns_leak_check on the pass path, so they
+# must be re-emitted here for DnsChaosObservation::parse (dns_leak_error is
+# deliberately not printed: passed() requires dns_leak_error.is_none()).
+printf 'dns_leak_lines=%s\n' "$dns_leak_lines"
+printf 'dns_leak_check=%s\n' "$dns_leak_check"
 printf 'dns_zone_file=%s\n' "$zone_file"
 printf 'baseline_state_word=%s\n' "$baseline_state_word"
 printf 'baseline_answer=%s\n' "$baseline_answer"
@@ -2782,6 +2796,324 @@ mod tests {
     // Live 2026-09-10 (lenovo-bot): the guest's non-login PATH omits the sbin
     // directories, so `tc`/`ip`/`systemctl` lookups can fail with an opaque
     // status 1. The script pins an sbin-bearing PATH before any lookup.
+    // lenovo-lab-1002 (chaos_network_impairment): the shared leak tally only
+    // SETS its verdict variables on the pass path (it prints them only on its
+    // error path, exit 3), so every key the stage parsers REQUIRES must be
+    // re-emitted by the rendered scripts AFTER the tally. These witnesses
+    // exercise the RENDERED scripts for every profile branch, not
+    // hand-written fixtures.
+    const REQUIRED_EXIT_KEYS: [&str; 7] = [
+        "teardown_registered_before_fault",
+        "impairment_applied",
+        "impairment_cleared",
+        "daemon_recovered",
+        "measured_recovery_secs",
+        "tcpdump_lines",
+        "plaintext_leak_check",
+    ];
+
+    // A required key counts as printed on the PASS path only if the script
+    // contains a printf for it whose value is NOT one of the tally or
+    // readiness-wait ERROR-path literals (`=0` / `=error`). Those literals
+    // legitimately exist inside every rendered script (the tally prints
+    // `printf '<key>=0\n'` / `printf '<key>=error\n'` before its exit 3), so
+    // a bare `printf '<key>=` prefix would be satisfied even on a tree whose
+    // pass path never emits the key — a fail-open witness.
+    fn match_positions(haystack: &str, needle: &str) -> Vec<usize> {
+        let mut out = Vec::new();
+        let mut from = 0;
+        while let Some(pos) = haystack[from..].find(needle) {
+            let abs = from + pos;
+            out.push(abs);
+            from = abs + needle.len();
+        }
+        out
+    }
+
+    fn pass_path_printf_position(script: &str, key: &str, context: &str) -> usize {
+        let needle = format!("printf '{key}=");
+        let mut positions = match_positions(script, &needle);
+        positions.retain(|pos| {
+            let rest = &script[pos + needle.len()..];
+            let line = &rest[..rest.find('\n').unwrap_or(rest.len())];
+            line != "0\\n'" && line != "error\\n'"
+        });
+        positions.first().copied().unwrap_or_else(|| {
+            panic!("{context}: rendered script must print required key {key} on the pass path")
+        })
+    }
+
+    fn assert_script_prints_required_keys(script: &str, keys: &[&str], context: &str) {
+        for key in keys {
+            pass_path_printf_position(script, key, context);
+        }
+    }
+
+    fn assert_key_printfs_after_leak_tally(
+        script: &str,
+        keys: &[&str],
+        check_var: &str,
+        context: &str,
+    ) {
+        // The tally body ends at its pass/fail assignment of the check
+        // variable; every pass-path printf for the verdict keys must come
+        // strictly after it.
+        let anchor = format!("\n  {check_var}=pass\n");
+        let anchor_pos = script
+            .find(&anchor)
+            .unwrap_or_else(|| panic!("{context}: leak tally body absent from rendered script"));
+        for key in keys {
+            let pos = pass_path_printf_position(script, key, context);
+            assert!(
+                pos > anchor_pos,
+                "{context}: printf '{key}=' must come AFTER the leak tally (pos {pos} <= {anchor_pos})"
+            );
+        }
+    }
+
+    #[test]
+    fn rendered_scripts_print_all_required_exit_keys_after_leak_tally() {
+        for profile in ["loss", "delay", "reorder", "asym", "mtu_blackhole"] {
+            let script = if profile == "asym" {
+                dry_run_script_asym(profile, 1462, false)
+            } else {
+                dry_run_script(profile, 1462)
+            };
+            assert_script_prints_required_keys(&script, &REQUIRED_EXIT_KEYS, profile);
+            assert_key_printfs_after_leak_tally(
+                &script,
+                &["tcpdump_lines", "plaintext_leak_check"],
+                "plaintext_leak_check",
+                profile,
+            );
+        }
+    }
+
+    #[test]
+    fn rendered_dns_script_prints_dns_leak_keys_after_leak_tally() {
+        let config = parse(&["--dry-run"]).expect("dry-run config should parse");
+        let script =
+            render_client_dns_poison_script(&config, false).expect("dns script should render");
+        assert_script_prints_required_keys(
+            &script,
+            &[
+                "teardown_registered_before_fault",
+                "impairment_applied",
+                "impairment_cleared",
+                "dns_leak_lines",
+                "dns_leak_check",
+            ],
+            "dns",
+        );
+        assert_key_printfs_after_leak_tally(
+            &script,
+            &["dns_leak_lines", "dns_leak_check"],
+            "dns_leak_check",
+            "dns",
+        );
+        // Fail-closed invariant: dns_leak_error is printed exactly once, by
+        // the tally's own error path (passed() requires
+        // dns_leak_error.is_none(), so the pass path must not print it).
+        assert_eq!(
+            script.matches("printf 'dns_leak_error=").count(),
+            1,
+            "dns: dns_leak_error must only be printed by the tally error path"
+        );
+    }
+
+    #[test]
+    fn client_guard_scripts_print_required_client_keys_after_leak_tally() {
+        let paths = ClientTrafficGuardPaths {
+            traffic_pid_file: "/tmp/cif-traffic.pid".to_owned(),
+            tcpdump_pid_file: "/tmp/cif-tcpdump.pid".to_owned(),
+            capture_file: "/tmp/cif-capture.txt".to_owned(),
+            error_file: "/tmp/cif-tcpdump.err".to_owned(),
+            probe_target: "100.64.0.1".to_owned(),
+            duration_secs: 110,
+        };
+        let stop = render_client_traffic_guard_stop_sh(&paths);
+        assert_script_prints_required_keys(
+            &stop,
+            &["client_plaintext_lines", "client_plaintext_leak_check"],
+            "client guard stop",
+        );
+        assert_key_printfs_after_leak_tally(
+            &stop,
+            &["client_plaintext_lines", "client_plaintext_leak_check"],
+            "client_plaintext_leak_check",
+            "client guard stop",
+        );
+        // Fail-closed invariant: client_plaintext_error only via the tally
+        // error path.
+        assert_eq!(
+            stop.matches("printf 'client_plaintext_error=").count(),
+            1,
+            "client guard stop: client_plaintext_error must only be printed by the tally error path"
+        );
+        let wrapper = render_guard_stop_script(&paths, "loss", "100.64.0.1", 90, 68)
+            .expect("client guard stop wrapper should render");
+        assert_script_prints_required_keys(
+            &wrapper,
+            &[
+                "client_plaintext_lines",
+                "client_plaintext_leak_check",
+                "client_ping_recovered",
+                "client_recovery_check_secs",
+            ],
+            "client guard wrapper",
+        );
+    }
+
+    fn fresh_tail_dir(prefix: &str) -> std::path::PathBuf {
+        let base = std::env::temp_dir().join(prefix);
+        std::fs::create_dir_all(&base).expect("create temp base dir");
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or_default();
+        for i in 0..64u32 {
+            let candidate = base.join(format!("{}-{}-{}", std::process::id(), nanos, i));
+            if std::fs::create_dir(&candidate).is_ok() {
+                return candidate;
+            }
+        }
+        panic!(
+            "could not create a fresh {} dir under {}",
+            prefix,
+            std::env::temp_dir().display()
+        );
+    }
+
+    fn tcpdump_clean_stderr() -> &'static str {
+        "tcpdump: verbose output suppressed, use -v[v]... for full protocol decode\nlistening on eth0, link-type EN10MB (Ethernet), snapshot length 262144 bytes\n0 packets captured\n0 packets received by filter\n0 packets dropped by kernel\n"
+    }
+
+    fn run_script_tail(
+        tail: &str,
+        work_dir: &std::path::Path,
+    ) -> (std::process::Output, std::path::PathBuf) {
+        let fragment_dir = fresh_tail_dir("cif-tail-frag");
+        let fragment = fragment_dir.join("tail.sh");
+        std::fs::write(
+            &fragment,
+            format!(
+                "set -eu\nwork_dir={}\n{tail}",
+                shell_quote(work_dir.to_str().expect("utf8 temp path"))
+            ),
+        )
+        .expect("write tail fragment");
+        let output = std::process::Command::new("/bin/sh")
+            .arg(&fragment)
+            .output()
+            .expect("run tail fragment under /bin/sh");
+        (output, fragment_dir)
+    }
+
+    #[test]
+    fn rendered_script_tail_tallies_capture_and_parses_as_pass() {
+        let script = dry_run_script("loss", 1462);
+        let marker = "tcpdump_pid=\"\"\n";
+        let tail_pos = script
+            .rfind(marker)
+            .expect("script tail anchor tcpdump_pid=\"\" present");
+        let tail = script[tail_pos..].to_owned();
+
+        let work_dir = fresh_tail_dir("cif-tail-work");
+        let capture = work_dir.join("tcpdump.txt");
+        let error_file = work_dir.join("tcpdump.err");
+        std::fs::write(&error_file, tcpdump_clean_stderr()).expect("write tcpdump.err");
+
+        // (a) clean capture: provenance marker + healthy tcpdump stderr gives
+        // tcpdump_lines=0 and plaintext_leak_check=pass, re-emitted by the
+        // script AFTER the tally.
+        std::fs::write(&capture, "capture_provenance=exit_tunnel_egress_loss\n")
+            .expect("write tcpdump.txt");
+        let (clean, fragment_dir_a) = run_script_tail(&tail, &work_dir);
+        let clean_stdout = String::from_utf8_lossy(&clean.stdout).into_owned();
+        assert!(
+            clean.status.success(),
+            "clean tail exited {:?}: {clean_stdout}",
+            clean.status.code()
+        );
+        assert!(
+            clean_stdout.lines().any(|line| line == "tcpdump_lines=0"),
+            "clean capture must print tcpdump_lines=0, got: {clean_stdout}"
+        );
+        assert!(
+            clean_stdout
+                .lines()
+                .any(|line| line == "plaintext_leak_check=pass"),
+            "clean capture must print plaintext_leak_check=pass, got: {clean_stdout}"
+        );
+        // Fail-closed invariant: the pass path must NOT print
+        // plaintext_error (passed() requires plaintext_error.is_none()).
+        assert!(
+            clean_stdout
+                .lines()
+                .all(|line| !line.starts_with("plaintext_error=")),
+            "pass path must not print plaintext_error, got: {clean_stdout}"
+        );
+
+        // (b) the same capture with one packet line gives tcpdump_lines=1 and
+        // plaintext_leak_check=fail.
+        std::fs::write(
+            &capture,
+            "capture_provenance=exit_tunnel_egress_loss\nIP 10.0.0.1.51820 > 10.0.0.2.5000: UDP, length 64\n",
+        )
+        .expect("rewrite tcpdump.txt");
+        let (leaky, fragment_dir_b) = run_script_tail(&tail, &work_dir);
+        let leaky_stdout = String::from_utf8_lossy(&leaky.stdout).into_owned();
+        assert!(
+            leaky_stdout.lines().any(|line| line == "tcpdump_lines=1"),
+            "one packet line must give tcpdump_lines=1, got: {leaky_stdout}"
+        );
+        assert!(
+            leaky_stdout
+                .lines()
+                .any(|line| line == "plaintext_leak_check=fail"),
+            "one packet line must give plaintext_leak_check=fail, got: {leaky_stdout}"
+        );
+
+        // (c) a missing capture file exits 3 with plaintext_leak_check=error.
+        std::fs::remove_file(&capture).expect("remove capture");
+        let (missing, fragment_dir_c) = run_script_tail(&tail, &work_dir);
+        let missing_stdout = String::from_utf8_lossy(&missing.stdout).into_owned();
+        assert_eq!(
+            missing.status.code(),
+            Some(3),
+            "missing capture must exit 3, got {:?}: {missing_stdout}",
+            missing.status.code()
+        );
+        assert!(
+            missing_stdout
+                .lines()
+                .any(|line| line == "plaintext_leak_check=error"),
+            "missing capture must print plaintext_leak_check=error, got: {missing_stdout}"
+        );
+
+        // (d) the (a) stdout plus the parser's other required keys (taken
+        // from the existing passing exit fixture) must parse as a full
+        // observation via the REAL parser.
+        let fixture_without_leak_keys = pass_exit_output("loss")
+            .lines()
+            .filter(|line| {
+                !line.starts_with("tcpdump_lines=") && !line.starts_with("plaintext_leak_check=")
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let combined = format!("{fixture_without_leak_keys}\n{clean_stdout}");
+        let observation = ImpairmentStageObservation::parse(&combined, &pass_client_output())
+            .expect("script-produced leak keys must satisfy ImpairmentStageObservation::parse");
+        assert_eq!(observation.tcpdump_lines, 0);
+        assert_eq!(observation.plaintext_leak_check, "pass");
+        assert!(observation.plaintext_error.is_none());
+
+        let _ = std::fs::remove_dir_all(&work_dir);
+        let _ = std::fs::remove_dir_all(fragment_dir_a);
+        let _ = std::fs::remove_dir_all(fragment_dir_b);
+        let _ = std::fs::remove_dir_all(fragment_dir_c);
+    }
+
     // C1: the delay family uses the FULL jitter injector (delay+reorder),
     // so the reorder-inversions landed proof is satisfiable for
     // `--profile delay` too.

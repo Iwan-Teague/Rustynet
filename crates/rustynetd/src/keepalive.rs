@@ -414,6 +414,69 @@ mod tests {
         }
     }
 
+    /// The 50-second cap itself, pinned BY VALUE. For any configured idle
+    /// timeout of 52s or above the clamp returns exactly
+    /// [`KEEPALIVE_CEILING_SECS`] — 52s is the boundary where the cap starts
+    /// to bind, pinned from both sides (51 still clamps to 49 and 50 to 48)
+    /// — and after enough survivals the estimator's emitted gaps climb to
+    /// exactly 50s and stop there, for every large timeout including
+    /// `u64::MAX`. Without the `.min(KEEPALIVE_CEILING_SECS)` term the
+    /// ceiling would be `timeout - 2` (58s for a 60s timeout, and a
+    /// truncated u16 for `u64::MAX`), and the emitted gaps would climb past
+    /// the cap.
+    #[test]
+    fn relay_session_clamped_ceiling_pins_the_50s_cap_by_value_for_large_timeouts() {
+        // Direct value pins on the ceiling function: min(50, timeout - 2).
+        assert_eq!(
+            KeepaliveEstimator::clamped_ceiling_for_idle_timeout(52),
+            KEEPALIVE_CEILING_SECS
+        );
+        assert_eq!(
+            KeepaliveEstimator::clamped_ceiling_for_idle_timeout(60),
+            KEEPALIVE_CEILING_SECS
+        );
+        assert_eq!(
+            KeepaliveEstimator::clamped_ceiling_for_idle_timeout(u64::MAX),
+            KEEPALIVE_CEILING_SECS
+        );
+        // The boundary where the cap starts to bind, pinned from both sides.
+        assert_eq!(
+            KeepaliveEstimator::clamped_ceiling_for_idle_timeout(51),
+            KEEPALIVE_CEILING_SECS - 1
+        );
+        assert_eq!(
+            KeepaliveEstimator::clamped_ceiling_for_idle_timeout(50),
+            KEEPALIVE_CEILING_SECS - 2
+        );
+
+        // Behavioural: with enough survivals the maximum emitted gap is
+        // exactly the 50s cap — reached and then held — for a 52s, 60s and
+        // u64::MAX configured idle timeout alike.
+        for idle_timeout_secs in [52u64, 60, u64::MAX] {
+            let mut estimator = KeepaliveEstimator::new_relay_session_clamped(idle_timeout_secs);
+            // Cold start is the 25s RelaySession prior under every ceiling.
+            assert_eq!(
+                estimator.next_gap(),
+                25,
+                "idle timeout {idle_timeout_secs}: cold start must stay the \
+                 25s RelaySession prior"
+            );
+            survive_cycles(&mut estimator, 200);
+            assert_eq!(
+                estimator.operating_secs(),
+                KEEPALIVE_CEILING_SECS,
+                "idle timeout {idle_timeout_secs}: the emitted gaps must park \
+                 at the 50s cap, not climb past it"
+            );
+            assert_eq!(
+                estimator.next_gap(),
+                KEEPALIVE_CEILING_SECS,
+                "idle timeout {idle_timeout_secs}: the maximum emitted gap \
+                 must be exactly the 50s cap"
+            );
+        }
+    }
+
     /// Non-relay estimators keep the unconditional 50s ceiling: the clamp is
     /// opt-in at the relay creation site only. Guard against the
     /// over-clamping mutant (clamping every session type): the easy-NAT

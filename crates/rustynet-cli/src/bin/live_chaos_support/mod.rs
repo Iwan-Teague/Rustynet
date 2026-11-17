@@ -406,11 +406,24 @@ pub fn render_chaos_stale_state_reaper_sh() -> String {
 /// still only ever deletes directories named `rustynet-chaos-` followed by
 /// characters `[A-Za-z0-9._-]`, and silently skips anything else — a
 /// crafted name such as `rustynet-chaos-a b` or `rustynet-chaos-*x` must
-/// never steer the `rm -rf`.
+/// never steer the `rm -rf`. Because find prints one path per line and a
+/// NAME containing a newline would split into a fake allowlisted prefix
+/// line (whose `rm -rf` succeeds on a path that does not exist, inflating
+/// the counter) plus a skipped remainder line, find itself excludes any
+/// name containing a newline; such a directory is neither counted nor
+/// deleted, like the other crafted names. A NUL byte in `base_dir` is a
+/// typed refusal (Rust strings can carry NUL; the shell cannot), and the
+/// sweep's `rm -rf` carries the end-of-options marker so a stale path that
+/// starts with `-` is never parsed as a flag.
 pub fn render_chaos_stale_state_reaper_sh_in(base_dir: &str) -> Result<String, String> {
     if !base_dir.starts_with('/') {
         return Err(format!(
             "chaos reaper base dir {base_dir:?} must be an absolute path"
+        ));
+    }
+    if base_dir.contains('\0') {
+        return Err(format!(
+            "chaos reaper base dir {base_dir:?} must not contain a NUL byte"
         ));
     }
     // Shapes the real tools print (measured against their output formats):
@@ -424,7 +437,14 @@ pub fn render_chaos_stale_state_reaper_sh_in(base_dir: &str) -> Result<String, S
     // word-splits and globs, and `find -print0` is not POSIX sh. The sweep
     // strips the `<base>/rustynet-chaos-` prefix and refuses the remainder
     // unless every character is `[A-Za-z0-9._-]`, so names with spaces,
-    // globs or other metacharacters are skipped, not deleted.
+    // globs or other metacharacters are skipped, not deleted. find prints
+    // one path per LINE, so a name containing a newline would still split
+    // into a fake allowlisted prefix line (counted without anything being
+    // deleted) plus a skipped remainder line; find itself therefore also
+    // excludes any name containing a newline (`! -name "*${nl}*"`, the
+    // newline built portably with printf + suffix expansion, no `read -d`
+    // and no `-print0`), so the crafted directory is neither counted nor
+    // deleted on any run.
     let reap_base = shell_quote(base_dir);
     Ok(format!(
         r#"reap_count=0
@@ -442,7 +462,9 @@ fi
 for unit in $(systemctl list-units --all --no-legend 'rustynet-chaos-undo-*' 2>/dev/null | awk '{{ for (i = 1; i <= NF; i++) if ($i ~ /^rustynet-chaos-undo-/) {{ print $i; break }} }}'); do
   systemctl stop "$unit" >/dev/null 2>&1 && reap_count=$((reap_count + 1))
 done
-stale_dirs="$(find "$reap_base" -maxdepth 1 -mindepth 1 -name 'rustynet-chaos-*' -type d -mmin +10 2>/dev/null || true)"
+nl=$(printf '\nx')
+nl=${{nl%x}}
+stale_dirs="$(find "$reap_base" -maxdepth 1 -mindepth 1 -name 'rustynet-chaos-*' ! -name "*${{nl}}*" -type d -mmin +10 2>/dev/null || true)"
 while IFS= read -r stale_dir; do
   [ -n "$stale_dir" ] || continue
   stale_rest=${{stale_dir#"$reap_base"/rustynet-chaos-}}
@@ -450,7 +472,7 @@ while IFS= read -r stale_dir; do
   case $stale_rest in
     ''|*[!A-Za-z0-9._-]*) continue ;;
   esac
-  rm -rf "$stale_dir" && reap_count=$((reap_count + 1))
+  rm -rf -- "$stale_dir" && reap_count=$((reap_count + 1))
 done <<EOF
 $stale_dirs
 EOF
@@ -991,6 +1013,14 @@ stop_pid_file "$traffic_pid_file"
 stop_pid_file "$tcpdump_pid_file"
 {tally}
 rm -f "$capture_file" "$error_file"
+# The shared tally only SETS these on the pass path (it prints them only on
+# its error path, exit 3), so they must be re-emitted here or the consuming
+# stage parsers (ImpairmentStageObservation::parse /
+# DnsChaosObservation::parse, both via the chaos-network-impairment client
+# guard script) can never see them and the stage can never pass. Mirrors
+# live_chaos_daemon_fault_test.rs render_client_traffic_stop_script.
+printf 'client_plaintext_lines=%s\n' "$client_plaintext_lines"
+printf 'client_plaintext_leak_check=%s\n' "$client_plaintext_leak_check"
 "#
     )
 }
@@ -2093,6 +2123,298 @@ tc() { case \"$1 $2\" in 'qdisc replace') : ;; '-s qdisc') printf '%s\\n' \"$CAN
             "exactly the well-named stale dir is removed; the crafted names survive"
         );
         leftover_fixture();
+    }
+
+    // Count inflation (MEDIUM, reviewer-measured under dash and bash): find
+    // prints one path per LINE, so a stale directory whose NAME contains a
+    // newline (`rustynet-chaos-a` NEWLINE `b_x`) splits into the lines
+    // `<base>/rustynet-chaos-a` — which passes the allowlist and whose
+    // `rm -rf` succeeds on a path that does not exist, so a NO-OP is counted —
+    // and `b_x`, which is skipped. Four real deletions report
+    // `stale_state_reaped=5`, the crafted directory is never deleted, and the
+    // count re-inflates on every later run. The sweep must exclude any name
+    // containing a newline in find itself, so the crafted name is neither
+    // counted nor deleted on any run.
+    #[test]
+    fn reaper_sweep_neither_counts_nor_deletes_a_newline_name() {
+        use std::process::Command;
+        let present =
+            |program: &str, probe: &[&str]| Command::new(program).args(probe).output().is_ok();
+        if !present("sh", &["-c", ":"])
+            || !present("find", &["--version"])
+            || !present("touch", &["--version"])
+        {
+            eprintln!("SKIPPED: the real sh, find and touch are needed to run the sweep");
+            return;
+        }
+        let base = std::env::temp_dir().join(format!(
+            "rn-chaos-reaper-nl-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock should be sane")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&base).expect("fixture base dir");
+        let crafted = base.join("rustynet-chaos-a\nb_x");
+        let real: Vec<std::path::PathBuf> = ["g1", "g2", "g3", "g4"]
+            .iter()
+            .map(|name| base.join(format!("rustynet-chaos-{name}")))
+            .collect();
+        std::fs::create_dir(&crafted).expect("fixture crafted dir");
+        for dir in &real {
+            std::fs::create_dir(dir).expect("fixture real stale dir");
+        }
+        let mut to_age = real.clone();
+        to_age.push(crafted.clone());
+        assert!(
+            touch_mtimes_fifteen_minutes_back(&to_age),
+            "touch must age the fixture directories past -mmin +10"
+        );
+        let script =
+            render_chaos_stale_state_reaper_sh_in(base.to_str().expect("fixture base is utf-8"))
+                .expect("fixture base is absolute");
+        let leftover_fixture = || {
+            let _ = std::fs::remove_dir_all(&base);
+        };
+        let Some((ok, stdout, _)) = run_fragment_with_stubs(
+            REAPER_STUBS,
+            &script,
+            &[("CANNED_NFT", ""), ("CANNED_TC", ""), ("CANNED_UNITS", "")],
+        ) else {
+            leftover_fixture();
+            return;
+        };
+        assert!(ok, "the reaper must run cleanly:\n{stdout}");
+        assert_eq!(
+            stdout, "stale_state_reaped=4\n",
+            "four real deletions, the fake prefix line must not be counted:\n{stdout}"
+        );
+        assert!(
+            real.iter().all(|dir| !dir.exists()),
+            "the four real stale dirs must be removed"
+        );
+        assert!(
+            crafted.exists(),
+            "the crafted newline name is never deleted: it is left alone"
+        );
+        leftover_fixture();
+    }
+
+    // Ages symlinks without dereferencing them (GNU/BSD `touch -h`): the
+    // link's own mtime must be past `-mmin +10` for a mutant that matches
+    // `-type l` to be observable, while the real sweep (which never follows
+    // or matches links) must ignore the links either way.
+    fn touch_symlink_mtimes_fifteen_minutes_back(paths: &[std::path::PathBuf]) -> bool {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let past = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock should be sane")
+            .as_secs()
+            .saturating_sub(900);
+        let (days, secs_of_day) = (past / 86400, past % 86400);
+        // Same civil_from_days conversion as `touch_mtimes_fifteen_minutes_back`.
+        let z = (days as i64).checked_add(719_468).expect("sane clock");
+        let era = z.div_euclid(146_097);
+        let doe = z.rem_euclid(146_097);
+        let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp = (5 * doy + 2) / 153;
+        let day = doy - (153 * mp + 2) / 5 + 1;
+        let month = if mp < 10 { mp + 3 } else { mp - 9 };
+        let year = yoe + era * 400 + i64::from(month <= 2);
+        let stamp = format!(
+            "{:04}{:02}{:02}{:02}{:02}.{:02}",
+            year,
+            month,
+            day,
+            secs_of_day / 3600,
+            (secs_of_day % 3600) / 60,
+            secs_of_day % 60
+        );
+        std::process::Command::new("touch")
+            .arg("-h")
+            .arg("-t")
+            .arg(&stamp)
+            .args(paths)
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false)
+    }
+
+    // A base directory whose PATH contains a space must still be swept: a
+    // mutant that leaves the find base unquoted word-splits it and silently
+    // finds nothing.
+    #[test]
+    fn reaper_sweep_survives_a_space_in_the_base_path() {
+        use std::process::Command;
+        let present =
+            |program: &str, probe: &[&str]| Command::new(program).args(probe).output().is_ok();
+        if !present("sh", &["-c", ":"])
+            || !present("find", &["--version"])
+            || !present("touch", &["--version"])
+        {
+            eprintln!("SKIPPED: the real sh, find and touch are needed to run the sweep");
+            return;
+        }
+        let base = std::env::temp_dir().join(format!(
+            "rn-chaos-reaper-space fixture-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock should be sane")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&base).expect("fixture base dir");
+        let real = base.join("rustynet-chaos-real");
+        std::fs::create_dir(&real).expect("fixture real stale dir");
+        assert!(
+            touch_mtimes_fifteen_minutes_back(&[real.clone()]),
+            "touch must age the fixture directory past -mmin +10"
+        );
+        let script =
+            render_chaos_stale_state_reaper_sh_in(base.to_str().expect("fixture base is utf-8"))
+                .expect("fixture base is absolute");
+        let leftover_fixture = || {
+            let _ = std::fs::remove_dir_all(&base);
+        };
+        let Some((ok, stdout, _)) = run_fragment_with_stubs(
+            REAPER_STUBS,
+            &script,
+            &[("CANNED_NFT", ""), ("CANNED_TC", ""), ("CANNED_UNITS", "")],
+        ) else {
+            leftover_fixture();
+            return;
+        };
+        assert!(ok, "the reaper must run cleanly:\n{stdout}");
+        assert_eq!(
+            stdout, "stale_state_reaped=1\n",
+            "a space in the base path must not stop the sweep:\n{stdout}"
+        );
+        assert!(!real.exists(), "the real stale dir must be removed");
+        leftover_fixture();
+    }
+
+    // A symlink inside the base (live or dangling) named with allowlisted
+    // characters must never steer the sweep out of the base: find matches
+    // `-type d` on its own lstat (never following), so both links survive
+    // with the outside target and its canary intact.
+    #[test]
+    fn reaper_sweep_never_follows_symlinks_out_of_the_base() {
+        use std::process::Command;
+        let present =
+            |program: &str, probe: &[&str]| Command::new(program).args(probe).output().is_ok();
+        if !present("sh", &["-c", ":"])
+            || !present("find", &["--version"])
+            || !present("touch", &["--version"])
+        {
+            eprintln!("SKIPPED: the real sh, find and touch are needed to run the sweep");
+            return;
+        }
+        let base = std::env::temp_dir().join(format!(
+            "rn-chaos-reaper-symlink-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock should be sane")
+                .as_nanos()
+        ));
+        let outside = std::env::temp_dir().join(format!(
+            "rn-chaos-reaper-outside-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock should be sane")
+                .as_nanos()
+        ));
+        let dead_target = std::env::temp_dir().join(format!(
+            "rn-chaos-reaper-missing-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock should be sane")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&base).expect("fixture base dir");
+        std::fs::create_dir_all(&outside).expect("fixture outside dir");
+        let canary = outside.join("canary.txt");
+        std::fs::write(&canary, "intact").expect("fixture canary");
+        let live_link = base.join("rustynet-chaos-oklink");
+        let dead_link = base.join("rustynet-chaos-deadlink");
+        std::os::unix::fs::symlink(&outside, &live_link).expect("fixture live symlink");
+        std::os::unix::fs::symlink(&dead_target, &dead_link).expect("fixture dangling symlink");
+        let real = base.join("rustynet-chaos-real");
+        std::fs::create_dir(&real).expect("fixture real stale dir");
+        assert!(
+            touch_mtimes_fifteen_minutes_back(&[real.clone(), outside.clone()]),
+            "touch must age the fixture directories past -mmin +10"
+        );
+        assert!(
+            touch_symlink_mtimes_fifteen_minutes_back(&[live_link.clone(), dead_link.clone()]),
+            "touch -h must age the fixture symlinks past -mmin +10"
+        );
+        let script =
+            render_chaos_stale_state_reaper_sh_in(base.to_str().expect("fixture base is utf-8"))
+                .expect("fixture base is absolute");
+        let leftover_fixture = || {
+            let _ = std::fs::remove_dir_all(&base);
+            let _ = std::fs::remove_dir_all(&outside);
+        };
+        let Some((ok, stdout, _)) = run_fragment_with_stubs(
+            REAPER_STUBS,
+            &script,
+            &[("CANNED_NFT", ""), ("CANNED_TC", ""), ("CANNED_UNITS", "")],
+        ) else {
+            leftover_fixture();
+            return;
+        };
+        assert!(ok, "the reaper must run cleanly:\n{stdout}");
+        assert_eq!(
+            stdout, "stale_state_reaped=1\n",
+            "only the real directory counts; the links must not:\n{stdout}"
+        );
+        assert!(!real.exists(), "the real stale dir must be removed");
+        assert!(
+            outside.is_dir() && std::fs::read(&canary).is_ok_and(|b| b == *b"intact"),
+            "the outside target and its canary must be intact"
+        );
+        for (link, target) in [(&live_link, &outside), (&dead_link, &dead_target)] {
+            let meta = std::fs::symlink_metadata(link)
+                .unwrap_or_else(|_| panic!("{link:?} must still exist"));
+            assert!(
+                meta.file_type().is_symlink(),
+                "{link:?} must still be a symlink, not a deleted or replaced path"
+            );
+            assert!(
+                matches!(std::fs::read_link(link), Ok(p) if p == *target),
+                "{link:?} must still point at {target:?}"
+            );
+        }
+        leftover_fixture();
+    }
+
+    // A NUL byte in the base dir is a typed refusal, never a rendered script
+    // (Rust strings can carry NUL; the shell cannot).
+    #[test]
+    fn reaper_refuses_a_nul_byte_in_the_base_dir() {
+        let err = render_chaos_stale_state_reaper_sh_in("/tmp/rustynet-chaos-\0reaper")
+            .expect_err("a NUL byte in the base must be a typed refusal");
+        assert!(err.contains("NUL"), "{err}");
+        assert!(
+            render_chaos_stale_state_reaper_sh_in("/tmp").is_ok(),
+            "the plain default base still renders"
+        );
+    }
+
+    // The sweep's `rm -rf` must carry the end-of-options marker so a stale
+    // path that starts with `-` is never parsed as a flag, whatever the base.
+    #[test]
+    fn reaper_rm_takes_the_end_of_options_marker() {
+        let script = render_chaos_stale_state_reaper_sh();
+        assert!(
+            script.contains("rm -rf -- \"$stale_dir\""),
+            "the rm must carry -- :\n{script}"
+        );
     }
 
     // `tc -s qdisc show` prints ` Sent 123456 bytes 789 pkt (dropped 36, ...`:

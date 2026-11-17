@@ -893,9 +893,14 @@ fn validate_bundle_pull_loopback(
         }
     };
     if !header_vec.starts_with(b"OK ") {
+        // Redact: the raw served header can carry anything a hostile
+        // endpoint likes (including a token-shaped string), and this
+        // text flows into the report JSON. Describe it by length and
+        // the same thumbprint the macOS client uses for tokens.
         return Err(format!(
-            "anchor bundle-pull loopback: unexpected header {:?}",
-            String::from_utf8_lossy(&header_vec)
+            "anchor bundle-pull loopback: unexpected header len={} thumbprint={}",
+            header_vec.len(),
+            anchor_token_thumbprint(&header_vec)
         ));
     }
     if body_vec != snapshot.as_slice() {
@@ -1380,8 +1385,13 @@ fn finish_inflight_bundle_pull(
             "forbidden_clean header={header_text} (in-flight pull lost the race to the revocation snapshot write; daemon fail-closed correctly)"
         ))
     } else {
+        // A hostile endpoint can echo the in-flight pull token in a
+        // garbage header; this error reaches the report JSON, so the
+        // text carries only a redacted description, never the raw bytes.
         Err(format!(
-            "in-flight bundle-pull returned an unexpected header (neither a valid OK bundle nor the clean revocation fail-closed): {header_text:?}"
+            "in-flight bundle-pull returned an unexpected header (neither a valid OK bundle nor the clean revocation fail-closed): len={} thumbprint={}",
+            header.len(),
+            anchor_token_thumbprint(header)
         ))
     }
 }
@@ -1389,8 +1399,10 @@ fn finish_inflight_bundle_pull(
 /// Track B Phase 29 — probe the bundle-pull listener until it
 /// returns a non-`OK` header (i.e. fail-closed after revocation).
 /// The helper preserves the original 30-attempt × 2-second cap
-/// and emits the same `fail_closed_header=…` summary so the
-/// substage's evidence payload is unchanged.
+/// and emits the same `fail_closed_header` summary (redacted to
+/// length + thumbprint: the fresh single-use mint inside the loop
+/// must never reach the report bytes) so the substage's evidence
+/// payload keeps its shape.
 fn wait_for_bundle_pull_fail_closed(
     shell: &dyn RemoteShellHost,
     config: &Config,
@@ -1413,9 +1425,14 @@ fn wait_for_bundle_pull_fail_closed(
             .unwrap_or_default();
         let header = first_line_bytes(&response);
         if !header.starts_with(b"OK ") {
-            let header_text = String::from_utf8_lossy(header).into_owned();
+            // The mint inside this loop is fresh and single-use; a
+            // hostile endpoint can echo it in the non-OK header, and
+            // this summary lands in the report JSON, so it carries only
+            // a redacted description, never the raw bytes.
             return Ok(format!(
-                "fail_closed_header={header_text} attempts={attempt}"
+                "fail_closed_header len={} thumbprint={} attempts={attempt}",
+                header.len(),
+                anchor_token_thumbprint(header)
             ));
         }
         std::thread::sleep(Duration::from_secs(2));
@@ -1936,6 +1953,14 @@ fn sha256_hex(bytes: &[u8]) -> String {
         let _ = write!(hex, "{byte:02x}");
     }
     hex
+}
+
+/// First 16 hex chars of the SHA-256 digest — the same token-thumbprint
+/// scheme the macOS client uses (`anchor_token_thumbprint` there), so
+/// error and summary texts can describe opaque bytes without embedding
+/// them. Copied verbatim like the other shared Phase-29 helpers.
+fn anchor_token_thumbprint(token: &[u8]) -> String {
+    sha256_hex(token)[..16].to_owned()
 }
 
 /// Generate a random 32-byte URL-safe-base64 (no padding) string.
@@ -3781,11 +3806,40 @@ mod tests {
     }
 
     #[test]
+    fn validate_bundle_pull_loopback_refusal_error_redacts_the_header() {
+        // A hostile endpoint can put a token-shaped string into its
+        // refusal header; the OK-header gate's error flows into the
+        // report JSON, so the error text must carry only the redacted
+        // description (length + thumbprint), never the raw bytes.
+        let shell = MockShellHost::new();
+        let cfg = mock_config_for_test(super::AnchorPlatform::Linux);
+        program_mint(&shell, &cfg, SAMPLE_PULL_TOKEN.as_bytes());
+        shell
+            .write_file(cfg.membership_snapshot_path.as_str(), b"expected", 0o644)
+            .unwrap();
+        shell.program_tcp_response(
+            &cfg.anchor_bundle_pull_addr,
+            format!("ERR serve {}\n", SAMPLE_PULL_TOKEN).into_bytes(),
+        );
+        let err = super::validate_bundle_pull_loopback(&shell, &cfg)
+            .expect_err("a refusal verdict must fail the loopback pull");
+        assert!(err.contains("unexpected header"), "got: {err}");
+        assert!(
+            !err.contains(SAMPLE_PULL_TOKEN),
+            "error text must not carry the raw served header: {err}"
+        );
+    }
+
+    #[test]
     fn mint_pull_request_line_refuses_failing_run_even_with_token_stdout() {
         // A failing mint run whose stdout HAPPENS to carry a well-formed
         // token (e.g. a backend that logs the token before dying) must
-        // still be refused: the exit code is checked BEFORE the shape
-        // gate, and the error text must not carry the token bytes.
+        // still be refused: a non-zero exit is an error naming the mint
+        // (`mint-pull-token exited`), and the error text must not carry
+        // the token bytes. (The check's ORDER relative to the shape gate
+        // is NOT pinned here: this stdout is well-formed, so a mutant
+        // that runs the shape gate first still reaches the exit check
+        // and produces the same refusal.)
         let shell = MockShellHost::new();
         let cfg = mock_config_for_test(super::AnchorPlatform::Linux);
         shell.program_run_response(
@@ -4315,11 +4369,50 @@ mod tests {
         );
         let summary =
             super::wait_for_bundle_pull_fail_closed(&shell, &cfg).expect("fail-closed detected");
+        // The summary is the evidence payload, so it must carry the
+        // redacted header description (exact length + exact thumbprint
+        // of the constant refusal line), never the raw bytes.
+        let refusal_line = b"ERR forbidden after revocation";
         assert!(
-            summary.starts_with("fail_closed_header=ERR forbidden after revocation"),
+            summary.starts_with(&format!(
+                "fail_closed_header len={} thumbprint={} attempts=0",
+                refusal_line.len(),
+                super::anchor_token_thumbprint(refusal_line)
+            )),
             "got: {summary}"
         );
         assert!(summary.contains("attempts=0"), "got: {summary}");
+        assert_eq!(shell.run_log().len(), 1, "one mint for the one attempt");
+    }
+
+    #[test]
+    fn wait_for_bundle_pull_fail_closed_summary_redacts_token_shaped_header() {
+        // The probe loop mints a FRESH single-use token per attempt; a
+        // hostile endpoint can echo that not-yet-consumed token in its
+        // non-OK header, and the summary lands in the report JSON, so it
+        // must carry only the redacted description, never the raw bytes.
+        let shell = MockShellHost::new();
+        let cfg = mock_config_for_test(super::AnchorPlatform::Linux);
+        program_mint(&shell, &cfg, SAMPLE_PULL_TOKEN.as_bytes());
+        let echoed_header = format!("ERR serve {SAMPLE_PULL_TOKEN}");
+        shell.program_tcp_response(
+            &cfg.anchor_bundle_pull_addr,
+            format!("{echoed_header}\n").into_bytes(),
+        );
+        let summary =
+            super::wait_for_bundle_pull_fail_closed(&shell, &cfg).expect("fail-closed detected");
+        assert!(
+            summary.contains(&format!(
+                "fail_closed_header len={} thumbprint={} attempts=0",
+                echoed_header.len(),
+                super::anchor_token_thumbprint(echoed_header.as_bytes())
+            )),
+            "summary must carry the exact redacted description: {summary}"
+        );
+        assert!(
+            !summary.contains(SAMPLE_PULL_TOKEN),
+            "summary must not carry the echoed token: {summary}"
+        );
         assert_eq!(shell.run_log().len(), 1, "one mint for the one attempt");
     }
 
@@ -4610,6 +4703,45 @@ mod tests {
         let err = super::finish_inflight_bundle_pull(&shell, &cfg, work_dir)
             .expect_err("unexpected header must fail");
         assert!(err.contains("unexpected header"), "got: {err}");
+    }
+
+    #[test]
+    fn finish_inflight_bundle_pull_error_redacts_token_shaped_header() {
+        // The in-flight pull presents a fresh single-use token; a hostile
+        // endpoint can echo it in a garbage response header, and this
+        // error reaches the report JSON, so it must carry only the
+        // redacted description (exact length + thumbprint of the served
+        // header), never the raw bytes.
+        let shell = MockShellHost::new();
+        let cfg = mock_config_for_test(super::AnchorPlatform::Linux);
+        let work_dir = "/tmp/rustynet-anchor-inflight-token-echo";
+        let echoed_header = format!("ERR serve {SAMPLE_PULL_TOKEN}");
+        shell
+            .write_file(&format!("{work_dir}/status"), b"0\n", 0o600)
+            .unwrap();
+        shell
+            .write_file(
+                &format!("{work_dir}/response"),
+                &format!("{echoed_header}\n").into_bytes(),
+                0o600,
+            )
+            .unwrap();
+        shell.program_run_response(&["rm", "-rf", "--", work_dir], ok_response(b""));
+        let err = super::finish_inflight_bundle_pull(&shell, &cfg, work_dir)
+            .expect_err("a token-echoing garbage header must fail");
+        assert!(err.contains("unexpected header"), "got: {err}");
+        assert!(
+            err.contains(&format!(
+                "len={} thumbprint={}",
+                echoed_header.len(),
+                super::anchor_token_thumbprint(echoed_header.as_bytes())
+            )),
+            "error must carry the exact redacted description: {err}"
+        );
+        assert!(
+            !err.contains(SAMPLE_PULL_TOKEN),
+            "error must not carry the echoed token: {err}"
+        );
     }
 
     #[test]

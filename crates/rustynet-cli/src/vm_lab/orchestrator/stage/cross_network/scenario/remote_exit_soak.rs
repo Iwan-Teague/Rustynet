@@ -1496,6 +1496,59 @@ mod tests {
     }
 
     #[test]
+    fn the_relay_token_journal_renders_the_exact_minute_and_summary_lines() {
+        // Exact-text pin for the known two-sample window: the whole journal
+        // is asserted character for character, so a reordered, renamed,
+        // duplicated or dropped field can no longer slip past a substring
+        // assertion.
+        let readings = vec![token_reading(0, Some(7)), token_reading(55, Some(9))];
+        let journal = render_relay_token_journal(&readings, Some(1));
+        assert_eq!(
+            journal,
+            "minute=0 samples=2 window_secs=55 tokens_spent_delta=2 \
+             tokens_spent_total=9 direct_peers=1 observable=true reason=none\n\
+             summary observable_minutes=1 observed_secs=55 tokens_spent_delta=2 \
+             direct_peers_max=1 relay_candidates=1 \
+             tokens_per_30s_per_direct_peer=1.09 reason=none\n"
+        );
+    }
+
+    #[test]
+    fn from_status_readings_feed_the_journal_fields_exactly() {
+        // Parse-through pin: counters parsed out of real daemon status lines
+        // must be the values the journal prints, so deleting or garbling the
+        // counter parse changes the rendered journal here, not just in the
+        // parse-only tests.
+        let line_a = format!(
+            "{} relay_session_configured=true relay_tokens_spent_total=7 \
+             relay_token_last_spent_unix=1760000000 traversal_probe_direct_peers=1",
+            healthy_status()
+        );
+        let line_b = format!(
+            "{} relay_session_configured=true relay_tokens_spent_total=9 \
+             relay_token_last_spent_unix=1760000055 traversal_probe_direct_peers=1",
+            healthy_status()
+        );
+        let readings = vec![
+            RelayTokenReading::from_status(0, &line_a),
+            RelayTokenReading::from_status(55, &line_b),
+        ];
+        assert_eq!(readings[0].tokens_spent_total, Some(7));
+        assert_eq!(readings[1].tokens_spent_total, Some(9));
+        assert_eq!(readings[0].relay_session_configured, Some(true));
+        assert_eq!(readings[1].direct_peers, Some(1));
+        let journal = render_relay_token_journal(&readings, Some(1));
+        assert_eq!(
+            journal,
+            "minute=0 samples=2 window_secs=55 tokens_spent_delta=2 \
+             tokens_spent_total=9 direct_peers=1 observable=true reason=none\n\
+             summary observable_minutes=1 observed_secs=55 tokens_spent_delta=2 \
+             direct_peers_max=1 relay_candidates=1 \
+             tokens_per_30s_per_direct_peer=1.09 reason=none\n"
+        );
+    }
+
+    #[test]
     fn the_relay_token_journal_refuses_a_window_with_no_relay_candidate() {
         // The trap the forecast named: a soak whose bundles carry no relay
         // candidate can never spend a token, so its zero proves nothing.

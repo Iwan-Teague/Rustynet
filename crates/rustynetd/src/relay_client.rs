@@ -2401,6 +2401,142 @@ mod tests {
         assert_eq!(client.last_token_spent_unix(), Some(last));
     }
 
+    /// Every session-drop entry point keeps the spend history intact, and a
+    /// re-establishment after each drop adds exactly one more spend. The
+    /// daemon reaches these paths through different failures: a keepalive
+    /// send failure closes the session, the token-expiry sweeper drops it,
+    /// and a clean failover removes it by peer, while the combined
+    /// inactivity sweeper and the idle sweeper are the public primitives
+    /// behind the periodic walks. Backdating the session fields is the same
+    /// trick the insertion-based cleanup tests use, so each sweeper really
+    /// drops the session instead of silently retaining it.
+    #[test]
+    fn relay_client_token_spend_counter_survives_every_drop_path_and_reestablishment() {
+        fn establish_scripted(
+            client: &mut RelayClient,
+            peer_id: &NodeId,
+            relay_addr: SocketAddr,
+            relay_id: [u8; 16],
+            port: u16,
+            expected_spends: u64,
+        ) {
+            client.script_establish_session_result(Ok(port));
+            client
+                .establish_session(peer_id, relay_addr, relay_id, 60)
+                .expect("scripted establishment should succeed");
+            assert_eq!(client.tokens_spent_total(), expected_spends);
+            assert!(client.has_session(peer_id));
+        }
+
+        let signing_key = Arc::new(SigningKey::from_bytes(&[9u8; 32]));
+        let mut client = RelayClient::new(
+            test_node_id("node-a"),
+            signing_key,
+            RelayClientConfig::default(),
+        );
+        let peer_id = test_node_id("peer-b");
+        let relay_addr: SocketAddr = "192.168.1.1:4500".parse().unwrap();
+        let relay_id = [0xCC; 16];
+        let idle_timeout = Duration::from_secs(60);
+
+        establish_scripted(&mut client, &peer_id, relay_addr, relay_id, 5031, 1);
+        let last = client
+            .last_token_spent_unix()
+            .expect("a spent token must timestamp the last spend");
+
+        // Idle sweeper: the periodic idle walk drops the session, the spend
+        // history stays.
+        client
+            .sessions
+            .get_mut(&peer_id)
+            .expect("session present")
+            .last_activity = Instant::now() - Duration::from_secs(3600);
+        client.cleanup_idle_sessions(idle_timeout);
+        assert_eq!(client.active_session_count(), 0);
+        assert_eq!(client.tokens_spent_total(), 1);
+        assert_eq!(client.last_token_spent_unix(), Some(last));
+
+        establish_scripted(&mut client, &peer_id, relay_addr, relay_id, 5032, 2);
+
+        // Combined inactivity sweeper, expiry arm: an expired token drops
+        // the session without touching the counters.
+        let now_unix = current_unix();
+        client
+            .sessions
+            .get_mut(&peer_id)
+            .expect("session present")
+            .token_expires_at_unix = now_unix;
+        client.cleanup_inactive_sessions(idle_timeout, now_unix);
+        assert_eq!(client.active_session_count(), 0);
+        assert_eq!(client.tokens_spent_total(), 2);
+        assert_eq!(client.last_token_spent_unix(), Some(last));
+
+        establish_scripted(&mut client, &peer_id, relay_addr, relay_id, 5033, 3);
+
+        // Token-expiry sweeper: the daemon's stale-session path.
+        let now_unix = current_unix();
+        client
+            .sessions
+            .get_mut(&peer_id)
+            .expect("session present")
+            .token_expires_at_unix = now_unix;
+        client.cleanup_expired_sessions(now_unix);
+        assert_eq!(client.active_session_count(), 0);
+        assert_eq!(client.tokens_spent_total(), 3);
+        assert_eq!(client.last_token_spent_unix(), Some(last));
+
+        establish_scripted(&mut client, &peer_id, relay_addr, relay_id, 5034, 4);
+
+        // Keepalive-loss path: closing the session keeps the spend history.
+        assert!(client.close_session(&peer_id).is_some());
+        assert_eq!(client.active_session_count(), 0);
+        assert_eq!(client.tokens_spent_total(), 4);
+        assert_eq!(client.last_token_spent_unix(), Some(last));
+
+        establish_scripted(&mut client, &peer_id, relay_addr, relay_id, 5035, 5);
+
+        // Clean failover path: removing the session by peer keeps the spend
+        // history too.
+        assert!(client.remove_session(&peer_id).is_some());
+        assert_eq!(client.active_session_count(), 0);
+        assert_eq!(client.tokens_spent_total(), 5);
+        assert_eq!(client.last_token_spent_unix(), Some(last));
+        assert!(!client.has_session(&peer_id));
+    }
+
+    /// The spend counter saturates: one more issued token at u64::MAX must
+    /// not wrap the counter back to zero, because a wrapped counter would
+    /// read as "never spent" and poison every downstream journal delta.
+    /// Saturating arithmetic keeps MAX; only wrapping arithmetic would
+    /// silently reset it. The test module lives in the same file as the
+    /// private field, so the maximum value is planted directly.
+    #[test]
+    fn relay_client_token_spend_counter_saturates_instead_of_wrapping() {
+        let signing_key = Arc::new(SigningKey::from_bytes(&[11u8; 32]));
+        let mut client = RelayClient::new(
+            test_node_id("node-a"),
+            signing_key,
+            RelayClientConfig::default(),
+        );
+        client.tokens_spent_total = u64::MAX;
+        let peer_id = test_node_id("peer-b");
+        let relay_addr: SocketAddr = "192.168.1.1:4500".parse().unwrap();
+        let relay_id = [0xDD; 16];
+
+        client.script_establish_session_result(Ok(5036));
+        client
+            .establish_session(&peer_id, relay_addr, relay_id, 60)
+            .expect("scripted establishment should succeed");
+
+        // Saturating: MAX + 1 stays MAX and the session is still created.
+        assert_eq!(client.tokens_spent_total(), u64::MAX);
+        assert!(client.has_session(&peer_id));
+        assert!(
+            client.last_token_spent_unix().unwrap_or_default() > 0,
+            "the saturated spend still stamps the last spend time"
+        );
+    }
+
     /// P-003 count-before-validate: the counter is incremented the moment the
     /// issuer hands the token over, BEFORE the issued form is validated. A
     /// token that left the issuer is spent whether or not validation admits

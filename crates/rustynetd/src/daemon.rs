@@ -35657,6 +35657,193 @@ mod tests {
         let _ = std::fs::remove_dir_all(test_dir);
     }
 
+    /// Test-only setup shared by the non-default-timeout idle-sweep
+    /// witnesses: the same relay-burn runtime the default-timeout witness
+    /// uses, with `relay_session_idle_timeout_secs` overridden AFTER
+    /// bootstrap to the configured value under test and the per-peer
+    /// estimator map cleared, so the first reconcile pass creates the
+    /// peer's estimator through the production creation site (the
+    /// `KeepaliveEstimator::new_relay_session_clamped(idle_timeout_secs)`
+    /// call) bound to the OVERRIDDEN field. Test-only state surgery; no
+    /// production seam is added.
+    fn relay_idle_witness_runtime_at(
+        test_name: &str,
+        idle_timeout_secs: u64,
+    ) -> (DaemonRuntime, std::path::PathBuf) {
+        let (mut runtime, test_dir, _relay_addr) = relay_burn_runtime(test_name, false);
+        runtime.relay_session_idle_timeout_secs = idle_timeout_secs;
+        runtime.keepalive_estimators.clear();
+        runtime.relay_keepalive_pending_gap.clear();
+        (runtime, test_dir)
+    }
+
+    /// Daemon-level sibling of
+    /// `relay_idle_sweep_never_reestablishes_an_untouched_session_across_12_minutes`
+    /// at a NON-default configured idle timeout (45s): the estimator must be
+    /// created from the CONFIGURED field, not a copy of the 30s default.
+    /// With the field at 45s the clamp's ceiling is min(50, 45 - 2) = 43s,
+    /// which allows the gap ladder to climb 25 -> 30 -> 35 -> 40 (8
+    /// survivals per rung) and parks one step below the sweep; the untouched
+    /// session must survive every pass with exactly the one bootstrap token.
+    /// Each pass rewinds `last_activity` by 40s. The killing observation is
+    /// the parked interval read straight off the estimator: a creation site
+    /// that passes the constant 30 caps the ceiling at 28s, the ladder never
+    /// leaves 25s, and this witness FAILS; with the clamp removed entirely
+    /// the ladder's next probe is 45s and this witness FAILS too.
+    #[test]
+    fn relay_idle_sweep_never_reestablishes_an_untouched_session_at_45s_configured_timeout() {
+        let (mut runtime, test_dir) =
+            relay_idle_witness_runtime_at("rustynetd-relay-idle-clamp-45s", 45);
+        let exit_node = NodeId::new("node-exit".to_owned()).expect("node id should parse");
+        assert!(relay_burn_has_session(&runtime));
+        let after_bootstrap = relay_burn_remaining(&runtime);
+        // 34 passes x 40s = 1360s of simulated idle time. Passes 9, 17 and
+        // 25 commit the raises 25 -> 30 -> 35 -> 40; the 43s ceiling blocks
+        // the next step, so the interval parks at 40s from pass 25 on.
+        for pass in 0..34u32 {
+            // Two scripted successes per pass: the keepalive send and any
+            // incidental same-pass authoritative send both succeed.
+            for _ in 0..2 {
+                runtime
+                    .controller
+                    .backend_mut_for_test()
+                    .script_authoritative_send_result_for_test(Ok(()))
+                    .expect("keepalive send should be scriptable");
+            }
+            runtime
+                .relay_client
+                .as_mut()
+                .expect("relay client should be configured")
+                .set_session_last_activity_for_test(
+                    &exit_node,
+                    Instant::now() - Duration::from_secs(40),
+                );
+            runtime
+                .sync_traversal_runtime_state(false)
+                .expect("reconcile pass should succeed");
+            assert!(
+                relay_burn_has_session(&runtime),
+                "pass {pass}: the idle sweep dropped the untouched session at \
+                 the 45s configured timeout"
+            );
+            assert_eq!(
+                relay_burn_remaining(&runtime),
+                after_bootstrap,
+                "pass {pass}: a relay token was spent on an idle session at \
+                 the 45s configured timeout"
+            );
+        }
+        assert_eq!(
+            runtime
+                .relay_client
+                .as_ref()
+                .expect("relay client should be configured")
+                .tokens_spent_total(),
+            1,
+            "1360s of untouched idle relay time at the 45s configured timeout \
+             must spend exactly the one bootstrap token"
+        );
+        let estimator = runtime
+            .keepalive_estimators
+            .get(&exit_node)
+            .expect("the peer's relay keepalive estimator should exist after the passes");
+        assert_eq!(
+            estimator.operating_secs(),
+            40,
+            "at a 45s configured timeout the ladder must park at 40s: 25s \
+             means the creation site ignored the configured timeout (the \
+             30s default's 28s ceiling blocks every raise), 45s means the \
+             clamp is gone"
+        );
+        assert_eq!(
+            estimator.next_gap(),
+            40,
+            "the maximum emitted gap at a 45s configured timeout must be the \
+             parked 40s interval, one step below the 45s sweep"
+        );
+        assert!(
+            u64::from(estimator.next_gap()) < runtime.relay_session_idle_timeout_secs,
+            "the parked gap must stay strictly below the configured idle sweep"
+        );
+        let _ = std::fs::remove_dir_all(test_dir);
+    }
+
+    /// Daemon-level sibling at a configured idle timeout BELOW the default
+    /// (20s): the clamp's ceiling is min(50, 20 - 2) = 18s — BELOW the 25s
+    /// RelaySession prior — so the cold-start gap itself must be clamped to
+    /// 18s. Each pass rewinds `last_activity` by 22s: a gap ABOVE the
+    /// configured timeout, chosen so a creation site that passes the
+    /// constant 30 WOULD lose — its ceiling 28 leaves the 25s cold-start
+    /// gap, 22s < 25s so its keepalive never fires, and 22s > 20s so the
+    /// sweep drops the untouched session and re-establishes it on a new
+    /// token; the clamp removed entirely loses the same way (25s cold
+    /// start). The correctly clamped 18s gap fires every pass and keeps the
+    /// session touched, so the witness asserts the session is never swept,
+    /// `tokens_spent_total` stays at 1, and the parked interval is the
+    /// clamped 18s.
+    #[test]
+    fn relay_idle_sweep_never_reestablishes_an_untouched_session_at_20s_configured_timeout() {
+        let (mut runtime, test_dir) =
+            relay_idle_witness_runtime_at("rustynetd-relay-idle-clamp-20s", 20);
+        let exit_node = NodeId::new("node-exit".to_owned()).expect("node id should parse");
+        assert!(relay_burn_has_session(&runtime));
+        let after_bootstrap = relay_burn_remaining(&runtime);
+        // 12 passes x 22s = 264s of simulated idle time.
+        for pass in 0..12u32 {
+            for _ in 0..2 {
+                runtime
+                    .controller
+                    .backend_mut_for_test()
+                    .script_authoritative_send_result_for_test(Ok(()))
+                    .expect("keepalive send should be scriptable");
+            }
+            runtime
+                .relay_client
+                .as_mut()
+                .expect("relay client should be configured")
+                .set_session_last_activity_for_test(
+                    &exit_node,
+                    Instant::now() - Duration::from_secs(22),
+                );
+            runtime
+                .sync_traversal_runtime_state(false)
+                .expect("reconcile pass should succeed");
+            assert!(
+                relay_burn_has_session(&runtime),
+                "pass {pass}: the 20s idle sweep dropped the untouched session \
+                 (the cold-start 25s prior was not clamped below the sweep)"
+            );
+            assert_eq!(
+                relay_burn_remaining(&runtime),
+                after_bootstrap,
+                "pass {pass}: a relay token was spent on an idle session at \
+                 the 20s configured timeout"
+            );
+        }
+        assert_eq!(
+            runtime
+                .relay_client
+                .as_ref()
+                .expect("relay client should be configured")
+                .tokens_spent_total(),
+            1,
+            "264s of untouched idle relay time at the 20s configured timeout \
+             must spend exactly the one bootstrap token"
+        );
+        let estimator = runtime
+            .keepalive_estimators
+            .get(&exit_node)
+            .expect("the peer's relay keepalive estimator should exist after the passes");
+        assert_eq!(
+            estimator.operating_secs(),
+            18,
+            "at a 20s configured timeout the cold-start 25s prior must be \
+             clamped to the 18s ceiling (min(50, 20 - 2))"
+        );
+        assert_eq!(estimator.next_gap(), 18);
+        let _ = std::fs::remove_dir_all(test_dir);
+    }
+
     /// P-003 diagnostic: status and netcheck report every relay token the
     /// node spends (one per establishment), so a lab journal can count the
     /// steady burn. Before any spend both read 0 / none.
@@ -39847,6 +40034,383 @@ mod tests {
                 .candidates,
             vec![observed],
             "the sessionless relay's observation is still advertisable"
+        );
+        let _ = std::fs::remove_dir_all(test_dir);
+    }
+
+    /// Two relays that SHARE an IP but differ by port, each serving one
+    /// peer, each with a stored observation: when the session to relay A
+    /// (:40000) ends while relay B (:40001) stays live, ONLY A's
+    /// observation is dropped. The per-relay liveness check
+    /// (`RelayClient::relay_addr_has_live_session`) must distinguish the
+    /// two endpoints exactly: a by-IP-only comparison would see B's live
+    /// session and wrongly keep A's observation.
+    #[test]
+    fn two_relays_sharing_an_ip_differ_by_port_one_drop_keeps_the_other() {
+        use crate::observed_address::PeerRendezvousMode;
+        let relay_a: SocketAddr = "203.0.113.10:40000".parse().expect("relay a");
+        let relay_b: SocketAddr = "203.0.113.10:40001".parse().expect("relay b");
+        let (mut runtime, test_dir) =
+            rendezvous_runtime_with_scripted_relay("rustynetd-rdv-same-ip", relay_a);
+        runtime.observed_address.mode = PeerRendezvousMode::Augment;
+        runtime.relay_fleet = Some(rendezvous_fleet(&[
+            ("203.0.113.10:40000", true),
+            ("203.0.113.10:40001", true),
+        ]));
+        runtime.sync_gossip_data_plane(Some(&gossip_bundle_assigning_in(
+            "100.64.0.9/32",
+            "100.64.0.0/10",
+        )));
+        runtime.bootstrap();
+        let exit_node_a = NodeId::new("node-exit".to_owned()).expect("node id should parse");
+        assert!(
+            runtime
+                .relay_client
+                .as_ref()
+                .expect("relay client")
+                .has_session(&exit_node_a),
+            "fixture: the session to relay A must be established (bootstrap_error={:?})",
+            runtime.bootstrap_error
+        );
+        // A second session, from a second peer, to the SAME IP on another
+        // port: the two relay endpoints differ by port only.
+        let exit_node_b = NodeId::new("node-exit-b".to_owned()).expect("node id should parse");
+        let mut relay_client = runtime.relay_client.take().expect("relay client");
+        relay_client.script_establish_session_result(Ok(61_002));
+        relay_client
+            .establish_session(
+                &exit_node_b,
+                relay_b,
+                [7u8; 16],
+                MAX_RELAY_SESSION_TOKEN_TTL_SECS,
+            )
+            .expect("fixture: the session to relay B must be established");
+        runtime.relay_client = Some(relay_client);
+        let observed_a: SocketAddr = "8.8.4.4:51821".parse().expect("observed a");
+        let observed_b: SocketAddr = "8.8.8.8:51822".parse().expect("observed b");
+        let now = unix_now();
+        runtime
+            .observed_address
+            .record_for_test(relay_a, observed_a, now);
+        runtime
+            .observed_address
+            .record_for_test(relay_b, observed_b, now);
+        assert_eq!(
+            runtime.observed_address.stored_len_for_test(),
+            2,
+            "fixture: both relays' observations are stored"
+        );
+        // Relay A's token expired a second ago; relay B's session stays
+        // fresh (#[cfg(test)] helper on the relay client).
+        runtime
+            .relay_client
+            .as_mut()
+            .expect("relay client")
+            .set_session_token_expiry_for_test(&exit_node_a, now.saturating_sub(1));
+        let _ = runtime.sync_traversal_runtime_state_detailed(false, true);
+        assert!(
+            !runtime
+                .relay_client
+                .as_ref()
+                .expect("relay client")
+                .has_session(&exit_node_a),
+            "fixture: relay A's expired session must have been swept"
+        );
+        assert!(
+            runtime
+                .relay_client
+                .as_ref()
+                .expect("relay client")
+                .has_session(&exit_node_b),
+            "fixture: relay B's live session must survive the sync"
+        );
+        assert_eq!(
+            runtime.observed_address.stored_len_for_test(),
+            1,
+            "store-level: exactly relay B's entry remains after the drop"
+        );
+        assert_eq!(
+            runtime
+                .observed_address
+                .stored_observation_for_test(relay_a),
+            None,
+            "store-level: the same-IP relay's observation is dropped even \
+             though a relay on the same IP still has a live session"
+        );
+        assert_eq!(
+            runtime
+                .observed_address
+                .stored_observation_for_test(relay_b),
+            Some(observed_b),
+            "store-level: the live same-IP relay keeps its own entry"
+        );
+        assert_eq!(
+            runtime
+                .observed_address
+                .advertisement(unix_now(), 51821)
+                .candidates,
+            vec![observed_b],
+            "on the advertisement: what remains is exactly relay B's \
+             observation"
+        );
+        let _ = std::fs::remove_dir_all(test_dir);
+    }
+
+    /// The mirror of the same-IP test: two relays that SHARE a port but
+    /// sit on different hosts, each serving one peer, each with a stored
+    /// observation. When relay C's session ends while relay D's stays
+    /// live, ONLY C's observation is dropped: a by-port-only comparison in
+    /// the liveness check would see D's live session (same port) and
+    /// wrongly keep C's observation.
+    #[test]
+    fn two_relays_sharing_a_port_differ_by_host_one_drop_keeps_the_other() {
+        use crate::observed_address::PeerRendezvousMode;
+        let relay_c: SocketAddr = "198.51.100.7:443".parse().expect("relay c");
+        let relay_d: SocketAddr = "203.0.113.99:443".parse().expect("relay d");
+        let (mut runtime, test_dir) =
+            rendezvous_runtime_with_scripted_relay("rustynetd-rdv-same-port", relay_c);
+        runtime.observed_address.mode = PeerRendezvousMode::Augment;
+        runtime.relay_fleet = Some(rendezvous_fleet(&[
+            ("198.51.100.7:443", true),
+            ("203.0.113.99:443", true),
+        ]));
+        runtime.sync_gossip_data_plane(Some(&gossip_bundle_assigning_in(
+            "100.64.0.9/32",
+            "100.64.0.0/10",
+        )));
+        runtime.bootstrap();
+        let exit_node_c = NodeId::new("node-exit".to_owned()).expect("node id should parse");
+        assert!(
+            runtime
+                .relay_client
+                .as_ref()
+                .expect("relay client")
+                .has_session(&exit_node_c),
+            "fixture: the session to relay C must be established (bootstrap_error={:?})",
+            runtime.bootstrap_error
+        );
+        // A second session, from a second peer, to another host on the
+        // SAME port: the two relay endpoints differ by host only.
+        let exit_node_d = NodeId::new("node-exit-b".to_owned()).expect("node id should parse");
+        let mut relay_client = runtime.relay_client.take().expect("relay client");
+        relay_client.script_establish_session_result(Ok(61_002));
+        relay_client
+            .establish_session(
+                &exit_node_d,
+                relay_d,
+                [7u8; 16],
+                MAX_RELAY_SESSION_TOKEN_TTL_SECS,
+            )
+            .expect("fixture: the session to relay D must be established");
+        runtime.relay_client = Some(relay_client);
+        let observed_c: SocketAddr = "8.8.4.4:51821".parse().expect("observed c");
+        let observed_d: SocketAddr = "8.8.8.8:51822".parse().expect("observed d");
+        let now = unix_now();
+        runtime
+            .observed_address
+            .record_for_test(relay_c, observed_c, now);
+        runtime
+            .observed_address
+            .record_for_test(relay_d, observed_d, now);
+        assert_eq!(
+            runtime.observed_address.stored_len_for_test(),
+            2,
+            "fixture: both relays' observations are stored"
+        );
+        // Relay C's token expired a second ago; relay D's session stays
+        // fresh (#[cfg(test)] helper on the relay client).
+        runtime
+            .relay_client
+            .as_mut()
+            .expect("relay client")
+            .set_session_token_expiry_for_test(&exit_node_c, now.saturating_sub(1));
+        let _ = runtime.sync_traversal_runtime_state_detailed(false, true);
+        assert!(
+            !runtime
+                .relay_client
+                .as_ref()
+                .expect("relay client")
+                .has_session(&exit_node_c),
+            "fixture: relay C's expired session must have been swept"
+        );
+        assert!(
+            runtime
+                .relay_client
+                .as_ref()
+                .expect("relay client")
+                .has_session(&exit_node_d),
+            "fixture: relay D's live session must survive the sync"
+        );
+        assert_eq!(
+            runtime.observed_address.stored_len_for_test(),
+            1,
+            "store-level: exactly relay D's entry remains after the drop"
+        );
+        assert_eq!(
+            runtime
+                .observed_address
+                .stored_observation_for_test(relay_c),
+            None,
+            "store-level: the expired relay's observation is dropped even \
+             though a relay on the same port still has a live session"
+        );
+        assert_eq!(
+            runtime
+                .observed_address
+                .stored_observation_for_test(relay_d),
+            Some(observed_d),
+            "store-level: the live same-port relay keeps its own entry"
+        );
+        assert_eq!(
+            runtime
+                .observed_address
+                .advertisement(unix_now(), 51821)
+                .candidates,
+            vec![observed_d],
+            "on the advertisement: what remains is exactly relay D's \
+             observation"
+        );
+        let _ = std::fs::remove_dir_all(test_dir);
+    }
+
+    /// CURRENT BEHAVIOUR, NOT A REQUIREMENT: the store, the session map
+    /// and the drop rule all key on exact `SocketAddr` equality, and an
+    /// IPv4 address and its IPv4-mapped IPv6 spelling
+    /// (`[::ffff:203.0.113.10]:40000`) are DIFFERENT `SocketAddr` values,
+    /// so today they are two distinct keys — no canonicalisation anywhere
+    /// (the store's `record`/`drop_relay` in observed_address.rs, the
+    /// session map in relay_client.rs, `verified_fleet_relay_endpoints`
+    /// in daemon_observed_address.rs). This test pins that the two
+    /// spellings stay independent: dropping the IPv4 spelling's entry
+    /// (its session ended) does not drop the IPv4-mapped spelling's.
+    /// A later canonicalisation patch changes this test ON PURPOSE;
+    /// until then this pin is the documented two-keys behaviour.
+    #[test]
+    fn an_ipv4_relay_and_its_ipv4_mapped_ipv6_spelling_are_two_distinct_keys_today() {
+        use crate::observed_address::PeerRendezvousMode;
+        let relay_v4: SocketAddr = "203.0.113.10:40000".parse().expect("relay v4");
+        let relay_v6_mapped: SocketAddr = "[::ffff:203.0.113.10]:40000"
+            .parse()
+            .expect("relay v6 mapped");
+        assert_ne!(
+            relay_v4, relay_v6_mapped,
+            "fixture: the two spellings must be distinct SocketAddr values"
+        );
+        let (mut runtime, test_dir) =
+            rendezvous_runtime_with_scripted_relay("rustynetd-rdv-v4mapped", relay_v4);
+        runtime.observed_address.mode = PeerRendezvousMode::Augment;
+        runtime.relay_fleet = Some(rendezvous_fleet(&[
+            ("203.0.113.10:40000", true),
+            ("[::ffff:203.0.113.10]:40000", true),
+        ]));
+        runtime.sync_gossip_data_plane(Some(&gossip_bundle_assigning_in(
+            "100.64.0.9/32",
+            "100.64.0.0/10",
+        )));
+        runtime.bootstrap();
+        let exit_node_v4 = NodeId::new("node-exit".to_owned()).expect("node id should parse");
+        assert!(
+            runtime
+                .relay_client
+                .as_ref()
+                .expect("relay client")
+                .has_session(&exit_node_v4),
+            "fixture: the session to the IPv4-spelled relay must be \
+             established (bootstrap_error={:?})",
+            runtime.bootstrap_error
+        );
+        // A second session, from a second peer, to the SAME IP and port
+        // spelled as an IPv4-mapped IPv6 address.
+        let exit_node_v6 = NodeId::new("node-exit-b".to_owned()).expect("node id should parse");
+        let mut relay_client = runtime.relay_client.take().expect("relay client");
+        relay_client.script_establish_session_result(Ok(61_002));
+        relay_client
+            .establish_session(
+                &exit_node_v6,
+                relay_v6_mapped,
+                [7u8; 16],
+                MAX_RELAY_SESSION_TOKEN_TTL_SECS,
+            )
+            .expect("fixture: the session to the IPv4-mapped spelling must be established");
+        runtime.relay_client = Some(relay_client);
+        assert!(
+            runtime
+                .relay_client
+                .as_ref()
+                .expect("relay client")
+                .session_for_peer(&exit_node_v6)
+                .is_some_and(|session| session.relay_addr == relay_v6_mapped),
+            "fixture: the session map holds the IPv4-mapped spelling as its \
+             own distinct key"
+        );
+        let observed_v4: SocketAddr = "8.8.4.4:51821".parse().expect("observed v4");
+        let observed_v6: SocketAddr = "8.8.8.8:51822".parse().expect("observed v6");
+        let now = unix_now();
+        runtime
+            .observed_address
+            .record_for_test(relay_v4, observed_v4, now);
+        runtime
+            .observed_address
+            .record_for_test(relay_v6_mapped, observed_v6, now);
+        assert_eq!(
+            runtime.observed_address.stored_len_for_test(),
+            2,
+            "fixture: the two spellings are two distinct store keys today"
+        );
+        // The IPv4 spelling's token expired a second ago; the mapped
+        // spelling's session stays fresh (#[cfg(test)] helper).
+        runtime
+            .relay_client
+            .as_mut()
+            .expect("relay client")
+            .set_session_token_expiry_for_test(&exit_node_v4, now.saturating_sub(1));
+        let _ = runtime.sync_traversal_runtime_state_detailed(false, true);
+        assert!(
+            !runtime
+                .relay_client
+                .as_ref()
+                .expect("relay client")
+                .has_session(&exit_node_v4),
+            "fixture: the IPv4 spelling's expired session must have been swept"
+        );
+        assert!(
+            runtime
+                .relay_client
+                .as_ref()
+                .expect("relay client")
+                .has_session(&exit_node_v6),
+            "fixture: the mapped spelling's session must survive the sync"
+        );
+        assert_eq!(
+            runtime.observed_address.stored_len_for_test(),
+            1,
+            "store-level: exactly the mapped spelling's entry remains"
+        );
+        assert_eq!(
+            runtime
+                .observed_address
+                .stored_observation_for_test(relay_v4),
+            None,
+            "store-level: the IPv4 spelling's entry is dropped — and only \
+             that spelling's, no canonicalisation"
+        );
+        assert_eq!(
+            runtime
+                .observed_address
+                .stored_observation_for_test(relay_v6_mapped),
+            Some(observed_v6),
+            "store-level: the IPv4-mapped spelling's entry is untouched by \
+             the IPv4 spelling's drop (current behaviour, not a \
+             requirement)"
+        );
+        assert_eq!(
+            runtime
+                .observed_address
+                .advertisement(unix_now(), 51821)
+                .candidates,
+            vec![observed_v6],
+            "on the advertisement: what remains is exactly the mapped \
+             spelling's observation"
         );
         let _ = std::fs::remove_dir_all(test_dir);
     }
