@@ -1159,6 +1159,11 @@ pub struct DryRunSystem {
     /// What the controller last declared through
     /// `set_relay_control_bypass_endpoints` (recorded, not applied).
     pub relay_control_bypass_endpoints: Vec<IpAddr>,
+    /// The peer endpoint addresses the last successful
+    /// `apply_peer_endpoint_bypass_routes` would have pinned outside the
+    /// tunnel (recorded, not applied); `rollback_routes` clears it, as the
+    /// real systems' flush does.
+    pub peer_endpoint_bypass_addrs: Vec<IpAddr>,
     fail_operation: Option<String>,
     /// The error the armed `fail_operation` fails with. `None` (the default,
     /// and what `fail_on`/`fail_on_from_now` arm) preserves the historic
@@ -1254,9 +1259,11 @@ impl DataplaneSystem for DryRunSystem {
 
     fn apply_peer_endpoint_bypass_routes(
         &mut self,
-        _peers: &[PeerConfig],
+        peers: &[PeerConfig],
     ) -> Result<(), SystemError> {
-        self.step("apply_peer_endpoint_bypass_routes")
+        self.step("apply_peer_endpoint_bypass_routes")?;
+        self.peer_endpoint_bypass_addrs = peers.iter().map(|peer| peer.endpoint.addr).collect();
+        Ok(())
     }
 
     fn set_relay_control_bypass_endpoints(&mut self, endpoints: &[IpAddr]) {
@@ -1268,7 +1275,9 @@ impl DataplaneSystem for DryRunSystem {
     }
 
     fn rollback_routes(&mut self) -> Result<(), SystemError> {
-        self.step("rollback_routes")
+        self.step("rollback_routes")?;
+        self.peer_endpoint_bypass_addrs.clear();
+        Ok(())
     }
 
     fn apply_firewall_killswitch(&mut self) -> Result<(), SystemError> {
@@ -10749,16 +10758,28 @@ impl<B: TunnelBackend, S: DataplaneSystem> Phase10Controller<B, S> {
             .get(node_id)
             .cloned()
             .ok_or(Phase10Error::PeerNotManaged)?;
+        let pinned_endpoint_moves = peer.configured.endpoint != endpoint;
         peer.configured.endpoint = endpoint;
         peer.path = path;
         let current_endpoint = self.backend.current_peer_endpoint(node_id)?;
-        if current_endpoint == Some(endpoint) {
-            self.managed_peers.insert(node_id.clone(), peer);
-            return Ok(());
+        let backend_endpoint_moves = current_endpoint != Some(endpoint);
+        if backend_endpoint_moves {
+            self.backend.update_peer_endpoint(node_id, endpoint)?;
         }
-        self.backend.update_peer_endpoint(node_id, endpoint)?;
-        self.refresh_peer_endpoint_routes_and_attest()?;
+        // A6 (katana-xnet-1551): record the new endpoint BEFORE the pin
+        // refresh. The refresh pins exactly the endpoints in `managed_peers`;
+        // refreshed first, it pinned the PREVIOUS endpoint and left the one
+        // the backend now sends to unpinned, so on a full-tunnel node its
+        // WireGuard datagrams followed the tunnel default route into the
+        // node's own tunnel. The pin set also follows a change of the
+        // configured endpoint that the backend already reports (a roamed
+        // endpoint), not only a change the backend has to be told about.
         self.managed_peers.insert(node_id.clone(), peer);
+        if backend_endpoint_moves || pinned_endpoint_moves {
+            // A failed refresh leaves the debt for the next sweep to retry.
+            self.peer_route_refresh_owed = true;
+            self.refresh_peer_endpoint_routes_and_attest()?;
+        }
         Ok(())
     }
 
@@ -21359,6 +21380,162 @@ Persistent Routes:
                 .endpoint,
             direct_endpoint
         );
+    }
+
+    /// A6 (katana-xnet-1551): every endpoint change through the single
+    /// reconfigure path must pin the endpoint the backend now sends to, not
+    /// the one it replaced. The old order refreshed the pins from
+    /// `managed_peers` before storing the new endpoint, so the pin set lagged
+    /// one change behind. MUTANTS: move the `managed_peers.insert` back after
+    /// the refresh, or drop the refresh, and this test fails.
+    #[test]
+    fn endpoint_change_pins_the_new_endpoint_not_the_previous_one() {
+        let policy = allow_shared_exit_policy();
+        let mut controller = Phase10Controller::new(
+            RecordingBackend::default(),
+            DryRunSystem::default(),
+            policy,
+            TrustPolicy::default(),
+        );
+        let peer_id = NodeId::new("node-b").expect("node id should parse");
+        let initial: IpAddr = "203.0.113.10".parse().expect("ip should parse");
+        let direct_endpoint = SocketEndpoint {
+            addr: "198.51.100.55".parse::<IpAddr>().expect("ip should parse"),
+            port: 51820,
+        };
+        let relay_endpoint = SocketEndpoint {
+            addr: "198.51.100.40".parse::<IpAddr>().expect("ip should parse"),
+            port: 40_001,
+        };
+        controller
+            .apply_dataplane_generation(
+                trust_ok(),
+                test_runtime_context(),
+                vec![sample_peer("node-b")],
+                vec![Route {
+                    destination_cidr: "100.100.20.0/24".to_owned(),
+                    via_node: NodeId::new("node-b").expect("node should parse"),
+                    kind: RouteKind::Mesh,
+                }],
+                ApplyOptions::default(),
+            )
+            .expect("apply should succeed");
+        assert_eq!(controller.system.peer_endpoint_bypass_addrs, vec![initial]);
+
+        controller
+            .configure_traversal_paths(&peer_id, Some(direct_endpoint), Some(relay_endpoint))
+            .expect("traversal endpoints should configure");
+        assert_eq!(
+            controller.system.peer_endpoint_bypass_addrs,
+            vec![direct_endpoint.addr],
+            "the new direct endpoint must be pinned, not the replaced one"
+        );
+
+        controller.set_stability_windows(0, 0);
+        controller
+            .mark_direct_failed(&peer_id)
+            .expect("failover should arm hysteresis");
+        controller
+            .mark_direct_failed(&peer_id)
+            .expect("failover should commit once stability is satisfied");
+        assert_eq!(controller.peer_path(&peer_id), Some(PathMode::Relay));
+        assert_eq!(
+            controller.system.peer_endpoint_bypass_addrs,
+            vec![relay_endpoint.addr],
+            "a committed relay path must pin the relay endpoint it programs"
+        );
+    }
+
+    /// A6: the backend can already report the new endpoint (it roamed there)
+    /// while the controller still records the old one. Recording the new one
+    /// must still move the pin, or the endpoint the backend sends to stays
+    /// unpinned. MUTANT: refresh only when the backend endpoint moves, and
+    /// this test fails.
+    #[test]
+    fn recording_an_endpoint_the_backend_already_uses_still_moves_the_pin() {
+        let policy = allow_shared_exit_policy();
+        let mut controller = Phase10Controller::new(
+            RecordingBackend::default(),
+            DryRunSystem::default(),
+            policy,
+            TrustPolicy::default(),
+        );
+        let peer_id = NodeId::new("node-b").expect("node id should parse");
+        let roamed = SocketEndpoint {
+            addr: "198.51.100.77".parse::<IpAddr>().expect("ip should parse"),
+            port: 51820,
+        };
+        controller
+            .apply_dataplane_generation(
+                trust_ok(),
+                test_runtime_context(),
+                vec![sample_peer("node-b")],
+                vec![Route {
+                    destination_cidr: "100.100.20.0/24".to_owned(),
+                    via_node: NodeId::new("node-b").expect("node should parse"),
+                    kind: RouteKind::Mesh,
+                }],
+                ApplyOptions::default(),
+            )
+            .expect("apply should succeed");
+        controller
+            .backend
+            .peers
+            .get_mut(&peer_id)
+            .expect("peer should be present")
+            .endpoint = roamed;
+
+        controller
+            .configure_traversal_paths(&peer_id, Some(roamed), None)
+            .expect("traversal endpoints should configure");
+        assert_eq!(controller.managed_peer_endpoint(&peer_id), Some(roamed));
+        assert_eq!(
+            controller.system.peer_endpoint_bypass_addrs,
+            vec![roamed.addr]
+        );
+    }
+
+    /// A6: a pin refresh that fails after the endpoint moved leaves the
+    /// refresh debt, so the next sweep retries it instead of leaving the new
+    /// endpoint unpinned. MUTANT: drop the debt, and this test fails.
+    #[test]
+    fn failed_pin_refresh_after_an_endpoint_change_leaves_the_refresh_debt() {
+        let policy = allow_shared_exit_policy();
+        let mut controller = Phase10Controller::new(
+            RecordingBackend::default(),
+            DryRunSystem::default(),
+            policy,
+            TrustPolicy::default(),
+        );
+        let peer_id = NodeId::new("node-b").expect("node id should parse");
+        let direct_endpoint = SocketEndpoint {
+            addr: "198.51.100.55".parse::<IpAddr>().expect("ip should parse"),
+            port: 51820,
+        };
+        controller
+            .apply_dataplane_generation(
+                trust_ok(),
+                test_runtime_context(),
+                vec![sample_peer("node-b")],
+                vec![Route {
+                    destination_cidr: "100.100.20.0/24".to_owned(),
+                    via_node: NodeId::new("node-b").expect("node should parse"),
+                    kind: RouteKind::Mesh,
+                }],
+                ApplyOptions::default(),
+            )
+            .expect("apply should succeed");
+        assert!(!controller.peer_route_refresh_owed);
+        controller
+            .system
+            .fail_on_from_now("apply_peer_endpoint_bypass_routes");
+        assert!(
+            controller
+                .configure_traversal_paths(&peer_id, Some(direct_endpoint), None)
+                .is_err(),
+            "the failed pin refresh must surface"
+        );
+        assert!(controller.peer_route_refresh_owed);
     }
 
     #[test]

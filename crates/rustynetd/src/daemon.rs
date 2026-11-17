@@ -8818,7 +8818,12 @@ impl DaemonRuntime {
                 )));
             };
             let endpoints = self.runtime_traversal_endpoints(&bundle.bundle.candidates)?;
-            let relay_endpoint = endpoints.1;
+            // A6: the bundle's relay candidate is the relay's CONTROL address.
+            // Only the relay client turns it into a WireGuard endpoint (the
+            // relay address with the port a live session allocated, below).
+            // Without a relay client it is not a usable endpoint at all.
+            let relay_endpoint =
+                relay_control_candidate_for_runtime(endpoints.1, self.relay_client.is_some());
             let direct_candidates = traversal_direct_probe_candidates(
                 &bundle.bundle.candidates,
                 bundle.bundle.generated_at_unix,
@@ -8833,10 +8838,13 @@ impl DaemonRuntime {
             );
             if direct_candidates.is_empty() && relay_endpoint.is_none() {
                 self.traversal_probe_statuses.clear();
-                return Err(TraversalSyncFailure::invalid(format!(
-                    "traversal bundle for peer {} contains no usable runtime endpoints",
-                    remote_node_id.as_str()
-                )));
+                return Err(TraversalSyncFailure::invalid(
+                    no_usable_runtime_endpoint_message(
+                        "traversal bundle",
+                        &remote_node_id,
+                        endpoints.1.is_some(),
+                    ),
+                ));
             }
 
             let existing_status = previous_statuses.get(&remote_node_id);
@@ -9531,9 +9539,10 @@ impl DaemonRuntime {
         let endpoints = self.runtime_traversal_endpoints(&bundle.bundle.candidates)?;
         static_peer_endpoint_from_candidates(endpoints, self.relay_client.is_some()).ok_or_else(
             || {
-                format!(
-                    "traversal authority bundle for peer {} contains no usable runtime endpoints",
-                    remote_node_id.as_str()
+                no_usable_runtime_endpoint_message(
+                    "traversal authority bundle",
+                    remote_node_id,
+                    endpoints.1.is_some(),
                 )
             },
         )
@@ -19006,11 +19015,16 @@ fn validate_traversal_candidate_ip(
 /// the same direct candidate anyway, so this contacts no address the node
 /// would not contact.
 ///
-/// Without a relay client the relay candidate is a plain forwarder endpoint
-/// that IS programmed directly, and it keeps its precedence. A bundle with a
-/// relay candidate and no direct one keeps the relay candidate in both modes
-/// (unchanged; with a relay client that case still cannot establish a session
-/// on a transport-owning backend).
+/// Without a relay client the relay candidate is never a peer endpoint (A6,
+/// katana-xnet-1551/1552): no relay this product ships forwards anything on
+/// its control port (`rustynet-relay` forwards only on ports a session
+/// allocated), so programming it sent WireGuard data to the control port, and
+/// on a full-tunnel node that never declared it for the P3 pin it looped the
+/// node's own datagrams through its own tunnel. Only the direct candidate is
+/// used; a relay-only bundle has no usable endpoint (the caller fails closed
+/// with [`no_usable_runtime_endpoint_message`]). With a relay client a
+/// relay-only bundle still keeps the relay candidate (unchanged; that case
+/// still cannot establish a session on a transport-owning backend).
 fn static_peer_endpoint_from_candidates(
     endpoints: (Option<SocketEndpoint>, Option<SocketEndpoint>),
     relay_client_configured: bool,
@@ -19019,7 +19033,46 @@ fn static_peer_endpoint_from_candidates(
     if relay_client_configured {
         direct.or(relay)
     } else {
-        relay.or(direct)
+        direct
+    }
+}
+
+/// A6: the relay candidate of a verified bundle as the traversal sync may
+/// use it. It is the relay's CONTROL address, which only the relay client
+/// may contact (session hello) and replace by the allocated session endpoint
+/// before anything programs it. Without a relay client there is no session
+/// and so no relay endpoint: `None`, exactly as if the bundle carried no
+/// relay candidate. Relay session token spend is unaffected: without a relay
+/// client nothing spends tokens, with one the candidate passes unchanged.
+fn relay_control_candidate_for_runtime(
+    relay_candidate: Option<SocketEndpoint>,
+    relay_client_configured: bool,
+) -> Option<SocketEndpoint> {
+    if relay_client_configured {
+        relay_candidate
+    } else {
+        None
+    }
+}
+
+/// The bounded refusal for a peer whose verified bundle leaves no endpoint
+/// this node may program. When the bundle did carry a relay candidate the
+/// refusal says why it was not used, so the status names the cause.
+fn no_usable_runtime_endpoint_message(
+    subject: &str,
+    remote_node_id: &NodeId,
+    relay_candidate_present: bool,
+) -> String {
+    let base = format!(
+        "{subject} for peer {} contains no usable runtime endpoints",
+        remote_node_id.as_str()
+    );
+    if relay_candidate_present {
+        format!(
+            "{base}: no usable direct candidate, and its relay candidate is a relay control address that this node, without a relay client, never programs as a WireGuard endpoint"
+        )
+    } else {
+        base
     }
 }
 
@@ -25962,6 +26015,7 @@ mod tests {
         }
 
         let mut runtime = DaemonRuntime::new(&config).expect("runtime should be created");
+        seed_fresh_direct_handshakes_for_fixture_peers(&mut runtime);
         runtime.bootstrap();
 
         runtime.advertised_routes.clear();
@@ -27038,6 +27092,30 @@ mod tests {
                 },
             ))
             .expect("relay authoritative round trip should be scriptable");
+    }
+
+    /// A6: a healthy test node WITHOUT a relay client has a fresh handshake
+    /// at each peer's signed direct endpoint, so the traversal sync keeps the
+    /// peer Direct without a probe (and so without signed coordination).
+    /// Before A6 such tests reached an applied dataplane only because the
+    /// sync answered the missing coordination with "relay armed" on the
+    /// bundle's relay CONTROL address, a path that could never carry traffic;
+    /// that fallback is gone. Covers every direct endpoint the traversal
+    /// fixtures use (10.0.0.2/3/9:51820).
+    fn seed_fresh_direct_handshakes_for_fixture_peers(runtime: &mut DaemonRuntime) {
+        for addr in ["10.0.0.2", "10.0.0.3", "10.0.0.9"] {
+            runtime
+                .controller
+                .backend_mut_for_test()
+                .set_test_endpoint_latest_handshake_unix(
+                    SocketEndpoint {
+                        addr: addr.parse().expect("fixture ipv4 should parse"),
+                        port: 51820,
+                    },
+                    Some(unix_now()),
+                )
+                .expect("test handshake injection should succeed");
+        }
     }
 
     fn build_runtime_with_custom_relay(
@@ -33644,7 +33722,7 @@ mod tests {
     }
 
     #[test]
-    fn daemon_runtime_auto_tunnel_traversal_probe_falls_back_to_relay_without_handshake_evidence() {
+    fn daemon_runtime_traversal_probe_without_relay_client_stays_direct_unproven() {
         let test_dir = secure_test_dir("rustynetd-runtime-traversal-authority-override");
         let state_path = test_dir.join("daemon.state");
         let trust_path = test_dir.join("trust.evidence");
@@ -33740,35 +33818,39 @@ mod tests {
             .collect();
 
         let exit_node = NodeId::new("node-exit".to_owned()).expect("node id should parse");
+        // A6: no relay client, so the bundle's relay candidate (a relay
+        // CONTROL address) is never programmed. The race found no handshake,
+        // so the peer stays on its signed direct candidate, unproven.
         assert_eq!(
             runtime.controller.managed_peer_endpoint(&exit_node),
             Some(SocketEndpoint {
-                addr: "203.0.113.77".parse().expect("ipv4 should parse"),
-                port: 443,
+                addr: "10.0.0.2".parse().expect("ipv4 should parse"),
+                port: 51820,
             })
         );
         assert_eq!(
             runtime.controller.peer_path(&exit_node),
-            Some(crate::phase10::PathMode::Relay)
+            Some(crate::phase10::PathMode::Direct)
         );
+        assert!(!runtime.controller.relay_path_armed(&exit_node));
 
         let status = runtime.handle_command(IpcCommand::Status);
         assert!(status.ok);
-        assert!(status.message.contains("path_mode=relay_programmed"));
+        assert!(status.message.contains("path_mode=direct_programmed"));
         assert!(
             status
                 .message
-                .contains("path_reason=relay_session_disabled")
+                .contains("path_reason=direct_handshake_unproven")
         );
         assert!(
             status
                 .message
-                .contains("path_programmed_mode=relay_programmed")
+                .contains("path_programmed_mode=direct_programmed")
         );
         assert!(
             status
                 .message
-                .contains("path_programmed_reason=relay_endpoint_programmed")
+                .contains("path_programmed_reason=traversal_authority")
         );
         assert!(status.message.contains("path_live_proven=false"));
         assert!(status.message.contains("relay_session_state=disabled"));
@@ -33806,11 +33888,11 @@ mod tests {
                 .message
                 .contains("traversal_probe_reprobe_interval_secs=60")
         );
-        assert!(status.message.contains("traversal_probe_result=relay"));
+        assert!(status.message.contains("traversal_probe_result=direct"));
         assert!(
             status
                 .message
-                .contains("traversal_probe_reason=direct_probe_exhausted_relay_armed")
+                .contains("traversal_probe_reason=direct_probe_exhausted_unproven_direct")
         );
         assert!(
             !status
@@ -33819,9 +33901,13 @@ mod tests {
         );
         assert!(status.message.contains("exit_node=node-exit"));
         assert!(
+            !status.message.contains("203.0.113.77"),
+            "the relay control address must not appear as any programmed endpoint"
+        );
+        assert!(
             status
                 .message
-                .contains("selected_exit_peer_endpoint=203.0.113.77:443")
+                .contains("selected_exit_peer_endpoint=10.0.0.2:51820")
         );
         assert!(
             status
@@ -33841,21 +33927,21 @@ mod tests {
         );
         let netcheck = runtime.handle_command(IpcCommand::Netcheck);
         assert!(netcheck.ok);
-        assert!(netcheck.message.contains("path_mode=relay_programmed"));
+        assert!(netcheck.message.contains("path_mode=direct_programmed"));
         assert!(
             netcheck
                 .message
-                .contains("path_reason=relay_session_disabled")
+                .contains("path_reason=direct_handshake_unproven")
         );
         assert!(
             netcheck
                 .message
-                .contains("path_programmed_mode=relay_programmed")
+                .contains("path_programmed_mode=direct_programmed")
         );
         assert!(
             netcheck
                 .message
-                .contains("path_programmed_reason=relay_endpoint_programmed")
+                .contains("path_programmed_reason=traversal_authority")
         );
         assert!(netcheck.message.contains("path_live_proven=false"));
         assert!(netcheck.message.contains("relay_session_state=disabled"));
@@ -33897,11 +33983,11 @@ mod tests {
                 .message
                 .contains("traversal_probe_reprobe_interval_secs=60")
         );
-        assert!(netcheck.message.contains("traversal_probe_result=relay"));
+        assert!(netcheck.message.contains("traversal_probe_result=direct"));
         assert!(
             netcheck
                 .message
-                .contains("traversal_probe_reason=direct_probe_exhausted_relay_armed")
+                .contains("traversal_probe_reason=direct_probe_exhausted_unproven_direct")
         );
         assert!(
             !netcheck
@@ -34930,7 +35016,10 @@ mod tests {
 
     /// katana-xnet-1467: the selection rule itself, all four input shapes in
     /// both modes. MUTANTS: swap the two arms, or return `relay.or(direct)`
-    /// in both, and this test fails.
+    /// in both, and this test fails. A6 (katana-xnet-1551/1552): without a
+    /// relay client the relay candidate (a relay CONTROL address) is never
+    /// the peer endpoint; MUTANTS: return `relay.or(direct)` or
+    /// `direct.or(relay)` without a relay client, and this test fails.
     #[test]
     fn static_peer_endpoint_is_direct_first_only_with_a_relay_client() {
         let direct = SocketEndpoint {
@@ -34960,11 +35049,11 @@ mod tests {
             super::static_peer_endpoint_from_candidates((None, None), true),
             None
         );
-        // Without a relay client the relay candidate is programmed directly
-        // and keeps its precedence.
+        // Without a relay client the relay candidate is never programmed: it
+        // is a control address and nothing could open a session on it.
         assert_eq!(
             super::static_peer_endpoint_from_candidates((Some(direct), Some(relay)), false),
-            Some(relay)
+            Some(direct)
         );
         assert_eq!(
             super::static_peer_endpoint_from_candidates((Some(direct), None), false),
@@ -34972,12 +35061,57 @@ mod tests {
         );
         assert_eq!(
             super::static_peer_endpoint_from_candidates((None, Some(relay)), false),
-            Some(relay)
+            None,
+            "a relay-only bundle has no usable endpoint without a relay client"
         );
         assert_eq!(
             super::static_peer_endpoint_from_candidates((None, None), false),
             None
         );
+    }
+
+    /// A6: the traversal sync's view of a bundle's relay candidate. Without
+    /// a relay client it is no endpoint at all; with one it passes unchanged
+    /// to the relay client (which replaces it by the session endpoint).
+    /// MUTANTS: return the candidate in both modes, or `None` in both, and
+    /// this test fails.
+    #[test]
+    fn relay_control_candidate_is_usable_only_through_a_relay_client() {
+        let relay = SocketEndpoint {
+            addr: "198.18.10.4".parse().expect("relay addr"),
+            port: 4_500,
+        };
+        assert_eq!(
+            super::relay_control_candidate_for_runtime(Some(relay), false),
+            None
+        );
+        assert_eq!(
+            super::relay_control_candidate_for_runtime(Some(relay), true),
+            Some(relay)
+        );
+        assert_eq!(super::relay_control_candidate_for_runtime(None, true), None);
+        assert_eq!(
+            super::relay_control_candidate_for_runtime(None, false),
+            None
+        );
+    }
+
+    /// A6: the refusal names the unused relay candidate only when there was
+    /// one, and keeps the historic text otherwise.
+    #[test]
+    fn no_usable_runtime_endpoint_message_names_an_unused_relay_candidate() {
+        let peer = NodeId::new("node-exit".to_owned()).expect("node id should parse");
+        assert_eq!(
+            super::no_usable_runtime_endpoint_message("traversal bundle", &peer, false),
+            "traversal bundle for peer node-exit contains no usable runtime endpoints"
+        );
+        let with_relay =
+            super::no_usable_runtime_endpoint_message("traversal authority bundle", &peer, true);
+        assert!(with_relay.starts_with(
+            "traversal authority bundle for peer node-exit contains no usable runtime endpoints: "
+        ));
+        assert!(with_relay.contains("relay control address"));
+        assert!(with_relay.contains("without a relay client"));
     }
 
     /// katana-xnet-1467, the defect end to end: a fresh start with a relay
@@ -35047,11 +35181,13 @@ mod tests {
 
     /// F-7 of the 41-patch review: the rule of patch 0038 was tested on the
     /// pure function and, at the call site, only WITH a relay client. The same
-    /// bundle (one direct and one relay candidate) on the same runtime: with
-    /// no relay client the relay candidate is the peer endpoint (it is a plain
-    /// forwarder and keeps its precedence), with a relay client the direct
-    /// candidate is. MUTANT M38c (the caller always says "relay client") now
-    /// fails on the first assertion.
+    /// bundles on the same runtime. A6 (katana-xnet-1551/1552): without a
+    /// relay client the relay candidate (a relay CONTROL address) is never
+    /// the peer endpoint: a direct+relay bundle gives the direct candidate,
+    /// a relay-only bundle gives a bounded refusal. With a relay client the
+    /// direct candidate wins and a relay-only bundle keeps the relay
+    /// candidate (unchanged). MUTANT M38c (the caller always says "relay
+    /// client") now fails on the relay-only assertion.
     #[test]
     fn the_static_peer_endpoint_follows_whether_this_daemon_has_a_relay_client() {
         let relay_addr: SocketAddr = "203.0.113.36:40026".parse().expect("relay addr");
@@ -35095,11 +35231,26 @@ mod tests {
             port: addr.port(),
         };
 
+        let mut relay_only = envelope.clone();
+        relay_only
+            .bundle
+            .candidates
+            .retain(|candidate| candidate.candidate_type == TraversalCandidateType::Relay);
+        assert_eq!(relay_only.bundle.candidates.len(), 1);
+
         assert!(runtime.relay_client.is_none());
         assert_eq!(
             runtime.static_traversal_endpoint(&envelope, &exit_node),
-            Ok(endpoint_of(relay_addr)),
-            "without a relay client the relay candidate keeps its precedence"
+            Ok(endpoint_of(direct_addr)),
+            "without a relay client the relay control address is never the peer endpoint"
+        );
+        let refusal = runtime
+            .static_traversal_endpoint(&relay_only, &exit_node)
+            .expect_err("a relay-only bundle has no usable endpoint without a relay client");
+        assert!(
+            refusal.contains("contains no usable runtime endpoints")
+                && refusal.contains("relay control address"),
+            "refusal={refusal}"
         );
         runtime.relay_client = Some(build_test_relay_client(
             "daemon-local",
@@ -35111,6 +35262,11 @@ mod tests {
             runtime.static_traversal_endpoint(&envelope, &exit_node),
             Ok(endpoint_of(direct_addr)),
             "with a relay client the relay candidate is a control address, never a peer endpoint"
+        );
+        assert_eq!(
+            runtime.static_traversal_endpoint(&relay_only, &exit_node),
+            Ok(endpoint_of(relay_addr)),
+            "with a relay client a relay-only bundle keeps its candidate (unchanged)"
         );
         let _ = std::fs::remove_dir_all(test_dir);
     }
@@ -36498,26 +36654,268 @@ mod tests {
         seed_local_probe_candidate(&mut runtime);
         runtime.bootstrap();
 
+        // A6 (katana-xnet-1551/1552): without a relay client the bundle's
+        // relay candidate is a relay CONTROL address, not a relay path. With
+        // no signed coordination there is no direct probe either, so the
+        // sync fails closed exactly as for a bundle without a relay
+        // candidate. Before A6 the missing coordination was answered by
+        // "relay armed" on the control address, which kept the node up on a
+        // path that could never carry traffic.
         let exit_node = NodeId::new("node-exit".to_owned()).expect("node id should parse");
-        let status = runtime
-            .traversal_probe_statuses
-            .get(&exit_node)
-            .expect("relay status should exist");
-        assert_eq!(status.decision, TraversalProbeDecision::Relay);
-        assert_eq!(
-            status.reason,
-            TraversalProbeReason::CoordinationRequiredRelayArmed
+        assert!(
+            runtime
+                .bootstrap_error
+                .as_deref()
+                .unwrap_or("none")
+                .contains("validated signed traversal coordination required for direct probe"),
+            "bootstrap_error={:?}",
+            runtime.bootstrap_error
         );
-        assert_eq!(
+        assert!(
+            runtime
+                .traversal_probe_statuses
+                .get(&exit_node)
+                .is_none_or(|status| status.decision != TraversalProbeDecision::Relay)
+        );
+        assert_ne!(
             runtime.controller.peer_path(&exit_node),
             Some(PathMode::Relay)
         );
+        assert!(!runtime.controller.relay_path_armed(&exit_node));
+        assert_ne!(
+            runtime.controller.managed_peer_endpoint(&exit_node),
+            Some(SocketEndpoint {
+                addr: "203.0.113.77".parse().expect("ipv4 should parse"),
+                port: 443,
+            }),
+            "the relay control address is never a WireGuard endpoint without a relay client"
+        );
+
+        let _ = std::fs::remove_dir_all(test_dir);
+    }
+
+    /// A6, the katana-xnet-1551 branch end to end: a daemon WITHOUT a relay
+    /// client is on a proven direct path, the peer's handshake goes stale
+    /// (in 1551: the peer's daemon restarted), the re-probe has no signed
+    /// coordination, and the signed bundle carries a relay candidate (the
+    /// relay CONTROL address). Before A6 the sync answered "coordination
+    /// required, relay armed" and committed Relay on the control address
+    /// (on a full-tunnel node the WireGuard datagrams then looped through
+    /// its own tunnel). Now the sync fails closed exactly as for a bundle
+    /// without a relay candidate, and the peer is never moved off its signed
+    /// direct endpoint. MUTANT: pass the raw relay candidate through without
+    /// a relay client, and this test fails.
+    #[test]
+    fn stale_direct_peer_without_coordination_is_never_moved_to_the_relay_control_address() {
+        let test_dir = secure_test_dir("rustynetd-a6-stale-direct-no-relay-client");
+        let trust_path = test_dir.join("trust.evidence");
+        let trust_verifier_path = test_dir.join("trust.verifier.pub");
+        let membership_snapshot_path = test_dir.join("membership.snapshot");
+        let membership_log_path = test_dir.join("membership.log");
+        let assignment_path = test_dir.join("assignment.bundle");
+        let assignment_verifier_path = test_dir.join("assignment.verifier.pub");
+        let traversal_path = test_dir.join("traversal.bundle");
+        let traversal_verifier_path = test_dir.join("traversal.pub");
+
+        write_trust_file(&trust_path, &trust_verifier_path, 1);
+        write_membership_files(
+            &membership_snapshot_path,
+            &membership_log_path,
+            "daemon-local",
+        );
+        write_auto_tunnel_file(
+            &assignment_path,
+            &assignment_verifier_path,
+            "daemon-local",
+            1,
+            false,
+        );
+        // Direct 10.0.0.2:51820 plus relay 203.0.113.77:443; no coordination.
+        write_traversal_file(
+            &traversal_path,
+            &traversal_verifier_path,
+            "daemon-local",
+            "node-exit",
+            2,
+            false,
+        );
+        let config = DaemonConfig {
+            state_path: test_dir.join("daemon.state"),
+            trust_evidence_path: trust_path,
+            trust_verifier_key_path: trust_verifier_path,
+            trust_watermark_path: test_dir.join("trust.watermark"),
+            membership_snapshot_path,
+            membership_log_path,
+            membership_watermark_path: test_dir.join("membership.watermark"),
+            auto_tunnel_enforce: true,
+            auto_tunnel_bundle_path: Some(assignment_path),
+            auto_tunnel_verifier_key_path: Some(assignment_verifier_path),
+            auto_tunnel_watermark_path: Some(test_dir.join("assignment.watermark")),
+            traversal_bundle_path: traversal_path,
+            traversal_verifier_key_path: traversal_verifier_path,
+            coordination_replay_store_path: test_dir.join("coordination-replay"),
+            traversal_watermark_path: test_dir.join("traversal.watermark"),
+            traversal_probe_handshake_freshness_secs: NonZeroU64::new(60)
+                .expect("test traversal handshake freshness should be non-zero"),
+            backend_mode: DaemonBackendMode::InMemory,
+            ..DaemonConfig::default()
+        };
+        let mut runtime = DaemonRuntime::new(&config).expect("runtime should be created");
+        assert!(
+            runtime.relay_client.is_none(),
+            "this test needs no relay client"
+        );
+        seed_local_probe_candidate(&mut runtime);
+        let exit_node = NodeId::new("node-exit".to_owned()).expect("node id should parse");
+        let direct_endpoint = SocketEndpoint {
+            addr: "10.0.0.2".parse().expect("ipv4 should parse"),
+            port: 51820,
+        };
+        let relay_control = SocketEndpoint {
+            addr: "203.0.113.77".parse().expect("ipv4 should parse"),
+            port: 443,
+        };
+        runtime
+            .controller
+            .backend_mut_for_test()
+            .set_test_endpoint_latest_handshake_unix(direct_endpoint, Some(unix_now()))
+            .expect("test handshake injection should succeed");
+        runtime.bootstrap();
+        assert!(
+            runtime.bootstrap_error.is_none(),
+            "a fresh direct handshake needs no probe and no coordination: {:?}",
+            runtime.bootstrap_error
+        );
         assert_eq!(
+            runtime.controller.peer_path(&exit_node),
+            Some(PathMode::Direct)
+        );
+        assert_eq!(
+            runtime.controller.managed_peer_endpoint(&exit_node),
+            Some(direct_endpoint)
+        );
+
+        // The peer's handshake goes stale and its re-probe is due.
+        runtime
+            .controller
+            .backend_mut_for_test()
+            .set_test_endpoint_latest_handshake_unix(
+                direct_endpoint,
+                Some(
+                    unix_now().saturating_sub(runtime.traversal_probe_handshake_freshness_secs + 1),
+                ),
+            )
+            .expect("stale handshake injection should succeed");
+        if let Some(status) = runtime.traversal_probe_statuses.get_mut(&exit_node) {
+            status.next_reprobe_unix = Some(unix_now());
+        }
+        let result = runtime.sync_traversal_runtime_state(false);
+        let err = result.expect_err("no coordination and no usable relay must fail closed");
+        assert!(
+            err.contains("validated signed traversal coordination required for direct probe"),
+            "err={err}"
+        );
+        assert_eq!(
+            runtime.controller.peer_path(&exit_node),
+            Some(PathMode::Direct)
+        );
+        assert_eq!(
+            runtime.controller.managed_peer_endpoint(&exit_node),
+            Some(direct_endpoint)
+        );
+        assert_ne!(
+            runtime.controller.managed_peer_endpoint(&exit_node),
+            Some(relay_control)
+        );
+        assert!(!runtime.controller.relay_path_armed(&exit_node));
+
+        let _ = std::fs::remove_dir_all(test_dir);
+    }
+
+    /// A6: a bundle whose only candidate is a relay candidate gives a daemon
+    /// without a relay client no endpoint it may program. It fails closed
+    /// with the bounded reason that names the unused relay candidate, and
+    /// nothing is programmed on the relay control address. Before A6 the
+    /// control address became the peer's WireGuard endpoint at startup.
+    #[test]
+    fn relay_only_bundle_without_relay_client_fails_closed_with_a_bounded_reason() {
+        let test_dir = secure_test_dir("rustynetd-a6-relay-only-no-relay-client");
+        let trust_path = test_dir.join("trust.evidence");
+        let trust_verifier_path = test_dir.join("trust.verifier.pub");
+        let membership_snapshot_path = test_dir.join("membership.snapshot");
+        let membership_log_path = test_dir.join("membership.log");
+        let assignment_path = test_dir.join("assignment.bundle");
+        let assignment_verifier_path = test_dir.join("assignment.verifier.pub");
+        let traversal_path = test_dir.join("traversal.bundle");
+        let traversal_verifier_path = test_dir.join("traversal.pub");
+
+        write_trust_file(&trust_path, &trust_verifier_path, 1);
+        write_membership_files(
+            &membership_snapshot_path,
+            &membership_log_path,
+            "daemon-local",
+        );
+        write_auto_tunnel_file(
+            &assignment_path,
+            &assignment_verifier_path,
+            "daemon-local",
+            1,
+            false,
+        );
+        let generated = unix_now();
+        let expires = generated.saturating_add(60);
+        let relay_only = format!(
+            "version=1\npath_policy=direct_preferred_relay_allowed\nsource_node_id=daemon-local\ntarget_node_id=node-exit\ngenerated_at_unix={generated}\nexpires_at_unix={expires}\nnonce=2\ncandidate_count=1\ncandidate.0.type=relay\ncandidate.0.addr=203.0.113.77\ncandidate.0.port=443\ncandidate.0.family=ipv4\ncandidate.0.relay_id=relay-eu-1\ncandidate.0.priority=20\n"
+        );
+        write_signed_kv_sections(
+            &traversal_path,
+            &traversal_verifier_path,
+            [23u8; 32],
+            &[relay_only],
+        );
+        let config = DaemonConfig {
+            state_path: test_dir.join("daemon.state"),
+            trust_evidence_path: trust_path,
+            trust_verifier_key_path: trust_verifier_path,
+            trust_watermark_path: test_dir.join("trust.watermark"),
+            membership_snapshot_path,
+            membership_log_path,
+            membership_watermark_path: test_dir.join("membership.watermark"),
+            auto_tunnel_enforce: true,
+            auto_tunnel_bundle_path: Some(assignment_path),
+            auto_tunnel_verifier_key_path: Some(assignment_verifier_path),
+            auto_tunnel_watermark_path: Some(test_dir.join("assignment.watermark")),
+            traversal_bundle_path: traversal_path,
+            traversal_verifier_key_path: traversal_verifier_path,
+            coordination_replay_store_path: test_dir.join("coordination-replay"),
+            traversal_watermark_path: test_dir.join("traversal.watermark"),
+            backend_mode: DaemonBackendMode::InMemory,
+            ..DaemonConfig::default()
+        };
+        let mut runtime = DaemonRuntime::new(&config).expect("runtime should be created");
+        assert!(
+            runtime.relay_client.is_none(),
+            "this test needs no relay client"
+        );
+        seed_local_probe_candidate(&mut runtime);
+        runtime.bootstrap();
+        let exit_node = NodeId::new("node-exit".to_owned()).expect("node id should parse");
+        let error = runtime.bootstrap_error.clone().unwrap_or_default();
+        assert!(
+            error.contains("contains no usable runtime endpoints")
+                && error.contains("relay control address"),
+            "bootstrap_error={error:?}"
+        );
+        assert_ne!(
             runtime.controller.managed_peer_endpoint(&exit_node),
             Some(SocketEndpoint {
                 addr: "203.0.113.77".parse().expect("ipv4 should parse"),
                 port: 443,
             })
+        );
+        assert_ne!(
+            runtime.controller.peer_path(&exit_node),
+            Some(PathMode::Relay)
         );
 
         let _ = std::fs::remove_dir_all(test_dir);
@@ -36584,6 +36982,10 @@ mod tests {
             traversal_bundle_path: traversal_path.clone(),
             traversal_verifier_key_path: traversal_verifier_path.clone(),
             traversal_watermark_path: traversal_watermark_path.clone(),
+            // A6: a writable replay store. Without one the first coordinated
+            // probe fails closed on the store; before A6 that failure was
+            // masked by "relay armed" on the bundle's relay control address.
+            coordination_replay_store_path: test_dir.join("coordination-replay"),
             backend_mode: DaemonBackendMode::InMemory,
             ..DaemonConfig::default()
         };
@@ -36797,6 +37199,15 @@ mod tests {
             ..DaemonConfig::default()
         };
         let mut runtime = DaemonRuntime::new(&config).expect("runtime should be created");
+        // A6: the relay path this test recovers from needs a relay client (a
+        // session on the relay's allocated port); without one the bundle's
+        // relay candidate (a relay CONTROL address) is never programmed.
+        runtime.relay_client = Some(build_test_relay_client(
+            "daemon-local",
+            Duration::from_millis(200),
+            Duration::from_millis(50),
+            vec![Ok(61_001), Ok(61_002), Ok(61_003)],
+        ));
         seed_local_probe_candidate(&mut runtime);
         runtime.bootstrap();
 
@@ -37225,7 +37636,7 @@ mod tests {
     }
 
     #[test]
-    fn daemon_runtime_auto_tunnel_direct_liveness_expiry_falls_back_to_relay() {
+    fn daemon_runtime_direct_liveness_expiry_without_relay_client_stays_off_relay() {
         let test_dir = secure_test_dir("rustynetd-runtime-traversal-direct-expiry-failover");
         let state_path = test_dir.join("daemon.state");
         let trust_path = test_dir.join("trust.evidence");
@@ -37322,7 +37733,7 @@ mod tests {
         runtime
             .traversal_probe_statuses
             .get_mut(&exit_node)
-            .expect("relay probe status should exist")
+            .expect("probe status should exist")
             .next_reprobe_unix = Some(unix_now());
         runtime
             .sync_traversal_runtime_state(false)
@@ -37342,26 +37753,31 @@ mod tests {
                 ),
             )
             .expect("stale handshake injection should succeed");
-        runtime
-            .sync_traversal_runtime_state(false)
-            .expect("stale direct liveness should reprobe and fall back to relay");
-
-        let failover_status = runtime
-            .traversal_probe_statuses
-            .get(&exit_node)
-            .expect("relay failover status should exist");
-        assert_eq!(failover_status.decision, TraversalProbeDecision::Relay);
-        assert_eq!(
-            failover_status.reason,
-            TraversalProbeReason::CoordinationRequiredRelayArmed
-        );
+        // A6 (katana-xnet-1551/1552): the stale direct liveness re-probes;
+        // whatever the re-probe concludes (race exhausted, or no signed
+        // coordination left), a daemon without a relay client never moves
+        // the peer onto the bundle's relay candidate (a relay CONTROL
+        // address). Before A6 it committed Relay on 203.0.113.77:443 here.
+        let _ = runtime.sync_traversal_runtime_state(false);
         assert_eq!(
             runtime.controller.peer_path(&exit_node),
-            Some(PathMode::Relay)
+            Some(PathMode::Direct)
+        );
+        assert_eq!(
+            runtime.controller.managed_peer_endpoint(&exit_node),
+            Some(direct_endpoint)
+        );
+        assert!(!runtime.controller.relay_path_armed(&exit_node));
+        assert!(
+            runtime
+                .traversal_probe_statuses
+                .get(&exit_node)
+                .is_none_or(|status| status.decision != TraversalProbeDecision::Relay)
         );
         let netcheck = runtime.handle_command(IpcCommand::Netcheck);
         assert!(netcheck.ok);
-        assert!(netcheck.message.contains("path_mode=relay_programmed"));
+        assert!(!netcheck.message.contains("relay_programmed"));
+        assert!(!netcheck.message.contains("203.0.113.77"));
         assert!(netcheck.message.contains("path_live_proven=false"));
 
         let _ = std::fs::remove_file(state_path);
@@ -37444,6 +37860,15 @@ mod tests {
             ..DaemonConfig::default()
         };
         let mut runtime = DaemonRuntime::new(&config).expect("runtime should be created");
+        // A6: the relay path this test recovers from needs a relay client (a
+        // session on the relay's allocated port); without one the bundle's
+        // relay candidate (a relay CONTROL address) is never programmed.
+        runtime.relay_client = Some(build_test_relay_client(
+            "daemon-local",
+            Duration::from_millis(200),
+            Duration::from_millis(50),
+            vec![Ok(61_001), Ok(61_002), Ok(61_003)],
+        ));
         runtime.bootstrap();
         seed_local_probe_candidate_snapshot(&mut runtime);
         runtime.controller.set_stability_windows(0, 0);
@@ -42770,37 +43195,43 @@ mod tests {
             ..DaemonConfig::default()
         };
         let mut runtime = DaemonRuntime::new(&config).expect("runtime should be created");
+        seed_fresh_direct_handshakes_for_fixture_peers(&mut runtime);
         runtime.bootstrap();
 
         let status = runtime.handle_command(IpcCommand::Status);
         assert!(status.ok);
         assert!(status.message.contains("restricted_safe_mode=false"));
         assert!(status.message.contains("managed_peer_endpoints_error=none"));
-        assert!(status.message.contains(
-            "managed_peer_endpoints=node-exit/203.0.113.77:443+node-relay/203.0.113.78:443"
-        ));
+        // A6: no relay client, so each peer is on its signed direct
+        // candidate; the relay candidates (relay CONTROL addresses
+        // 203.0.113.77/78:443) are never peer endpoints.
+        assert!(
+            status.message.contains(
+                "managed_peer_endpoints=node-exit/10.0.0.2:51820+node-relay/10.0.0.3:51820"
+            )
+        );
         assert!(status.message.contains("traversal_peer_count=2"));
         assert!(status.message.contains("traversal_probe_peer_count=2"));
-        assert!(status.message.contains("traversal_probe_relay_peers=2"));
+        assert!(status.message.contains("traversal_probe_relay_peers=0"));
         assert_eq!(
             runtime
                 .controller
                 .peer_path(&NodeId::new("node-exit".to_owned()).unwrap()),
-            Some(crate::phase10::PathMode::Relay)
+            Some(crate::phase10::PathMode::Direct)
         );
         assert_eq!(
             runtime
                 .controller
                 .peer_path(&NodeId::new("node-relay".to_owned()).unwrap()),
-            Some(crate::phase10::PathMode::Relay)
+            Some(crate::phase10::PathMode::Direct)
         );
         assert_eq!(
             runtime
                 .controller
                 .managed_peer_endpoint(&NodeId::new("node-exit".to_owned()).unwrap()),
             Some(SocketEndpoint {
-                addr: "203.0.113.77".parse().expect("ipv4 should parse"),
-                port: 443,
+                addr: "10.0.0.2".parse().expect("ipv4 should parse"),
+                port: 51820,
             })
         );
         assert_eq!(
@@ -42808,8 +43239,8 @@ mod tests {
                 .controller
                 .managed_peer_endpoint(&NodeId::new("node-relay".to_owned()).unwrap()),
             Some(SocketEndpoint {
-                addr: "203.0.113.78".parse().expect("ipv4 should parse"),
-                port: 443,
+                addr: "10.0.0.3".parse().expect("ipv4 should parse"),
+                port: 51820,
             })
         );
 
@@ -42817,7 +43248,7 @@ mod tests {
         assert!(netcheck.ok);
         assert!(netcheck.message.contains("traversal_peer_count=2"));
         assert!(netcheck.message.contains("candidate_count=4"));
-        assert!(netcheck.message.contains("traversal_probe_result=relay"));
+        assert!(netcheck.message.contains("traversal_probe_result=direct"));
         assert!(netcheck.message.contains("traversal_probe_peer_count=2"));
 
         let _ = std::fs::remove_dir_all(test_dir);
@@ -42897,6 +43328,7 @@ mod tests {
             ..DaemonConfig::default()
         };
         let mut runtime = DaemonRuntime::new(&config).expect("runtime should be created");
+        seed_fresh_direct_handshakes_for_fixture_peers(&mut runtime);
         runtime.bootstrap();
         assert!(
             matches!(
@@ -43036,6 +43468,7 @@ mod tests {
             ..DaemonConfig::default()
         };
         let mut runtime = DaemonRuntime::new(&config).expect("runtime should be created");
+        seed_fresh_direct_handshakes_for_fixture_peers(&mut runtime);
         runtime.bootstrap();
         assert!(matches!(
             runtime.controller.state(),
@@ -43188,6 +43621,7 @@ mod tests {
             ..DaemonConfig::default()
         };
         let mut runtime = DaemonRuntime::new(&config).expect("runtime should be created");
+        seed_fresh_direct_handshakes_for_fixture_peers(&mut runtime);
         runtime.bootstrap();
         assert!(matches!(
             runtime.controller.state(),
@@ -43397,6 +43831,7 @@ mod tests {
             ..DaemonConfig::default()
         };
         let mut runtime = DaemonRuntime::new(&config).expect("runtime should be created");
+        seed_fresh_direct_handshakes_for_fixture_peers(&mut runtime);
         runtime.bootstrap();
         assert!(
             runtime.bootstrap_error.is_none(),
@@ -43504,6 +43939,7 @@ mod tests {
             ..DaemonConfig::default()
         };
         let mut runtime = DaemonRuntime::new(&config).expect("runtime should be created");
+        seed_fresh_direct_handshakes_for_fixture_peers(&mut runtime);
         runtime.bootstrap();
 
         write_traversal_file(
@@ -44567,40 +45003,46 @@ mod tests {
         };
         let mut runtime = DaemonRuntime::new(&config).expect("runtime should be created");
         seed_local_probe_candidate(&mut runtime);
+        seed_fresh_direct_handshakes_for_fixture_peers(&mut runtime);
         runtime.bootstrap();
 
         let netcheck = runtime.handle_command(IpcCommand::Netcheck);
         assert!(netcheck.ok);
-        assert!(netcheck.message.contains("path_mode=relay_programmed"));
+        // A6: the bundle carries a relay candidate (`relay_candidates=1`),
+        // but without a relay client it is never programmed or armed.
+        assert!(netcheck.message.contains("path_mode=direct_active"));
         assert!(
             netcheck
                 .message
-                .contains("path_reason=relay_session_disabled")
+                .contains("path_reason=existing_fresh_handshake")
         );
         assert!(
             netcheck
                 .message
-                .contains("path_programmed_mode=relay_programmed")
+                .contains("path_programmed_mode=direct_programmed")
         );
         assert!(
             netcheck
                 .message
-                .contains("path_programmed_reason=relay_endpoint_programmed")
+                .contains("path_programmed_reason=traversal_authority")
         );
-        assert!(netcheck.message.contains("path_live_proven=false"));
+        assert!(netcheck.message.contains("path_live_proven=true"));
         assert!(netcheck.message.contains("relay_session_configured=false"));
         assert!(netcheck.message.contains("relay_session_state=disabled"));
         assert!(netcheck.message.contains("traversal_status=valid"));
         assert!(netcheck.message.contains("candidate_count=2"));
         assert!(netcheck.message.contains("host_candidates=1"));
         assert!(netcheck.message.contains("relay_candidates=1"));
-        assert!(netcheck.message.contains("traversal_probe_result=relay"));
+        assert!(netcheck.message.contains("traversal_probe_result=direct"));
         assert!(
             netcheck
                 .message
-                .contains("traversal_probe_reason=coordination_required_relay_armed")
+                .contains("traversal_probe_reason=existing_fresh_handshake")
         );
-        assert!(runtime.controller.has_armed_relay_path());
+        assert!(
+            !runtime.controller.has_armed_relay_path(),
+            "A6: without a relay client no relay path is armed"
+        );
 
         let _ = std::fs::remove_file(state_path);
         let _ = std::fs::remove_file(trust_path);
@@ -46384,6 +46826,7 @@ mod tests {
             ..DaemonConfig::default()
         };
         let mut runtime = DaemonRuntime::new(&config).expect("runtime should be created");
+        seed_fresh_direct_handshakes_for_fixture_peers(&mut runtime);
         runtime.bootstrap();
 
         let status = runtime.handle_command(IpcCommand::Status);
@@ -46954,6 +47397,7 @@ mod tests {
             ..DaemonConfig::default()
         };
         let mut runtime = DaemonRuntime::new(&config).expect("runtime should be created");
+        seed_fresh_direct_handshakes_for_fixture_peers(&mut runtime);
         runtime.bootstrap();
 
         let status = runtime.handle_command(IpcCommand::Status);
@@ -47047,6 +47491,7 @@ mod tests {
             ..DaemonConfig::default()
         };
         let mut runtime = DaemonRuntime::new(&config).expect("runtime should be created");
+        seed_fresh_direct_handshakes_for_fixture_peers(&mut runtime);
         runtime.bootstrap();
 
         let allowed = runtime.handle_command(IpcCommand::RouteAdvertise("0.0.0.0/0".to_owned()));
@@ -47144,6 +47589,7 @@ mod tests {
             ..DaemonConfig::default()
         };
         let mut runtime = DaemonRuntime::new(&config).expect("runtime should be created");
+        seed_fresh_direct_handshakes_for_fixture_peers(&mut runtime);
         runtime.bootstrap();
         match runtime.controller.system_mut_for_test() {
             RuntimeSystem::DryRun(system) => {
@@ -47251,6 +47697,7 @@ mod tests {
             ..DaemonConfig::default()
         };
         let mut runtime = DaemonRuntime::new(&config).expect("runtime should be created");
+        seed_fresh_direct_handshakes_for_fixture_peers(&mut runtime);
         runtime.bootstrap();
 
         let enabled = runtime.handle_command(IpcCommand::RouteAdvertise("0.0.0.0/0".to_owned()));
@@ -47406,6 +47853,7 @@ mod tests {
             relay_addr,
             "relay-test",
         );
+        seed_fresh_direct_handshakes_for_fixture_peers(&mut runtime);
 
         let state_path = runtime.state_path.clone();
         assert!(
@@ -47438,6 +47886,7 @@ mod tests {
         let relay_addr: SocketAddr = "203.0.113.42:40099".parse().expect("relay addr");
         let (mut runtime, test_dir) =
             build_runtime_with_custom_relay("rustynetd-state-heartbeat", relay_addr, "relay-test");
+        seed_fresh_direct_handshakes_for_fixture_peers(&mut runtime);
         let state_path = runtime.state_path.clone();
 
         runtime.reconcile();
