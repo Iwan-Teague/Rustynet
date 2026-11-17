@@ -523,9 +523,15 @@ pub fn validate_bundle_pull_loopback(
         BUNDLE_PULL_PROBE_RETRY_SLEEP,
     )?;
     if !header_vec.starts_with(b"OK ") {
+        // Redact: a hostile or buggy endpoint can plant anything in the
+        // served header line — including a minted pull token — and this
+        // error reaches the lab report JSON. Describe the raw header
+        // bytes by length plus the same token thumbprint the live bins
+        // use, never the bytes themselves.
         return Err(format!(
-            "anchor bundle-pull loopback: unexpected header {:?}",
-            String::from_utf8_lossy(&header_vec)
+            "anchor bundle-pull loopback: unexpected header len={} thumbprint={}",
+            header_vec.len(),
+            anchor_token_thumbprint(&header_vec)
         ));
     }
     if body_vec != snapshot.as_slice() {
@@ -560,9 +566,13 @@ pub fn validate_invalid_token_rejected(
         .map_err(|err| format!("invalid token rejection: tcp probe failed: {err}"))?;
     let header = first_line_bytes(&response);
     if header != b"ERR unauthorized" {
+        // Same redaction as the loopback check above: this refusal
+        // header is served bytes too and the error reaches the report
+        // JSON. Length plus token thumbprint, never the raw bytes.
         return Err(format!(
-            "invalid token was not rejected: header={:?}",
-            String::from_utf8_lossy(header)
+            "invalid token was not rejected: len={} thumbprint={}",
+            header.len(),
+            anchor_token_thumbprint(header)
         ));
     }
     Ok("invalid_token_rejected=true".to_owned())
@@ -756,6 +766,16 @@ fn sha256_hex(bytes: &[u8]) -> String {
         let _ = write!(hex, "{byte:02x}");
     }
     hex
+}
+
+/// First 16 hex chars of the SHA-256 digest of `bytes` — the same
+/// token-thumbprint scheme the live bins use (`anchor_token_thumbprint`
+/// there), so error texts can describe opaque served bytes without
+/// embedding them. Mirrored rather than shared because the bin helpers
+/// are not library-visible; a unit test below pins this definition to
+/// the documented form.
+fn anchor_token_thumbprint(bytes: &[u8]) -> String {
+    sha256_hex(bytes)[..16].to_owned()
 }
 
 /// Split a bundle-pull response into the header line and body bytes. The
@@ -1420,6 +1440,97 @@ mod tests {
         let err = validate_invalid_token_rejected(&mock, &params)
             .expect_err("listener accepting a bad token must fail");
         assert!(err.contains("not rejected"), "got: {err}");
+    }
+
+    #[test]
+    fn anchor_token_thumbprint_matches_documented_sha256_form() {
+        // The documented definition (live_linux_anchor_test.rs
+        // `anchor_token_thumbprint`): first 16 hex chars of the SHA-256
+        // digest of the raw bytes. Pinned against an independent known
+        // vector — SHA-256("abc") =
+        // ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad.
+        assert_eq!(anchor_token_thumbprint(b"abc"), "ba7816bf8f01cfea");
+        // And equality with the documented form for other inputs.
+        for input in [
+            &b""[..],
+            b"ERR unauthorized",
+            INVALID_TOKEN_PROBE.as_bytes(),
+        ] {
+            assert_eq!(anchor_token_thumbprint(input), sha256_hex(input)[..16]);
+        }
+    }
+
+    #[test]
+    fn validate_invalid_token_rejected_redacts_token_shaped_header() {
+        // A hostile endpoint saw the loopback's minted token on the wire
+        // and can plant it in ANY served header, including this probe's
+        // refusal line. The error reaching the report JSON must describe
+        // the served bytes by length + thumbprint only.
+        let token_shaped = "Zx9Qw2Er8Tt5Yu1Io0Pp3Lk7Jj6Hh4Gf"; // 32 printable chars
+        let params = linux_params();
+        let mock = MockShellHost::new();
+        let mut resp = token_shaped.as_bytes().to_vec();
+        resp.push(b'\n');
+        mock.program_tcp_response(&params.anchor_bundle_pull_addr, resp);
+        let err = validate_invalid_token_rejected(&mock, &params)
+            .expect_err("non-ERR header must fail closed");
+        assert!(err.contains("invalid token was not rejected"), "got: {err}");
+        assert!(err.contains("len=32"), "got: {err}");
+        assert!(
+            err.contains(&anchor_token_thumbprint(token_shaped.as_bytes())),
+            "got: {err}"
+        );
+        assert!(!err.contains(token_shaped), "raw echo survived: {err}");
+    }
+
+    #[test]
+    fn validate_invalid_token_rejected_error_len_and_thumbprint_use_raw_bytes() {
+        // The refusal header carries an invalid-UTF-8 byte on purpose: a
+        // length or thumbprint computed on a lossy rendering would differ
+        // from the raw bytes (U+FFFD is 3 bytes where the raw byte is 1),
+        // so this pins that the S2 call site describes the RAW bytes.
+        let params = linux_params();
+        let mock = MockShellHost::new();
+        let served = b"v1.\xff.bad.actor.refusal\n";
+        mock.program_tcp_response(&params.anchor_bundle_pull_addr, served.to_vec());
+        let err = validate_invalid_token_rejected(&mock, &params)
+            .expect_err("a non-ERR header must fail closed");
+        let header = &served[..served.len() - 1];
+        assert!(err.contains(&format!("len={}", header.len())), "got: {err}");
+        assert!(err.contains(&anchor_token_thumbprint(header)), "got: {err}");
+        assert!(!err.contains("bad.actor"), "raw echo survived: {err}");
+    }
+
+    #[test]
+    fn validate_bundle_pull_loopback_redacts_unexpected_header() {
+        // S1: a header not starting with `OK ` must still fail closed,
+        // but the error must carry a redacted rendering of the served
+        // bytes (length of the raw bytes + thumbprint), never the bytes.
+        // The served line includes an invalid-UTF-8 byte on purpose: a
+        // length computed on the lossy string instead of the raw bytes
+        // would differ (U+FFFD is 3 bytes where the raw byte is 1).
+        let params = linux_params();
+        let mock = MockShellHost::new();
+        program_mint(&mock, &params, ok(SAMPLE_PULL_TOKEN));
+        mock.write_file(
+            &params.membership_snapshot_path,
+            b"signed-membership-snapshot-bytes",
+            0o600,
+        )
+        .unwrap();
+        let served = b"NOPE v1.\xff.bad.actor.served.line\n";
+        mock.program_tcp_response(&params.anchor_bundle_pull_addr, served.to_vec());
+        let err = validate_bundle_pull_loopback(&mock, &params)
+            .expect_err("non-OK header must fail closed");
+        let header = &served[..served.len() - 1];
+        assert!(
+            err.contains("anchor bundle-pull loopback: unexpected header"),
+            "got: {err}"
+        );
+        assert!(err.contains(&format!("len={}", header.len())), "got: {err}");
+        assert!(err.contains(&anchor_token_thumbprint(header)), "got: {err}");
+        assert!(!err.contains("NOPE"), "raw echo survived: {err}");
+        assert!(!err.contains("bad.actor"), "raw echo survived: {err}");
     }
 
     #[test]

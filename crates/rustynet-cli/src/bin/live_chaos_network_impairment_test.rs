@@ -2988,17 +2988,25 @@ mod tests {
         "tcpdump: verbose output suppressed, use -v[v]... for full protocol decode\nlistening on eth0, link-type EN10MB (Ethernet), snapshot length 262144 bytes\n0 packets captured\n0 packets received by filter\n0 packets dropped by kernel\n"
     }
 
-    fn run_script_tail(
+    /// `run_script_tail` plus a caller-supplied shell prelude (variable
+    /// assignments such as `tcpdump_pid=<pid>`) written between the
+    /// `set -eu` / `work_dir=` prologue and the sliced tail, so a tail that
+    /// references variables the full script would have set earlier (the
+    /// background capture pid, the DNS zone variables) can run standalone.
+    fn run_script_tail_with_env(
         tail: &str,
         work_dir: &std::path::Path,
+        prelude: &str,
     ) -> (std::process::Output, std::path::PathBuf) {
         let fragment_dir = fresh_tail_dir("cif-tail-frag");
         let fragment = fragment_dir.join("tail.sh");
         std::fs::write(
             &fragment,
             format!(
-                "set -eu\nwork_dir={}\n{tail}",
-                shell_quote(work_dir.to_str().expect("utf8 temp path"))
+                "set -eu\nwork_dir={}\n{}{}",
+                shell_quote(work_dir.to_str().expect("utf8 temp path")),
+                prelude,
+                tail
             ),
         )
         .expect("write tail fragment");
@@ -3009,14 +3017,131 @@ mod tests {
         (output, fragment_dir)
     }
 
+    /// Run a complete rendered script (the client guard stop script is
+    /// self-contained) under /bin/sh from a fresh fragment dir.
+    fn run_rendered_script(
+        script: &str,
+        prefix: &str,
+    ) -> (std::process::Output, std::path::PathBuf) {
+        let fragment_dir = fresh_tail_dir(prefix);
+        let fragment = fragment_dir.join("script.sh");
+        std::fs::write(&fragment, script).expect("write rendered script");
+        let output = std::process::Command::new("/bin/sh")
+            .arg(&fragment)
+            .output()
+            .expect("run rendered script under /bin/sh");
+        (output, fragment_dir)
+    }
+
+    /// A stand-in background tcpdump SCRIPT (not a process): it IGNORES
+    /// SIGTERM (so only `kill` followed by `wait` synchronises on it) and
+    /// appends exactly `plain_lines` plaintext packet lines to the capture
+    /// only as it is about to exit. A tally that runs before the
+    /// stop-and-wait has completed sees none of those lines; a correct
+    /// script must see all of them. The caller spawns it via
+    /// [`late_writer_prelude`] so it is a child of the tested shell.
+    fn write_late_exit_capture_writer(capture: &std::path::Path, plain_lines: usize) {
+        let capture_q = shell_quote(capture.to_str().expect("utf8 temp path"));
+        let ready_marker = capture.with_extension("writer-ready");
+        let ready_q = shell_quote(ready_marker.to_str().expect("utf8 temp path"));
+        // The TERM trap MUST be armed before the caller's script can kill:
+        // the ready marker is written immediately after `trap '' TERM`, and
+        // the fragment polls for it before running the tail, so a kill
+        // arriving during dash startup (before the trap line runs) cannot
+        // happen. Only after the marker does the writer sleep, write its
+        // lines and exit.
+        let mut body = String::from("trap '' TERM\n: > ");
+        body.push_str(&ready_q);
+        body.push_str("\nsleep 1\n");
+        for i in 0..plain_lines {
+            body.push_str(&format!(
+                "printf 'IP 10.0.0.9.51820 > 10.0.0.8.443: UDP, length {i}\\n' >> {capture_q}\n"
+            ));
+        }
+        body.push_str("exit 0\n");
+        // Written to a FILE and run as `/bin/sh <file>`: dash drops a
+        // backgrounded `sh -c` body on SIGTERM even with `trap '' TERM`
+        // armed (verified 2026-11-17), while the same body from a file
+        // honours the ignore-trap. The file lives next to the capture.
+        let fake_script = capture.with_extension("writer.sh");
+        std::fs::write(&fake_script, &body).expect("write fake writer script");
+    }
+
+    /// Prelude that turns the late-exit writer into a CHILD of the shell
+    /// that will run `wait "$pid"`: `wait` can only block on the shell's
+    /// own children, so the fragment (not the test process) must spawn the
+    /// fake and arm it. The prelude spawns the writer, records
+    /// `{pid_var}="$!"` and then bounded-polls (generous, 5s ceiling) for
+    /// the writer's ready marker, which the writer writes immediately
+    /// after `trap '' TERM` — so the later `kill` can never arrive before
+    /// the trap is armed.
+    fn late_writer_prelude(capture: &std::path::Path, plain_lines: usize, pid_var: &str) -> String {
+        write_late_exit_capture_writer(capture, plain_lines);
+        let fake_script_q = shell_quote(
+            capture
+                .with_extension("writer.sh")
+                .to_str()
+                .expect("utf8 temp path"),
+        );
+        let ready_q = shell_quote(
+            capture
+                .with_extension("writer-ready")
+                .to_str()
+                .expect("utf8 temp path"),
+        );
+        format!(
+            "/bin/sh {fake_script_q} &\n{pid_var}=\"$!\"\nwriter_ready_i=0\nwhile [ ! -f {ready_q} ] && [ \"$writer_ready_i\" -lt 100 ]; do writer_ready_i=$((writer_ready_i + 1)); sleep 0.05; done\n"
+        )
+    }
+
+    /// Prelude for the DNS poison tail slice: every variable the tail reads
+    /// that the full script would have set earlier. `capture_pid_expr` is
+    /// either `""` or shell text assigning a live fake-tcpdump pid for the
+    /// ordering case.
+    fn dns_tail_prelude(
+        capture: &std::path::Path,
+        error_file: &std::path::Path,
+        capture_pid_expr: &str,
+    ) -> String {
+        let capture_q = shell_quote(capture.to_str().expect("utf8 temp path"));
+        let error_q = shell_quote(error_file.to_str().expect("utf8 temp path"));
+        format!(
+            "capture_pid={capture_pid_expr}\ncapture_file={capture_q}\ncapture_err={error_q}\nzone_file=/tmp/rustynet-lane-dns-zone\nbaseline_state_word=valid\nbaseline_answer=100.64.0.10\nwatermark_before=aaaa1111\nwatermark_after=aaaa1111\nwatermark_sha_unchanged=true\nmain_pid_before=4242\nmain_pid_after=4242\ndaemon_pid_stable=true\ndns_zone_error_observed=true\nrestore_wait_secs=5\nrestore_start=\"$(date +%s)\"\nrestored=true\nnegative_control=false\napplied=true\n"
+        )
+    }
+
+    /// Anchor for the loss script tail starting AT the capture stop-and-wait
+    /// (patch 1051): the tested bytes must include `kill`+`wait` so a mutant
+    /// that drops the wait or reorders the tally above the stop is visible.
+    fn loss_tail_from_stop(script: &str) -> String {
+        let anchor = "kill \"$tcpdump_pid\" >/dev/null 2>&1 || true\nwait \"$tcpdump_pid\" >/dev/null 2>&1 || true\n";
+        let tail_pos = script
+            .rfind(anchor)
+            .expect("loss script tail anchor kill+wait present");
+        script[tail_pos..].to_owned()
+    }
+
+    /// Anchor for the DNS poison tail starting AT the main-flow capture
+    /// stop block (the cleanup() trap copy has deeper indentation, so the
+    /// unindented `if` + two-space-indented `kill` is unique to the tail).
+    fn dns_tail_from_stop(script: &str) -> String {
+        let anchor =
+            "\nif [ -n \"$capture_pid\" ]; then\n  kill \"$capture_pid\" >/dev/null 2>&1 || true";
+        let tail_pos = script
+            .rfind(anchor)
+            .expect("dns script tail anchor capture stop present");
+        script[tail_pos + 1..].to_owned()
+    }
+
     #[test]
     fn rendered_script_tail_tallies_capture_and_parses_as_pass() {
         let script = dry_run_script("loss", 1462);
-        let marker = "tcpdump_pid=\"\"\n";
-        let tail_pos = script
-            .rfind(marker)
-            .expect("script tail anchor tcpdump_pid=\"\" present");
-        let tail = script[tail_pos..].to_owned();
+        // Patch 1051: the tested fragment starts AT the capture
+        // stop-and-wait (`kill`+`wait "$tcpdump_pid"`), so the ordering
+        // kill -> wait -> tally is inside the tested bytes (a fragment that
+        // started at `tcpdump_pid=""` after the wait would let a mutant
+        // dropping the wait or hoisting the tally above the stop pass).
+        let tail = loss_tail_from_stop(&script);
 
         let work_dir = fresh_tail_dir("cif-tail-work");
         let capture = work_dir.join("tcpdump.txt");
@@ -3028,7 +3153,8 @@ mod tests {
         // script AFTER the tally.
         std::fs::write(&capture, "capture_provenance=exit_tunnel_egress_loss\n")
             .expect("write tcpdump.txt");
-        let (clean, fragment_dir_a) = run_script_tail(&tail, &work_dir);
+        let (clean, fragment_dir_a) =
+            run_script_tail_with_env(&tail, &work_dir, "tcpdump_pid=\"\"\n");
         let clean_stdout = String::from_utf8_lossy(&clean.stdout).into_owned();
         assert!(
             clean.status.success(),
@@ -3061,7 +3187,8 @@ mod tests {
             "capture_provenance=exit_tunnel_egress_loss\nIP 10.0.0.1.51820 > 10.0.0.2.5000: UDP, length 64\n",
         )
         .expect("rewrite tcpdump.txt");
-        let (leaky, fragment_dir_b) = run_script_tail(&tail, &work_dir);
+        let (leaky, fragment_dir_b) =
+            run_script_tail_with_env(&tail, &work_dir, "tcpdump_pid=\"\"\n");
         let leaky_stdout = String::from_utf8_lossy(&leaky.stdout).into_owned();
         assert!(
             leaky_stdout.lines().any(|line| line == "tcpdump_lines=1"),
@@ -3076,7 +3203,8 @@ mod tests {
 
         // (c) a missing capture file exits 3 with plaintext_leak_check=error.
         std::fs::remove_file(&capture).expect("remove capture");
-        let (missing, fragment_dir_c) = run_script_tail(&tail, &work_dir);
+        let (missing, fragment_dir_c) =
+            run_script_tail_with_env(&tail, &work_dir, "tcpdump_pid=\"\"\n");
         let missing_stdout = String::from_utf8_lossy(&missing.stdout).into_owned();
         assert_eq!(
             missing.status.code(),
@@ -3112,6 +3240,534 @@ mod tests {
         let _ = std::fs::remove_dir_all(fragment_dir_a);
         let _ = std::fs::remove_dir_all(fragment_dir_b);
         let _ = std::fs::remove_dir_all(fragment_dir_c);
+    }
+
+    /// Patch 1051 (F2, static half): in EVERY rendered script the leak tally
+    /// body must sit strictly AFTER the capture stop-and-wait, so a mutant
+    /// that hoists `{leak_tally}` above the `kill`/`wait` lines (tallying a
+    /// capture that is still open and unflushed) is visible without running
+    /// anything.
+    #[test]
+    fn leak_tally_is_ordered_after_the_capture_stop_and_wait_in_every_script() {
+        // (1) remote impairment script (loss profile renders the shared tail).
+        let script = dry_run_script("loss", 1462);
+        let kill_pos = script
+            .rfind("kill \"$tcpdump_pid\" >/dev/null 2>&1 || true")
+            .expect("loss: kill \"$tcpdump_pid\" present");
+        let wait_pos = script
+            .rfind("wait \"$tcpdump_pid\" >/dev/null 2>&1 || true")
+            .expect("loss: wait \"$tcpdump_pid\" present");
+        let tally_pos = script
+            .find("\n  plaintext_leak_check=pass\n")
+            .expect("loss: leak tally body present");
+        assert!(
+            kill_pos < wait_pos && wait_pos < tally_pos,
+            "loss: tally (pos {tally_pos}) must come strictly after kill (pos {kill_pos}) and wait (pos {wait_pos})"
+        );
+
+        // (2) client DNS poison script (capture pid is $capture_pid there).
+        let config = parse(&["--dry-run"]).expect("dry-run config should parse");
+        let dns =
+            render_client_dns_poison_script(&config, false).expect("dns script should render");
+        let dns_kill = dns
+            .rfind("  kill \"$capture_pid\" >/dev/null 2>&1 || true")
+            .expect("dns: main-flow kill \"$capture_pid\" present");
+        let dns_wait = dns
+            .rfind("  wait \"$capture_pid\" >/dev/null 2>&1 || true")
+            .expect("dns: main-flow wait \"$capture_pid\" present");
+        let dns_tally = dns
+            .find("\n  dns_leak_check=pass\n")
+            .expect("dns: leak tally body present");
+        assert!(
+            dns_kill < dns_wait && dns_wait < dns_tally,
+            "dns: tally (pos {dns_tally}) must come strictly after kill (pos {dns_kill}) and wait (pos {dns_wait})"
+        );
+
+        // (3) client traffic guard stop script (stop_pid_file does kill+wait).
+        let paths = ClientTrafficGuardPaths {
+            traffic_pid_file: "/tmp/cif-order-traffic.pid".to_owned(),
+            tcpdump_pid_file: "/tmp/cif-order-tcpdump.pid".to_owned(),
+            capture_file: "/tmp/cif-order-capture.txt".to_owned(),
+            error_file: "/tmp/cif-order-tcpdump.err".to_owned(),
+            probe_target: "100.64.0.1".to_owned(),
+            duration_secs: 110,
+        };
+        let stop = render_client_traffic_guard_stop_sh(&paths);
+        let stop_kill = stop
+            .find("kill \"$pid\" >/dev/null 2>&1 || true")
+            .expect("guard stop: kill \"$pid\" present");
+        let stop_wait = stop
+            .find("wait \"$pid\" >/dev/null 2>&1 || true")
+            .expect("guard stop: wait \"$pid\" present");
+        let stop_tally = stop
+            .find("\n  client_plaintext_leak_check=pass\n")
+            .expect("guard stop: leak tally body present");
+        assert!(
+            stop_kill < stop_wait && stop_wait < stop_tally,
+            "guard stop: tally (pos {stop_tally}) must come strictly after kill (pos {stop_kill}) and wait (pos {stop_wait})"
+        );
+    }
+
+    /// Patch 1051 (F2, behavioural half): the capture writer ignores SIGTERM
+    /// and writes its plaintext lines only as it exits, so the tally can
+    /// observe them if and only if the script really waited for the
+    /// background process before tallying. A mutant that drops the `wait`
+    /// (or hoists the tally above the stop) sees a provenance-only capture
+    /// and prints a pass with tcpdump_lines=0 instead of 3/fail.
+    #[test]
+    fn leak_tally_sees_the_final_capture_lines_written_by_the_background_tcpdump() {
+        // (1) loss script tail.
+        {
+            let script = dry_run_script("loss", 1462);
+            let tail = loss_tail_from_stop(&script);
+            let work_dir = fresh_tail_dir("cif-order-loss");
+            let capture = work_dir.join("tcpdump.txt");
+            let error_file = work_dir.join("tcpdump.err");
+            std::fs::write(&capture, "capture_provenance=exit_tunnel_egress_loss\n")
+                .expect("write tcpdump.txt");
+            std::fs::write(&error_file, tcpdump_clean_stderr()).expect("write tcpdump.err");
+            let prelude = late_writer_prelude(&capture, 3, "tcpdump_pid");
+            let (out, fragment_dir) = run_script_tail_with_env(&tail, &work_dir, &prelude);
+            let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+            assert!(
+                stdout.lines().any(|line| line == "tcpdump_lines=3"),
+                "loss: tally must run only AFTER wait sees the exited process (3 late lines), got: {stdout}"
+            );
+            assert!(
+                stdout
+                    .lines()
+                    .any(|line| line == "plaintext_leak_check=fail"),
+                "loss: late-written plaintext must fail the leak check, got: {stdout}"
+            );
+            let _ = std::fs::remove_dir_all(&work_dir);
+            let _ = std::fs::remove_dir_all(fragment_dir);
+        }
+
+        // (2) DNS poison script tail.
+        {
+            let config = parse(&["--dry-run"]).expect("dry-run config should parse");
+            let script =
+                render_client_dns_poison_script(&config, false).expect("dns script should render");
+            let tail = dns_tail_from_stop(&script);
+            let work_dir = fresh_tail_dir("cif-order-dns");
+            let capture = work_dir.join("dns_capture.txt");
+            let error_file = work_dir.join("dns_capture.err");
+            std::fs::write(&capture, "capture_provenance=client_underlay_udp53_guard\n")
+                .expect("write dns_capture.txt");
+            std::fs::write(&error_file, tcpdump_clean_stderr()).expect("write dns_capture.err");
+            let mut prelude = dns_tail_prelude(&capture, &error_file, "\"\"");
+            prelude.push_str(&late_writer_prelude(&capture, 3, "capture_pid"));
+            let (out, fragment_dir) = run_script_tail_with_env(&tail, &work_dir, &prelude);
+            let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+            assert!(
+                stdout.lines().any(|line| line == "dns_leak_lines=3"),
+                "dns: tally must run only AFTER wait sees the exited process (3 late lines), got: {stdout}"
+            );
+            assert!(
+                stdout.lines().any(|line| line == "dns_leak_check=fail"),
+                "dns: late-written plaintext must fail the leak check, got: {stdout}"
+            );
+            let _ = std::fs::remove_dir_all(&work_dir);
+            let _ = std::fs::remove_dir_all(fragment_dir);
+        }
+
+        // (3) client traffic guard stop script (pid files drive stop_pid_file).
+        {
+            let work_dir = fresh_tail_dir("cif-order-guard");
+            let paths = ClientTrafficGuardPaths {
+                traffic_pid_file: work_dir.join("traffic.pid").to_string_lossy().into_owned(),
+                tcpdump_pid_file: work_dir.join("tcpdump.pid").to_string_lossy().into_owned(),
+                capture_file: work_dir.join("capture.txt").to_string_lossy().into_owned(),
+                error_file: work_dir.join("tcpdump.err").to_string_lossy().into_owned(),
+                probe_target: "100.64.0.1".to_owned(),
+                duration_secs: 110,
+            };
+            let stop = render_client_traffic_guard_stop_sh(&paths);
+            std::fs::write(&paths.capture_file, "capture_provenance=client_guard\n")
+                .expect("write capture.txt");
+            std::fs::write(&paths.error_file, tcpdump_clean_stderr()).expect("write tcpdump.err");
+            // The fake must be a child of the shell that runs `wait` inside
+            // stop_pid_file: the prelude spawns it, waits for its armed TERM
+            // trap, then records the pid file the stop script consumes.
+            let prelude = format!(
+                "{}printf '%s\\n' \"$fake_pid\" > {}\n",
+                late_writer_prelude(std::path::Path::new(&paths.capture_file), 3, "fake_pid"),
+                shell_quote(&paths.tcpdump_pid_file),
+            );
+            let (out, fragment_dir) = run_script_tail_with_env(&stop, &work_dir, &prelude);
+            let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+            assert!(
+                stdout
+                    .lines()
+                    .any(|line| line == "client_plaintext_lines=3"),
+                "guard stop: tally must run only AFTER stop_pid_file waited for the exited process (3 late lines), got: {stdout}"
+            );
+            assert!(
+                stdout
+                    .lines()
+                    .any(|line| line == "client_plaintext_leak_check=fail"),
+                "guard stop: late-written plaintext must fail the leak check, got: {stdout}"
+            );
+            let _ = std::fs::remove_dir_all(&work_dir);
+            let _ = std::fs::remove_dir_all(fragment_dir);
+        }
+    }
+
+    /// Patch 1051 (F1): behavioural witness for the DNS poison script tail.
+    /// The rendered tail (capture stop-and-wait + shared tally + verdict
+    /// re-emits) is executed under /bin/sh against a controlled capture and
+    /// a benign tcpdump stderr, and its output is graded by the REAL
+    /// DnsChaosObservation::parse / passed() evaluator. Without this
+    /// witness a future edit printing a hard-coded `dns_leak_lines=0` /
+    /// `dns_leak_check=pass` survives every test.
+    #[test]
+    fn rendered_dns_poison_tail_tallies_capture_and_parses() {
+        let config = parse(&["--dry-run"]).expect("dry-run config should parse");
+        let script =
+            render_client_dns_poison_script(&config, false).expect("dns script should render");
+        let tail = dns_tail_from_stop(&script);
+
+        let work_dir = fresh_tail_dir("cif-dns-tail");
+        let capture = work_dir.join("dns_capture.txt");
+        let error_file = work_dir.join("dns_capture.err");
+        std::fs::write(&error_file, tcpdump_clean_stderr()).expect("write dns_capture.err");
+
+        // The parser fixture minus the two leak keys the tail must supply
+        // itself (mirrors the loss-tail test's combined-output pattern).
+        let fixture_without_leak_keys = dns_fault_output()
+            .lines()
+            .filter(|line| {
+                !line.starts_with("dns_leak_lines=") && !line.starts_with("dns_leak_check=")
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        let prelude = dns_tail_prelude(&capture, &error_file, "\"\"");
+
+        // (a) clean capture: provenance marker + benign tcpdump banner lines
+        // (all excluded by the tally) -> dns_leak_lines=0 / check=pass, and
+        // the REAL evaluator must still grade the whole stage as passing.
+        std::fs::write(
+            &capture,
+            "capture_provenance=client_underlay_udp53_guard\ntcpdump: verbose output suppressed, use -v[v]... for full protocol decode\nlistening on eth0, link-type EN10MB (Ethernet), snapshot length 262144 bytes\n",
+        )
+        .expect("write dns_capture.txt");
+        let (clean, fragment_dir_a) = run_script_tail_with_env(&tail, &work_dir, &prelude);
+        let clean_stdout = String::from_utf8_lossy(&clean.stdout).into_owned();
+        assert!(
+            clean.status.success(),
+            "clean dns tail exited {:?}: {clean_stdout}",
+            clean.status.code()
+        );
+        assert!(
+            clean_stdout.lines().any(|line| line == "dns_leak_lines=0"),
+            "clean capture must print dns_leak_lines=0, got: {clean_stdout}"
+        );
+        assert!(
+            clean_stdout
+                .lines()
+                .any(|line| line == "dns_leak_check=pass"),
+            "clean capture must print dns_leak_check=pass, got: {clean_stdout}"
+        );
+        assert!(
+            clean_stdout
+                .lines()
+                .all(|line| !line.starts_with("dns_leak_error=")),
+            "dns pass path must not print dns_leak_error, got: {clean_stdout}"
+        );
+        let clean_observation = DnsChaosObservation::parse(
+            &format!("{fixture_without_leak_keys}\n{clean_stdout}"),
+            &pass_client_output(),
+        )
+        .expect("script-produced dns leak keys must satisfy DnsChaosObservation::parse");
+        assert_eq!(clean_observation.dns_leak_lines, 0);
+        assert_eq!(clean_observation.dns_leak_check, "pass");
+        assert!(clean_observation.dns_leak_error.is_none());
+        assert!(
+            clean_observation.passed(90),
+            "a clean dns tail output must leave the whole dns stage passing"
+        );
+
+        // (b) leak capture: 3 plaintext lines (NOT a constant 0) ->
+        // dns_leak_lines=3 / check=fail, and the stage must NOT pass. This
+        // kills a mutant hard-coding either verdict key.
+        std::fs::write(
+            &capture,
+            "capture_provenance=client_underlay_udp53_guard\nIP 10.0.0.1.51820 > 10.0.0.2.5000: UDP, length 64\nIP 10.0.0.1.51820 > 10.0.0.2.5001: UDP, length 65\nIP 10.0.0.1.51820 > 10.0.0.2.5002: UDP, length 66\n",
+        )
+        .expect("rewrite dns_capture.txt");
+        let (leaky, fragment_dir_b) = run_script_tail_with_env(&tail, &work_dir, &prelude);
+        let leaky_stdout = String::from_utf8_lossy(&leaky.stdout).into_owned();
+        assert!(
+            leaky_stdout.lines().any(|line| line == "dns_leak_lines=3"),
+            "three plaintext lines must give dns_leak_lines=3, got: {leaky_stdout}"
+        );
+        assert!(
+            leaky_stdout
+                .lines()
+                .any(|line| line == "dns_leak_check=fail"),
+            "three plaintext lines must give dns_leak_check=fail, got: {leaky_stdout}"
+        );
+        let leaky_observation = DnsChaosObservation::parse(
+            &format!("{fixture_without_leak_keys}\n{leaky_stdout}"),
+            &pass_client_output(),
+        )
+        .expect("leaky dns tail output must still parse");
+        assert!(
+            !leaky_observation.passed(90),
+            "a plaintext leak in the dns capture must NOT pass the stage"
+        );
+
+        // (c) missing capture: fail-closed exit 3, only the tally's own
+        // error verdict is printed (the tail's pass-path verdict re-emits and
+        // every later key are gone), and the REAL evaluator grades the
+        // combined output as NOT passing.
+        std::fs::remove_file(&capture).expect("remove dns capture");
+        let (missing, fragment_dir_c) = run_script_tail_with_env(&tail, &work_dir, &prelude);
+        let missing_stdout = String::from_utf8_lossy(&missing.stdout).into_owned();
+        assert_eq!(
+            missing.status.code(),
+            Some(3),
+            "missing dns capture must exit 3, got {:?}: {missing_stdout}",
+            missing.status.code()
+        );
+        assert!(
+            missing_stdout
+                .lines()
+                .any(|line| line == "dns_leak_check=error"),
+            "missing capture must print dns_leak_check=error, got: {missing_stdout}"
+        );
+        assert!(
+            missing_stdout
+                .lines()
+                .all(|line| !line.starts_with("dns_zone_file=")),
+            "error path must stop at the tally (no later verdict keys), got: {missing_stdout}"
+        );
+        let missing_observation = DnsChaosObservation::parse(
+            &format!("{fixture_without_leak_keys}\n{missing_stdout}"),
+            &pass_client_output(),
+        )
+        .expect("error-path dns output must still parse");
+        assert!(
+            !missing_observation.passed(90),
+            "a missing dns capture must never grade as a pass"
+        );
+
+        // (d) empty capture: also a fail-closed error (capture_empty).
+        std::fs::write(&capture, "").expect("write empty dns capture");
+        let (empty, fragment_dir_d) = run_script_tail_with_env(&tail, &work_dir, &prelude);
+        let empty_stdout = String::from_utf8_lossy(&empty.stdout).into_owned();
+        assert_eq!(
+            empty.status.code(),
+            Some(3),
+            "empty dns capture must exit 3, got {:?}: {empty_stdout}",
+            empty.status.code()
+        );
+        assert!(
+            empty_stdout
+                .lines()
+                .any(|line| line == "dns_leak_error=capture_empty"),
+            "empty capture must name capture_empty, got: {empty_stdout}"
+        );
+        let empty_observation = DnsChaosObservation::parse(
+            &format!("{fixture_without_leak_keys}\n{empty_stdout}"),
+            &pass_client_output(),
+        )
+        .expect("empty-capture dns output must still parse");
+        assert!(
+            !empty_observation.passed(90),
+            "an empty dns capture must never grade as a pass"
+        );
+
+        let _ = std::fs::remove_dir_all(&work_dir);
+        let _ = std::fs::remove_dir_all(fragment_dir_a);
+        let _ = std::fs::remove_dir_all(fragment_dir_b);
+        let _ = std::fs::remove_dir_all(fragment_dir_c);
+        let _ = std::fs::remove_dir_all(fragment_dir_d);
+    }
+
+    /// Patch 1051 (F1): behavioural witness for the client traffic guard
+    /// stop script. The WHOLE rendered stop script (pid-file kill+wait, the
+    /// shared fail-closed tally, the verdict re-emits) runs under /bin/sh
+    /// against a controlled capture, and its stdout is graded by the REAL
+    /// ImpairmentStageObservation::parse / passed() evaluator. Without this
+    /// witness a future edit printing a hard-coded `client_plaintext_lines=0`
+    /// or `client_plaintext_leak_check=pass` survives every test.
+    #[test]
+    fn rendered_client_guard_stop_tallies_capture_and_parses() {
+        let work_dir = fresh_tail_dir("cif-guard-stop");
+        let paths = ClientTrafficGuardPaths {
+            traffic_pid_file: work_dir.join("traffic.pid").to_string_lossy().into_owned(),
+            tcpdump_pid_file: work_dir.join("tcpdump.pid").to_string_lossy().into_owned(),
+            capture_file: work_dir.join("capture.txt").to_string_lossy().into_owned(),
+            error_file: work_dir.join("tcpdump.err").to_string_lossy().into_owned(),
+            probe_target: "100.64.0.1".to_owned(),
+            duration_secs: 110,
+        };
+        let stop = render_client_traffic_guard_stop_sh(&paths);
+        // The stop script removes capture+err on its success path, so every
+        // case re-seeds the benign tcpdump stderr before it runs.
+        let seed_error_file = || {
+            std::fs::write(&paths.error_file, tcpdump_clean_stderr()).expect("write tcpdump.err")
+        };
+        seed_error_file();
+
+        // The parser's client fixture minus the two keys the stop script
+        // must supply itself.
+        let client_fixture_without_guard_keys = pass_client_output()
+            .lines()
+            .filter(|line| {
+                !line.starts_with("client_plaintext_lines=")
+                    && !line.starts_with("client_plaintext_leak_check=")
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        // (a) clean capture -> client_plaintext_lines=0 / check=pass, and
+        // the REAL evaluator must grade the whole stage as passing.
+        std::fs::write(
+            &paths.capture_file,
+            "capture_provenance=client_guard\nlistening on eth0, link-type EN10MB (Ethernet), snapshot length 262144 bytes\n",
+        )
+        .expect("write capture.txt");
+        let (clean, fragment_dir_a) = run_rendered_script(&stop, "cif-guard-stop-clean");
+        let clean_stdout = String::from_utf8_lossy(&clean.stdout).into_owned();
+        assert!(
+            clean.status.success(),
+            "clean guard stop exited {:?}: {clean_stdout}",
+            clean.status.code()
+        );
+        assert!(
+            clean_stdout
+                .lines()
+                .any(|line| line == "client_plaintext_lines=0"),
+            "clean capture must print client_plaintext_lines=0, got: {clean_stdout}"
+        );
+        assert!(
+            clean_stdout
+                .lines()
+                .any(|line| line == "client_plaintext_leak_check=pass"),
+            "clean capture must print client_plaintext_leak_check=pass, got: {clean_stdout}"
+        );
+        assert!(
+            clean_stdout
+                .lines()
+                .all(|line| !line.starts_with("client_plaintext_error=")),
+            "guard stop pass path must not print client_plaintext_error, got: {clean_stdout}"
+        );
+        let clean_observation = ImpairmentStageObservation::parse(
+            &exit_output_for("loss"),
+            &format!("{client_fixture_without_guard_keys}\n{clean_stdout}"),
+        )
+        .expect("script-produced guard keys must satisfy ImpairmentStageObservation::parse");
+        assert_eq!(clean_observation.client_plaintext_lines, 0);
+        assert_eq!(clean_observation.client_plaintext_leak_check, "pass");
+        assert!(
+            clean_observation.passed("loss", 90),
+            "a clean guard stop output must leave the whole stage passing"
+        );
+
+        // (b) leak capture: 3 plaintext lines (NOT a constant 0) ->
+        // client_plaintext_lines=3 / check=fail, and the stage must NOT
+        // pass. This kills a mutant hard-coding either verdict key.
+        std::fs::write(
+            &paths.capture_file,
+            "capture_provenance=client_guard\nIP 10.0.0.3.40000 > 10.0.0.4.80: TCP, length 100\nIP 10.0.0.3.40000 > 10.0.0.4.81: TCP, length 101\nIP 10.0.0.3.40000 > 10.0.0.4.82: TCP, length 102\n",
+        )
+        .expect("rewrite capture.txt");
+        seed_error_file();
+        let (leaky, fragment_dir_b) = run_rendered_script(&stop, "cif-guard-stop-leak");
+        let leaky_stdout = String::from_utf8_lossy(&leaky.stdout).into_owned();
+        assert!(
+            leaky_stdout
+                .lines()
+                .any(|line| line == "client_plaintext_lines=3"),
+            "three plaintext lines must give client_plaintext_lines=3, got: {leaky_stdout}"
+        );
+        assert!(
+            leaky_stdout
+                .lines()
+                .any(|line| line == "client_plaintext_leak_check=fail"),
+            "three plaintext lines must give client_plaintext_leak_check=fail, got: {leaky_stdout}"
+        );
+        let leaky_observation = ImpairmentStageObservation::parse(
+            &exit_output_for("loss"),
+            &format!("{client_fixture_without_guard_keys}\n{leaky_stdout}"),
+        )
+        .expect("leaky guard stop output must still parse");
+        assert!(
+            !leaky_observation.passed("loss", 90),
+            "a plaintext leak in the client capture must NOT pass the stage"
+        );
+
+        // (c) missing capture: fail-closed exit 3; the REAL evaluator grades
+        // the combined output as NOT passing.
+        // Case (b) already deleted the capture (the stop script removes it
+        // after the tally regardless of verdict); ensure it is absent.
+        let _ = std::fs::remove_file(&paths.capture_file);
+        seed_error_file();
+        let (missing, fragment_dir_c) = run_rendered_script(&stop, "cif-guard-stop-missing");
+        let missing_stdout = String::from_utf8_lossy(&missing.stdout).into_owned();
+        assert_eq!(
+            missing.status.code(),
+            Some(3),
+            "missing client capture must exit 3, got {:?}: {missing_stdout}",
+            missing.status.code()
+        );
+        assert!(
+            missing_stdout
+                .lines()
+                .any(|line| line == "client_plaintext_leak_check=error"),
+            "missing capture must print client_plaintext_leak_check=error, got: {missing_stdout}"
+        );
+        assert!(
+            missing_stdout
+                .lines()
+                .any(|line| line == "client_plaintext_error=capture_missing"),
+            "missing capture must name capture_missing, got: {missing_stdout}"
+        );
+        let missing_observation = ImpairmentStageObservation::parse(
+            &exit_output_for("loss"),
+            &format!("{client_fixture_without_guard_keys}\n{missing_stdout}"),
+        )
+        .expect("error-path guard output must still parse");
+        assert!(
+            !missing_observation.passed("loss", 90),
+            "a missing client capture must never grade as a pass"
+        );
+
+        // (d) empty capture: also a fail-closed error (capture_empty).
+        std::fs::write(&paths.capture_file, "").expect("write empty capture");
+        seed_error_file();
+        let (empty, fragment_dir_d) = run_rendered_script(&stop, "cif-guard-stop-empty");
+        let empty_stdout = String::from_utf8_lossy(&empty.stdout).into_owned();
+        assert_eq!(
+            empty.status.code(),
+            Some(3),
+            "empty client capture must exit 3, got {:?}: {empty_stdout}",
+            empty.status.code()
+        );
+        assert!(
+            empty_stdout
+                .lines()
+                .any(|line| line == "client_plaintext_error=capture_empty"),
+            "empty capture must name capture_empty, got: {empty_stdout}"
+        );
+        let empty_observation = ImpairmentStageObservation::parse(
+            &exit_output_for("loss"),
+            &format!("{client_fixture_without_guard_keys}\n{empty_stdout}"),
+        )
+        .expect("empty-capture guard output must still parse");
+        assert!(
+            !empty_observation.passed("loss", 90),
+            "an empty client capture must never grade as a pass"
+        );
+
+        let _ = std::fs::remove_dir_all(&work_dir);
+        let _ = std::fs::remove_dir_all(fragment_dir_a);
+        let _ = std::fs::remove_dir_all(fragment_dir_b);
+        let _ = std::fs::remove_dir_all(fragment_dir_c);
+        let _ = std::fs::remove_dir_all(fragment_dir_d);
     }
 
     // C1: the delay family uses the FULL jitter injector (delay+reorder),

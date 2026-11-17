@@ -936,9 +936,14 @@ fn validate_invalid_token_rejected(
         .map_err(|err| format!("invalid token rejection: tcp probe failed: {err}"))?;
     let header = first_line_bytes(&response);
     if header != b"ERR unauthorized" {
+        // Redact: a hostile endpoint saw the probe on the wire and can
+        // echo it back inside the refusal header; this error reaches
+        // the report JSON, so the text carries only a length and the
+        // same thumbprint the macOS client uses, never the raw bytes.
         return Err(format!(
-            "invalid token was not rejected: header={:?}",
-            String::from_utf8_lossy(header)
+            "invalid token was not rejected: len={} thumbprint={}",
+            header.len(),
+            anchor_token_thumbprint(header)
         ));
     }
     Ok("invalid_token_rejected=true".to_owned())
@@ -1359,7 +1364,6 @@ fn finish_inflight_bundle_pull(
         format!("read in-flight response failed: {err}")
     })?;
     let (header, body) = split_bundle_pull_response(&response)?;
-    let header_text = String::from_utf8_lossy(header).into_owned();
     let bytes = body.len();
     cleanup_remote_dir(shell, config, work_dir);
     // The in-flight pull races the revocation's membership-snapshot rewrite.
@@ -1378,11 +1382,18 @@ fn finish_inflight_bundle_pull(
     // real defect and still fails. The strict guarantee that pulls are forbidden
     // AFTER revocation settles is asserted separately by
     // `wait_for_bundle_pull_fail_closed`.
-    if header.starts_with(b"OK ") {
-        Ok(format!("served header={header_text} bytes={bytes}"))
+    //
+    // The raw header text only reaches the summary when it is EXACTLY one of
+    // those two validated shapes (`OK <1..=10 decimal digits>` or the constant
+    // revocation refusal): a hostile endpoint can echo the in-flight pull
+    // token inside any other header line, and this text lands in the report
+    // JSON, so anything else is described only by length and thumbprint.
+    if let Some(ok_text) = validated_ok_header_text(header) {
+        Ok(format!("served header={ok_text} bytes={bytes}"))
     } else if header == b"ERR forbidden after revocation" {
         Ok(format!(
-            "forbidden_clean header={header_text} (in-flight pull lost the race to the revocation snapshot write; daemon fail-closed correctly)"
+            "forbidden_clean header={} (in-flight pull lost the race to the revocation snapshot write; daemon fail-closed correctly)",
+            String::from_utf8_lossy(header)
         ))
     } else {
         // A hostile endpoint can echo the in-flight pull token in a
@@ -2003,6 +2014,20 @@ fn split_bundle_pull_response(response: &[u8]) -> Result<(&[u8], &[u8]), String>
         &[][..]
     };
     Ok((header, body))
+}
+
+/// Return the header text only when the header is EXACTLY the success
+/// bundle-header shape `OK ` followed by 1..=10 ASCII decimal digits and
+/// nothing else (a bundle length up to 9999999999 bytes). Any other bytes —
+/// including an `OK `-prefixed line with a non-digit or overlong length —
+/// yield `None`, so callers never echo attacker-chosen bytes into report
+/// strings; they fall back to the redacted len + thumbprint description.
+fn validated_ok_header_text(header: &[u8]) -> Option<String> {
+    let digits = header.strip_prefix(b"OK ")?;
+    if digits.is_empty() || digits.len() > 10 || !digits.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    String::from_utf8(header.to_vec()).ok()
 }
 
 /// Return the bytes of the first line (excluding the trailing
@@ -3968,6 +3993,43 @@ mod tests {
         let err = super::validate_invalid_token_rejected(&shell, &cfg)
             .expect_err("listener accepted bad token");
         assert!(err.contains("not rejected"), "got: {err}");
+        // Redaction: the served header is described by length + thumbprint,
+        // never echoed raw.
+        assert!(err.contains("len=4"), "got: {err}");
+        assert!(
+            err.contains(&anchor_token_thumbprint(b"OK 1")),
+            "got: {err}"
+        );
+        assert!(!err.contains("OK 1"), "got: {err}");
+    }
+
+    #[test]
+    fn validate_invalid_token_rejected_error_redacts_echoed_probe() {
+        // A hostile endpoint saw the 32-character probe on the wire and can
+        // echo it back as the refusal header; the error reaches the report
+        // JSON, so it must carry len=32 and the probe thumbprint and never
+        // the raw probe string.
+        let shell = MockShellHost::new();
+        let cfg = mock_config_for_test(super::AnchorPlatform::Linux);
+        shell.program_tcp_response(
+            &cfg.anchor_bundle_pull_addr,
+            format!("{INVALID_TOKEN_PROBE}\n").into_bytes(),
+        );
+        let err = super::validate_invalid_token_rejected(&shell, &cfg)
+            .expect_err("echoed probe must be rejected and redacted");
+        assert!(err.contains("not rejected"), "got: {err}");
+        assert!(
+            err.contains(&format!("len={}", INVALID_TOKEN_PROBE.len())),
+            "got: {err}"
+        );
+        assert!(
+            err.contains(&anchor_token_thumbprint(INVALID_TOKEN_PROBE.as_bytes())),
+            "got: {err}"
+        );
+        assert!(
+            !err.contains(INVALID_TOKEN_PROBE),
+            "raw probe must not reach the error: {err}"
+        );
     }
 
     #[test]
@@ -4675,9 +4737,121 @@ mod tests {
         shell.program_run_response(&["rm", "-rf", "--", work_dir], ok_response(b""));
         let summary = super::finish_inflight_bundle_pull(&shell, &cfg, work_dir)
             .expect("clean revocation fail-closed is a valid in-flight outcome");
+        // The header passed the exact-equality gate, so the constant text
+        // may be echoed verbatim; pin the whole summary.
+        assert_eq!(
+            summary,
+            "forbidden_clean header=ERR forbidden after revocation (in-flight pull lost the race to the revocation snapshot write; daemon fail-closed correctly)"
+        );
+    }
+
+    #[test]
+    fn finish_inflight_bundle_pull_accepts_ten_digit_ok_len() {
+        // Boundary of the validated `OK <1..=10 digits>` shape: a 10-digit
+        // bundle length is still a real `OK <len>` header and must be
+        // summarised, not redacted away.
+        let shell = MockShellHost::new();
+        let cfg = mock_config_for_test(super::AnchorPlatform::Linux);
+        let work_dir = "/tmp/rustynet-anchor-inflight-ok10";
+        shell
+            .write_file(&format!("{work_dir}/status"), b"0\n", 0o600)
+            .unwrap();
+        shell
+            .write_file(&format!("{work_dir}/response"), b"OK 1234567890\n", 0o600)
+            .unwrap();
+        shell.program_run_response(&["rm", "-rf", "--", work_dir], ok_response(b""));
+        let summary = super::finish_inflight_bundle_pull(&shell, &cfg, work_dir)
+            .expect("10-digit OK len is a valid bundle header shape");
+        assert_eq!(summary, "served header=OK 1234567890 bytes=0");
+    }
+
+    #[test]
+    fn finish_inflight_bundle_pull_rejects_ok_header_with_non_digit_suffix() {
+        // `OK `-prefixed headers that are not exactly `OK <digits>` are not
+        // real bundle headers: they must take the redacted error branch,
+        // never a success, and the raw suffix must not reach the text.
+        for (name, header_line) in [
+            ("digit-prefixed garbage", "OK 8abc".to_owned()),
+            ("token echo", format!("OK {SAMPLE_PULL_TOKEN}")),
+        ] {
+            let shell = MockShellHost::new();
+            let cfg = mock_config_for_test(super::AnchorPlatform::Linux);
+            let work_dir = "/tmp/rustynet-anchor-inflight-ok-junk";
+            shell
+                .write_file(&format!("{work_dir}/status"), b"0\n", 0o600)
+                .unwrap();
+            shell
+                .write_file(
+                    &format!("{work_dir}/response"),
+                    format!("{header_line}\n").as_bytes(),
+                    0o600,
+                )
+                .unwrap();
+            shell.program_run_response(&["rm", "-rf", "--", work_dir], ok_response(b""));
+            let err = super::finish_inflight_bundle_pull(&shell, &cfg, work_dir).expect_err(name);
+            assert!(err.contains("unexpected header"), "got: {err}");
+            assert!(
+                err.contains(&format!("len={}", header_line.len())),
+                "must carry the header length: {err}"
+            );
+            assert!(
+                err.contains(&anchor_token_thumbprint(header_line.as_bytes())),
+                "must carry the header thumbprint: {err}"
+            );
+            assert!(
+                !err.contains(header_line.as_str()),
+                "raw header bytes must not reach the error: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn finish_inflight_bundle_pull_rejects_ok_header_with_empty_len() {
+        // `OK ` with no digits at all is not a bundle header.
+        let shell = MockShellHost::new();
+        let cfg = mock_config_for_test(super::AnchorPlatform::Linux);
+        let work_dir = "/tmp/rustynet-anchor-inflight-ok-empty";
+        shell
+            .write_file(&format!("{work_dir}/status"), b"0\n", 0o600)
+            .unwrap();
+        shell
+            .write_file(&format!("{work_dir}/response"), b"OK \n", 0o600)
+            .unwrap();
+        shell.program_run_response(&["rm", "-rf", "--", work_dir], ok_response(b""));
+        let err = super::finish_inflight_bundle_pull(&shell, &cfg, work_dir)
+            .expect_err("empty OK len must fail");
+        assert!(err.contains("unexpected header"), "got: {err}");
         assert!(
-            summary.starts_with("forbidden_clean header=ERR forbidden after revocation"),
-            "got: {summary}"
+            !err.contains("served header"),
+            "empty-len header must never summarise as success: {err}"
+        );
+    }
+
+    #[test]
+    fn finish_inflight_bundle_pull_rejects_ok_header_with_overlong_len() {
+        // 11 digits exceeds the validated 1..=10 shape: fail closed with
+        // the redacted description.
+        let shell = MockShellHost::new();
+        let cfg = mock_config_for_test(super::AnchorPlatform::Linux);
+        let work_dir = "/tmp/rustynet-anchor-inflight-ok-long";
+        let header_line = "OK 12345678901";
+        shell
+            .write_file(&format!("{work_dir}/status"), b"0\n", 0o600)
+            .unwrap();
+        shell
+            .write_file(
+                &format!("{work_dir}/response"),
+                format!("{header_line}\n").as_bytes(),
+                0o600,
+            )
+            .unwrap();
+        shell.program_run_response(&["rm", "-rf", "--", work_dir], ok_response(b""));
+        let err = super::finish_inflight_bundle_pull(&shell, &cfg, work_dir)
+            .expect_err("overlong OK len must fail");
+        assert!(err.contains("unexpected header"), "got: {err}");
+        assert!(
+            !err.contains(header_line),
+            "raw header bytes must not reach the error: {err}"
         );
     }
 
@@ -4685,17 +4859,19 @@ mod tests {
     fn finish_inflight_bundle_pull_rejects_unexpected_header() {
         // Any header that is neither a valid OK bundle nor the exact clean
         // revocation fail-closed indicates a real defect (truncation, wrong
-        // error, garbage) and must still fail.
+        // error, garbage) and must still fail — redacted, so the raw bytes
+        // never reach the error text.
         let shell = MockShellHost::new();
         let cfg = mock_config_for_test(super::AnchorPlatform::Linux);
         let work_dir = "/tmp/rustynet-anchor-inflight-garbage";
+        let raw_header = b"ERR something else entirely";
         shell
             .write_file(&format!("{work_dir}/status"), b"0\n", 0o600)
             .unwrap();
         shell
             .write_file(
                 &format!("{work_dir}/response"),
-                b"ERR something else entirely\n",
+                format!("{}\n", String::from_utf8_lossy(raw_header)).as_bytes(),
                 0o600,
             )
             .unwrap();
@@ -4703,6 +4879,18 @@ mod tests {
         let err = super::finish_inflight_bundle_pull(&shell, &cfg, work_dir)
             .expect_err("unexpected header must fail");
         assert!(err.contains("unexpected header"), "got: {err}");
+        assert!(
+            err.contains(&format!("len={}", raw_header.len())),
+            "must carry the header length: {err}"
+        );
+        assert!(
+            err.contains(&anchor_token_thumbprint(raw_header)),
+            "must carry the header thumbprint: {err}"
+        );
+        assert!(
+            !err.contains(String::from_utf8_lossy(raw_header).as_ref()),
+            "raw header bytes must not reach the error: {err}"
+        );
     }
 
     #[test]
@@ -4742,6 +4930,101 @@ mod tests {
             !err.contains(SAMPLE_PULL_TOKEN),
             "error must not carry the echoed token: {err}"
         );
+    }
+
+    #[test]
+    fn finish_inflight_bundle_pull_rejects_near_miss_forbidden_header_and_redacts() {
+        // The clean-revocation text is accepted only by EXACT equality with the
+        // constant. A header that merely starts with it can carry an echoed
+        // in-flight pull token; it must take the redacted error branch and
+        // never reach the summary raw. This pins the exact-equality gate: a
+        // `starts_with` loosening would echo the token into the report JSON.
+        for (name, separator) in [("space", " "), ("colon", ":"), ("glued", "")] {
+            let shell = MockShellHost::new();
+            let cfg = mock_config_for_test(super::AnchorPlatform::Linux);
+            let work_dir = "/tmp/rustynet-anchor-inflight-near-miss";
+            let header = format!("ERR forbidden after revocation{separator}{SAMPLE_PULL_TOKEN}");
+            shell
+                .write_file(&format!("{work_dir}/status"), b"0\n", 0o600)
+                .unwrap();
+            shell
+                .write_file(
+                    &format!("{work_dir}/response"),
+                    &format!("{header}\n").into_bytes(),
+                    0o600,
+                )
+                .unwrap();
+            shell.program_run_response(&["rm", "-rf", "--", work_dir], ok_response(b""));
+            let err = super::finish_inflight_bundle_pull(&shell, &cfg, work_dir).expect_err(name);
+            assert!(err.contains("unexpected header"), "{name}: got: {err}");
+            assert!(
+                err.contains(&format!(
+                    "len={} thumbprint={}",
+                    header.len(),
+                    super::anchor_token_thumbprint(header.as_bytes())
+                )),
+                "{name}: error must carry the exact redacted description: {err}"
+            );
+            assert!(
+                !err.contains(SAMPLE_PULL_TOKEN),
+                "{name}: error must not carry the echoed token: {err}"
+            );
+            assert!(
+                !err.contains("forbidden_clean"),
+                "{name}: a near-miss must not be reported as the clean revocation outcome: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn finish_inflight_bundle_pull_error_len_counts_raw_header_bytes() {
+        // A non-UTF-8 served header: the redacted description must count the
+        // RAW bytes (3), not a lossy rendering (two U+FFFD of 3 bytes each
+        // plus `A` is 7), and the thumbprint must be over the raw bytes.
+        let raw: &[u8] = &[0xff, 0xfe, b'A'];
+        let shell = MockShellHost::new();
+        let cfg = mock_config_for_test(super::AnchorPlatform::Linux);
+        let work_dir = "/tmp/rustynet-anchor-inflight-raw-len";
+        let mut response = raw.to_vec();
+        response.push(b'\n');
+        shell
+            .write_file(&format!("{work_dir}/status"), b"0\n", 0o600)
+            .unwrap();
+        shell
+            .write_file(&format!("{work_dir}/response"), &response, 0o600)
+            .unwrap();
+        shell.program_run_response(&["rm", "-rf", "--", work_dir], ok_response(b""));
+        let err = super::finish_inflight_bundle_pull(&shell, &cfg, work_dir)
+            .expect_err("a non-UTF-8 header must fail");
+        assert!(
+            err.contains(&format!(
+                "len=3 thumbprint={}",
+                super::anchor_token_thumbprint(raw)
+            )),
+            "len and thumbprint must be over the raw bytes: {err}"
+        );
+        assert!(!err.contains("len=7"), "got: {err}");
+    }
+
+    #[test]
+    fn validate_invalid_token_rejected_error_len_counts_raw_header_bytes() {
+        // Same raw-byte length rule for the invalid-token probe refusal.
+        let raw: &[u8] = &[0xff, 0xfe, b'A'];
+        let shell = MockShellHost::new();
+        let cfg = mock_config_for_test(super::AnchorPlatform::Linux);
+        let mut response = raw.to_vec();
+        response.push(b'\n');
+        shell.program_tcp_response(&cfg.anchor_bundle_pull_addr, response);
+        let err = super::validate_invalid_token_rejected(&shell, &cfg)
+            .expect_err("a non-UTF-8 refusal header must fail");
+        assert!(
+            err.contains(&format!(
+                "len=3 thumbprint={}",
+                super::anchor_token_thumbprint(raw)
+            )),
+            "len and thumbprint must be over the raw bytes: {err}"
+        );
+        assert!(!err.contains("len=7"), "got: {err}");
     }
 
     #[test]
