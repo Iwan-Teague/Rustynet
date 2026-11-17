@@ -64,6 +64,11 @@ pub trait ScenarioHost {
     /// "it ran and reported failure", `Err` is "it could not be run".
     fn run_validator_bin(&self, bin: &str, args: &[&str]) -> Result<bool, String>;
 
+    /// Build a sibling validator binary WITHOUT running it, so a scenario can
+    /// pay the compile time BEFORE it refreshes short-lived signed state and
+    /// not inside that state's lifetime window. `Err` means it cannot be built.
+    fn build_validator_bin(&self, bin: &str) -> Result<(), String>;
+
     /// True when `report_path` exists. The validators distinguish "the sibling
     /// failed but left evidence" (readable, still assertable) from "it failed
     /// before emitting evidence" (fail closed, nothing to assert on).
@@ -503,6 +508,28 @@ impl ScenarioHost for LocalScenarioHost {
         self.status_of(command, bin)
     }
 
+    fn build_validator_bin(&self, bin: &str) -> Result<(), String> {
+        let mut command = Command::new("cargo");
+        command.args([
+            "build",
+            "--quiet",
+            "-p",
+            "rustynet-cli",
+            "--features",
+            "vm-lab",
+            "--bin",
+            bin,
+        ]);
+        if let Some(stage_log) = self.stage_log.as_deref() {
+            tee_validator_output(&mut command, stage_log, bin)?;
+        }
+        if self.status_of(command, bin)? {
+            Ok(())
+        } else {
+            Err(format!("cargo build of validator {bin} failed"))
+        }
+    }
+
     fn report_exists(&self, report_path: &Path) -> bool {
         report_path.is_file()
     }
@@ -651,6 +678,9 @@ pub(crate) mod recording {
             bin: String,
             args: Vec<String>,
         },
+        BuildValidatorBin {
+            bin: String,
+        },
         ReadReport {
             report_path: PathBuf,
             checks: Vec<String>,
@@ -676,6 +706,8 @@ pub(crate) mod recording {
         pub validator_results: BTreeMap<String, bool>,
         /// Validator bins that cannot be run at all.
         pub validator_errors: Vec<String>,
+        /// Validator bins that cannot be BUILT (see `build_validator_bin`).
+        pub build_errors: Vec<String>,
         /// Report paths that exist; anything else does not.
         pub existing_reports: Vec<PathBuf>,
         /// Check values by report path, in the order the scenario asks.
@@ -735,6 +767,16 @@ pub(crate) mod recording {
                 return Err(format!("mock: cannot run validator {bin}"));
             }
             Ok(*self.validator_results.get(bin).unwrap_or(&true))
+        }
+
+        fn build_validator_bin(&self, bin: &str) -> Result<(), String> {
+            self.record(HostCall::BuildValidatorBin {
+                bin: bin.to_owned(),
+            });
+            if self.build_errors.iter().any(|name| name == bin) {
+                return Err(format!("mock: cannot build validator {bin}"));
+            }
+            Ok(())
         }
 
         fn report_exists(&self, report_path: &Path) -> bool {

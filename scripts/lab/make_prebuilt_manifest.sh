@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Write <dir>/PREBUILT.json for `--prebuilt-node-binaries <alias>=<dir>`: the
-# commit the three node binaries were built from plus the sha256 of each.
+# commit the three node binaries were built from plus the sha256 of each, and
+# of the optional lab tool rustynet-netns-probe when the dir holds it.
 # The orchestrator re-verifies every field (host_cross_build::validate_prebuilt_dir),
 # so this script only records what is in the directory; it does not vouch for it:
 # the commit and hashes are SELF-DECLARED by whoever runs this, not attested.
@@ -58,6 +59,22 @@ for name in rustynetd rustynet-cli rustynet-relay; do
   fi
   sums="$sums\"$name\":\"$h\""
 done
+
+# Optional lab tool: the netns NAT probe. Pinned when present (the orchestrator
+# refuses an unpinned one); absent is fine for runs that never use it.
+probe="$dir/rustynet-netns-probe"
+if [ -e "$probe" ] || [ -L "$probe" ]; then
+  if [ -L "$probe" ] || [ ! -f "$probe" ] || [ ! -s "$probe" ]; then
+    echo "error: $probe must be a non-empty regular file (not a symlink)" >&2
+    exit 1
+  fi
+  h=$(hash_file "$probe")
+  if [ "${#h}" -ne 64 ]; then
+    echo "error: unexpected sha256 output for $probe" >&2
+    exit 1
+  fi
+  sums="$sums,\"rustynet-netns-probe\":\"$h\""
+fi
 
 out="$dir/PREBUILT.json"
 tmp="$out.tmp.$$"

@@ -145,6 +145,17 @@ pub struct TraversalAdversarialInputs<'a> {
     pub probe_host: &'a str,
     pub rogue_endpoint_ip: std::net::Ipv4Addr,
     pub artifact_dir: &'a Path,
+    /// Re-mint and install the client's and exit's signed direct baseline
+    /// through the scenarios' existing signer seam (the exit issues, the
+    /// guests install; `direct_remote_exit::restore_direct_baseline`), called
+    /// immediately before the live checks. The baseline this stage inherits
+    /// was minted by an EARLIER stage with the lab's 300 s assignment
+    /// lifetime; the gate tests and sibling builds in front of the live checks
+    /// take minutes, and katana-xnet-1549, -1551 and -1552 reached the hijack
+    /// after that assignment had expired (1552: the client was already
+    /// FailClosed at the hijack baseline). Lengthening nothing, this hands the
+    /// hijack a bundle minted moments before it.
+    pub refresh_signed_baseline: &'a dyn Fn() -> Result<(), String>,
 }
 
 /// Run the scenario.
@@ -202,6 +213,27 @@ pub fn run(host: &dyn ScenarioHost, inputs: &TraversalAdversarialInputs<'_>) -> 
         checks.record(CHECK_FORGED, Verdict::Pass);
         checks.record(CHECK_STALE, Verdict::Pass);
         checks.record(CHECK_REPLAYED, Verdict::Pass);
+    }
+
+    // ── freshness: build both siblings, THEN re-mint the signed baseline ────
+    //
+    // The sibling builds come first so their compile time is spent before the
+    // fresh bundles' lifetime starts, not inside it. A failure of either step
+    // fails the stage closed: without fresh signed state the live checks
+    // below would measure an expiry, not the property they claim.
+    for bin in [ENDPOINT_HIJACK_BIN, CONTROL_SURFACE_BIN] {
+        if let Err(err) = host.build_validator_bin(bin) {
+            return ScenarioOutcome::failed(
+                checks,
+                format!("building sibling validator {bin} before the live checks: {err}"),
+            );
+        }
+    }
+    if let Err(err) = (inputs.refresh_signed_baseline)() {
+        return ScenarioOutcome::failed(
+            checks,
+            format!("re-minting the signed direct baseline before the live hijack test: {err}"),
+        );
     }
 
     // ── 2. live rogue-endpoint hijack denial ────────────────────────────────
@@ -468,7 +500,109 @@ mod tests {
             probe_host: "debian@probe-host",
             rogue_endpoint_ip: DEFAULT_ROGUE_ENDPOINT_IP,
             artifact_dir: dir,
+            refresh_signed_baseline: &fresh_baseline_ok,
         }
+    }
+
+    fn fresh_baseline_ok() -> Result<(), String> {
+        Ok(())
+    }
+
+    /// The re-mint must come AFTER the gate tests and both sibling builds
+    /// (whose minutes would otherwise eat the fresh bundles' lifetime) and
+    /// BEFORE the hijack sibling, with nothing slow in between.
+    #[test]
+    fn the_signed_baseline_is_reminted_after_the_slow_steps_and_right_before_the_hijack() {
+        let host = healthy_host();
+        let dir = artifact_dir();
+        let identity = PathBuf::from("/home/op/.ssh/id");
+        let reminted_at = std::cell::Cell::new(None);
+        let refresh = || {
+            reminted_at.set(Some(host.recorded().len()));
+            Ok(())
+        };
+        let mut adversarial = inputs(&identity, &dir);
+        adversarial.refresh_signed_baseline = &refresh;
+        let outcome = run(&host, &adversarial);
+        assert!(outcome.is_pass(), "summary: {}", outcome.failure_summary);
+
+        let calls = host.recorded();
+        let at = reminted_at.get().expect("the baseline must be re-minted");
+        let hijack = calls
+            .iter()
+            .position(|call| matches!(call, HostCall::ValidatorBin { bin, .. } if bin == ENDPOINT_HIJACK_BIN))
+            .expect("the hijack sibling runs");
+        assert_eq!(
+            at, hijack,
+            "nothing may run between the re-mint and the hijack: {calls:?}"
+        );
+        for (idx, call) in calls.iter().enumerate() {
+            if matches!(
+                call,
+                HostCall::RequiredTest { .. } | HostCall::BuildValidatorBin { .. }
+            ) {
+                assert!(idx < at, "slow step {call:?} ran after the re-mint");
+            }
+        }
+        for bin in [ENDPOINT_HIJACK_BIN, CONTROL_SURFACE_BIN] {
+            assert!(
+                calls
+                    .iter()
+                    .any(|call| matches!(call, HostCall::BuildValidatorBin { bin: b } if b == bin)),
+                "{bin} must be built before the re-mint"
+            );
+        }
+    }
+
+    #[test]
+    fn a_failed_remint_fails_the_stage_before_any_live_mutation() {
+        let host = healthy_host();
+        let dir = artifact_dir();
+        let identity = PathBuf::from("/home/op/.ssh/id");
+        let refuse = || Err("exit could not issue".to_owned());
+        let mut adversarial = inputs(&identity, &dir);
+        adversarial.refresh_signed_baseline = &refuse;
+        let outcome = run(&host, &adversarial);
+        assert!(!outcome.is_pass());
+        assert!(
+            outcome
+                .failure_summary
+                .starts_with("re-minting the signed direct baseline before the live hijack test:"),
+            "got: {}",
+            outcome.failure_summary
+        );
+        assert!(
+            !host
+                .recorded()
+                .iter()
+                .any(|call| matches!(call, HostCall::ValidatorBin { .. })),
+            "no sibling may run on a stale baseline"
+        );
+    }
+
+    #[test]
+    fn a_sibling_that_cannot_be_built_fails_closed_before_the_remint() {
+        let mut host = healthy_host();
+        host.build_errors.push(CONTROL_SURFACE_BIN.to_owned());
+        let dir = artifact_dir();
+        let identity = PathBuf::from("/home/op/.ssh/id");
+        let reminted = std::cell::Cell::new(false);
+        let refresh = || {
+            reminted.set(true);
+            Ok(())
+        };
+        let mut adversarial = inputs(&identity, &dir);
+        adversarial.refresh_signed_baseline = &refresh;
+        let outcome = run(&host, &adversarial);
+        assert!(!outcome.is_pass());
+        assert!(
+            outcome
+                .failure_summary
+                .starts_with("building sibling validator"),
+            "got: {}",
+            outcome.failure_summary
+        );
+        assert!(!reminted.get(), "no re-mint before the siblings are built");
     }
 
     /// A host where every gate and both siblings pass with full evidence.

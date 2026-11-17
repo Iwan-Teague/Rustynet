@@ -1,7 +1,7 @@
 #![allow(dead_code)]
 use crate::vm_lab::VmGuestPlatform;
 use crate::vm_lab::orchestrator::context::OrchestrationContext;
-use crate::vm_lab::orchestrator::error::StageOutcome;
+use crate::vm_lab::orchestrator::error::{BundleKind, StageOutcome};
 use crate::vm_lab::orchestrator::role::NodeRole;
 use crate::vm_lab::orchestrator::stage::{OrchestrationStage, StageFanout, StageId};
 use std::path::{Path, PathBuf};
@@ -142,7 +142,66 @@ chaos_stage!(
     "--scenario" => "all",
 );
 
-fn run_chaos_bin(ctx: &OrchestrationContext, spec: &ChaosBinSpec) -> StageOutcome {
+/// Chaos stages whose bin consumes the signed dns-zone bundle and therefore
+/// get a fresh one minted immediately before they run. The network
+/// impairment bin's `dns` profile queries the managed zone as its baseline;
+/// the zone's lifetime is capped at 300 s by the signed dns-zone builder, and
+/// in lenovo-lab-1003 the profile ran ~20 minutes after the last zone was
+/// minted, so the daemon (correctly) answered nothing.
+fn refreshes_dns_zone_before_run(spec: &ChaosBinSpec) -> bool {
+    matches!(spec.id, StageId::ChaosNetworkImpairment)
+}
+
+/// Mint and install a fresh signed dns-zone generation for `spec`'s run:
+/// first prove the zone can be minted at all (no cargo, no guest touched),
+/// then compile the bin so its build time is not spent inside the fresh
+/// zone's lifetime, then re-mint through the setup seam.
+fn refresh_dns_zone_before_chaos_run(
+    ctx: &mut OrchestrationContext,
+    spec: &ChaosBinSpec,
+) -> Result<(), String> {
+    use crate::vm_lab::orchestrator::stage::distribute_assignments::{
+        DNS_ZONE_BUNDLE_FILE_EXT, DNS_ZONE_BUNDLE_FILE_PREFIX, build_bundle_env,
+        distribute_bundle_kind_before_stage,
+    };
+    build_bundle_env(ctx, &BundleKind::DnsZone)?;
+    let mut build = Command::new("cargo");
+    build.args([
+        "build",
+        "--quiet",
+        "-p",
+        "rustynet-cli",
+        "--features",
+        "vm-lab",
+        "--bin",
+        spec.bin,
+    ]);
+    match build.output() {
+        Ok(output) if output.status.success() => {}
+        Ok(output) => {
+            return Err(format!(
+                "cargo build of {} exited with {}: {}",
+                spec.bin,
+                output.status,
+                stderr_snippet(&output.stderr)
+            ));
+        }
+        Err(err) => return Err(format!("failed to run cargo build of {}: {err}", spec.bin)),
+    }
+    match distribute_bundle_kind_before_stage(
+        ctx,
+        BundleKind::DnsZone,
+        DNS_ZONE_BUNDLE_FILE_PREFIX,
+        DNS_ZONE_BUNDLE_FILE_EXT,
+        spec.name,
+    ) {
+        StageOutcome::Passed => Ok(()),
+        StageOutcome::Failed(err) => Err(err),
+        other => Err(format!("unexpected refresh outcome {other:?}")),
+    }
+}
+
+fn run_chaos_bin(ctx: &mut OrchestrationContext, spec: &ChaosBinSpec) -> StageOutcome {
     // Role cells run `exit + <role>` with no client: a client-dependent chaos
     // bin cannot run there, and the answer is the same declared skip the live
     // stages report (review B, 2026-09-11), never a stage failure.
@@ -177,6 +236,16 @@ fn run_chaos_bin(ctx: &OrchestrationContext, spec: &ChaosBinSpec) -> StageOutcom
                 non_linux.join(",")
             ));
         }
+    }
+    // After the skips above (a skipped stage must not touch the guests),
+    // before the bin: a stale zone would make the bin measure an expiry.
+    if refreshes_dns_zone_before_run(spec)
+        && let Err(err) = refresh_dns_zone_before_chaos_run(ctx, spec)
+    {
+        return StageOutcome::Failed(format!(
+            "{}: refreshing the signed dns-zone bundle before the run failed: {err}",
+            spec.name
+        ));
     }
     let report_path = ctx.report_dir.join(format!("{}_report.json", spec.name));
     let log_path = ctx.report_dir.join(format!("{}.log", spec.name));
@@ -506,6 +575,84 @@ mod tests {
             matches!(&outcome, StageOutcome::Skipped(reason) if reason.contains("no client node")),
             "{outcome:?}"
         );
+    }
+
+    /// lenovo-lab-1003: the dns profile of chaos_network_impairment queried a
+    /// zone minted ~20 minutes earlier (300 s lifetime). The stage must mint a
+    /// fresh zone before its bin runs, and a zone it cannot mint must fail the
+    /// stage closed BEFORE the bin (or cargo) runs. With no adapter or node id
+    /// registered the mint cannot even build its env: the stage must say so
+    /// rather than run the bin against whatever zone the guests hold.
+    #[test]
+    fn network_impairment_mints_a_fresh_dns_zone_before_its_bin_runs() {
+        use crate::vm_lab::orchestrator::role::NodeRole;
+        use crate::vm_lab::orchestrator::role_assignment::NodeRoleAssignment;
+        use std::collections::HashMap;
+        let mut ctx = OrchestrationContext {
+            role_rewrites: std::collections::BTreeMap::new(),
+            assignments: vec![
+                NodeRoleAssignment {
+                    alias: "exit-1".to_owned(),
+                    role: NodeRole::Exit,
+                },
+                NodeRoleAssignment {
+                    alias: "client-1".to_owned(),
+                    role: NodeRole::Client,
+                },
+            ],
+            adapters: HashMap::new(),
+            source_archive: None,
+            report_dir: std::env::temp_dir(),
+            stage_outcomes: HashMap::new(),
+            collected_pubkeys: HashMap::new(),
+            collected_gossip_identities: HashMap::new(),
+            network_id: "net".to_owned(),
+            node_ids: HashMap::new(),
+            ssh_allow_cidrs: String::new(),
+            membership_snapshot: None,
+            mesh_ips: HashMap::new(),
+            endpoints: HashMap::new(),
+            reflexive_endpoints: HashMap::new(),
+            lab_stun_servers: Vec::new(),
+            linux_backend: None,
+            orchestrator_dialect: None,
+            substrate: None,
+            substrate_record: None,
+            inventory_path: None,
+            macos_anchor_validators_elected: false,
+            macos_role_transition_elected: false,
+            macos_reboot_recovery_elected: false,
+            relay_forwarding_validation_elected: false,
+            relay_forward_candidate_endpoint: None,
+        };
+        let outcome = ChaosNetworkImpairmentStage.execute(&mut ctx);
+        assert!(
+            matches!(
+                &outcome,
+                StageOutcome::Failed(reason)
+                    if reason.starts_with("chaos_network_impairment: refreshing the signed dns-zone bundle before the run failed:")
+            ),
+            "{outcome:?}"
+        );
+    }
+
+    #[test]
+    fn only_the_dns_consuming_chaos_stage_refreshes_the_zone() {
+        assert!(refreshes_dns_zone_before_run(
+            &ChaosNetworkImpairmentStage::SPEC
+        ));
+        for spec in [
+            &ChaosClockAttackStage::SPEC,
+            &ChaosCrashRecoveryStage::SPEC,
+            &ChaosDaemonFaultStage::SPEC,
+            &ChaosDaemonSigstopSigcontStage::SPEC,
+            &ChaosMembershipAdversarialStage::SPEC,
+            &ChaosPrivilegedBoundaryStage::SPEC,
+            &ChaosResourceExhaustionStage::SPEC,
+            &ChaosSignedStateAdversarialStage::SPEC,
+        ] {
+            assert!(!refreshes_dns_zone_before_run(spec), "{}", spec.name);
+        }
     }
 
     #[test]

@@ -288,7 +288,7 @@ fn execute(
 /// while the scenario reported the direct baseline as live. A failure while
 /// restoring the relay propagates — it is never swallowed into the scenario's
 /// pass.
-pub(super) fn restore_direct_baseline(
+pub(crate) fn restore_direct_baseline(
     inputs: &ScenarioInputs<'_>,
     lab: &LabContext,
 ) -> Result<(), String> {

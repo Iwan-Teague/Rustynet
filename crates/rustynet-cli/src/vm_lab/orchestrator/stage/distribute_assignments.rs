@@ -326,6 +326,34 @@ pub(crate) fn distribute_bundle_kind_for_refresh(
     )
 }
 
+/// Re-mint and install one bundle kind fleet-wide immediately before
+/// `stage` runs: the exact issue + verifier-key barrier + digest-verified
+/// install of the setup stages (the exit's signer, nothing new on any
+/// guest), with the configured, never lengthened, TTL. For consumers that run
+/// long after the setup generation, of a kind whose lifetime cannot be
+/// raised (the signed dns-zone builder caps it at 300 s). The witness is
+/// stage-qualified. One node worker: the callers are single-stage refreshes,
+/// and the stage itself has no cancellation flag to honour.
+pub(crate) fn distribute_bundle_kind_before_stage(
+    ctx: &mut OrchestrationContext,
+    kind: BundleKind,
+    file_prefix: &str,
+    file_ext: &str,
+    stage: &str,
+) -> StageOutcome {
+    let not_cancelled = std::sync::atomic::AtomicBool::new(false);
+    distribute_bundle_kind_inner(
+        ctx,
+        kind,
+        file_prefix,
+        file_ext,
+        1,
+        &not_cancelled,
+        None,
+        super::bundle_evidence::BundleWitnessScope::BeforeStage { stage },
+    )
+}
+
 /// Scope-limited variant of [`distribute_bundle_kind`]: identical issue +
 /// verifier-key barrier + signed-bundle install, but the verifier key and the
 /// signed bundle are distributed ONLY to `scope_alias`. Used by the macOS

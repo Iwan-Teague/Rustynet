@@ -93,6 +93,118 @@ pub struct LinuxIpv6LeakSnapshot {
     /// containment posture.
     #[serde(default)]
     pub probe_attempted: bool,
+    /// When `probe_attempted` is false: which step did not run, as a stable
+    /// code (see [`ProbeNotAttempted`]), plus the clipped tcpdump stderr when
+    /// tcpdump exited on its own. Diagnostic only: the validator's verdict
+    /// does not depend on it, but without it a never-run probe on a lab guest
+    /// cannot be told apart (missing tool, dead capture, unreadable pcap).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probe_not_attempted_reason: Option<String>,
+}
+
+/// Why the active probe/capture did not count as executed. The codes are
+/// stable strings the orchestrator quotes in its inconclusive verdict.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProbeNotAttempted {
+    /// No egress interface was given, so nothing was captured.
+    EgressIfaceEmpty,
+    /// `tcpdump` could not be spawned (not on PATH, not executable).
+    TcpdumpSpawnFailed,
+    /// `ping -6` could not be spawned.
+    PingSpawnFailed,
+    /// `tcpdump` had already exited when the probe window closed.
+    TcpdumpExitedEarly,
+    /// `tcpdump` ran but left no pcap file.
+    PcapMissing,
+    /// Reading the pcap back failed.
+    PcapReadBackFailed,
+}
+
+impl ProbeNotAttempted {
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::EgressIfaceEmpty => "egress_iface_empty",
+            Self::TcpdumpSpawnFailed => "tcpdump_spawn_failed",
+            Self::PingSpawnFailed => "ping_spawn_failed",
+            Self::TcpdumpExitedEarly => "tcpdump_exited_early",
+            Self::PcapMissing => "pcap_missing",
+            Self::PcapReadBackFailed => "pcap_read_back_failed",
+        }
+    }
+}
+
+/// The first step that did not run, in execution order, or `None` when the
+/// probe and the capture both demonstrably ran. Mirrors the decisions in
+/// [`trusted_capture_text`] and the ping spawn check, so the reason can never
+/// name a step that actually succeeded.
+pub(crate) fn probe_not_attempted(
+    ping_spawned: bool,
+    tcpdump_exited_early: bool,
+    pcap_file_present: bool,
+    read_back_ok: bool,
+) -> Option<ProbeNotAttempted> {
+    if !ping_spawned {
+        Some(ProbeNotAttempted::PingSpawnFailed)
+    } else if tcpdump_exited_early {
+        Some(ProbeNotAttempted::TcpdumpExitedEarly)
+    } else if !pcap_file_present {
+        Some(ProbeNotAttempted::PcapMissing)
+    } else if !read_back_ok {
+        Some(ProbeNotAttempted::PcapReadBackFailed)
+    } else {
+        None
+    }
+}
+
+/// Upper bound on the tcpdump stderr quoted in a reason.
+const REASON_STDERR_MAX_CHARS: usize = 200;
+
+/// `code` alone, or `code: <stderr>` with the stderr flattened to one line of
+/// printable ASCII and clipped, so a guest cannot inject structure into the
+/// JSON consumer's error text.
+pub(crate) fn render_probe_not_attempted_reason(
+    reason: ProbeNotAttempted,
+    tcpdump_stderr: &str,
+) -> String {
+    let flattened: String = tcpdump_stderr
+        .chars()
+        .map(|c| {
+            if c.is_ascii_graphic() || c == ' ' {
+                c
+            } else {
+                ' '
+            }
+        })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let clipped: String = flattened.chars().take(REASON_STDERR_MAX_CHARS).collect();
+    if clipped.is_empty() {
+        reason.code().to_owned()
+    } else {
+        format!("{}: {clipped}", reason.code())
+    }
+}
+
+/// What the probe run produced: capture text, reach, whether it counts as
+/// executed, and when it does not, why.
+struct Ipv6ProbeOutcome {
+    pcap_text: String,
+    reached: bool,
+    attempted: bool,
+    not_attempted_reason: Option<String>,
+}
+
+impl Ipv6ProbeOutcome {
+    fn not_attempted(reason: ProbeNotAttempted, tcpdump_stderr: &str, reached: bool) -> Self {
+        Self {
+            pcap_text: String::new(),
+            reached,
+            attempted: false,
+            not_attempted_reason: Some(render_probe_not_attempted_reason(reason, tcpdump_stderr)),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -116,21 +228,25 @@ pub fn collect_linux_ipv6_leak_snapshot(options: &LinuxIpv6LeakOptions) -> Linux
     let now_unix = current_unix_seconds();
     let disable_stdout = capture_proc_flag("/proc/sys/net/ipv6/conf/all/disable_ipv6");
     let nft_ruleset = capture_nft_ruleset();
-    let (pcap_text, probe_reached, probe_attempted) = run_ipv6_egress_probe_with_capture(
+    let outcome = run_ipv6_egress_probe_with_capture(
         options.egress_iface.as_str(),
         options.probe_target.as_str(),
     );
-    build_linux_ipv6_leak_snapshot(
+    let mut snapshot = build_linux_ipv6_leak_snapshot(
         now_unix,
         options.egress_iface.as_str(),
         options.probe_target.as_str(),
         options.killswitch_table.as_str(),
         disable_stdout.as_str(),
         nft_ruleset.as_str(),
-        pcap_text.as_str(),
-        probe_reached,
-        probe_attempted,
-    )
+        outcome.pcap_text.as_str(),
+        outcome.reached,
+        outcome.attempted,
+    );
+    if !outcome.attempted {
+        snapshot.probe_not_attempted_reason = outcome.not_attempted_reason;
+    }
+    snapshot
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -156,6 +272,7 @@ pub fn build_linux_ipv6_leak_snapshot(
         leaked_datagram_count: count_pcap_datagrams(pcap_text),
         probe_reached_target,
         probe_attempted,
+        probe_not_attempted_reason: None,
     }
 }
 
@@ -518,25 +635,28 @@ fn capture_nft_ruleset() -> String {
 }
 
 /// Run an outbound IPv6 probe to `target` while capturing the egress
-/// interface. Returns `(tcpdump_text, probe_reached_target, probe_attempted)`.
-/// Argv-only; no shell construction. `probe_attempted` is true only when the
-/// capture tcpdump spawned AND the ping probe actually executed — so a host
-/// missing the tooling (tcpdump/`ping -6` absent) reports `attempted=false`
-/// and the validator fails the run as inconclusive rather than treating a
-/// never-run probe as a clean fail-closed result.
+/// interface. Argv-only; no shell construction. The outcome counts as
+/// attempted only when the capture tcpdump spawned AND stayed up AND the ping
+/// probe actually executed AND the pcap reads back — so a host missing the
+/// tooling, or a capture that died, reports `attempted=false` with the step
+/// that failed, and the validator fails the run as inconclusive rather than
+/// treating a never-run probe as a clean fail-closed result.
 #[cfg(target_os = "linux")]
-fn run_ipv6_egress_probe_with_capture(egress_iface: &str, target: &str) -> (String, bool, bool) {
+fn run_ipv6_egress_probe_with_capture(egress_iface: &str, target: &str) -> Ipv6ProbeOutcome {
+    use std::io::Read;
     use std::thread::sleep;
     use std::time::Duration;
 
     if egress_iface.is_empty() {
-        return (String::new(), false, false);
+        return Ipv6ProbeOutcome::not_attempted(ProbeNotAttempted::EgressIfaceEmpty, "", false);
     }
     let pcap_path =
         std::env::temp_dir().join(format!("rustynet-ipv6-leak-{}.pcap", std::process::id()));
     let pcap_str = pcap_path.to_string_lossy().into_owned();
     // BPF filter: IPv6 only, excluding link-local + multicast housekeeping.
     let filter = "ip6 and not src net fe80::/10 and not dst net fe80::/10 and not dst net ff00::/8";
+    // stderr is piped (not discarded) so a capture that dies can say why;
+    // tcpdump writes two short lines there, far below any pipe buffer.
     let spawn = Command::new("tcpdump")
         .args([
             "-n",
@@ -548,11 +668,17 @@ fn run_ipv6_egress_probe_with_capture(egress_iface: &str, target: &str) -> (Stri
             filter,
         ])
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
         .spawn();
     let mut child = match spawn {
         Ok(child) => child,
-        Err(_) => return (String::new(), false, false),
+        Err(err) => {
+            return Ipv6ProbeOutcome::not_attempted(
+                ProbeNotAttempted::TcpdumpSpawnFailed,
+                &err.to_string(),
+                false,
+            );
+        }
     };
     // Let tcpdump bind to the interface before probing.
     sleep(Duration::from_millis(800));
@@ -564,7 +690,7 @@ fn run_ipv6_egress_probe_with_capture(egress_iface: &str, target: &str) -> (Stri
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .status();
-    let probe_attempted = ping_status.is_ok();
+    let ping_spawned = ping_status.is_ok();
     let reached = ping_status.map(|status| status.success()).unwrap_or(false);
     sleep(Duration::from_millis(IPV6_EGRESS_CAPTURE_SECS * 1000 - 800));
     // IPV-05: a capture that never ran must not read as "zero leaked packets".
@@ -574,6 +700,10 @@ fn run_ipv6_egress_probe_with_capture(egress_iface: &str, target: &str) -> (Stri
     let exited_early = !matches!(child.try_wait(), Ok(None));
     let _ = child.kill();
     let _ = child.wait();
+    let mut tcpdump_stderr = String::new();
+    if let Some(mut stderr) = child.stderr.take() {
+        let _ = stderr.read_to_string(&mut tcpdump_stderr);
+    }
     let pcap_present = pcap_path.exists();
     let read_back = Command::new("tcpdump")
         .args(["-n", "-r", pcap_str.as_str()])
@@ -586,10 +716,33 @@ fn run_ipv6_egress_probe_with_capture(egress_iface: &str, target: &str) -> (Stri
             )
         });
     let _ = fs::remove_file(&pcap_path);
-    match trusted_capture_text(exited_early, pcap_present, read_back) {
-        Some(pcap_text) => (pcap_text, reached, probe_attempted),
+    let read_back_ok = matches!(read_back, Some((true, _)));
+    let trusted = trusted_capture_text(exited_early, pcap_present, read_back);
+    match (
+        probe_not_attempted(ping_spawned, exited_early, pcap_present, read_back_ok),
+        trusted,
+    ) {
+        (None, Some(pcap_text)) => Ipv6ProbeOutcome {
+            pcap_text,
+            reached,
+            attempted: true,
+            not_attempted_reason: None,
+        },
         // `attempted = false` makes the validator fail the run as inconclusive.
-        None => (String::new(), reached, false),
+        (Some(reason), _) => Ipv6ProbeOutcome::not_attempted(
+            reason,
+            if reason == ProbeNotAttempted::TcpdumpExitedEarly {
+                tcpdump_stderr.as_str()
+            } else {
+                ""
+            },
+            reached,
+        ),
+        // Unreachable by construction (both decisions read the same three
+        // facts); kept fail-closed rather than trusted.
+        (None, None) => {
+            Ipv6ProbeOutcome::not_attempted(ProbeNotAttempted::PcapReadBackFailed, "", reached)
+        }
     }
 }
 
@@ -617,8 +770,8 @@ pub(crate) fn trusted_capture_text(
 }
 
 #[cfg(not(target_os = "linux"))]
-fn run_ipv6_egress_probe_with_capture(_egress_iface: &str, _target: &str) -> (String, bool, bool) {
-    (String::new(), false, false)
+fn run_ipv6_egress_probe_with_capture(_egress_iface: &str, _target: &str) -> Ipv6ProbeOutcome {
+    Ipv6ProbeOutcome::not_attempted(ProbeNotAttempted::TcpdumpSpawnFailed, "not linux", false)
 }
 
 #[cfg(test)]
@@ -1281,5 +1434,103 @@ mod tests {
         assert_eq!(opts.killswitch_table, DEFAULT_LINUX_KILLSWITCH_TABLE);
         assert_eq!(opts.probe_target, DEFAULT_IPV6_PROBE_TARGET);
         assert_eq!(opts.egress_iface, "");
+    }
+
+    /// katana-xnet-1551, katana-aux-1: the only evidence of a never-run probe
+    /// was a validator message GUESSING "tcpdump/`ping -6` missing", while the
+    /// guest's bootstrap had just confirmed both commands present
+    /// (rn_bootstrap.sh prerequisite check). Each failed step must now name
+    /// itself, in execution order.
+    #[test]
+    fn a_never_run_probe_names_the_step_that_did_not_run() {
+        assert_eq!(probe_not_attempted(true, false, true, true), None);
+        assert_eq!(
+            probe_not_attempted(false, false, true, true),
+            Some(ProbeNotAttempted::PingSpawnFailed)
+        );
+        assert_eq!(
+            probe_not_attempted(true, true, true, true),
+            Some(ProbeNotAttempted::TcpdumpExitedEarly)
+        );
+        assert_eq!(
+            probe_not_attempted(true, false, false, true),
+            Some(ProbeNotAttempted::PcapMissing)
+        );
+        assert_eq!(
+            probe_not_attempted(true, false, true, false),
+            Some(ProbeNotAttempted::PcapReadBackFailed)
+        );
+    }
+
+    /// The reason agrees with the IPV-05 trust decision for every input: a
+    /// trusted capture never carries a reason, an untrusted one always does.
+    #[test]
+    fn the_reason_agrees_with_the_capture_trust_decision() {
+        for exited_early in [false, true] {
+            for pcap_present in [false, true] {
+                for read_back_ok in [false, true] {
+                    let trusted = trusted_capture_text(
+                        exited_early,
+                        pcap_present,
+                        Some((read_back_ok, String::new())),
+                    )
+                    .is_some();
+                    let reason =
+                        probe_not_attempted(true, exited_early, pcap_present, read_back_ok);
+                    assert_eq!(
+                        trusted,
+                        reason.is_none(),
+                        "exited_early={exited_early} pcap_present={pcap_present} read_back_ok={read_back_ok}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_rendered_reason_is_one_clipped_printable_line() {
+        assert_eq!(
+            render_probe_not_attempted_reason(ProbeNotAttempted::PcapMissing, ""),
+            "pcap_missing"
+        );
+        let rendered = render_probe_not_attempted_reason(
+            ProbeNotAttempted::TcpdumpExitedEarly,
+            "tcpdump: ens3: You don't have permission\n\"injected\": true\u{7}\n",
+        );
+        assert_eq!(
+            rendered,
+            "tcpdump_exited_early: tcpdump: ens3: You don't have permission \"injected\": true"
+        );
+        let long = "x".repeat(1000);
+        let rendered =
+            render_probe_not_attempted_reason(ProbeNotAttempted::TcpdumpExitedEarly, &long);
+        assert_eq!(
+            rendered.len(),
+            "tcpdump_exited_early: ".len() + REASON_STDERR_MAX_CHARS
+        );
+    }
+
+    #[test]
+    fn the_reason_reaches_the_json_only_when_the_probe_did_not_run() {
+        let mut snap = build_linux_ipv6_leak_snapshot(
+            1,
+            "ens3",
+            DEFAULT_IPV6_PROBE_TARGET,
+            "rustynet_g1",
+            "0",
+            "",
+            "",
+            false,
+            true,
+        );
+        let json = serde_json::to_string(&snap).expect("serialize");
+        assert!(!json.contains("probe_not_attempted_reason"), "{json}");
+        snap.probe_attempted = false;
+        snap.probe_not_attempted_reason = Some("tcpdump_exited_early".to_owned());
+        let json = serde_json::to_string(&snap).expect("serialize");
+        assert!(
+            json.contains("\"probe_not_attempted_reason\":\"tcpdump_exited_early\""),
+            "{json}"
+        );
     }
 }

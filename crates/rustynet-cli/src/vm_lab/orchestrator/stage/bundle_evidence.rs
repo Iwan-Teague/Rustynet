@@ -50,6 +50,10 @@ pub(crate) enum BundleWitnessScope<'a> {
     /// A single-alias redistribution (macOS reboot recovery); the artifact is
     /// alias-qualified so it never overwrites the Setup generation's record.
     Scoped { alias: &'a str },
+    /// A re-mint run by `stage` immediately before its own work (a consumer
+    /// of a short-lived bundle that runs long after the setup generation);
+    /// stage-qualified so it never overwrites another stage's record.
+    BeforeStage { stage: &'a str },
 }
 
 /// The report-dir-relative witness path for a bundle kind under `scope` —
@@ -66,6 +70,9 @@ pub(crate) fn bundle_evidence_relative_path(
         }
         BundleWitnessScope::Scoped { alias } => {
             format!("logs/distribute_{kind}.scoped.{alias}.bundle_evidence.json")
+        }
+        BundleWitnessScope::BeforeStage { stage } => {
+            format!("logs/{stage}.prerun_refresh.{kind}.bundle_evidence.json")
         }
     }
 }
@@ -263,12 +270,24 @@ mod tests {
             ),
             "logs/distribute_traversal.scoped.macos-utm-1.bundle_evidence.json"
         );
+        assert_eq!(
+            bundle_evidence_relative_path(
+                &BundleKind::DnsZone,
+                BundleWitnessScope::BeforeStage {
+                    stage: "chaos_network_impairment"
+                }
+            ),
+            "logs/chaos_network_impairment.prerun_refresh.dns-zone.bundle_evidence.json"
+        );
         let mut all = std::collections::BTreeSet::new();
         for kind in [BundleKind::Traversal, BundleKind::DnsZone] {
             for scope in [
                 BundleWitnessScope::Setup,
                 BundleWitnessScope::Refresh,
                 BundleWitnessScope::Scoped { alias: "n1" },
+                BundleWitnessScope::BeforeStage {
+                    stage: "chaos_network_impairment",
+                },
             ] {
                 assert!(all.insert(bundle_evidence_relative_path(&kind, scope)));
             }

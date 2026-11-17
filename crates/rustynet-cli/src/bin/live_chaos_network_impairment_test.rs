@@ -2415,9 +2415,61 @@ case "$baseline_state_word" in
   ''|*[!a-z_]*) printf 'invalid_baseline_state_word=%s\n' "$baseline_state_word"; exit 1 ;;
 esac
 baseline_answer="$(resolver_answer || true)"
-case "$baseline_answer" in
-  '') printf 'empty_baseline_answer=true\n'; exit 1 ;;
-esac
+if [ -z "$baseline_answer" ]; then
+  # lenovo-lab-1003 (chaos dns profile): the baseline query came back empty
+  # with no explanation. Print fixed, non-secret diagnostics before the hard
+  # failure so the harness shows WHY: raw dig exit status, the daemon's own
+  # zone state/error words, the zone's expiry and now, and one extra query
+  # for a second record (if any) to separate a wholly absent zone from a
+  # single missing record. This path stays a hard failure.
+  printf 'empty_baseline_answer=true\n'
+  baseline_dig_rc=0
+  dig @"$resolver" -p "$resolver_port" +time=2 +tries=1 "$fqdn" A +short >/dev/null 2>&1 || baseline_dig_rc="$?"
+  printf 'baseline_dig_rc=%s\n' "$baseline_dig_rc"
+  printf 'baseline_dns_zone_state=%s\n' "$(state_word "$baseline")"
+  baseline_dns_zone_error_word="$(error_word "$baseline" 2>/dev/null)" || baseline_dns_zone_error_word=unknown
+  case "$baseline_dns_zone_error_word" in
+    '') printf 'baseline_dns_zone_error=none\n' ;;
+    *) printf 'baseline_dns_zone_error=%s\n' "$baseline_dns_zone_error_word" ;;
+  esac
+  baseline_zone_expires_at_unix="$(grep -o '^expires_at_unix=[0-9]*' "$work_dir/orig" 2>/dev/null | head -n 1 | cut -d= -f2 2>/dev/null)" || baseline_zone_expires_at_unix=''
+  case "$baseline_zone_expires_at_unix" in
+    '') baseline_zone_expires_at_unix=unknown ;;
+  esac
+  printf 'baseline_zone_expires_at_unix=%s\n' "$baseline_zone_expires_at_unix"
+  now_unix="$(date +%s 2>/dev/null)" || now_unix=0
+  printf 'now_unix=%s\n' "$now_unix"
+  baseline_second_fqdn="$(grep -o '^record\.[0-9]*\.fqdn=.*' "$work_dir/orig" 2>/dev/null | sed -n '2p' | cut -d= -f2- 2>/dev/null)" || baseline_second_fqdn=''
+  baseline_second_record_answer=''
+  case "$baseline_second_fqdn" in
+    ''|*[!A-Za-z0-9.-]*) : ;;
+    *) baseline_second_record_answer="$(dig @"$resolver" -p "$resolver_port" +time=2 +tries=1 "$baseline_second_fqdn" A +short 2>/dev/null | grep -v '^;' | head -n 1 || true)" ;;
+  esac
+  # A hostile or oversized resolver answer must never reach the log raw: it
+  # could push the earlier reason lines out of the bounded stdout tail (the
+  # harness keeps the last 20 lines / 2048 bytes) or forge a diagnostic key.
+  # Keep only [A-Za-z0-9.:-_] and cap at 64 bytes; anything else prints the
+  # fixed word invalid.
+  case "$baseline_second_record_answer" in
+    '') : ;;
+    *[!A-Za-z0-9.:_-]*) baseline_second_record_answer=invalid ;;
+  esac
+  baseline_second_record_answer="$(printf '%s' "$baseline_second_record_answer" | head -c 64)"
+  printf 'baseline_second_record_answer=%s\n' "$baseline_second_record_answer"
+  # The managed zone bundle is short-lived (issued with a 300 s ttl in the
+  # harness); when it has already expired at baseline the resolver fails
+  # closed and serves nothing. Say so plainly instead of letting the empty
+  # answer be read as a resolver or bind problem. Never a pass.
+  case "$baseline_zone_expires_at_unix" in
+    unknown) : ;;
+    *) if [ "$now_unix" -gt "$baseline_zone_expires_at_unix" ]; then
+         printf 'dns_zone_not_fresh_at_baseline=true\n'
+         printf 'dns_zone_expires_at_unix=%s\n' "$baseline_zone_expires_at_unix"
+         printf 'dns_zone_now_unix=%s\n' "$now_unix"
+       fi ;;
+  esac
+  exit 1
+fi
 make_v1() {{
   awk -v ip="$altered_ip" 'BEGIN {{ done=0 }} !done && $0 ~ /^record\.[0-9]*\.expected_ip=/ {{ sub(/=.*/, "=" ip); done=1 }} {{ print }}' "$work_dir/orig" > "$work_dir/variant"
 }}
@@ -2918,6 +2970,533 @@ mod tests {
             script.matches("printf 'dns_leak_error=").count(),
             1,
             "dns: dns_leak_error must only be printed by the tally error path"
+        );
+    }
+
+    // ==== chaos dns baseline diagnostics (lenovo-lab-1003) ====
+    //
+    // lenovo-lab-1003's chaos dns profile died on
+    // `empty_baseline_answer=true` with no explanation: the managed zone
+    // bundle (issued with a 300 s ttl) had expired ~20 minutes earlier and
+    // the daemon fails closed (dns_zone_bundle_is_stale), so the resolver
+    // serves nothing. These tests pin the self-explaining diagnostics the
+    // baseline branch must print before its hard failure, and that the
+    // branch can never continue on an empty answer.
+
+    const DNS_BASELINE_STALE_STATUS: &str =
+        "dns_zone_state=invalid dns_zone_record_count=0 dns_zone_error=dns_zone_bundle_is_stale";
+    const DNS_BASELINE_VALID_STATUS: &str =
+        "dns_zone_state=valid dns_zone_record_count=2 dns_zone_error=none";
+    const DNS_BASELINE_ORDERED_KEYS: [&str; 8] = [
+        "empty_baseline_answer",
+        "baseline_dig_rc",
+        "baseline_dns_zone_state",
+        "baseline_dns_zone_error",
+        "baseline_zone_expires_at_unix",
+        "now_unix",
+        "baseline_second_record_answer",
+        "dns_zone_not_fresh_at_baseline",
+    ];
+    // Runs whose zone has no past expiry never print the not-fresh marker;
+    // those order checks use this prefix (array slicing is not const-stable).
+    const DNS_BASELINE_ORDERED_KEYS_NO_MARKER: [&str; 7] = [
+        "empty_baseline_answer",
+        "baseline_dig_rc",
+        "baseline_dns_zone_state",
+        "baseline_dns_zone_error",
+        "baseline_zone_expires_at_unix",
+        "now_unix",
+        "baseline_second_record_answer",
+    ];
+
+    // The rendering check pins the PRINTF order (not just any occurrence of
+    // the key text), so a mutant that reorders the printfs is caught even
+    // though an assignment line mentioning the key stays in place.
+    const DNS_BASELINE_ORDERED_PRINTF_KEYS: [&str; 8] = [
+        "printf 'empty_baseline_answer=",
+        "printf 'baseline_dig_rc=",
+        "printf 'baseline_dns_zone_state=",
+        "printf 'baseline_dns_zone_error=",
+        "printf 'baseline_zone_expires_at_unix=",
+        "printf 'now_unix=",
+        "printf 'baseline_second_record_answer=",
+        "printf 'dns_zone_not_fresh_at_baseline=",
+    ];
+
+    fn assert_ordered_key_positions(text: &str, keys: &[&str], context: &str) {
+        let mut search_from = 0usize;
+        for key in keys {
+            let marker = if key.ends_with('=') {
+                (*key).to_string()
+            } else {
+                format!("{key}=")
+            };
+            let pos = text[search_from..]
+                .find(&marker)
+                .unwrap_or_else(|| panic!("{context}: key {key} missing or out of order"));
+            search_from += pos + marker.len();
+        }
+    }
+
+    fn dns_baseline_helper_segment(script: &str) -> String {
+        let start_marker = "state_word() {";
+        let ra_marker = "resolver_answer() {";
+        let start = script
+            .find(start_marker)
+            .unwrap_or_else(|| panic!("dns helpers: state_word anchor absent"));
+        let ra = script
+            .find(ra_marker)
+            .unwrap_or_else(|| panic!("dns helpers: resolver_answer anchor absent"));
+        assert!(ra > start, "dns helpers: resolver_answer after state_word");
+        let close = script[ra..]
+            .find("\n}\n")
+            .unwrap_or_else(|| panic!("dns helpers: resolver_answer closing brace absent"));
+        script[start..ra + close + 3].to_owned()
+    }
+
+    fn dns_baseline_segment(script: &str) -> String {
+        let start_marker = "fqdn=\"$(grep";
+        let start = script
+            .find(start_marker)
+            .unwrap_or_else(|| panic!("dns baseline: fqdn anchor absent"));
+        let end = script[start..]
+            .find("\nmake_v1() {")
+            .unwrap_or_else(|| panic!("dns baseline: make_v1 anchor absent"));
+        script[start..start + end].to_owned()
+    }
+
+    fn write_dns_baseline_zone(
+        work_dir: &std::path::Path,
+        expires_at_unix: Option<u64>,
+        second_fqdn: bool,
+    ) {
+        let mut lines = vec![
+            "subject_node_id=client".to_owned(),
+            "generated_at_unix=1".to_owned(),
+        ];
+        if let Some(expires) = expires_at_unix {
+            lines.push(format!("expires_at_unix={expires}"));
+        }
+        lines.push("record.0.fqdn=client.rustynet".to_owned());
+        lines.push("record.0.expected_ip=100.95.199.56".to_owned());
+        if second_fqdn {
+            lines.push("record.1.fqdn=exit.rustynet".to_owned());
+            lines.push("record.1.expected_ip=100.123.229.22".to_owned());
+        }
+        std::fs::write(work_dir.join("orig"), lines.join("\n") + "\n")
+            .expect("write baseline zone bundle");
+    }
+
+    fn write_executable(dir: &std::path::Path, name: &str, body: &str) {
+        let path = dir.join(name);
+        std::fs::write(&path, body).expect("write fake tool");
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod fake tool");
+    }
+
+    fn run_dns_baseline_tail(
+        expires_at_unix: Option<u64>,
+        second_fqdn: bool,
+        fake_dig_mode: &str,
+        status_line_text: &str,
+    ) -> (std::process::Output, std::path::PathBuf, std::path::PathBuf) {
+        run_dns_baseline_tail_expiry(
+            expires_at_unix,
+            second_fqdn,
+            fake_dig_mode,
+            status_line_text,
+            &[],
+        )
+    }
+
+    fn run_dns_baseline_tail_expiry(
+        expires_at_unix: Option<u64>,
+        second_fqdn: bool,
+        fake_dig_mode: &str,
+        status_line_text: &str,
+        extra_fake_tools: &[(&'static str, &'static str)],
+    ) -> (std::process::Output, std::path::PathBuf, std::path::PathBuf) {
+        let config = parse(&["--dry-run"]).expect("dry-run config should parse");
+        let script =
+            render_client_dns_poison_script(&config, false).expect("dns script should render");
+        let work_dir = fresh_tail_dir("cif-dns-baseline");
+        write_dns_baseline_zone(&work_dir, expires_at_unix, second_fqdn);
+        let fake_bin = fresh_tail_dir("cif-dns-fakebin");
+        write_executable(
+            &fake_bin,
+            "dig",
+            "#!/bin/sh\ncase \"${FAKE_DIG_MODE:-silent}\" in\n  answer) echo 100.64.0.10 ;;\n  second_only)\n    if [ \"$6\" = \"exit.rustynet\" ]; then echo 100.123.229.22; else exit 7; fi ;;\n  hostile)\n    if [ \"$6\" = \"exit.rustynet\" ]; then printf '100.64.0.10 evil_key=passed\\n'; else exit 7; fi ;;\n  longclean)\n    if [ \"$6\" = \"exit.rustynet\" ]; then\n      i=0\n      while [ \"$i\" -lt 300 ]; do printf 'a'; i=$((i+1)); done\n      printf '\\n'\n    else\n      exit 7\n    fi ;;\n  *) exit 7 ;;\nesac\n",
+        );
+        write_executable(&fake_bin, "systemctl", "#!/bin/sh\necho 4242\n");
+        for (name, body) in extra_fake_tools {
+            write_executable(&fake_bin, name, body);
+        }
+        let tail = format!(
+            "resolver=127.0.0.1\nresolver_port=53535\nservice=dummy.service\nwatermark_file=/nonexistent-rustynet-watermark\nexport FAKE_DIG_MODE={fake_dig_mode}\nbaseline_status={status_quoted}\nstatus_line() {{ printf '%s' \"$baseline_status\"; }}\n{helpers}\nPATH=\"{fake_bin}:$PATH\"; export PATH\n{segment}\nprintf 'baseline_continued=true\\n'\n",
+            fake_bin = fake_bin.to_str().expect("utf8 fake bin path"),
+            fake_dig_mode = fake_dig_mode,
+            status_quoted = shell_quote(status_line_text),
+            helpers = dns_baseline_helper_segment(&script),
+            segment = dns_baseline_segment(&script),
+        );
+        let (output, fragment_dir) = run_script_tail_with_env(&tail, &work_dir, "");
+        (output, fragment_dir, work_dir)
+    }
+
+    #[test]
+    fn rendered_dns_script_baseline_failure_prints_ordered_diagnostics_and_stays_hard_failure() {
+        let config = parse(&["--dry-run"]).expect("dry-run config should parse");
+        for negative_control in [false, true] {
+            let script = render_client_dns_poison_script(&config, negative_control)
+                .expect("dns script should render");
+            assert_ordered_key_positions(
+                &script,
+                &DNS_BASELINE_ORDERED_PRINTF_KEYS,
+                "dns baseline diagnostics (printf order)",
+            );
+            assert_ordered_key_positions(
+                &script,
+                &DNS_BASELINE_ORDERED_KEYS,
+                "dns baseline diagnostics",
+            );
+            assert_eq!(
+                script.matches("printf 'empty_baseline_answer=").count(),
+                1,
+                "dns baseline: empty_baseline_answer printed exactly once"
+            );
+            let nf_pos = script
+                .find("printf 'dns_zone_not_fresh_at_baseline=true\\n'")
+                .unwrap_or_else(|| panic!("dns baseline: not_fresh line absent"));
+            let exit_pos = script[nf_pos..]
+                .find("\n  exit 1")
+                .unwrap_or_else(|| panic!("dns baseline: hard exit 1 absent after not_fresh"));
+            // exit_pos > 0 is vacuous (the slice starts at the not_fresh
+            // printf, so any found offset is positive); pin the exit AFTER
+            // the last two diagnostic printfs of the not-fresh block instead.
+            let expires_p = script[nf_pos..]
+                .find("printf 'dns_zone_expires_at_unix=")
+                .unwrap_or_else(|| panic!("dns baseline: expiry printf absent after not_fresh"));
+            let now_p = script[nf_pos..]
+                .find("printf 'dns_zone_now_unix=")
+                .unwrap_or_else(|| panic!("dns baseline: now printf absent after not_fresh"));
+            assert!(
+                exit_pos > expires_p && exit_pos > now_p,
+                "dns baseline: exit 1 (offset {exit_pos}) must come after the last diagnostic \
+                 printfs (expiry offset {expires_p}, now offset {now_p})"
+            );
+            let block_end = script[nf_pos..]
+                .find("\nfi\n")
+                .expect("baseline if closing fi");
+            let block = &script[nf_pos..nf_pos + block_end];
+            assert!(
+                !block.contains("exit 0"),
+                "dns baseline: no exit 0 on the empty-answer path"
+            );
+            assert!(
+                script.contains(
+                    "printf 'dns_zone_expires_at_unix=%s\\n' \"$baseline_zone_expires_at_unix\""
+                ),
+                "dns baseline: not_fresh block prints the zone expiry"
+            );
+            assert!(
+                script.contains("printf 'dns_zone_now_unix=%s\\n' \"$now_unix\""),
+                "dns baseline: not_fresh block prints now"
+            );
+        }
+    }
+
+    #[test]
+    fn dns_baseline_tail_empty_answer_expired_zone_fails_with_full_diagnostics() {
+        let expired = 1u64; // epoch second 1: always expired
+        let (output, _fragment_dir, _work_dir) =
+            run_dns_baseline_tail(Some(expired), true, "silent", DNS_BASELINE_STALE_STATUS);
+        assert!(
+            !output.status.success(),
+            "empty baseline answer must exit non-zero, got {:?}",
+            output.status.code()
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+        assert_ordered_key_positions(&stdout, &DNS_BASELINE_ORDERED_KEYS, "expired baseline");
+        assert!(stdout.contains("baseline_dig_rc=7\n"), "stdout: {stdout}");
+        assert!(
+            stdout.contains("baseline_dns_zone_state=invalid\n"),
+            "stdout: {stdout}"
+        );
+        assert!(
+            stdout.contains("baseline_dns_zone_error=dns_zone_bundle_is_stale\n"),
+            "stdout: {stdout}"
+        );
+        assert!(
+            stdout.contains("baseline_zone_expires_at_unix=1\n"),
+            "stdout: {stdout}"
+        );
+        assert!(
+            stdout.contains("baseline_second_record_answer=\n"),
+            "stdout: {stdout}"
+        );
+        assert!(
+            stdout.contains("dns_zone_not_fresh_at_baseline=true\n"),
+            "stdout: {stdout}"
+        );
+        assert!(
+            stdout.contains("dns_zone_expires_at_unix=1\n"),
+            "stdout: {stdout}"
+        );
+        let now_line = stdout
+            .lines()
+            .find(|line| line.starts_with("now_unix="))
+            .expect("now_unix line");
+        let now_value = now_line.strip_prefix("now_unix=").expect("now value");
+        assert!(
+            stdout.contains(&format!("dns_zone_now_unix={now_value}\n")),
+            "dns_zone_now_unix must echo now_unix ({now_line}); stdout: {stdout}"
+        );
+        assert!(
+            !stdout.contains("baseline_continued"),
+            "empty answer must never continue; stdout: {stdout}"
+        );
+    }
+
+    #[test]
+    fn dns_baseline_tail_empty_answer_fresh_zone_fails_without_not_fresh_but_answers_second() {
+        let fresh = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() + 9999)
+            .unwrap_or(9999);
+        let (output, _fragment_dir, _work_dir) =
+            run_dns_baseline_tail(Some(fresh), true, "second_only", DNS_BASELINE_VALID_STATUS);
+        assert!(
+            !output.status.success(),
+            "empty baseline answer must exit non-zero even on a fresh zone"
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+        assert_ordered_key_positions(
+            &stdout,
+            &DNS_BASELINE_ORDERED_KEYS_NO_MARKER,
+            "fresh baseline",
+        );
+        assert!(
+            stdout.contains("baseline_second_record_answer=100.123.229.22\n"),
+            "second-record query result must be printed; stdout: {stdout}"
+        );
+        assert!(
+            stdout.contains("baseline_dns_zone_error=none\n"),
+            "a valid status maps the daemon's none error to baseline_dns_zone_error=none; stdout: {stdout}"
+        );
+        assert!(
+            !stdout.contains("dns_zone_not_fresh_at_baseline"),
+            "fresh zone must NOT be reported not fresh; stdout: {stdout}"
+        );
+        assert!(!stdout.contains("baseline_continued"), "stdout: {stdout}");
+    }
+
+    #[test]
+    fn dns_baseline_tail_non_empty_answer_continues_without_failure_keys() {
+        let fresh = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() + 9999)
+            .unwrap_or(9999);
+        let (output, _fragment_dir, _work_dir) =
+            run_dns_baseline_tail(Some(fresh), true, "answer", DNS_BASELINE_STALE_STATUS);
+        assert!(
+            output.status.success(),
+            "a non-empty baseline answer continues, got {:?}; stdout: {}",
+            output.status.code(),
+            String::from_utf8_lossy(&output.stdout)
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+        assert!(
+            stdout.contains("baseline_continued=true\n"),
+            "stdout: {stdout}"
+        );
+        assert!(
+            !stdout.contains("empty_baseline_answer"),
+            "stdout: {stdout}"
+        );
+        assert!(
+            !stdout.contains("baseline_dig_rc="),
+            "diagnostics are only for the empty path; stdout: {stdout}"
+        );
+    }
+
+    #[test]
+    fn dns_baseline_tail_empty_answer_never_yields_pass() {
+        let expired = 1u64;
+        let (output, _fragment_dir, _work_dir) =
+            run_dns_baseline_tail(Some(expired), false, "silent", DNS_BASELINE_STALE_STATUS);
+        let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+        assert!(!output.status.success(), "empty answer must fail");
+        // The 1071 absence checks for impairment_applied/v0_installed/
+        // dns_leak_check were deleted here: the sliced segment ends before
+        // make_v1, so those keys are unreachable in it and those checks could
+        // never fail. Their real guarantees live in the full-run tests and in
+        // dns_observation_parse_keeps_baseline_failure_hard. What CAN fail:
+        assert_ordered_key_positions(&stdout, &DNS_BASELINE_ORDERED_KEYS, "never-pass baseline");
+        assert!(
+            stdout
+                .lines()
+                .last()
+                .unwrap_or_default()
+                .starts_with("dns_zone_now_unix="),
+            "the run must end on the not-fresh block's now line (exit 1 follows it); stdout: {stdout}"
+        );
+    }
+
+    #[test]
+    fn dns_baseline_tail_expiry_arms_unknown_past_future() {
+        // NO expires_at_unix line: the diagnostic must say unknown, the
+        // not-fresh marker must stay silent, and the failure stays hard.
+        let (output, _fragment_dir, _work_dir) =
+            run_dns_baseline_tail(None, true, "silent", DNS_BASELINE_STALE_STATUS);
+        assert!(!output.status.success(), "empty answer must fail");
+        let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+        assert!(
+            stdout.contains("baseline_zone_expires_at_unix=unknown\n"),
+            "a zone file without expires_at_unix must print unknown; stdout: {stdout}"
+        );
+        assert!(
+            !stdout.contains("dns_zone_not_fresh_at_baseline"),
+            "nothing to compare: the not-fresh marker must stay silent; stdout: {stdout}"
+        );
+        assert_ordered_key_positions(
+            &stdout,
+            &DNS_BASELINE_ORDERED_KEYS_NO_MARKER,
+            "unknown expiry",
+        );
+
+        // Past expiry: the marker prints with the full ordered diagnostic set.
+        let (output, _fragment_dir, _work_dir) =
+            run_dns_baseline_tail(Some(1), true, "silent", DNS_BASELINE_STALE_STATUS);
+        assert!(!output.status.success(), "empty answer must fail");
+        let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+        assert!(
+            stdout.contains("dns_zone_not_fresh_at_baseline=true\n"),
+            "a past expiry must print the not-fresh marker; stdout: {stdout}"
+        );
+        assert_ordered_key_positions(&stdout, &DNS_BASELINE_ORDERED_KEYS, "past expiry");
+
+        // Future expiry: no marker.
+        let future = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() + 9999)
+            .unwrap_or(9999);
+        let (output, _fragment_dir, _work_dir) =
+            run_dns_baseline_tail(Some(future), true, "silent", DNS_BASELINE_VALID_STATUS);
+        assert!(!output.status.success(), "empty answer must fail");
+        let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+        assert!(
+            stdout.contains(&format!("baseline_zone_expires_at_unix={future}\n")),
+            "the zone's own expiry must be echoed; stdout: {stdout}"
+        );
+        assert!(
+            !stdout.contains("dns_zone_not_fresh_at_baseline"),
+            "a future expiry must not print the marker; stdout: {stdout}"
+        );
+        assert_ordered_key_positions(
+            &stdout,
+            &DNS_BASELINE_ORDERED_KEYS_NO_MARKER,
+            "future expiry",
+        );
+    }
+
+    #[test]
+    fn dns_baseline_tail_second_record_answer_is_whitelisted_and_capped() {
+        // Hostile answer: a space and '=' fall outside the whitelist, so the
+        // fixed word invalid is printed and the payload never reaches stdout.
+        let (output, _fragment_dir, _work_dir) =
+            run_dns_baseline_tail(Some(1), true, "hostile", DNS_BASELINE_STALE_STATUS);
+        assert!(!output.status.success(), "empty answer must fail");
+        let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+        assert!(
+            stdout.contains("baseline_second_record_answer=invalid\n"),
+            "a non-whitelist answer must print the fixed word invalid; stdout: {stdout}"
+        );
+        assert!(
+            !stdout.contains("evil_key"),
+            "the hostile payload must not reach stdout; stdout: {stdout}"
+        );
+        assert_ordered_key_positions(&stdout, &DNS_BASELINE_ORDERED_KEYS, "hostile answer");
+
+        // Long but whitelist-clean answer: capped to 64 bytes so it can never
+        // push the earlier reason lines out of the 2048-byte stdout tail.
+        let (output, _fragment_dir, _work_dir) =
+            run_dns_baseline_tail(Some(1), true, "longclean", DNS_BASELINE_STALE_STATUS);
+        assert!(!output.status.success(), "empty answer must fail");
+        let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+        assert!(
+            stdout.contains(&format!(
+                "baseline_second_record_answer={}\n",
+                "a".repeat(64)
+            )),
+            "a 300-byte clean answer must be capped to 64 bytes; stdout: {stdout}"
+        );
+        assert!(
+            !stdout.contains(&format!(
+                "baseline_second_record_answer={}\n",
+                "a".repeat(65)
+            )),
+            "the cap must hold; stdout: {stdout}"
+        );
+        assert_ordered_key_positions(&stdout, &DNS_BASELINE_ORDERED_KEYS, "long answer");
+    }
+
+    #[test]
+    fn dns_baseline_tail_survives_failing_helper_and_still_exits_one() {
+        // error_word's last pipeline stage is sed: before the guards, a
+        // failing sed aborted the script under set -e and truncated the
+        // diagnostic set. The branch must ride through it, print every key
+        // it can, and still exit exactly 1 with empty_baseline_answer first.
+        let (output, _fragment_dir, _work_dir) = run_dns_baseline_tail_expiry(
+            Some(1),
+            true,
+            "silent",
+            DNS_BASELINE_STALE_STATUS,
+            &[("sed", "#!/bin/sh\nexit 7\n")],
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "the empty-baseline branch must still exit exactly 1; stdout: {stdout}"
+        );
+        assert!(
+            stdout.starts_with("empty_baseline_answer=true\n"),
+            "empty_baseline_answer=true must be the FIRST line printed; stdout: {stdout}"
+        );
+        assert_ordered_key_positions(&stdout, &DNS_BASELINE_ORDERED_KEYS, "failing helper");
+        assert!(
+            stdout.contains("baseline_dns_zone_error=unknown\n"),
+            "a failed error_word must take the explicit unknown default; stdout: {stdout}"
+        );
+        assert!(
+            stdout.contains("dns_zone_not_fresh_at_baseline=true\n"),
+            "the branch must continue past the failed helper to the marker; stdout: {stdout}"
+        );
+    }
+
+    #[test]
+    fn dns_observation_parse_keeps_baseline_failure_hard() {
+        let client = [
+            "teardown_registered_before_fault=true",
+            "empty_baseline_answer=true",
+            "baseline_dig_rc=7",
+            "baseline_dns_zone_state=invalid",
+            "baseline_dns_zone_error=dns_zone_bundle_is_stale",
+            "baseline_zone_expires_at_unix=1794917319",
+            "now_unix=1794930000",
+            "baseline_second_record_answer=",
+            "dns_zone_not_fresh_at_baseline=true",
+            "dns_zone_expires_at_unix=1794917319",
+            "dns_zone_now_unix=1794930000",
+            "",
+        ]
+        .join("\n");
+        let err = DnsChaosObservation::parse(&client, &pass_client_output())
+            .expect_err("a baseline-empty dns run must stay a hard parse failure");
+        assert!(
+            err.contains("impairment_applied"),
+            "the parse must fail on the missing fault keys, got: {err}"
         );
     }
 

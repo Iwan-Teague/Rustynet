@@ -29,6 +29,17 @@ use crate::vm_lab::VmGuestPlatform;
 /// install step may rename it on the guest — that is the adapter's concern).
 pub const NODE_BINARY_NAMES: &[&str] = &["rustynetd", "rustynet-cli", "rustynet-relay"];
 
+/// Lab tools a prebuilt directory MAY carry beside the node binaries. They are
+/// never installed as node software; a stage that needs one ships it to the
+/// guest itself, pinned to the hash recorded here. Today only the netns NAT
+/// probe: building it on a guest needs the whole workspace's crate index, and
+/// lab guests have no crates.io access (lenovo-lab-1003,
+/// cross_network_nat_classification: `failed to get zip as a dependency`).
+pub const LAB_TOOL_BINARY_NAMES: &[&str] = &[NETNS_PROBE_BINARY_NAME];
+
+/// The netns NAT probe's binary name, as cargo writes it.
+pub const NETNS_PROBE_BINARY_NAME: &str = "rustynet-netns-probe";
+
 /// The release output directory for `triple` under a per-run
 /// `CARGO_TARGET_DIR`. Cargo writes cross-target artifacts to
 /// `<target_dir>/<triple>/release/`.
@@ -500,6 +511,9 @@ pub struct ValidatedPrebuiltDir {
     pub source_commit: String,
     /// Highest glibc symbol version any of the binaries requires.
     pub glibc_max: Option<GlibcVersion>,
+    /// Lab tools present in the directory: name -> (absolute path, verified
+    /// sha256). Empty for a directory that carries none.
+    pub lab_tools: std::collections::BTreeMap<String, (PathBuf, String)>,
 }
 
 fn is_lower_hex(value: &str, len: usize) -> bool {
@@ -1108,11 +1122,9 @@ pub fn validate_prebuilt_dir(
             expected_commit
         ));
     }
-    if let Some(extra) = descriptor
-        .sha256
-        .keys()
-        .find(|k| !NODE_BINARY_NAMES.contains(&k.as_str()))
-    {
+    if let Some(extra) = descriptor.sha256.keys().find(|k| {
+        !NODE_BINARY_NAMES.contains(&k.as_str()) && !LAB_TOOL_BINARY_NAMES.contains(&k.as_str())
+    }) {
         return Err(format!(
             "{} lists unexpected binary '{extra}' in sha256",
             descriptor_path.display()
@@ -1123,47 +1135,100 @@ pub fn validate_prebuilt_dir(
     let mut sha256 = std::collections::BTreeMap::new();
     let mut glibc_max: Option<GlibcVersion> = None;
     for name in NODE_BINARY_NAMES {
-        let path = dir.join(name);
-        let bytes = read_regular_file(&path, name)?;
-        check_elf_x86_64(name, &bytes)?;
-        // Reuse check_glibc_floor's floor parsing/comparison/message on the
-        // version the ELF really requires.
-        let required = elf_required_glibc(name, &bytes)?
-            .map(|v| format!("GLIBC_{v}"))
-            .unwrap_or_default();
-        let this_max = check_glibc_floor(&required, glibc_floor)
-            .map_err(|e| format!("prebuilt {name}: {e}"))?;
-        if let Some(m) = this_max {
-            glibc_max = Some(match glibc_max {
-                Some(existing) => existing.max(m),
-                None => m,
-            });
-        }
-        let want = descriptor
-            .sha256
-            .get(*name)
-            .ok_or_else(|| format!("{} has no sha256 for '{name}'", descriptor_path.display()))?;
-        if !is_lower_hex(want, 64) {
-            return Err(format!(
-                "{} sha256 for '{name}' is not 64 lowercase hex digits",
-                descriptor_path.display()
-            ));
-        }
-        let got = crate::vm_lab::sha256_hex_bytes(&bytes);
-        if &got != want {
-            return Err(format!(
-                "prebuilt {name} sha256 {got} does not match {PREBUILT_DESCRIPTOR_FILENAME} ({want})"
-            ));
-        }
+        let (path, got) = check_prebuilt_binary(
+            dir,
+            name,
+            &descriptor,
+            &descriptor_path,
+            glibc_floor,
+            &mut glibc_max,
+        )?;
         sha256.insert((*name).to_owned(), got);
         binaries.push(path);
+    }
+    // A lab tool is optional, but it is all or nothing: listed AND present AND
+    // passing every check a node binary passes. A file the descriptor does not
+    // pin is refused rather than ignored, so nothing unhashed can ride along.
+    let mut lab_tools = std::collections::BTreeMap::new();
+    for name in LAB_TOOL_BINARY_NAMES {
+        let listed = descriptor.sha256.contains_key(*name);
+        let present = std::fs::symlink_metadata(dir.join(name)).is_ok();
+        match (listed, present) {
+            (false, false) => continue,
+            (false, true) => {
+                return Err(format!(
+                    "prebuilt dir {} holds lab tool '{name}' that {} does not pin",
+                    dir.display(),
+                    descriptor_path.display()
+                ));
+            }
+            (true, _) => {
+                let (path, got) = check_prebuilt_binary(
+                    dir,
+                    name,
+                    &descriptor,
+                    &descriptor_path,
+                    glibc_floor,
+                    &mut glibc_max,
+                )?;
+                lab_tools.insert((*name).to_owned(), (path, got));
+            }
+        }
     }
     Ok(ValidatedPrebuiltDir {
         binaries,
         sha256,
         source_commit: descriptor.source_commit,
         glibc_max,
+        lab_tools,
     })
+}
+
+/// Every check one prebuilt binary must pass: a non-empty regular file, an
+/// x86_64 ELF64 within the glibc floor, whose sha256 matches the descriptor.
+/// Returns its path and verified hash, and folds its glibc requirement into
+/// `glibc_max`.
+fn check_prebuilt_binary(
+    dir: &Path,
+    name: &str,
+    descriptor: &PrebuiltDescriptor,
+    descriptor_path: &Path,
+    glibc_floor: &str,
+    glibc_max: &mut Option<GlibcVersion>,
+) -> Result<(PathBuf, String), String> {
+    let path = dir.join(name);
+    let bytes = read_regular_file(&path, name)?;
+    check_elf_x86_64(name, &bytes)?;
+    // Reuse check_glibc_floor's floor parsing/comparison/message on the
+    // version the ELF really requires.
+    let required = elf_required_glibc(name, &bytes)?
+        .map(|v| format!("GLIBC_{v}"))
+        .unwrap_or_default();
+    let this_max =
+        check_glibc_floor(&required, glibc_floor).map_err(|e| format!("prebuilt {name}: {e}"))?;
+    if let Some(m) = this_max {
+        *glibc_max = Some(match glibc_max.take() {
+            Some(existing) => existing.max(m),
+            None => m,
+        });
+    }
+    let want = descriptor
+        .sha256
+        .get(name)
+        .ok_or_else(|| format!("{} has no sha256 for '{name}'", descriptor_path.display()))?;
+    if !is_lower_hex(want, 64) {
+        return Err(format!(
+            "{} sha256 for '{name}' is not 64 lowercase hex digits",
+            descriptor_path.display()
+        ));
+    }
+    let got = crate::vm_lab::sha256_hex_bytes(&bytes);
+    if &got != want {
+        return Err(format!(
+            "prebuilt {name} sha256 {got} does not match {PREBUILT_DESCRIPTOR_FILENAME} ({want})"
+        ));
+    }
+    Ok((path, got))
 }
 
 /// Validate every `--prebuilt-node-binaries` directory, then write the same
@@ -1190,6 +1255,19 @@ pub fn prepare_prebuilt_node_binaries(
                 "source_commit": validated.source_commit,
                 "sha256": validated.sha256,
                 "glibc_max": validated.glibc_max.as_ref().map(ToString::to_string),
+                "lab_tools": validated
+                    .lab_tools
+                    .iter()
+                    .map(|(name, (path, sha))| {
+                        (
+                            name.clone(),
+                            serde_json::json!({
+                                "path": path.display().to_string(),
+                                "sha256": sha,
+                            }),
+                        )
+                    })
+                    .collect::<serde_json::Map<String, serde_json::Value>>(),
             }),
         );
         manifest.insert(alias.clone(), validated.binaries);
@@ -1318,6 +1396,53 @@ pub fn read_prebuilt_sha256(
             path.display()
         )
     })
+}
+
+/// The prebuilt lab tool `name` recorded for `alias` by
+/// [`prepare_prebuilt_node_binaries`]: its path on the orchestrator host and
+/// its verified sha256. `Ok(None)` when the run has no prebuilt provenance,
+/// when `alias` is not a prebuilt node, or when its directory carried no such
+/// tool, so the caller falls back to its own path. A record that is present
+/// but malformed is an error: it must never be shipped unverified.
+pub fn read_prebuilt_lab_tool(
+    report_dir: &Path,
+    alias: &str,
+    name: &str,
+) -> Result<Option<(PathBuf, String)>, String> {
+    let path = report_dir.join(PREBUILT_PROVENANCE_RELATIVE_PATH);
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let provenance = read_provenance(&path)?;
+    let Some(entry) = provenance
+        .get("nodes")
+        .and_then(|nodes| nodes.get(alias))
+        .and_then(|node| node.get("lab_tools"))
+        .and_then(|tools| tools.get(name))
+    else {
+        return Ok(None);
+    };
+    let tool_path = entry
+        .get("path")
+        .and_then(serde_json::Value::as_str)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| {
+            format!(
+                "{} lab tool '{name}' for '{alias}' has no path",
+                path.display()
+            )
+        })?;
+    let sha = entry
+        .get("sha256")
+        .and_then(serde_json::Value::as_str)
+        .filter(|value| is_lower_hex(value, 64))
+        .ok_or_else(|| {
+            format!(
+                "{} lab tool '{name}' for '{alias}' has no 64-hex sha256",
+                path.display()
+            )
+        })?;
+    Ok(Some((PathBuf::from(tool_path), sha.to_owned())))
 }
 
 #[cfg(test)]
@@ -2740,5 +2865,105 @@ mod tests {
         assert_eq!(resolve_prebuilt_glibc_floor(None).unwrap(), "2.39");
         assert_eq!(resolve_prebuilt_glibc_floor(Some("2.31")).unwrap(), "2.31");
         assert!(resolve_prebuilt_glibc_floor(Some("")).is_err());
+    }
+
+    /// Write `name` as a valid ELF into `dir` and pin it in the descriptor.
+    fn add_pinned_probe(dir: &Path) {
+        std::fs::write(
+            dir.join(NETNS_PROBE_BINARY_NAME),
+            synth_elf(2, 0x3E, NETNS_PROBE_BINARY_NAME, &["2.2.5", "2.17"]),
+        )
+        .unwrap();
+        let path = dir.join(PREBUILT_DESCRIPTOR_FILENAME);
+        let mut doc: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let bytes = std::fs::read(dir.join(NETNS_PROBE_BINARY_NAME)).unwrap();
+        doc["sha256"][NETNS_PROBE_BINARY_NAME] =
+            serde_json::Value::String(crate::vm_lab::sha256_hex_bytes(&bytes));
+        std::fs::write(&path, doc.to_string()).unwrap();
+    }
+
+    /// lenovo-lab-1003: the netns probe had to be built on a guest with no
+    /// crates.io access. A prebuilt directory must be able to carry it,
+    /// pinned like the node binaries.
+    #[test]
+    fn prebuilt_dir_accepts_a_pinned_netns_probe() {
+        let tmp = tempfile::tempdir().unwrap();
+        valid_prebuilt_dir(tmp.path());
+        add_pinned_probe(tmp.path());
+        let validated = validate_prebuilt_dir(tmp.path(), COMMIT, "2.39")
+            .expect("a pinned probe beside the node binaries is valid");
+        let bytes = std::fs::read(tmp.path().join(NETNS_PROBE_BINARY_NAME)).unwrap();
+        assert_eq!(
+            validated
+                .lab_tools
+                .get(NETNS_PROBE_BINARY_NAME)
+                .map(|(_, sha)| sha.clone()),
+            Some(crate::vm_lab::sha256_hex_bytes(&bytes))
+        );
+        // The node binary list is unchanged: the probe is never installed as
+        // node software.
+        assert_eq!(validated.binaries.len(), NODE_BINARY_NAMES.len());
+        assert!(!validated.sha256.contains_key(NETNS_PROBE_BINARY_NAME));
+    }
+
+    #[test]
+    fn prebuilt_dir_refuses_an_unpinned_or_tampered_probe() {
+        let tmp = tempfile::tempdir().unwrap();
+        valid_prebuilt_dir(tmp.path());
+        std::fs::write(
+            tmp.path().join(NETNS_PROBE_BINARY_NAME),
+            synth_elf(2, 0x3E, "probe", &["2.17"]),
+        )
+        .unwrap();
+        let err = validate_prebuilt_dir(tmp.path(), COMMIT, "2.39")
+            .expect_err("an unpinned probe must not ride along");
+        assert!(err.contains("does not pin"), "{err}");
+
+        add_pinned_probe(tmp.path());
+        std::fs::write(
+            tmp.path().join(NETNS_PROBE_BINARY_NAME),
+            synth_elf(2, 0x3E, "tampered", &["2.17"]),
+        )
+        .unwrap();
+        let err = validate_prebuilt_dir(tmp.path(), COMMIT, "2.39")
+            .expect_err("a probe that does not match its pin is refused");
+        assert!(err.contains("does not match"), "{err}");
+
+        // Pinned but missing.
+        std::fs::remove_file(tmp.path().join(NETNS_PROBE_BINARY_NAME)).unwrap();
+        assert!(validate_prebuilt_dir(tmp.path(), COMMIT, "2.39").is_err());
+    }
+
+    #[test]
+    fn a_shipped_probe_is_read_back_from_the_run_provenance() {
+        let prebuilt = tempfile::tempdir().unwrap();
+        valid_prebuilt_dir(prebuilt.path());
+        add_pinned_probe(prebuilt.path());
+        let report = tempfile::tempdir().unwrap();
+        prepare_prebuilt_node_binaries(
+            report.path(),
+            &[("lab-exit-1".to_owned(), prebuilt.path().to_path_buf())],
+            COMMIT,
+            "2.39",
+        )
+        .unwrap();
+        let (path, sha) =
+            read_prebuilt_lab_tool(report.path(), "lab-exit-1", NETNS_PROBE_BINARY_NAME)
+                .unwrap()
+                .expect("the probe is recorded for the prebuilt node");
+        assert_eq!(path, prebuilt.path().join(NETNS_PROBE_BINARY_NAME));
+        let bytes = std::fs::read(&path).unwrap();
+        assert_eq!(sha, crate::vm_lab::sha256_hex_bytes(&bytes));
+        // Another alias, or no provenance at all, falls back (None).
+        assert_eq!(
+            read_prebuilt_lab_tool(report.path(), "lab-client-1", NETNS_PROBE_BINARY_NAME).unwrap(),
+            None
+        );
+        let empty = tempfile::tempdir().unwrap();
+        assert_eq!(
+            read_prebuilt_lab_tool(empty.path(), "lab-exit-1", NETNS_PROBE_BINARY_NAME).unwrap(),
+            None
+        );
     }
 }

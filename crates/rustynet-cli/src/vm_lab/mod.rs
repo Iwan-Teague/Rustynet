@@ -23320,6 +23320,36 @@ pub(crate) fn evaluate_linux_exit_demotion_residue_artifact(
     ))
 }
 
+/// Upper bound on the producer-supplied reason quoted in a verdict.
+const IPV6_PROBE_REASON_MAX_CHARS: usize = 240;
+
+/// The producer's `probe_not_attempted_reason`, flattened to one line of
+/// printable ASCII and clipped (it comes from the guest), or a fixed phrase
+/// when an older producer did not report one. Diagnostic only: the caller has
+/// already decided the verdict from `probe_attempted`.
+fn linux_ipv6_probe_not_attempted_reason(report: &Value) -> String {
+    let raw = report
+        .get("probe_not_attempted_reason")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let flattened = raw
+        .chars()
+        .map(|c| if c.is_ascii_graphic() { c } else { ' ' })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let clipped: String = flattened
+        .chars()
+        .take(IPV6_PROBE_REASON_MAX_CHARS)
+        .collect();
+    if clipped.is_empty() {
+        "not reported by this producer".to_owned()
+    } else {
+        clipped
+    }
+}
+
 /// Linux IPv6 tunnel-leak artefact validator. Companion of the daemon-side
 /// `rustynetd linux-ipv6-leak-capture` producer
 /// (`crates/rustynetd/src/linux_ipv6_leak.rs`).
@@ -23365,10 +23395,13 @@ pub(crate) fn evaluate_linux_ipv6_leak_artifact(
     })?;
 
     if !require_json_bool(&report, "probe_attempted")? {
-        return Err(
-            "linux IPv6 leak artifact reports the active probe/capture never executed (tcpdump/`ping -6` missing); a never-run probe must not count as fail-closed — inconclusive, failing closed"
-                .to_owned(),
-        );
+        // Quote the producer's own reason (which step did not run) instead of
+        // guessing one: katana-xnet-1551 blamed missing tooling on a guest
+        // whose bootstrap had just confirmed tcpdump and ping present.
+        let reason = linux_ipv6_probe_not_attempted_reason(&report);
+        return Err(format!(
+            "linux IPv6 leak artifact reports the active probe/capture never executed (reason: {reason}); a never-run probe must not count as fail-closed — inconclusive, failing closed"
+        ));
     }
     let leaked = require_json_u64(&report, "leaked_datagram_count")?;
     if leaked > 0 {
@@ -51137,6 +51170,43 @@ EF63D4C9-0E3D-4155-95C2-E758316CC8BA stopping debian-headless-3
         assert!(
             err.contains("never executed") && err.contains("inconclusive"),
             "unexpected error: {err}"
+        );
+        // An older producer without a reason is named as such, never as a
+        // guessed cause.
+        assert!(
+            err.contains("reason: not reported by this producer"),
+            "unexpected error: {err}"
+        );
+        assert!(!err.contains("missing"), "a guessed cause leaked: {err}");
+    }
+
+    /// katana-xnet-1551, katana-aux-1: the verdict must quote the step the
+    /// producer says did not run, flattened and clipped, and still fail.
+    #[test]
+    fn evaluate_linux_ipv6_leak_artifact_quotes_the_producer_reason_and_still_fails() {
+        let mut payload = reviewed_linux_ipv6_leak_artifact();
+        payload["probe_attempted"] = serde_json::Value::Bool(false);
+        payload["probe_not_attempted_reason"] = serde_json::Value::String(
+            "tcpdump_exited_early: tcpdump: ens3: No such device\nexists\u{7}".to_owned(),
+        );
+        let err =
+            super::evaluate_linux_ipv6_leak_artifact("katana-aux-1", payload.to_string().as_str())
+                .expect_err("a never-run probe must fail closed whatever its reason");
+        assert!(
+            err.contains("(reason: tcpdump_exited_early: tcpdump: ens3: No such device exists)"),
+            "unexpected error: {err}"
+        );
+        assert!(err.contains("inconclusive"), "unexpected error: {err}");
+        // A reason never turns the never-run probe into a pass, even with an
+        // otherwise clean posture.
+        payload["probe_not_attempted_reason"] = serde_json::Value::String("x".repeat(5000));
+        let err =
+            super::evaluate_linux_ipv6_leak_artifact("katana-aux-1", payload.to_string().as_str())
+                .expect_err("still inconclusive");
+        assert!(
+            err.len() < 600,
+            "the reason must be clipped: {} chars",
+            err.len()
         );
     }
 

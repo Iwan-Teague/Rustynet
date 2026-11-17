@@ -412,24 +412,6 @@ fn run_nat_classification(
     // systemd-run). The veth probe is a create-then-delete around loopback —
     // zero residue on success — and proves the guest kernel can actually
     // build netns topology, which no `--version` check can see.
-    // A non-login ssh shell has no `$HOME/.cargo/bin` on PATH (the probe
-    // build below runs under `bash -lc` for the same reason), so the check
-    // must run in the same login-shell context or it reports `missing_cargo`
-    // on every correctly bootstrapped guest (review XNETREV).
-    let user_dependency_check = concat!(
-        "bash -lc 'm=0; ",
-        "test -d \"$HOME/Rustynet\" || { echo missing_rustynet_source_tree=true >&2; m=1; }; ",
-        "cargo --version >/dev/null 2>&1 || { echo missing_cargo=true >&2; m=1; }; ",
-        "exit $m'",
-    );
-    if let Some(outcome) = run_ssh_checked(
-        &host,
-        user_dependency_check,
-        &log_path,
-        "netns user dependency check (source tree, cargo)",
-    ) {
-        return outcome;
-    }
     let root_dependency_check = concat!(
         "sudo -n bash -lc 'm=0; ",
         "nft --version >/dev/null 2>&1 || { echo missing_nft=true; m=1; }; ",
@@ -449,18 +431,13 @@ fn run_nat_classification(
         return outcome;
     }
 
-    // Build the Rust netns probe on-guest (std-only → offline, no new cargo-cache
-    // entries) from the deployed source, then stage it at the path the gate
-    // invokes (`/tmp/rustynet-netns-probe`). Runs as the SSH user (cargo is on
-    // the user PATH from bootstrap); `chmod +x` keeps it executable by the
-    // root-run probes.
-    let build_probe = "bash -lc 'cd \"$HOME/Rustynet\" && cargo build --release -p rustynet-netns-probe && install -m 0755 target/release/rustynet-netns-probe /tmp/rustynet-netns-probe'";
-    if let Some(outcome) = run_ssh_checked(
-        &host,
-        build_probe,
-        &log_path,
-        "build+stage rustynet-netns-probe",
-    ) {
+    // Stage the Rust netns probe at the path the gate invokes. A prebuilt,
+    // hash-pinned probe from the run's prebuilt directory is shipped when there
+    // is one; otherwise it is built on the guest strictly OFFLINE. Guests have
+    // no crates.io access, and an online build blocks on index timeouts and
+    // fails on any workspace dependency the guest never cached
+    // (lenovo-lab-1003: `failed to get zip as a dependency`).
+    if let Some(outcome) = stage_netns_probe(ctx, &alias, &host, &log_path) {
         return outcome;
     }
 
@@ -1054,6 +1031,9 @@ fn run_ported_scenario_profile(
                 probe_host: probe_target.as_str(),
                 rogue_endpoint_ip: scenario::traversal_adversarial::DEFAULT_ROGUE_ENDPOINT_IP,
                 artifact_dir: lab.artifact_dir.as_path(),
+                refresh_signed_baseline: &|| {
+                    scenario::direct_remote_exit::restore_direct_baseline(&inputs, &lab)
+                },
             };
             (
                 scenario::traversal_adversarial::SUITE,
@@ -1539,6 +1519,151 @@ fn build_ssh_command(host: &RemoteHost, remote_script: &str) -> Command {
     }
     cmd.arg("--").arg(&host.host).arg(remote_script);
     cmd
+}
+
+/// Ship or build the netns probe onto `host` at [`netns::PROBE_BIN`].
+fn stage_netns_probe(
+    ctx: &OrchestrationContext,
+    alias: &str,
+    host: &RemoteHost,
+    log_path: &Path,
+) -> Option<StageOutcome> {
+    use crate::vm_lab::orchestrator::stage::host_cross_build;
+    match host_cross_build::read_prebuilt_lab_tool(
+        &ctx.report_dir,
+        alias,
+        host_cross_build::NETNS_PROBE_BINARY_NAME,
+    ) {
+        Err(err) => Some(StageOutcome::Failed(format!(
+            "netns probe provenance for '{alias}' is unreadable: {err}"
+        ))),
+        Ok(Some((path, sha256))) => ship_prebuilt_netns_probe(host, &path, &sha256, log_path),
+        Ok(None) => {
+            // A non-login ssh shell has no `$HOME/.cargo/bin` on PATH (the probe
+            // build below runs under `bash -lc` for the same reason), so the check
+            // must run in the same login-shell context or it reports `missing_cargo`
+            // on every correctly bootstrapped guest (review XNETREV).
+            let user_dependency_check = concat!(
+                "bash -lc 'm=0; ",
+                "test -d \"$HOME/Rustynet\" || { echo missing_rustynet_source_tree=true >&2; m=1; }; ",
+                "cargo --version >/dev/null 2>&1 || { echo missing_cargo=true >&2; m=1; }; ",
+                "exit $m'",
+            );
+            if let Some(outcome) = run_ssh_checked(
+                host,
+                user_dependency_check,
+                log_path,
+                "netns user dependency check (source tree, cargo)",
+            ) {
+                return Some(outcome);
+            }
+            run_ssh_checked(
+                host,
+                NETNS_PROBE_OFFLINE_BUILD,
+                log_path,
+                "offline build+stage rustynet-netns-probe (no prebuilt probe for this node)",
+            )
+        }
+    }
+}
+
+/// The on-guest fallback: `--offline --locked`, so it never touches the
+/// network, then a root-owned install (the probe runs as root, so it must not
+/// stay writable by the SSH user in sticky `/tmp`).
+const NETNS_PROBE_OFFLINE_BUILD: &str = "bash -lc 'set -e; cd \"$HOME/Rustynet\"; cargo build --release --offline --locked -p rustynet-netns-probe; sudo -n rm -f /tmp/rustynet-netns-probe; sudo -n install -o root -g root -m 0755 target/release/rustynet-netns-probe /tmp/rustynet-netns-probe'";
+
+/// Remote script that receives the probe on stdin, checks it against the
+/// pinned hash BEFORE installing it, installs it root-owned at
+/// [`netns::PROBE_BIN`], and checks the installed copy again. `sha256` is
+/// interpolated, so anything but 64 lowercase hex digits is refused.
+fn netns_probe_ship_script(sha256: &str) -> Result<String, String> {
+    if sha256.len() != 64
+        || !sha256
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return Err(format!(
+            "netns probe pin {sha256:?} is not 64 lowercase hex digits"
+        ));
+    }
+    let probe = netns::PROBE_BIN;
+    Ok(format!(
+        "set -eu; umask 077; t=$(mktemp /tmp/rn-netns-probe.XXXXXX); trap 'rm -f \"$t\"' EXIT; \
+         cat > \"$t\"; printf '%s  %s\\n' {sha256} \"$t\" | sha256sum -c --quiet -; \
+         sudo -n rm -f {probe}; sudo -n install -o root -g root -m 0755 \"$t\" {probe}; \
+         printf '%s  %s\\n' {sha256} {probe} | sudo -n sha256sum -c --quiet -"
+    ))
+}
+
+/// Ship the prebuilt probe: re-hash the local copy against its pin, then
+/// stream it over ssh to [`netns_probe_ship_script`].
+fn ship_prebuilt_netns_probe(
+    host: &RemoteHost,
+    path: &Path,
+    sha256: &str,
+    log_path: &Path,
+) -> Option<StageOutcome> {
+    let label = "ship+verify prebuilt rustynet-netns-probe";
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            return Some(StageOutcome::Failed(format!(
+                "{label}: read {} failed: {err}",
+                path.display()
+            )));
+        }
+    };
+    let local = crate::vm_lab::sha256_hex_bytes(&bytes);
+    if local != sha256 {
+        return Some(StageOutcome::Failed(format!(
+            "{label}: {} hashes to {local}, not its pinned {sha256}",
+            path.display()
+        )));
+    }
+    let script = match netns_probe_ship_script(sha256) {
+        Ok(script) => script,
+        Err(err) => return Some(StageOutcome::Failed(format!("{label}: {err}"))),
+    };
+    let mut cmd = build_ssh_command(host, &script);
+    cmd.stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(err) => {
+            return Some(StageOutcome::Failed(format!(
+                "failed to run {label}: {err}"
+            )));
+        }
+    };
+    let written = child
+        .stdin
+        .take()
+        .map(|mut stdin| stdin.write_all(&bytes))
+        .unwrap_or(Ok(()));
+    let output = match child.wait_with_output() {
+        Ok(output) => output,
+        Err(err) => {
+            return Some(StageOutcome::Failed(format!(
+                "failed to run {label}: {err}"
+            )));
+        }
+    };
+    append_command_output(log_path, label, &output.stdout, &output.stderr);
+    if let Err(err) = written {
+        return Some(StageOutcome::Failed(format!(
+            "{label}: streaming the probe failed: {err}"
+        )));
+    }
+    if output.status.success() {
+        None
+    } else {
+        Some(StageOutcome::Failed(format!(
+            "{label} exited with {}: {}",
+            output.status,
+            failure_snippet(&output.stderr, &output.stdout)
+        )))
+    }
 }
 
 fn run_ssh_checked(
@@ -2889,5 +3014,37 @@ mod tests {
         assert!(body.contains("== netns NAT mapping + filtering gates =="));
         assert!(body.contains("GATE COULD NOT RUN: gate unavailable"));
         std::fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    /// lenovo-lab-1003: the on-guest probe build went to crates.io and timed
+    /// out. The fallback build must never touch the network.
+    #[test]
+    fn the_on_guest_probe_build_is_offline_and_locked() {
+        assert!(
+            NETNS_PROBE_OFFLINE_BUILD
+                .contains("cargo build --release --offline --locked -p rustynet-netns-probe")
+        );
+        assert!(NETNS_PROBE_OFFLINE_BUILD.contains("install -o root -g root -m 0755"));
+    }
+
+    #[test]
+    fn the_ship_script_checks_the_pin_before_and_after_installing() {
+        let sha = "ab".repeat(32);
+        let script = netns_probe_ship_script(&sha).unwrap();
+        let check = script.find("sha256sum -c").expect("pre-install check");
+        let install = script
+            .find("install -o root -g root -m 0755")
+            .expect("install");
+        let recheck = script.rfind("sha256sum -c").expect("post-install check");
+        assert!(check < install && install < recheck, "{script}");
+        assert!(script.contains(netns::PROBE_BIN));
+        for bad in [
+            "",
+            "AB",
+            &"g".repeat(64),
+            &format!("{}; rm -rf /", "a".repeat(64)),
+        ] {
+            assert!(netns_probe_ship_script(bad).is_err(), "{bad:?}");
+        }
     }
 }
