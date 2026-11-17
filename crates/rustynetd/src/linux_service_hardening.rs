@@ -664,6 +664,29 @@ mod tests {
         })
     }
 
+    /// Time-sync ordering pin: the reviewed unit must ORDER the daemon
+    /// after `time-sync.target` (so a token minted before the clock is
+    /// set cannot look forged at startup) but must NOT pull the target
+    /// in with Wants/Requires — a box without a time service must still
+    /// boot this unit.
+    #[test]
+    fn reviewed_unit_file_orders_after_time_sync_target_without_pulling_it_in() {
+        let body = read_reviewed_unit_file_body();
+        assert!(
+            body.contains("After=time-sync.target"),
+            "reviewed unit must order the daemon after time-sync.target; \
+             see scripts/systemd/rustynetd.service"
+        );
+        assert!(
+            !body.contains("Wants=time-sync.target"),
+            "the unit must not pull time-sync.target in via Wants (ordering only)"
+        );
+        assert!(
+            !body.contains("Requires=time-sync.target"),
+            "the unit must not pull time-sync.target in via Requires (ordering only)"
+        );
+    }
+
     #[test]
     fn reviewed_unit_file_includes_killswitch_boot_check_exec_start_pre() {
         // L8: the reviewed unit must invoke

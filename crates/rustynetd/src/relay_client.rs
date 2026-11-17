@@ -399,6 +399,17 @@ pub struct RelayClient {
     /// Monitoring counter (review F1: the event must be COUNTED); exposed
     /// via [`RelayClient::v1_fallback_events_total`].
     v1_fallback_events_total: u64,
+    /// Relay session tokens taken from the issuer since this client was
+    /// built (P-003 diagnostic). A token is one-use: once issued it is spent
+    /// whether or not the hello that carries it is admitted, so this counts
+    /// issues, not admissions. Counts only; token content is never kept.
+    ///
+    /// Lifetime note: the client is built once at daemon startup
+    /// (`load_relay_client` in daemon.rs). A mid-run rebuild would reset this
+    /// counter to 0 and make the soak's per-minute journal read `unmeasured`.
+    tokens_spent_total: u64,
+    /// Unix time of the last token issue, for per-minute journals.
+    last_token_spent_unix: Option<u64>,
     #[cfg(test)]
     scripted_establishments: VecDeque<Result<u16, RelayClientError>>,
     #[cfg(test)]
@@ -430,6 +441,8 @@ impl RelayClient {
             v2_confirmed_relays: HashSet::new(),
             v1_fallback_until: HashMap::new(),
             v1_fallback_events_total: 0,
+            tokens_spent_total: 0,
+            last_token_spent_unix: None,
             #[cfg(test)]
             scripted_establishments: VecDeque::new(),
             #[cfg(test)]
@@ -448,6 +461,16 @@ impl RelayClient {
     /// the v1 sunset, never a term in any admission decision.
     pub fn v1_fallback_events_total(&self) -> u64 {
         self.v1_fallback_events_total
+    }
+
+    /// Relay session tokens issued to this client so far (each one spent).
+    pub fn tokens_spent_total(&self) -> u64 {
+        self.tokens_spent_total
+    }
+
+    /// When the last relay session token was issued to this client.
+    pub fn last_token_spent_unix(&self) -> Option<u64> {
+        self.last_token_spent_unix
     }
 
     /// Assert that this RelayClient is wired into the WireGuard backend's
@@ -588,13 +611,19 @@ impl RelayClient {
         let token =
             self.token_issuer
                 .issue_token(&self.node_id, peer_node_id, relay_id, ttl_secs)?;
+        // Counted the moment the issuer hands it over: a preissued token has
+        // already left its spool at this point, so a hello that fails later
+        // still spent it.
+        self.tokens_spent_total = self.tokens_spent_total.saturating_add(1);
+        let issued_seen_unix = current_unix_checked()?;
+        self.last_token_spent_unix = Some(issued_seen_unix);
         validate_issued_relay_session_token(
             &token,
             &self.node_id,
             peer_node_id,
             relay_id,
             ttl_secs,
-            current_unix_checked()?,
+            issued_seen_unix,
         )?;
         let token_expires_at_unix = token.expires_at_unix;
 
@@ -830,6 +859,17 @@ impl RelayClient {
     /// Returns true if a session exists for the given peer.
     pub fn has_session(&self, peer_node_id: &NodeId) -> bool {
         self.sessions.contains_key(peer_node_id)
+    }
+
+    /// Returns true if ANY session points at `relay_addr`, from any peer.
+    /// Read-only view of the same session map, keyed by relay instead of by
+    /// peer: a relay that still holds one live session — from any peer —
+    /// still observes this node, so the traversal sync must not drop its
+    /// stored observation just because ONE peer's session ended.
+    pub fn relay_addr_has_live_session(&self, relay_addr: &SocketAddr) -> bool {
+        self.sessions
+            .values()
+            .any(|session| session.relay_addr == *relay_addr)
     }
 
     /// Updates the last activity time for a peer session (e.g., on packet
@@ -1867,7 +1907,10 @@ mod tests {
                     "node-a",
                     "peer-b",
                     [0xCC; 16],
-                    now.saturating_add(RELAY_SESSION_TOKEN_CLIENT_CLOCK_SKEW_SECS + 1),
+                    // The client reads its own clock after this one; a second may tick over in
+                    // between (a loaded host). Stay clearly past the skew allowance so the case
+                    // cannot slip under it: +1 was a flake, the check itself is unchanged.
+                    now.saturating_add(RELAY_SESSION_TOKEN_CLIENT_CLOCK_SKEW_SECS + 5),
                     60,
                 ),
                 "future",
@@ -2287,6 +2330,140 @@ mod tests {
             .expect("second attempt should succeed");
         assert_eq!(endpoint.port, 5002);
         assert!(client.has_session(&peer_id));
+    }
+
+    /// P-003 continuity: the spent-token counters are client-lifetime totals.
+    /// None of the session-lifecycle paths — touch, the two cleanups, close,
+    /// or a failed establishment — may reset them, or a mid-soak journal
+    /// would silently read the node as `unmeasured`.
+    #[test]
+    fn relay_client_token_spend_counters_survive_every_session_lifecycle_path() {
+        let signing_key = Arc::new(SigningKey::from_bytes(&[7u8; 32]));
+        let mut client = RelayClient::new(
+            test_node_id("node-a"),
+            signing_key,
+            RelayClientConfig::default(),
+        );
+        client.script_establish_session_result(Ok(5021));
+
+        let peer_id = test_node_id("peer-b");
+        let relay_addr: SocketAddr = "192.168.1.1:4500".parse().unwrap();
+        let relay_id = [0xBB; 16];
+
+        client
+            .establish_session(&peer_id, relay_addr, relay_id, 60)
+            .expect("scripted establishment should succeed");
+        assert_eq!(client.tokens_spent_total(), 1);
+        let last = client
+            .last_token_spent_unix()
+            .expect("a spent token must timestamp the last spend");
+
+        // touch_session refreshes activity, never the counters.
+        client.touch_session(&peer_id);
+        assert_eq!(client.tokens_spent_total(), 1);
+        assert_eq!(client.last_token_spent_unix(), Some(last));
+
+        // Idle and expiry cleanups drop sessions, not counter history. Both
+        // run while the fresh session is still live, so both really retain.
+        client.cleanup_idle_sessions(Duration::from_secs(60));
+        assert_eq!(client.tokens_spent_total(), 1);
+        assert_eq!(client.last_token_spent_unix(), Some(last));
+
+        client.cleanup_expired_sessions(current_unix());
+        assert_eq!(client.tokens_spent_total(), 1);
+        assert_eq!(client.last_token_spent_unix(), Some(last));
+
+        // Closing the session keeps the spend history.
+        assert!(client.close_session(&peer_id).is_some());
+        assert_eq!(client.tokens_spent_total(), 1);
+        assert_eq!(client.last_token_spent_unix(), Some(last));
+
+        // A failed establishment is not a counter reset either. This one
+        // fails closed on its zero ttl before the issuer hands over a token,
+        // so the spend stays at exactly the one token from the success.
+        let err = client
+            .establish_session_with_round_trip(
+                &peer_id,
+                relay_addr,
+                relay_id,
+                0,
+                None,
+                |_target, _hello, _timeout| {
+                    unreachable!("a zero ttl must fail closed before any transport I/O")
+                },
+            )
+            .expect_err("a zero ttl must fail closed");
+        assert!(
+            matches!(err, RelayClientError::TokenSigning(_)),
+            "unexpected error: {err}"
+        );
+        assert_eq!(client.tokens_spent_total(), 1);
+        assert_eq!(client.last_token_spent_unix(), Some(last));
+    }
+
+    /// P-003 count-before-validate: the counter is incremented the moment the
+    /// issuer hands the token over, BEFORE the issued form is validated. A
+    /// token that left the issuer is spent whether or not validation admits
+    /// it, so a rejected issued form must still count while no session is
+    /// created. The expired and oversized issued forms are the same ones the
+    /// issuer-token tests build.
+    #[test]
+    fn relay_client_counts_a_rejected_issued_token_as_spent_before_io() {
+        let signing_key = SigningKey::from_bytes(&[9u8; 32]);
+        let peer_id = test_node_id("peer-b");
+        let now = current_unix();
+
+        for (token, expected) in [
+            (
+                RelaySessionToken::sign_at(
+                    &signing_key,
+                    "node-a",
+                    "peer-b",
+                    [0xCC; 16],
+                    now.saturating_sub(120),
+                    60,
+                ),
+                "already expired",
+            ),
+            (
+                RelaySessionToken::sign_at(
+                    &signing_key,
+                    "node-a",
+                    "peer-b",
+                    [0xCC; 16],
+                    now,
+                    MAX_RELAY_SESSION_TOKEN_TTL_SECS + 1,
+                ),
+                "ttl must",
+            ),
+        ] {
+            let mut client = RelayClient::new_with_token_issuer(
+                test_node_id("node-a"),
+                Arc::new(StaticRelaySessionTokenIssuer { token }),
+                RelayClientConfig::default(),
+            );
+
+            let err = client
+                .establish_session_with_round_trip(
+                    &peer_id,
+                    "192.168.1.1:4500".parse().unwrap(),
+                    [0xCC; 16],
+                    60,
+                    None,
+                    |_target, _hello, _timeout| {
+                        unreachable!("issued-token validation must happen before I/O")
+                    },
+                )
+                .expect_err("a rejected issued token must fail closed");
+
+            assert!(err.to_string().contains(expected), "{err}");
+            // The token left the issuer, so it was spent even though the
+            // session was never created: counted, timestamped, no session.
+            assert_eq!(client.tokens_spent_total(), 1);
+            assert!(client.last_token_spent_unix().is_some());
+            assert!(!client.has_session(&peer_id));
+            assert_eq!(client.active_session_count(), 0);
+        }
     }
 
     #[test]

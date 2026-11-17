@@ -5,6 +5,11 @@ After=network-online.target
 Wants=network-online.target
 After=rustynetd-privileged-helper.service
 Requires=rustynetd-privileged-helper.service
+# Ordering only: the daemon reads monotonic-ish unix time at startup and
+# tokens minted before the clock is set look forged. Wait for the system
+# clock to be synced, but do not pull time-sync.target in (a box without a
+# time service must still boot this unit).
+After=time-sync.target
 StartLimitBurst=5
 StartLimitIntervalSec=60
 

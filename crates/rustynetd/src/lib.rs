@@ -13,14 +13,19 @@
 #![deny(unsafe_code)]
 
 pub mod anchor_port_mapping_status;
+/// Per-source failure budget for the anchor's TCP listeners. Not wired
+/// into the accept loops yet: the change that does that follows.
+pub mod anchor_source_limiter;
 pub mod anchor_tls;
 pub mod blind_exit_reversal_audit;
+pub mod bundle_pull_token;
 pub mod coordination_replay_store;
 pub mod core_hardening;
 pub mod daemon;
 pub mod dataplane_candidates;
 pub mod enrollment_consume;
 pub mod enrollment_replay_audit;
+pub mod enrollment_secret_credential;
 pub mod enrollment_secret_custody;
 pub mod enrollment_token;
 pub mod exit_codes;
@@ -86,7 +91,12 @@ pub mod macos_utun_helper_server;
 pub(crate) mod macos_utun_helper_unsafe;
 pub mod membership_revoke_audit;
 pub mod membership_signature_audit;
+/// The node's side of the relay observed-address pair (rules, store).
+/// Not wired into the daemon yet: the change that sends the request follows.
+pub mod observed_address;
 pub mod path_mtu;
+/// Which of a peer's own signed reflexive candidates may be probed.
+pub mod peer_signed_candidates;
 pub mod perf;
 pub mod phase10;
 pub mod platform;

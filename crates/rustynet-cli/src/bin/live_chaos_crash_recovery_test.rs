@@ -70,11 +70,12 @@ fn crash_recovery_stages() -> Vec<ChaosStage> {
 }
 
 /// Which trust-state PERSISTENCE boundary the harness injects the
-/// `kill -9` against. Each maps onto one declared `ChaosStage` (the
-/// orchestrator selects the boundary per live invocation; the template's
-/// `--fault-mode` selector is the precedent). All three drive the SAME
-/// kill-on-fsync loop and the SAME atomic-recovery assertion — only the
-/// file under inspection and the implemented stage index differ. Defaults
+/// `kill -9` against. Each maps onto one declared `ChaosStage`. All three
+/// drive the SAME kill-on-fsync loop and the SAME atomic-recovery
+/// assertion: the remote script only prints the boundary's name. A live run
+/// is therefore refused for every boundary but `BundleWrite`
+/// ([`require_live_injection_point`]): the others would report their own
+/// stage as passed after exercising the bundle-write loop. Defaults
 /// to `BundleWrite` (the release-blocking torn-bundle / watermark-
 /// downgrade boundary) so a caller that omits `--persistence-boundary`
 /// exercises the most dangerous case.
@@ -362,7 +363,28 @@ fn run() -> Result<(), String> {
     }
 }
 
+/// The live slice injects at ONE point: a kill loop during an assignment
+/// refresh, inspecting the signed bundle and its watermark. That is the
+/// `bundle-write` boundary. `membership-apply` and `tunnel-setup` have no
+/// injection point of their own yet (the remote script differs only in the
+/// label it prints), so a live run for them would mark
+/// `chaos_crash_during_membership_apply` or `chaos_crash_during_tunnel_setup`
+/// as passed on evidence from the bundle-write loop. Refuse instead; the two
+/// stages stay `skipped` / "not implemented" in every report until a real
+/// injection point exists for each.
+fn require_live_injection_point(boundary: PersistenceBoundary) -> Result<(), String> {
+    match boundary {
+        PersistenceBoundary::BundleWrite => Ok(()),
+        PersistenceBoundary::MembershipApply | PersistenceBoundary::TunnelSetup => Err(format!(
+            "--persistence-boundary {} has no live injection point of its own (the live slice \
+             only injects at bundle-write); refusing to report that stage as exercised",
+            boundary.as_str()
+        )),
+    }
+}
+
 fn run_live_crash_recovery(config: &Config, logger: &mut Logger) -> Result<Value, String> {
+    require_live_injection_point(config.boundary)?;
     let target = required_option(config.target_host.as_deref(), "--target-host")?;
     let identity = required_path(config.ssh_identity_file.as_deref(), "--ssh-identity-file")?;
     let known_hosts = required_path(config.known_hosts_file.as_deref(), "--known-hosts-file")?;
@@ -1501,6 +1523,37 @@ mod tests {
         let err = parse(&["--dry-run", "--persistence-boundary", "sigsegv"])
             .expect_err("unknown boundary must reject");
         assert!(err.contains("invalid --persistence-boundary"));
+    }
+
+    /// A live run may only claim the boundary it actually injects at.
+    #[test]
+    fn live_run_refuses_boundaries_without_their_own_injection_point() {
+        assert_eq!(
+            require_live_injection_point(PersistenceBoundary::BundleWrite),
+            Ok(())
+        );
+        for boundary in [
+            PersistenceBoundary::MembershipApply,
+            PersistenceBoundary::TunnelSetup,
+        ] {
+            let err = require_live_injection_point(boundary)
+                .expect_err("a relabelled bundle-write loop must not run live");
+            assert!(err.contains(boundary.as_str()), "{err}");
+            assert!(err.contains("no live injection point"), "{err}");
+        }
+        // The guard runs before any ssh: a live config with a refused
+        // boundary fails on the guard, not on a missing --target-host.
+        let mut config = parse(&["--dry-run", "--persistence-boundary", "tunnel-setup"])
+            .expect("config with a boundary parses");
+        config.dry_run = false;
+        assert!(config.target_host.is_none());
+        let log_path =
+            std::env::temp_dir().join(format!("crash-boundary-guard-{}.log", std::process::id()));
+        let mut logger = Logger::new(&log_path).expect("logger");
+        let err = run_live_crash_recovery(&config, &mut logger)
+            .expect_err("tunnel-setup must be refused live");
+        let _ = std::fs::remove_file(&log_path);
+        assert!(err.contains("no live injection point"), "{err}");
     }
 
     #[test]

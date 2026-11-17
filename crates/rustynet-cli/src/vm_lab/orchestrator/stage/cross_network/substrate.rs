@@ -96,6 +96,18 @@ pub const VXLAN_NAT_TABLE: &str = "rustynet_vxnat";
 /// The WireGuard/relay UDP range `full_cone` DNATs inbound to the site host,
 /// matching `scripts/vm_lab/apply_nat_profile.sh`'s default.
 pub const NAT_WAN_UDP_PORTS: &str = "51820-51900";
+/// Named counters of the router's filter chains, read by the NAT enforcement
+/// witness: packets forwarded out, packets forwarded in, unsolicited inbound
+/// refused, and the refused datagrams of the witness probe alone.
+pub const NAT_COUNTER_LAN_OUT: &str = "lan_out";
+pub const NAT_COUNTER_WAN_IN: &str = "wan_in";
+pub const NAT_COUNTER_WAN_NEW_DROP: &str = "wan_new_drop";
+pub const NAT_COUNTER_PROBE_NEW_DROP: &str = "probe_new_drop";
+/// UDP source ports the witness probe reserves for the datagrams a NAT must
+/// refuse. Nothing else in the lab sends from them, so the probe counter
+/// counts the probe and nothing else. (It cannot match on the destination
+/// port: under `symmetric` that is a random mapped port.)
+pub const NAT_PROBE_REFUSED_SPORTS: &str = "{ 51898, 51899 }";
 
 /// Output of one leaf command. `success` is the command's own exit status;
 /// a transport failure (ssh unreachable, spawn error) is the `Err` arm of
@@ -1568,6 +1580,21 @@ impl VxlanSubstrateProvider {
             VXLAN_ROUTER_NS,
             &["sudo", "-n", "sysctl", "-qw", "net.ipv4.ip_forward=1"],
         )?;
+        // A new namespace takes its reverse-path setting from the host it
+        // was made on (measured: a host set to 2 gives 2, not the kernel
+        // default), so a strict host would make the router drop the return
+        // path of the transit-alias pool. Set it, do not inherit it.
+        for key in [
+            "net.ipv4.conf.all.rp_filter=2",
+            "net.ipv4.conf.default.rp_filter=2",
+        ] {
+            Self::run_required_in_ns(
+                runner,
+                alias,
+                VXLAN_ROUTER_NS,
+                &["sudo", "-n", "sysctl", "-qw", key],
+            )?;
+        }
 
         Self::install_nat_rules(runner, alias, plan, profile)?;
         Self::apply_modifiers(runner, alias, plan, modifiers)
@@ -1581,6 +1608,34 @@ impl VxlanSubstrateProvider {
         plan: &SiteAddressing,
         profile: &NatProfileId,
     ) -> Result<(), String> {
+        // Classify the profile BEFORE the first command: a profile with no
+        // rule set must be refused while the router namespace is still
+        // untouched, not after an empty NAT table and its post chain exist.
+        // `(randomise ports, forward the WireGuard range)`:
+        let (randomise_ports, forward_wireguard_range) = match profile.as_str() {
+            // Plain conntrack masquerade: endpoint-INDEPENDENT mapping (the
+            // source port is preserved when free) with endpoint-DEPENDENT
+            // filtering. The common consumer-router shape.
+            "port_restricted_cone" => (false, false),
+            // Forced port randomisation: every flow gets a fresh source port,
+            // so the mapping is endpoint-DEPENDENT and the peer cannot reuse a
+            // learned endpoint — the shape that forces relay fallback.
+            "symmetric" => (true, false),
+            // Masquerade plus a DMZ-style DNAT of the WireGuard UDP range to
+            // the site host: endpoint-independent mapping AND filtering, so an
+            // unsolicited inbound lands.
+            "full_cone" => (false, true),
+            // Unreachable: `apply_nat_profile` gates on `supports_with_modifiers`
+            // before the first leaf command. Kept as a hard error rather than a
+            // silent no-op so a profile added to the vocabulary later cannot
+            // quietly build a NAT-less site that then "passes" its gate.
+            other => {
+                return Err(format!(
+                    "vxlan substrate has no rule set for NAT profile {other:?}; \
+                     supports_with_modifiers() must gate this before apply"
+                ));
+            }
+        };
         Self::run_required_in_ns(
             runner,
             alias,
@@ -1622,81 +1677,199 @@ impl VxlanSubstrateProvider {
             }
             argv
         }
-        match profile.as_str() {
-            // Plain conntrack masquerade: endpoint-INDEPENDENT mapping (the
-            // source port is preserved when free) with endpoint-DEPENDENT
-            // filtering. The common consumer-router shape.
-            "port_restricted_cone" => {
-                Self::run_required_in_ns(runner, alias, VXLAN_ROUTER_NS, &masquerade(None))?;
-            }
-            // Forced port randomisation: every flow gets a fresh source port,
-            // so the mapping is endpoint-DEPENDENT and the peer cannot reuse a
-            // learned endpoint — the shape that forces relay fallback.
-            "symmetric" => {
-                Self::run_required_in_ns(
-                    runner,
-                    alias,
-                    VXLAN_ROUTER_NS,
-                    &masquerade(Some("random")),
-                )?;
-            }
-            // Masquerade plus a DMZ-style DNAT of the WireGuard UDP range to
-            // the site host: endpoint-independent mapping AND filtering, so an
-            // unsolicited inbound lands.
-            "full_cone" => {
-                Self::run_required_in_ns(runner, alias, VXLAN_ROUTER_NS, &masquerade(None))?;
-                Self::run_required_in_ns(
-                    runner,
-                    alias,
-                    VXLAN_ROUTER_NS,
-                    &[
-                        "sudo",
-                        "-n",
-                        "nft",
-                        "add",
-                        "chain",
-                        "ip",
-                        VXLAN_NAT_TABLE,
-                        "pre",
-                        "{ type nat hook prerouting priority dstnat; policy accept; }",
-                    ],
-                )?;
-                Self::run_required_in_ns(
-                    runner,
-                    alias,
-                    VXLAN_ROUTER_NS,
-                    &[
-                        "sudo",
-                        "-n",
-                        "nft",
-                        "add",
-                        "rule",
-                        "ip",
-                        VXLAN_NAT_TABLE,
-                        "pre",
-                        "iifname",
-                        VXLAN_LINK_NAME,
-                        "udp",
-                        "dport",
-                        NAT_WAN_UDP_PORTS,
-                        "dnat",
-                        "to",
-                        &plan.host_ip,
-                    ],
-                )?;
-            }
-            // Unreachable: `apply_nat_profile` gates on `supports_with_modifiers`
-            // before the first leaf command. Kept as a hard error rather than a
-            // silent no-op so a profile added to the vocabulary later cannot
-            // quietly build a NAT-less site that then "passes" its gate.
-            other => {
-                return Err(format!(
-                    "vxlan substrate has no rule set for NAT profile {other:?}; \
-                     supports_with_modifiers() must gate this before apply"
-                ));
-            }
+        Self::run_required_in_ns(
+            runner,
+            alias,
+            VXLAN_ROUTER_NS,
+            &masquerade(randomise_ports.then_some("random")),
+        )?;
+        if forward_wireguard_range {
+            Self::run_required_in_ns(
+                runner,
+                alias,
+                VXLAN_ROUTER_NS,
+                &[
+                    "sudo",
+                    "-n",
+                    "nft",
+                    "add",
+                    "chain",
+                    "ip",
+                    VXLAN_NAT_TABLE,
+                    "pre",
+                    "{ type nat hook prerouting priority dstnat; policy accept; }",
+                ],
+            )?;
+            Self::run_required_in_ns(
+                runner,
+                alias,
+                VXLAN_ROUTER_NS,
+                &[
+                    "sudo",
+                    "-n",
+                    "nft",
+                    "add",
+                    "rule",
+                    "ip",
+                    VXLAN_NAT_TABLE,
+                    "pre",
+                    "iifname",
+                    VXLAN_LINK_NAME,
+                    "udp",
+                    "dport",
+                    NAT_WAN_UDP_PORTS,
+                    "dnat",
+                    "to",
+                    &plan.host_ip,
+                ],
+            )?;
         }
-        Ok(())
+        Self::install_nat_filter_rules(runner, alias)
+    }
+
+    /// The filter half of every NAT profile, and the counters the enforcement
+    /// witness reads.
+    ///
+    /// Without an inbound chain an unsolicited datagram to the router's WAN
+    /// address reaches the router's own stack and leaves a conntrack entry.
+    /// When the site host then sends to that sender from the same port, the
+    /// port-preserving mapping collides with that entry and the kernel picks
+    /// another port (measured on 6.8: 51897 became 43786). A "cone" site then
+    /// maps like a symmetric one for exactly the peer that is trying to
+    /// punch. A packet dropped in the input hook never has its entry
+    /// confirmed, so the input chain removes the collision.
+    ///
+    /// The forward chain makes the filtering explicit (policy drop, replies
+    /// and forwarded ports only) and carries the counters: a rule in a `nat`
+    /// chain sees only the first packet of a flow, a filter rule sees all.
+    ///
+    /// The chains are named `vxfwd` and `vxin`: `fwd` is a reserved word of
+    /// the nft grammar and `nft add chain ... fwd` is a syntax error
+    /// (measured, nftables 1.0.9).
+    fn install_nat_filter_rules(runner: &dyn NetLeafRunner, alias: &str) -> Result<(), String> {
+        let nft_add = |tail: &[&str]| -> Result<(), String> {
+            let mut argv = vec!["sudo", "-n", "nft", "add"];
+            argv.extend_from_slice(tail);
+            Self::run_required_in_ns(runner, alias, VXLAN_ROUTER_NS, &argv)
+        };
+        let table = VXLAN_NAT_TABLE;
+        let (wan, lan) = (VXLAN_LINK_NAME, VXLAN_ROUTER_LAN_IF);
+        for counter in [
+            NAT_COUNTER_LAN_OUT,
+            NAT_COUNTER_WAN_IN,
+            NAT_COUNTER_WAN_NEW_DROP,
+            NAT_COUNTER_PROBE_NEW_DROP,
+        ] {
+            nft_add(&["counter", "ip", table, counter])?;
+        }
+        nft_add(&[
+            "chain",
+            "ip",
+            table,
+            "vxfwd",
+            "{ type filter hook forward priority filter; policy drop; }",
+        ])?;
+        nft_add(&[
+            "rule",
+            "ip",
+            table,
+            "vxfwd",
+            "iifname",
+            lan,
+            "oifname",
+            wan,
+            "counter",
+            "name",
+            NAT_COUNTER_LAN_OUT,
+            "accept",
+        ])?;
+        nft_add(&[
+            "rule",
+            "ip",
+            table,
+            "vxfwd",
+            "iifname",
+            wan,
+            "oifname",
+            lan,
+            "ct",
+            "state",
+            "established,related",
+            "counter",
+            "name",
+            NAT_COUNTER_WAN_IN,
+            "accept",
+        ])?;
+        // `full_cone` only has a dnat rule; for the others this never matches.
+        nft_add(&[
+            "rule",
+            "ip",
+            table,
+            "vxfwd",
+            "iifname",
+            wan,
+            "oifname",
+            lan,
+            "ct",
+            "status",
+            "dnat",
+            "counter",
+            "name",
+            NAT_COUNTER_WAN_IN,
+            "accept",
+        ])?;
+        nft_add(&[
+            "rule",
+            "ip",
+            table,
+            "vxfwd",
+            "counter",
+            "name",
+            NAT_COUNTER_WAN_NEW_DROP,
+            "drop",
+        ])?;
+        nft_add(&[
+            "chain",
+            "ip",
+            table,
+            "vxin",
+            "{ type filter hook input priority filter; policy accept; }",
+        ])?;
+        // The probe's refused datagrams first, on their own counter, so the
+        // witness can require an exact count.
+        nft_add(&[
+            "rule",
+            "ip",
+            table,
+            "vxin",
+            "iifname",
+            wan,
+            "udp",
+            "sport",
+            NAT_PROBE_REFUSED_SPORTS,
+            "ct",
+            "state",
+            "new",
+            "counter",
+            "name",
+            NAT_COUNTER_PROBE_NEW_DROP,
+            "drop",
+        ])?;
+        nft_add(&[
+            "rule",
+            "ip",
+            table,
+            "vxin",
+            "iifname",
+            wan,
+            "ct",
+            "state",
+            "new",
+            "counter",
+            "name",
+            NAT_COUNTER_WAN_NEW_DROP,
+            "drop",
+        ])
     }
 
     /// uPnP and native IPv6, the two `apply_nat_profile.sh` modifiers.
@@ -5504,6 +5677,88 @@ mod tests {
         assert_ne!(a.gateway_ip, b.gateway_ip);
     }
 
+    /// F-N1: `install_nat_rules` used to create the NAT table and its post
+    /// chain and only then reach the hard error for a profile it has no rules
+    /// for, leaving an empty NAT table in the router namespace. The profile is
+    /// now classified before the first command, so a refused profile issues
+    /// none at all.
+    #[test]
+    fn an_unsupported_nat_profile_installs_nothing() {
+        let plan = SiteAddressing::for_overlay(Ipv4Addr::new(172, 20, 10, 2));
+        for name in ["baseline_lan", "double_nat_cgnat"] {
+            let runner = mock::MockLeafRunner::default();
+            let err = VxlanSubstrateProvider::install_nat_rules(
+                &runner,
+                "lenovo-1",
+                &plan,
+                &profile(name),
+            )
+            .expect_err("a profile without rules must be refused");
+            assert!(err.contains("no rule set for NAT profile"), "{name}: {err}");
+            assert!(
+                joined(&runner).is_empty(),
+                "{name}: a refused profile must not leave a partial ruleset: {:#?}",
+                joined(&runner)
+            );
+        }
+    }
+
+    /// The command sequence `install_nat_rules` issues for each supported
+    /// profile: the table, the post chain, the masquerade (randomised only for
+    /// symmetric), the DNAT pair for full_cone only, then the filter chains.
+    /// Pins that classifying the profile first changed no command or order.
+    #[test]
+    fn install_nat_rules_issues_the_same_commands_in_the_same_order_per_profile() {
+        let plan = SiteAddressing::for_overlay(Ipv4Addr::new(172, 20, 10, 2));
+        let table = "nft add table ip rustynet_vxnat";
+        let post = "nft add chain ip rustynet_vxnat post";
+        let masquerade = "nft add rule ip rustynet_vxnat post oifname rustynet-vx0 masquerade";
+        let pre = "nft add chain ip rustynet_vxnat pre";
+        let dnat = "udp dport 51820-51900 dnat to 10.10.2.2";
+        for (name, random, with_dnat) in [
+            ("port_restricted_cone", false, false),
+            ("symmetric", true, false),
+            ("full_cone", false, true),
+        ] {
+            let runner = mock::MockLeafRunner::default();
+            VxlanSubstrateProvider::install_nat_rules(&runner, "lenovo-1", &plan, &profile(name))
+                .unwrap_or_else(|err| panic!("{name} must install: {err}"));
+            let calls = joined(&runner);
+            assert!(calls[0].ends_with(table), "{name}: {calls:#?}");
+            assert!(calls[1].contains(post), "{name}: {calls:#?}");
+            let expected_masquerade = if random {
+                format!("{masquerade} random")
+            } else {
+                masquerade.to_owned()
+            };
+            assert!(
+                calls[2].ends_with(&expected_masquerade),
+                "{name}: {calls:#?}"
+            );
+            let filter_start = if with_dnat {
+                assert!(calls[3].contains(pre), "{name}: {calls:#?}");
+                assert!(calls[4].ends_with(dnat), "{name}: {calls:#?}");
+                5
+            } else {
+                assert!(
+                    calls
+                        .iter()
+                        .all(|call| !call.contains(pre) && !call.contains(dnat)),
+                    "{name}: only full_cone forwards the WireGuard range: {calls:#?}"
+                );
+                3
+            };
+            // Everything after is the shared filter half, identical for all.
+            assert!(calls.len() > filter_start, "{name}: {calls:#?}");
+            assert!(
+                calls[filter_start..]
+                    .iter()
+                    .all(|call| call.contains("nft add")),
+                "{name}: {calls:#?}"
+            );
+        }
+    }
+
     /// Per-profile rule shape: each of the three shaping profiles installs
     /// exactly the `apply_nat_profile.sh` ruleset, inside the router namespace,
     /// on the vxlan device.
@@ -5762,6 +6017,133 @@ mod tests {
                 "{name}: the transit pool must follow the overlay pool through the router: \
                  {calls:#?}"
             );
+        }
+    }
+
+    /// Every NAT profile gets the same filter chains and counters, after its
+    /// own nat rules, and the exact argv is what was run against a real
+    /// kernel (the namespace reproduction named in the review notes).
+    #[test]
+    fn vxlan_nat_sites_filter_unsolicited_inbound_and_count_what_they_forward() {
+        let expected = [
+            "sudo -n sysctl -qw net.ipv4.conf.all.rp_filter=2",
+            "sudo -n sysctl -qw net.ipv4.conf.default.rp_filter=2",
+            "sudo -n nft add counter ip rustynet_vxnat lan_out",
+            "sudo -n nft add counter ip rustynet_vxnat wan_in",
+            "sudo -n nft add counter ip rustynet_vxnat wan_new_drop",
+            "sudo -n nft add counter ip rustynet_vxnat probe_new_drop",
+            "sudo -n nft add chain ip rustynet_vxnat vxfwd { type filter hook forward priority filter; policy drop; }",
+            "sudo -n nft add rule ip rustynet_vxnat vxfwd iifname rustynet-vxg oifname rustynet-vx0 counter name lan_out accept",
+            "sudo -n nft add rule ip rustynet_vxnat vxfwd iifname rustynet-vx0 oifname rustynet-vxg ct state established,related counter name wan_in accept",
+            "sudo -n nft add rule ip rustynet_vxnat vxfwd iifname rustynet-vx0 oifname rustynet-vxg ct status dnat counter name wan_in accept",
+            "sudo -n nft add rule ip rustynet_vxnat vxfwd counter name wan_new_drop drop",
+            "sudo -n nft add chain ip rustynet_vxnat vxin { type filter hook input priority filter; policy accept; }",
+            "sudo -n nft add rule ip rustynet_vxnat vxin iifname rustynet-vx0 udp sport { 51898, 51899 } ct state new counter name probe_new_drop drop",
+            "sudo -n nft add rule ip rustynet_vxnat vxin iifname rustynet-vx0 ct state new counter name wan_new_drop drop",
+        ];
+        for name in ["port_restricted_cone", "full_cone", "symmetric"] {
+            let runner = route_answer_runner();
+            let runners = runner_map(&[("lenovo-1", &runner)]);
+            let mut handle = provisioned_handle();
+            VxlanSubstrateProvider
+                .apply_nat_profile(
+                    &mut handle,
+                    &site("lenovo-1"),
+                    &profile(name),
+                    &NatModifiers::none(),
+                    &runners,
+                )
+                .unwrap_or_else(|err| panic!("{name} must apply: {err}"));
+            let calls = joined(&runner);
+            let prefix = format!("ip netns exec {VXLAN_ROUTER_NS} ");
+            // Exactly these, in this order, each once, all inside the router
+            // namespace: the generic drop must come after the probe's rule
+            // and after the accepts, or it would shadow them.
+            let seen: Vec<&str> = calls
+                .iter()
+                .filter_map(|call| call.strip_prefix(&prefix))
+                .filter(|call| expected.contains(call))
+                .collect();
+            assert_eq!(seen, expected, "{name}: {calls:#?}");
+            // Nothing else touches a filter chain or a counter.
+            let filter_calls = calls
+                .iter()
+                .filter(|call| {
+                    call.contains(" vxfwd ")
+                        || call.contains(" vxin ")
+                        || call.contains(" counter ")
+                })
+                .count();
+            assert_eq!(filter_calls, expected.len() - 2, "{name}: {calls:#?}");
+            // The filter rules come after the profile's own masquerade rule.
+            let masquerade = calls.iter().position(|call| call.contains(" masquerade"));
+            let first_filter = calls.iter().position(|call| call.contains("add counter"));
+            assert!(masquerade < first_filter, "{name}: {calls:#?}");
+            // No product table is named anywhere.
+            assert!(
+                !calls.iter().any(|call| call.contains("inet rustynet")),
+                "{name}: {calls:#?}"
+            );
+        }
+        // The flat profile builds no router and so no filter chain.
+        let runner = route_answer_runner();
+        let runners = runner_map(&[("lenovo-1", &runner)]);
+        let mut handle = provisioned_handle();
+        VxlanSubstrateProvider
+            .apply_nat_profile(
+                &mut handle,
+                &site("lenovo-1"),
+                &profile("baseline_lan"),
+                &NatModifiers::none(),
+                &runners,
+            )
+            .expect("baseline_lan applies");
+        assert!(
+            !joined(&runner)
+                .iter()
+                .any(|call| call.contains("nft add") || call.contains("rp_filter")),
+            "baseline_lan must not install filter rules"
+        );
+    }
+
+    /// A failed filter rule fails the apply: a site whose NAT translates but
+    /// does not filter is not the profile that was asked for.
+    #[test]
+    fn vxlan_nat_apply_fails_when_a_filter_rule_cannot_be_installed() {
+        let probe = route_answer_runner();
+        let runners = runner_map(&[("lenovo-1", &probe)]);
+        let mut handle = provisioned_handle();
+        VxlanSubstrateProvider
+            .apply_nat_profile(
+                &mut handle,
+                &site("lenovo-1"),
+                &profile("symmetric"),
+                &NatModifiers::none(),
+                &runners,
+            )
+            .expect("symmetric applies");
+        let calls = joined(&probe);
+        for needle in ["rp_filter=2", "add counter", " vxfwd ", " vxin iifname"] {
+            let index = calls
+                .iter()
+                .rposition(|call| call.contains(needle))
+                .unwrap_or_else(|| panic!("no call with {needle}"));
+            let runner = mock::MockLeafRunner {
+                fail_on: vec![index],
+                ..route_answer_runner()
+            };
+            let runners = runner_map(&[("lenovo-1", &runner)]);
+            let mut handle = provisioned_handle();
+            let err = VxlanSubstrateProvider
+                .apply_nat_profile(
+                    &mut handle,
+                    &site("lenovo-1"),
+                    &profile("symmetric"),
+                    &NatModifiers::none(),
+                    &runners,
+                )
+                .expect_err("a failed filter rule must fail the apply");
+            assert!(err.to_string().contains("failed"), "{needle}: {err}");
         }
     }
 

@@ -14,6 +14,7 @@
 pub mod blind_relay_listener;
 #[cfg(feature = "daemon")]
 pub mod hello_limiter_audit;
+pub mod observed_address;
 pub mod rate_limit;
 pub mod session;
 pub mod transport;

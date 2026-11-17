@@ -238,9 +238,16 @@ pub struct GossipNode {
     /// `anchor_gossip_seed_peer_ids`: derived from verified membership
     /// state via `set_revoked_peer_ids`, never from the wire.
     pub revoked_peer_ids: HashSet<[u8; 32]>,
-    /// Last endpoints accepted from each remote source. Read by the
-    /// connect path; the integration test asserts against this.
+    /// Last endpoints accepted from each remote source. Nothing here ever
+    /// expires an entry. Readers: the netcheck status line, the
+    /// revoked-readmit audit, the integration test, and (with peer
+    /// rendezvous on) the puncher, which goes through
+    /// `accepted_endpoints_for_member` so that it also gets the bundle's
+    /// signed timestamp and judges freshness itself at the time of use.
     pub applied_endpoints: HashMap<[u8; 32], Vec<SocketAddr>>,
+    /// The signed timestamp of the bundle each `applied_endpoints` entry
+    /// came from.
+    applied_bundle_timestamp_unix: HashMap<[u8; 32], u64>,
     /// I2: the local node's VERIFIED membership epoch — stamped into
     /// every minted bundle (covered by the signature) and the reference
     /// point for the inbound epoch-skew window. `None` until the first
@@ -305,6 +312,7 @@ impl GossipNode {
             anchor_gossip_seed_peer_ids: HashSet::new(),
             revoked_peer_ids: HashSet::new(),
             applied_endpoints: HashMap::new(),
+            applied_bundle_timestamp_unix: HashMap::new(),
             local_membership_epoch: None,
             gossip_sequence: 0,
             seen_gossip_sequences: SeenSequenceState::new(),
@@ -718,6 +726,8 @@ impl GossipNode {
         let endpoints = crate::peer_gossip::flatten_endpoints(&bundle);
         self.applied_endpoints
             .insert(bundle.source_node_id, endpoints.clone());
+        self.applied_bundle_timestamp_unix
+            .insert(bundle.source_node_id, bundle.timestamp_unix);
         self.accepted_count = self.accepted_count.saturating_add(1);
         log::info!(
             "gossip_accept source={} seq={} candidates={}",
@@ -735,6 +745,47 @@ impl GossipNode {
             },
             sender_id,
         ))
+    }
+
+    /// The newest accepted endpoints of the member `member_node_id`, the
+    /// signed timestamp of the bundle they came from, and whether the member
+    /// is in the revoked set now. `None` when the member has no registered
+    /// gossip identity, or nothing was accepted from it, or the timestamp of
+    /// what was accepted is not known.
+    pub fn accepted_endpoints_for_member(
+        &self,
+        member_node_id: &str,
+    ) -> Option<(&[SocketAddr], u64, bool)> {
+        let peer_id = self.peer_id_by_member_node.get(member_node_id)?;
+        Some((
+            self.applied_endpoints.get(peer_id)?.as_slice(),
+            *self.applied_bundle_timestamp_unix.get(peer_id)?,
+            self.revoked_peer_ids.contains(peer_id),
+        ))
+    }
+
+    /// For tests of the readers: the gossip identity registered for a member.
+    #[cfg(test)]
+    pub fn member_peer_id_for_test(&self, member_node_id: &str) -> Option<[u8; 32]> {
+        self.peer_id_by_member_node.get(member_node_id).copied()
+    }
+
+    /// For tests of the readers: place endpoints as if a bundle signed at
+    /// `bundle_timestamp_unix` had been accepted from a registered member.
+    #[cfg(test)]
+    pub fn set_accepted_endpoints_for_test(
+        &mut self,
+        member_node_id: &str,
+        endpoints: Vec<SocketAddr>,
+        bundle_timestamp_unix: u64,
+    ) -> bool {
+        let Some(peer_id) = self.peer_id_by_member_node.get(member_node_id).copied() else {
+            return false;
+        };
+        self.applied_endpoints.insert(peer_id, endpoints);
+        self.applied_bundle_timestamp_unix
+            .insert(peer_id, bundle_timestamp_unix);
+        true
     }
 
     fn peer_id_for_addr(&self, addr: SocketAddr) -> Option<[u8; 32]> {
@@ -2543,6 +2594,26 @@ mod tests {
         node.ingest_inbound_bundle(None, bundle, &transport, 1_700_000_000)
             .expect("a non-revoked known peer's bundle must be accepted");
         assert!(node.applied_endpoints.contains_key(&sender_id));
+        // The accepted bundle's signed timestamp is kept for a reader that
+        // judges freshness at the time of use, and the revoked set is read
+        // at that time too.
+        node.register_member_peer(
+            "member-sender",
+            sender_id,
+            sender_key.verifying_key(),
+            loopback_bind(),
+        );
+        let no_endpoints: &[SocketAddr] = &[];
+        assert_eq!(
+            node.accepted_endpoints_for_member("member-sender"),
+            Some((no_endpoints, 1_700_000_000, false))
+        );
+        node.revoked_peer_ids.insert(sender_id);
+        assert_eq!(
+            node.accepted_endpoints_for_member("member-sender"),
+            Some((no_endpoints, 1_700_000_000, true))
+        );
+        assert_eq!(node.accepted_endpoints_for_member("member-unknown"), None);
     }
 
     #[test]

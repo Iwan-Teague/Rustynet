@@ -33,8 +33,10 @@ impl OrchestrationStage for LiveExtendedSoakValidationStage {
     }
 
     fn execute(&self, ctx: &mut OrchestrationContext) -> StageOutcome {
-        // The extended soak drives a five-node topology (exit + client +
-        // entry + aux + a second client). A smaller topology cannot exercise
+        // The extended soak drives exit + client + entry + aux plus a second
+        // client, and the second client is the `extra` node if there is one,
+        // else the aux node: four nodes suffice (katana-xnet-1460 passed with
+        // exactly client, exit, entry, aux). A smaller topology cannot exercise
         // it — skip rather than fail-closed, matching the two_hop /
         // enrollment-restart incomplete-topology skips. With all roles
         // present, any error below remains a hard fail.
@@ -58,7 +60,9 @@ impl OrchestrationStage for LiveExtendedSoakValidationStage {
         let complete = missing.is_empty();
         if !complete {
             return StageOutcome::Skipped(format!(
-                "the extended soak needs a five-node topology and this run is missing: {}",
+                "the extended soak needs exit, client, entry and aux nodes (the aux node \
+                 doubles as the second client unless an extra node is present) and this run \
+                 is missing: {}",
                 missing.join("; ")
             ));
         }
@@ -448,7 +452,7 @@ fn run_extended_soak(ctx: &OrchestrationContext) -> Result<(), String> {
     )
 }
 
-/// The soak always drives the full five-node topology, so its reboot-recovery
+/// The soak always drives its full topology (four or five nodes), so its reboot-recovery
 /// substep REQUIRES the nested two-hop sub-checks: the binary then refuses an
 /// incomplete two-hop topology up front and can only report them `pass` or
 /// `fail`. Without the declaration a dropped entry / second-client argument
@@ -1080,6 +1084,10 @@ mod tests {
             !reason.contains("the topology lacks the second client"),
             "the old generic text must be gone: {reason}"
         );
+        // Four nodes suffice (aux doubles as the second client): the skip
+        // must not send an operator looking for a fifth guest.
+        assert!(!reason.contains("five-node"), "{reason}");
+        assert!(reason.contains("doubles as the second client"), "{reason}");
     }
 
     #[test]

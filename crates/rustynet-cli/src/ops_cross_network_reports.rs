@@ -297,7 +297,6 @@ pub struct ValidateCrossNetworkNatMatrixConfig {
     pub required_nat_profiles: Vec<String>,
     pub max_evidence_age_seconds: u64,
     pub expected_git_commit: Option<String>,
-    pub require_pass_status: bool,
     pub output: Option<PathBuf>,
 }
 
@@ -368,6 +367,14 @@ struct ReportRecord {
     nat_profile: String,
     impairment_profile: String,
     status: String,
+    /// The run nonce of the report's NAT witness, when it carries one.
+    nat_run_nonce: Option<String>,
+    /// True when this report passed every per-report check the loader ran:
+    /// the report validator (which includes the NAT witness judge for a pass),
+    /// the expected git commit and the pass status. `validate_matrix` counts
+    /// only judged records, so the property no longer rests on a caller failing
+    /// on the loader's errors.
+    judged: bool,
 }
 
 fn report_spec_by_suite(suite: &str) -> Option<&'static CrossNetworkReportSpec> {
@@ -1862,6 +1869,14 @@ fn validate_report_payload(
 
     let failure_summary = typed.failure_summary.clone().unwrap_or_default();
     if status == CHECK_PASS {
+        // A pass under a NAT label needs the judged witness of that NAT. The
+        // label alone was accepted before, whatever the lab had applied.
+        if let Some(network_context) = typed.network_context.as_ref() {
+            problems.extend(crate::ops_cross_network_nat_witness::nat_witness_problems(
+                spec.suite,
+                network_context,
+            ));
+        }
         if let Some(check_map) = checks {
             let failing = spec
                 .required_checks
@@ -2414,12 +2429,8 @@ pub fn validate_cross_network_remote_exit_readiness(
     );
 
     let matrix_paths = collect_matrix_paths(&[], Some(artifact_dir.to_path_buf()))?;
-    let (records, matrix_errors) = discover_matrix_records(
-        &matrix_paths,
-        max_evidence_age_seconds,
-        expected_git_commit,
-        true,
-    );
+    let (records, matrix_errors) =
+        discover_matrix_records(&matrix_paths, max_evidence_age_seconds, expected_git_commit);
     errors.extend(matrix_errors);
 
     let normalized_profiles = normalize_required_nat_profiles(required_nat_profiles);
@@ -2432,11 +2443,13 @@ pub fn validate_cross_network_remote_exit_readiness(
     }
 }
 
+/// Reads the matrix records from report files. A report that does not pass
+/// every per-report check still yields a record (so the matrix can say what it
+/// saw) but an unjudged one, and its problems are in the returned errors.
 fn discover_matrix_records(
     report_paths: &[PathBuf],
     max_evidence_age_seconds: u64,
     expected_git_commit: Option<&str>,
-    require_pass_status: bool,
 ) -> (Vec<ReportRecord>, Vec<String>) {
     let known_suites = REPORT_SPECS
         .iter()
@@ -2467,6 +2480,7 @@ fn discover_matrix_records(
             continue;
         }
 
+        let errors_before = errors.len();
         errors.extend(validate_report_payload(
             path,
             &payload,
@@ -2494,7 +2508,7 @@ fn discover_matrix_records(
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_owned();
-        if require_pass_status && status != CHECK_PASS {
+        if status != CHECK_PASS {
             errors.push(format!(
                 "{}: status must be 'pass' for matrix validation",
                 path.display()
@@ -2535,12 +2549,19 @@ fn discover_matrix_records(
             nat_profile: nat_profile.unwrap_or_default(),
             impairment_profile: impairment_profile.unwrap_or_default(),
             status,
+            nat_run_nonce: crate::ops_cross_network_nat_witness::nat_witness_run_nonce(
+                network_context,
+            ),
+            judged: errors.len() == errors_before,
         });
     }
 
     (records, errors)
 }
 
+/// A cell is filled only by a JUDGED record whose report passed: a record whose
+/// report failed the validator or the NAT witness judge, or whose status is not
+/// pass, never counts, whatever the caller does with the loader's errors.
 fn validate_matrix(records: &[ReportRecord], required_nat_profiles: &[String]) -> Vec<String> {
     let mut errors = Vec::new();
     if required_nat_profiles.is_empty() {
@@ -2550,15 +2571,33 @@ fn validate_matrix(records: &[ReportRecord], required_nat_profiles: &[String]) -
 
     for spec in REPORT_SPECS {
         for profile in required_nat_profiles {
-            let found = records
-                .iter()
-                .any(|record| record.suite == spec.suite && record.nat_profile == *profile);
+            let found = records.iter().any(|record| {
+                record.judged
+                    && record.status == CHECK_PASS
+                    && record.suite == spec.suite
+                    && record.nat_profile == *profile
+            });
             if !found {
                 errors.push(format!(
                     "missing matrix evidence: suite={} nat_profile={}",
                     spec.suite, profile
                 ));
             }
+        }
+    }
+
+    // One witness fills one cell: a witness is collected per stage and
+    // profile, so two reports with one run nonce are one piece of evidence
+    // offered twice.
+    let mut seen_nonces = HashSet::new();
+    for record in records {
+        if let Some(nonce) = record.nat_run_nonce.as_deref()
+            && !seen_nonces.insert(nonce)
+        {
+            errors.push(format!(
+                "{}: NAT witness run_nonce is also carried by another report; one witness cannot fill two matrix cells",
+                record.path.display()
+            ));
         }
     }
 
@@ -2923,7 +2962,6 @@ pub fn execute_ops_validate_cross_network_nat_matrix(
         &report_paths,
         config.max_evidence_age_seconds,
         expected_git_commit.as_deref(),
-        config.require_pass_status,
     );
     errors.extend(validate_matrix(&records, &required_nat_profiles));
 
@@ -3467,6 +3505,258 @@ mod tests {
             )
         })?;
         Ok(report_path)
+    }
+
+    /// The offline form of "a run where the NAT was not applied": a valid
+    /// baseline report whose label alone is changed must be rejected under
+    /// every other label, for every suite.
+    #[test]
+    fn validate_report_payload_rejects_a_relabelled_baseline_pass_report() {
+        let temp_dir = TempDir::create().expect("temp dir");
+        for spec in REPORT_SPECS {
+            let report_path = temp_dir.path().join(spec.filename);
+            let mut payload =
+                report_payload_for_test(spec, temp_dir.path(), CHECK_PASS).expect("test payload");
+            let now = Some(unix_now());
+            assert_eq!(
+                validate_report_payload(&report_path, &payload, Some(60), now),
+                Vec::<String>::new(),
+                "{}: the baseline fixture must be valid",
+                spec.suite
+            );
+            for profile in [
+                "full_cone",
+                "port_restricted_cone",
+                "symmetric",
+                "double_nat_cgnat",
+                "made_up",
+            ] {
+                payload["network_context"]["nat_profile"] = json!(profile);
+                let errors = validate_report_payload(&report_path, &payload, Some(60), now);
+                assert!(
+                    errors.iter().any(|entry| entry.contains("nat_profile")),
+                    "{} relabelled {profile} was accepted: {errors:?}",
+                    spec.suite
+                );
+                // A fail report states no NAT claim that needs a witness.
+                payload["status"] = json!(CHECK_FAIL);
+                payload["failure_summary"] = json!("did not connect");
+                let errors = validate_report_payload(&report_path, &payload, Some(60), now);
+                assert!(
+                    !errors.iter().any(|entry| entry.contains("nat_profile")),
+                    "{errors:?}"
+                );
+                payload["status"] = json!(CHECK_PASS);
+                payload["failure_summary"] = json!("");
+            }
+        }
+    }
+
+    #[test]
+    fn validate_report_payload_accepts_a_nat_label_only_with_its_judged_witness() {
+        use crate::ops_cross_network_nat_witness::tests::good;
+        let temp_dir = TempDir::create().expect("temp dir");
+        let spec =
+            report_spec_by_suite("cross_network_direct_remote_exit").expect("direct spec exists");
+        let report_path = temp_dir.path().join(spec.filename);
+        let mut payload =
+            report_payload_for_test(spec, temp_dir.path(), CHECK_PASS).expect("test payload");
+        let now = Some(unix_now());
+        payload["network_context"]["nat_profile"] = json!("full_cone");
+        payload["network_context"]["nat_enforcement"] = good("full_cone");
+        assert_eq!(
+            validate_report_payload(&report_path, &payload, Some(60), now),
+            Vec::<String>::new()
+        );
+        // The witness of another profile under this label.
+        payload["network_context"]["nat_enforcement"] = good("port_restricted_cone");
+        assert!(!validate_report_payload(&report_path, &payload, Some(60), now).is_empty());
+        // One falsified observation: the site was seen from its LAN address.
+        let mut witness = good("full_cone");
+        witness["sites"][0]["probe_applied"]["observations"][0]["seen_src_addr"] =
+            json!("10.1.11.2");
+        payload["network_context"]["nat_enforcement"] = witness;
+        let errors = validate_report_payload(&report_path, &payload, Some(60), now);
+        assert!(
+            errors.iter().any(|entry| entry.contains("B behaviour")),
+            "{errors:?}"
+        );
+    }
+
+    /// The matrix itself must not count a record whose report failed the judge,
+    /// whatever a caller does with the loader's errors (design v0.3 4.1: a
+    /// record counts toward a cell only if its report passed the judge in the
+    /// same validation run). Before, only the two callers' habit of failing on
+    /// the loader's errors kept such a record out of a cell.
+    #[test]
+    fn validate_matrix_does_not_count_a_record_whose_report_failed_the_judge() {
+        let temp_dir = TempDir::create().expect("temp dir");
+        let spec =
+            report_spec_by_suite("cross_network_direct_remote_exit").expect("direct spec exists");
+        let mut payload =
+            report_payload_for_test(spec, temp_dir.path(), CHECK_PASS).expect("test payload");
+        // A pass under a NAT label with no witness: the judge refuses it.
+        payload["network_context"]["nat_profile"] = json!("full_cone");
+        let path = temp_dir.path().join(spec.filename);
+        fs::write(
+            &path,
+            serde_json::to_string_pretty(&payload).expect("render"),
+        )
+        .expect("write report");
+        let (records, loader_errors) = discover_matrix_records(&[path], 60, None);
+        assert!(
+            !loader_errors.is_empty(),
+            "the loader must report the unjudged pass"
+        );
+        assert_eq!(records.len(), 1);
+        // A caller that drops the loader's errors still gets no counted cell.
+        let errors = validate_matrix(&records, &["full_cone".to_owned()]);
+        assert!(
+            errors.iter().any(|entry| entry.contains(
+                "missing matrix evidence: suite=cross_network_direct_remote_exit nat_profile=full_cone"
+            )),
+            "{errors:?}"
+        );
+    }
+
+    /// A record whose report did not pass is not matrix evidence, whatever the
+    /// caller asked the loader to accept.
+    #[test]
+    fn validate_matrix_does_not_count_a_record_whose_status_is_not_pass() {
+        let profiles = vec!["baseline_lan".to_owned()];
+        let records: Vec<ReportRecord> = REPORT_SPECS
+            .iter()
+            .map(|spec| ReportRecord {
+                path: PathBuf::from(format!("{}.json", spec.suite)),
+                suite: spec.suite.to_owned(),
+                nat_profile: "baseline_lan".to_owned(),
+                impairment_profile: "none".to_owned(),
+                status: CHECK_FAIL.to_owned(),
+                nat_run_nonce: None,
+                judged: true,
+            })
+            .collect();
+        let errors = validate_matrix(&records, &profiles);
+        assert_eq!(errors.len(), REPORT_SPECS.len(), "{errors:?}");
+        assert!(
+            errors
+                .iter()
+                .all(|entry| entry.starts_with("missing matrix evidence")),
+            "{errors:?}"
+        );
+    }
+
+    /// The CLI entry point has no "accept a failed report" mode any more: a
+    /// report that did not pass is an error and never fills its matrix cell.
+    #[test]
+    fn nat_matrix_command_refuses_a_failed_report_and_does_not_count_it() {
+        let temp_dir = TempDir::create().expect("temp dir");
+        let spec =
+            report_spec_by_suite("cross_network_direct_remote_exit").expect("direct spec exists");
+        let mut payload =
+            report_payload_for_test(spec, temp_dir.path(), CHECK_FAIL).expect("test payload");
+        payload["network_context"]["nat_profile"] = json!("baseline_lan");
+        let path = temp_dir.path().join(spec.filename);
+        fs::write(
+            &path,
+            serde_json::to_string_pretty(&payload).expect("render"),
+        )
+        .expect("write report");
+        let error =
+            execute_ops_validate_cross_network_nat_matrix(ValidateCrossNetworkNatMatrixConfig {
+                reports: vec![path],
+                artifact_dir: None,
+                required_nat_profiles: vec!["baseline_lan".to_owned()],
+                max_evidence_age_seconds: 60,
+                expected_git_commit: None,
+                output: None,
+            })
+            .expect_err("a failed report must fail the NAT matrix command");
+        assert!(
+            error.contains("status must be 'pass' for matrix validation"),
+            "{error}"
+        );
+        assert!(
+            error.contains(
+                "missing matrix evidence: suite=cross_network_direct_remote_exit nat_profile=baseline_lan"
+            ),
+            "the failed report must not fill its cell: {error}"
+        );
+    }
+
+    #[test]
+    fn validate_matrix_rejects_one_nat_witness_offered_for_two_cells() {
+        let profiles = vec!["baseline_lan".to_owned()];
+        let record = |suite: &str, nonce: Option<&str>| ReportRecord {
+            path: PathBuf::from(format!("{suite}.json")),
+            suite: suite.to_owned(),
+            nat_profile: "baseline_lan".to_owned(),
+            impairment_profile: "none".to_owned(),
+            status: CHECK_PASS.to_owned(),
+            nat_run_nonce: nonce.map(str::to_owned),
+            judged: true,
+        };
+        let records = |nonces: &[Option<&str>]| -> Vec<ReportRecord> {
+            REPORT_SPECS
+                .iter()
+                .zip(nonces.iter().cycle())
+                .map(|(spec, nonce)| record(spec.suite, *nonce))
+                .collect()
+        };
+        // No witness anywhere (today's baseline) and all-distinct nonces pass.
+        assert_eq!(
+            validate_matrix(&records(&[None]), &profiles),
+            Vec::<String>::new()
+        );
+        let distinct = ["a", "b", "c", "d", "e", "f", "g", "h"].map(Some);
+        assert_eq!(
+            validate_matrix(&records(&distinct), &profiles),
+            Vec::<String>::new()
+        );
+        let errors = validate_matrix(&records(&[Some("a"), None, Some("a")]), &profiles);
+        assert!(
+            errors
+                .iter()
+                .any(|entry| entry.contains("one witness cannot fill two matrix cells")),
+            "{errors:?}"
+        );
+    }
+
+    /// The same rule from report files on disk, through the loader the
+    /// readiness and matrix commands use.
+    #[test]
+    fn matrix_records_carry_the_witness_nonce_from_the_report_files() {
+        use crate::ops_cross_network_nat_witness::tests::good;
+        let temp_dir = TempDir::create().expect("temp dir");
+        let mut paths = Vec::new();
+        for suite in [
+            "cross_network_direct_remote_exit",
+            "cross_network_remote_exit_soak",
+        ] {
+            let spec = report_spec_by_suite(suite).expect("spec exists");
+            let mut payload =
+                report_payload_for_test(spec, temp_dir.path(), CHECK_PASS).expect("test payload");
+            payload["network_context"]["nat_profile"] = json!("full_cone");
+            payload["network_context"]["nat_enforcement"] = good("full_cone");
+            let path = temp_dir.path().join(spec.filename);
+            fs::write(
+                &path,
+                serde_json::to_string_pretty(&payload).expect("render"),
+            )
+            .expect("write report");
+            paths.push(path);
+        }
+        let (records, errors) = discover_matrix_records(&paths, 60, None);
+        assert_eq!(errors, Vec::<String>::new());
+        assert_eq!(records.len(), 2);
+        assert!(records.iter().all(|record| record.nat_run_nonce.is_some()));
+        let errors = validate_matrix(&records, &["full_cone".to_owned()]);
+        assert!(
+            errors
+                .iter()
+                .any(|entry| entry.contains("one witness cannot fill two matrix cells")),
+            "{errors:?}"
+        );
     }
 
     #[test]

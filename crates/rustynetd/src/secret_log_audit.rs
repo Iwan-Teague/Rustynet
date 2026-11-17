@@ -623,6 +623,7 @@ const FORBIDDEN_DEBUG_SECRET_TYPES: &[&str] = &[
     // rustynetd
     "EnrollmentToken", // crates/rustynetd/src/enrollment_token.rs:104 — bearer token_id+tag, zeroizing Drop :123
     "ConsumedTokenLedger", // crates/rustynetd/src/enrollment_token.rs:363 — keys are consumed token ids (bearer halves)
+    "ConsumedPullTokens", // crates/rustynetd/src/bundle_pull_token.rs — keys are consumed bundle-pull token ids; NO Debug today, listed to guard forward (no reviewed impl)
     "LocalRelaySessionTokenIssuer", // crates/rustynetd/src/relay_client.rs:113 — holds Arc<SigningKey> :114; NO Debug today, listed to guard forward (no reviewed impl)
     // rustynet-cli (vm_lab scenario provisioning)
     "RelayTokenFile", // crates/rustynet-cli/src/vm_lab/orchestrator/stage/cross_network/scenario/provisioning.rs:1486 — name+base64 payload of an issued relay session token (bearer material); NO Debug (deliberately), listed to guard forward (no reviewed impl)
@@ -652,6 +653,7 @@ const FORBIDDEN_DISPLAY_SECRET_TYPES: &[&str] = &[
     // rustynetd
     "EnrollmentToken",              // crates/rustynetd/src/enrollment_token.rs:104
     "ConsumedTokenLedger",          // crates/rustynetd/src/enrollment_token.rs:363
+    "ConsumedPullTokens",           // crates/rustynetd/src/bundle_pull_token.rs
     "LocalRelaySessionTokenIssuer", // crates/rustynetd/src/relay_client.rs:113
     // rustynet-control
     "TokenClaims",             // crates/rustynet-control/src/lib.rs:108
@@ -801,6 +803,11 @@ const REVIEWED_REDACTING_DISPLAY_IMPLS: &[(&str, &str, &str, &str)] = &[];
 /// vocabulary declaration under the audited roots is absent from ALL of:
 /// the forbidden lists, the reviewed-redacting registries, or this table.
 const REVIEWED_SECRET_VOCABULARY_TYPE_EXEMPTIONS: &[(&str, &str, &str)] = &[
+    (
+        "RelayTokenReading",
+        "crates/rustynet-cli/src/vm_lab/orchestrator/stage/cross_network/scenario/remote_exit_soak.rs",
+        "per-sample relay-token COUNT, timestamp offset and flags parsed from the status line; holds no token bytes",
+    ),
     (
         "SigningPassphraseHostProfile",
         "crates/rustynet-cli/src/main.rs",
@@ -960,6 +967,16 @@ const REVIEWED_SECRET_VOCABULARY_TYPE_EXEMPTIONS: &[(&str, &str, &str)] = &[
         "EnrollmentTokenError",
         "crates/rustynetd/src/enrollment_token.rs",
         "error enum carrying status text",
+    ),
+    (
+        "PullTokenRefusal",
+        "crates/rustynetd/src/bundle_pull_token.rs",
+        "fieldless enum of refusal REASONS; carries no token or key bytes",
+    ),
+    (
+        "PullTokenMintError",
+        "crates/rustynetd/src/bundle_pull_token.rs",
+        "fieldless error enum (random source unavailable)",
     ),
     (
         "TokenInspection",

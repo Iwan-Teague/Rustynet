@@ -101,7 +101,10 @@ fn classify_local_error(message: &str) -> ExitCode {
 }
 
 fn run() -> Result<String, String> {
-    let args = env::args().skip(1).collect::<Vec<_>>();
+    run_with_args(env::args().skip(1).collect::<Vec<_>>())
+}
+
+fn run_with_args(args: Vec<String>) -> Result<String, String> {
     match args.as_slice() {
         [scope, action, rest @ ..] if scope == "trust" && action == "keygen" => {
             let parser = OptionParser::parse(rest)?;
@@ -130,6 +133,10 @@ fn run() -> Result<String, String> {
                 parser.parse_u64_or_default("--nonce", generate_nonce())?,
             )
         }
+        [scope, action, rest @ ..] if scope == "anchor" && action == "mint-pull-token" => {
+            let parser = OptionParser::parse(rest)?;
+            anchor_mint_pull_token(parser.optional_path("--key-path")?)
+        }
         [only] if only == "status" => execute_status(),
         [scope, action] if scope == "role" && (action == "status" || action == "show") => {
             execute_role_status()
@@ -141,7 +148,7 @@ fn run() -> Result<String, String> {
         }
         [scope, action] if scope == "state" && action == "refresh" => execute_state_refresh(),
         _ => Err(
-            "usage: rustynet <status|trust <keygen|export-verifier-key|issue>|role <status|list|set <preset>>|state refresh> [options]"
+            "usage: rustynet <status|trust <keygen|export-verifier-key|issue>|anchor mint-pull-token|role <status|list|set <preset>>|state refresh> [options]"
                 .to_owned(),
         ),
     }
@@ -182,6 +189,20 @@ impl<'a> OptionParser<'a> {
 
     fn required_path(&self, key: &str) -> Result<PathBuf, String> {
         self.required_value(key).map(PathBuf::from)
+    }
+
+    /// Like [`Self::required_path`] but returns `None` when the option
+    /// is absent (the caller supplies its platform default).
+    fn optional_path(&self, key: &str) -> Result<Option<PathBuf>, String> {
+        for index in 0..self.args.len() {
+            if self.args[index] == key {
+                if index + 1 >= self.args.len() || self.args[index + 1].starts_with("--") {
+                    return Err(format!("missing value for option {key}"));
+                }
+                return Ok(Some(PathBuf::from(self.args[index + 1].clone())));
+            }
+        }
+        Ok(None)
     }
 
     fn required_value(&self, key: &str) -> Result<String, String> {
@@ -430,6 +451,35 @@ fn daemon_pipe_path() -> PathBuf {
         |_| PathBuf::from(DEFAULT_WINDOWS_DAEMON_PIPE_PATH),
         PathBuf::from,
     )
+}
+
+/// Installed path of the anchor bundle-pull pull-token key file on a
+/// Windows anchor (mirrors the daemon service config reviewed in the
+/// vm_lab Windows exercise).
+const DEFAULT_WINDOWS_ANCHOR_BUNDLE_PULL_TOKEN_PATH: &str =
+    r"C:\ProgramData\RustyNet\config\anchor-bundle-pull.token";
+
+/// `rustynet anchor mint-pull-token [--key-path <path>]`: mint one
+/// single-use bundle-pull pull token from the key file at `key_path`
+/// (default [`DEFAULT_WINDOWS_ANCHOR_BUNDLE_PULL_TOKEN_PATH`]) and
+/// print it. This is the Windows trust-CLI counterpart of `main.rs`'s
+/// `AnchorCommand::MintPullToken` — the full Unix-oriented CLI does not
+/// build on Windows, so the lab clients that mint on a Windows anchor
+/// go through this binary; the loader and the mint function are the
+/// daemon's own (`rustynetd::daemon::load_anchor_bundle_pull_token`,
+/// `rustynetd::bundle_pull_token::mint_pull_token`).
+fn anchor_mint_pull_token(key_path: Option<PathBuf>) -> Result<String, String> {
+    let key_path =
+        key_path.unwrap_or_else(|| PathBuf::from(DEFAULT_WINDOWS_ANCHOR_BUNDLE_PULL_TOKEN_PATH));
+    // The key file is readable by the service account and admins only,
+    // so this verb works for exactly those. The loader is the daemon's
+    // own (regular file, no symlink, size and shape rules).
+    let key = Zeroizing::new(
+        rustynetd::daemon::load_anchor_bundle_pull_token(&key_path)
+            .map_err(|err| format!("anchor mint-pull-token: {err}"))?,
+    );
+    rustynetd::bundle_pull_token::mint_pull_token(key.as_bytes(), unix_now())
+        .map_err(|_| "anchor mint-pull-token: the kernel random source is unavailable".to_owned())
 }
 
 /// Send one daemon-control command over the Windows named pipe. This is
@@ -791,5 +841,105 @@ mod tests {
                 PathBuf::from(DEFAULT_WINDOWS_DAEMON_PIPE_PATH)
             );
         }
+    }
+
+    // ----- anchor mint-pull-token -----
+
+    fn write_key_file(dir: &tempfile::TempDir, contents: &[u8]) -> PathBuf {
+        let path = dir.path().join("anchor-bundle-pull.token");
+        std::fs::write(&path, contents).expect("write key file");
+        path
+    }
+
+    #[test]
+    fn anchor_mint_pull_token_mints_a_well_shaped_v1_token_from_the_key_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let key_path = write_key_file(
+            &dir,
+            b"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        );
+        let token = anchor_mint_pull_token(Some(key_path)).expect("mint succeeds");
+        let fields: Vec<&str> = token.trim_end().split('.').collect();
+        assert_eq!(fields.len(), 5, "token shape: {token}");
+        assert_eq!(fields[0], "v1");
+        assert_eq!(fields[1].len(), 32);
+        assert!(
+            fields[1]
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        );
+        assert!(
+            (1..=20).contains(&fields[2].len()) && fields[2].bytes().all(|b| b.is_ascii_digit()),
+            "issued: {token}"
+        );
+        assert!(
+            (1..=20).contains(&fields[3].len()) && fields[3].bytes().all(|b| b.is_ascii_digit()),
+            "expires: {token}"
+        );
+        assert_eq!(fields[4].len(), 64);
+        assert!(
+            fields[4]
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        );
+    }
+
+    #[test]
+    fn anchor_mint_pull_token_errors_name_the_verb_on_a_missing_key_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let err = anchor_mint_pull_token(Some(dir.path().join("absent.token")))
+            .expect_err("missing key must fail");
+        assert!(
+            err.contains("anchor mint-pull-token:"),
+            "error names the verb: {err}"
+        );
+    }
+
+    #[test]
+    fn anchor_mint_pull_token_rejects_a_short_key_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let key_path = write_key_file(&dir, b"tooshort");
+        let err = anchor_mint_pull_token(Some(key_path)).expect_err("short key must fail");
+        assert!(
+            err.contains("anchor mint-pull-token:"),
+            "error names the verb: {err}"
+        );
+    }
+
+    #[test]
+    fn anchor_mint_pull_token_verb_arm_parses_and_mints() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let key_path = write_key_file(&dir, &[b'a'; 64]);
+        // run_with_args receives argv WITHOUT argv[0] (run() skips it).
+        let args: Vec<String> = vec![
+            "anchor".to_owned(),
+            "mint-pull-token".to_owned(),
+            "--key-path".to_owned(),
+            key_path.to_string_lossy().into_owned(),
+        ];
+        let out = run_with_args(args).expect("the verb arm mints");
+        assert!(out.starts_with("v1."), "minted: {out}");
+    }
+
+    #[test]
+    fn anchor_mint_pull_token_verb_arm_defaults_when_key_path_absent() {
+        // No --key-path: optional_path returns None (the caller then
+        // applies the installed Windows default path; on Linux tests the
+        // default is never read, we only assert the parser shape).
+        let parser = OptionParser::parse(&[]).expect("empty args parse");
+        let key_path = parser
+            .optional_path("--key-path")
+            .expect("absent option is None, not an error");
+        assert!(key_path.is_none());
+    }
+
+    #[test]
+    fn usage_error_lists_the_anchor_mint_verb() {
+        let err = run_with_args(vec!["nonsense".to_owned()])
+            .expect_err("unknown argv falls through to usage");
+        assert!(
+            err.contains("anchor mint-pull-token"),
+            "usage lists the verb: {err}"
+        );
     }
 }

@@ -1065,6 +1065,19 @@ impl KillStageObservation {
     }
 }
 
+/// The two fault modes each prove one stage index, and the orchestrator runs
+/// the bin once per mode as two separate stages (`chaos_daemon_fault` for
+/// kill, `chaos_daemon_sigstop_sigcont` for SIGSTOP/SIGCONT). For a stage
+/// index that one of those modes implements, return that orchestrator stage
+/// and the `--fault-mode` value; `None` for indices no mode implements.
+fn sibling_mode_for_index(idx: usize) -> Option<(&'static str, &'static str)> {
+    match idx {
+        0 => Some(("chaos_daemon_fault", "kill")),
+        2 => Some(("chaos_daemon_sigstop_sigcont", "sigstop-cont")),
+        _ => None,
+    }
+}
+
 fn render_live_report(config: &Config, observation: &KillStageObservation) -> Value {
     // The implemented stage index depends on the fault mode: kill mode proves
     // stages[0] (chaos_daemon_kill_during_reconcile), SIGSTOP/SIGCONT mode
@@ -1131,7 +1144,7 @@ fn render_live_report(config: &Config, observation: &KillStageObservation) -> Va
                 }
                 implemented
             } else {
-                json!({
+                let mut skipped = json!({
                     "name": stage.name,
                     "status": "skipped",
                     "fault": stage.fault,
@@ -1140,7 +1153,19 @@ fn render_live_report(config: &Config, observation: &KillStageObservation) -> Va
                     "measured_recovery_secs": null,
                     "plaintext_leak_check": "not-run",
                     "summary": "not implemented in this daemon-fault live slice",
-                })
+                });
+                if let Some((sibling_stage, sibling_mode)) = sibling_mode_for_index(idx) {
+                    // Implemented, just not by this invocation: say which
+                    // orchestrator stage runs it instead of calling it
+                    // unimplemented. The status stays "skipped" because THIS
+                    // report holds no evidence for it.
+                    skipped["summary"] = json!(format!(
+                        "not run by this invocation; the orchestrator stage {sibling_stage} \
+                         runs it (this bin with --fault-mode {sibling_mode})"
+                    ));
+                    skipped["covered_by_stage"] = json!(sibling_stage);
+                }
+                skipped
             }
         })
         .collect::<Vec<_>>();
@@ -1340,6 +1365,26 @@ mod tests {
         assert_eq!(stages[1]["status"], "skipped");
         assert_eq!(stages[2]["status"], "skipped");
         assert_eq!(stages[3]["status"], "skipped");
+        // The SIGSTOP/SIGCONT stage is implemented by the sibling stage, not
+        // missing; the oom and helper-socket stages really are missing.
+        assert_eq!(
+            stages[2]["covered_by_stage"],
+            "chaos_daemon_sigstop_sigcont"
+        );
+        assert!(
+            stages[2]["summary"]
+                .as_str()
+                .is_some_and(|s| s.contains("--fault-mode sigstop-cont")),
+            "{}",
+            stages[2]["summary"]
+        );
+        for idx in [1, 3] {
+            assert!(stages[idx].get("covered_by_stage").is_none());
+            assert_eq!(
+                stages[idx]["summary"],
+                "not implemented in this daemon-fault live slice"
+            );
+        }
     }
 
     #[test]
@@ -1484,6 +1529,9 @@ mod tests {
         assert_eq!(stages[0]["status"], "skipped");
         assert_eq!(stages[1]["status"], "skipped");
         assert_eq!(stages[3]["status"], "skipped");
+        assert_eq!(stages[0]["covered_by_stage"], "chaos_daemon_fault");
+        assert!(stages[1].get("covered_by_stage").is_none());
+        assert!(stages[3].get("covered_by_stage").is_none());
     }
 
     #[test]

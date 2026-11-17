@@ -9038,6 +9038,12 @@ pub struct Phase10Controller<B: TunnelBackend, S: DataplaneSystem> {
     advertised_lan_routes: HashMap<NodeId, BTreeSet<String>>,
     lan_route_acl: HashMap<(String, String), bool>,
     managed_peers: BTreeMap<NodeId, ManagedPeer>,
+    /// The peers the apply pass now in flight added to `managed_peers`
+    /// (`Some` from the start of the peer stage until the pass commits or is
+    /// rolled back). The rollback of a failed pass removes exactly these.
+    /// `None` means no pass is in flight, so a rollback is unwinding a
+    /// committed generation and removes every managed peer.
+    peers_added_by_open_pass: Option<Vec<NodeId>>,
     /// The relay control addresses currently declared to the system and, when
     /// a generation is applied, pinned (see `set_relay_control_endpoints`).
     relay_control_endpoints: BTreeSet<IpAddr>,
@@ -9057,6 +9063,14 @@ pub struct Phase10Controller<B: TunnelBackend, S: DataplaneSystem> {
     pub relay_stability_window_ms: u64,
     /// Membership directory used to gate peer provisioning and ACL evaluation.
     membership: MembershipDirectory,
+    /// A revoked peer was removed from the backend and from `managed_peers`
+    /// but the route refresh that has to drop its endpoint pin did not
+    /// succeed. The peer is out of `managed_peers`, so no later sweep can see
+    /// it again: this flag is the debt that makes the next sweep retry the
+    /// refresh. Set by `apply_revocation`; cleared by the next refresh that
+    /// succeeds, whoever runs it (a refresh rebuilds the pins for the whole
+    /// managed set).
+    peer_route_refresh_owed: bool,
     /// Test-only fault injection: when set, `apply_revocation` fails the way a
     /// backend/system teardown error would, so callers' fail-closed handling
     /// of a revocation teardown failure is exercisable in tests. Never
@@ -9103,6 +9117,7 @@ impl<B: TunnelBackend, S: DataplaneSystem> Phase10Controller<B, S> {
             advertised_lan_routes: HashMap::new(),
             lan_route_acl: HashMap::new(),
             managed_peers: BTreeMap::new(),
+            peers_added_by_open_pass: None,
             active_stages: Vec::new(),
             firewalld_zone_residue_probe_pending: true,
             current_routes: Vec::new(),
@@ -9112,6 +9127,7 @@ impl<B: TunnelBackend, S: DataplaneSystem> Phase10Controller<B, S> {
             direct_stability_window_ms: 3_000,
             relay_stability_window_ms: 5_000,
             membership,
+            peer_route_refresh_owed: false,
             #[cfg(test)]
             fail_revocation_teardown_for_test: false,
         }
@@ -9438,6 +9454,7 @@ impl<B: TunnelBackend, S: DataplaneSystem> Phase10Controller<B, S> {
         }
         self.current_nat_posture = next_nat_posture;
 
+        self.peers_added_by_open_pass = None;
         self.active_stages = applied_stages;
         self.generation = self.generation.saturating_add(1);
         self.last_safe_generation = self.generation;
@@ -9534,9 +9551,41 @@ impl<B: TunnelBackend, S: DataplaneSystem> Phase10Controller<B, S> {
         mesh_cidr: &str,
         applied_stages: &mut Vec<StageMarker>,
     ) -> Result<(), Phase10Error> {
+        let mut added_by_this_pass = Vec::new();
+        self.peers_added_by_open_pass = Some(Vec::new());
+        // A peer the new assignment no longer names must not stay configured
+        // (X87 R0b). Configuring is additive on every backend, so without
+        // this a peer dropped from the assignment (an ACL narrowed, a node
+        // moved out of this node's view) kept its tunnel until the daemon
+        // restarted. Removal comes first and is not undone if a later stage
+        // fails: taking access away is the safe direction, and the peers a
+        // failed pass leaves behind are then at most the old set, never a
+        // peer the verified assignment has already dropped.
+        let dropped: Vec<NodeId> = self
+            .managed_peers
+            .keys()
+            .filter(|node_id| !peers.iter().any(|peer| &peer.node_id == *node_id))
+            .cloned()
+            .collect();
+        for node_id in dropped {
+            if let Err(err) = self.backend.remove_peer(&node_id)
+                && err.kind != BackendErrorKind::NotRunning
+            {
+                return Err(err.into());
+            }
+            self.managed_peers.remove(&node_id);
+            log::info!(
+                "peer {} is not in the new assignment and was removed from the dataplane",
+                node_id.as_str()
+            );
+        }
         for peer in &peers {
             check_peer_membership_active(&peer.node_id, &self.membership)?;
             self.backend.configure_peer(peer.clone())?;
+            if !self.managed_peers.contains_key(&peer.node_id) {
+                added_by_this_pass.push(peer.node_id.clone());
+                self.peers_added_by_open_pass = Some(added_by_this_pass.clone());
+            }
             self.managed_peers.insert(
                 peer.node_id.clone(),
                 ManagedPeer {
@@ -9830,8 +9879,22 @@ impl<B: TunnelBackend, S: DataplaneSystem> Phase10Controller<B, S> {
                     }
                     self.current_routes.clear();
                 }
+                // One marker is recorded per peer the pass configured, but
+                // the marker does not say which peer. Removing "the first
+                // managed peer" per marker (the old code) removed the peers
+                // that sort first by id, so a failed apply over a live
+                // generation cut healthy peers that pass had only
+                // re-configured and could leave the ones it had just added.
+                // The first marker now removes the right set, and the
+                // remaining markers find nothing left to do.
                 StageMarker::PeerApplied => {
-                    if let Some(node_id) = self.managed_peers.keys().next().cloned() {
+                    let to_remove: Vec<NodeId> = match self.peers_added_by_open_pass.as_mut() {
+                        // A failed pass: undo what it added, nothing else.
+                        Some(added) => std::mem::take(added),
+                        // A committed generation is unwound: all of it goes.
+                        None => self.managed_peers.keys().cloned().collect(),
+                    };
+                    for node_id in to_remove {
                         if let Err(err) = self.backend.remove_peer(&node_id)
                             && err.kind != BackendErrorKind::NotRunning
                         {
@@ -9851,6 +9914,8 @@ impl<B: TunnelBackend, S: DataplaneSystem> Phase10Controller<B, S> {
             }
         }
 
+        // Whatever was unwound, no pass is in flight any more.
+        self.peers_added_by_open_pass = None;
         if !rollback_errors.is_empty() {
             return Err(SystemError::RollbackFailed(rollback_errors.join("; ")).into());
         }
@@ -10173,14 +10238,82 @@ impl<B: TunnelBackend, S: DataplaneSystem> Phase10Controller<B, S> {
                 "injected revocation teardown failure",
             )));
         }
-        self.backend.remove_peer(node_id)?;
+        // A backend that is not running holds no peer, so there is nothing
+        // to remove from it; any other refusal is an error. The same rule as
+        // the removal of a dropped peer at the start of an apply.
+        if let Err(err) = self.backend.remove_peer(node_id)
+            && err.kind != BackendErrorKind::NotRunning
+        {
+            return Err(err.into());
+        }
         self.managed_peers.remove(node_id);
+        // The peer can no longer be found through `managed_peers`: if the
+        // refresh below fails, the debt is what lets the next sweep retry it.
+        self.peer_route_refresh_owed = true;
         self.refresh_peer_endpoint_routes_and_attest()?;
         log::info!(
             "peer {} revoked and removed from dataplane",
             node_id.as_str()
         );
         Ok(())
+    }
+
+    /// Remove every managed peer that the current membership does not list
+    /// as Active, and return the ones removed.
+    ///
+    /// The IPC `membership apply` path tears a revoked peer down from the
+    /// difference between the old and the new state. A node that receives
+    /// membership as a file has no such moment: its reconcile loads the new
+    /// state, then fails on an assignment bundle that still names the revoked
+    /// peer, and returns before anything removes it (PF-1). This is the
+    /// state-based form of the same enforcement and is safe on every tick:
+    /// it compares what is configured with what membership says now, so it
+    /// also catches a teardown that failed earlier and a peer that was
+    /// already inactive before this process loaded its first state.
+    ///
+    /// A peer membership does not know at all is treated like a revoked one:
+    /// the apply path refuses to configure such a peer
+    /// (`check_peer_membership_active`), so it must not stay configured.
+    ///
+    /// Every inactive peer is attempted even when one fails; the first error
+    /// is returned after the rest were tried.
+    ///
+    /// A removal whose route refresh failed is retried here too, on this tick
+    /// or the next: the peer is already out of `managed_peers`, so without the
+    /// debt `apply_revocation` leaves, a stale endpoint pin of the revoked
+    /// peer would stay in the system routes with nothing left to retry it.
+    pub fn revoke_inactive_managed_peers(&mut self) -> Result<Vec<NodeId>, Phase10Error> {
+        let inactive: Vec<NodeId> = self
+            .managed_peers
+            .keys()
+            .filter(|node_id| {
+                !matches!(
+                    self.membership.node_status(node_id.as_str()),
+                    MembershipStatus::Active
+                )
+            })
+            .cloned()
+            .collect();
+        let mut removed = Vec::new();
+        let mut first_error = None;
+        for node_id in inactive {
+            match self.apply_revocation(&node_id) {
+                Ok(()) => removed.push(node_id),
+                Err(err) => {
+                    first_error.get_or_insert(err);
+                }
+            }
+        }
+        if self.peer_route_refresh_owed
+            && first_error.is_none()
+            && let Err(err) = self.refresh_peer_endpoint_routes_and_attest()
+        {
+            first_error = Some(err);
+        }
+        match first_error {
+            Some(err) => Err(err),
+            None => Ok(removed),
+        }
     }
 
     /// Set the stability windows used by `consider_path_change_for_peer`.
@@ -10199,6 +10332,13 @@ impl<B: TunnelBackend, S: DataplaneSystem> Phase10Controller<B, S> {
     #[cfg(test)]
     pub fn fail_revocation_teardown_for_test(&mut self) {
         self.fail_revocation_teardown_for_test = true;
+    }
+
+    /// For testing: end the injected teardown failure, as when the fault
+    /// that made a teardown fail has gone away by the next tick.
+    #[cfg(test)]
+    pub fn restore_revocation_teardown_for_test(&mut self) {
+        self.fail_revocation_teardown_for_test = false;
     }
 
     /// For testing: back-date a peer's `pending_since` by `elapsed` so tests
@@ -10673,6 +10813,7 @@ impl<B: TunnelBackend, S: DataplaneSystem> Phase10Controller<B, S> {
         self.system.apply_peer_endpoint_bypass_routes(&peers)?;
         self.system.apply_routes(&self.current_routes)?;
         self.system.assert_exit_policy(self.current_exit_mode)?;
+        self.peer_route_refresh_owed = false;
         Ok(())
     }
 
@@ -13954,6 +14095,15 @@ Persistent Routes:
         exit_mode: ExitMode,
         supports_exit_client: bool,
         supports_exit_serving: bool,
+        /// Fault injection: while set, `remove_peer` on a running backend is
+        /// refused with an internal error and the peer stays configured, the
+        /// way a backend that fails a removal behaves.
+        fail_remove_peer: bool,
+        /// Fault injection: the node ids whose `remove_peer` is refused the
+        /// same way while listed here, so a test can refuse ONE peer's removal
+        /// and still let the others through (the all-peers `fail_remove_peer`
+        /// cannot witness that the sweep keeps going past a refusal).
+        fail_remove_peer_for: BTreeSet<NodeId>,
     }
 
     impl Default for RecordingBackend {
@@ -13968,6 +14118,8 @@ Persistent Routes:
                 exit_mode: ExitMode::Off,
                 supports_exit_client: true,
                 supports_exit_serving: true,
+                fail_remove_peer: false,
+                fail_remove_peer_for: BTreeSet::new(),
             }
         }
     }
@@ -14020,6 +14172,13 @@ Persistent Routes:
         }
 
         fn start(&mut self, _context: RuntimeContext) -> Result<(), BackendError> {
+            // Like the real backends: a second start of a running backend is
+            // `AlreadyRunning`, which the apply treats as "nothing started by
+            // this pass" (no `BackendStarted` marker, so a failed pass does
+            // not shut a serving backend down).
+            if self.started {
+                return Err(BackendError::already_running("backend already running"));
+            }
             self.started = true;
             Ok(())
         }
@@ -14077,6 +14236,15 @@ Persistent Routes:
         fn remove_peer(&mut self, node_id: &NodeId) -> Result<(), BackendError> {
             if !self.started {
                 return Err(BackendError::not_running("backend not started"));
+            }
+            if self.fail_remove_peer {
+                return Err(BackendError::internal("injected remove_peer failure"));
+            }
+            if self.fail_remove_peer_for.contains(node_id) {
+                return Err(BackendError::internal(format!(
+                    "injected remove_peer failure for {}",
+                    node_id.as_str()
+                )));
             }
             self.peers.remove(node_id);
             Ok(())
@@ -15553,6 +15721,627 @@ Persistent Routes:
             clear_ops.contains(&"assert_exit_policy:off".to_owned()),
             "exit clearing must assert measured off-mode truth"
         );
+    }
+
+    /// R0b: an apply removes the peers the new assignment no longer names,
+    /// keeps the ones it still names, and an apply with no peers removes all.
+    #[test]
+    fn an_apply_removes_the_peers_the_new_assignment_dropped() {
+        let id = |name: &str| NodeId::new(name).expect("node id should parse");
+        let mut controller = Phase10Controller::new(
+            RecordingBackend::default(),
+            DryRunSystem::default(),
+            allow_shared_exit_policy(),
+            TrustPolicy::default(),
+        );
+        let apply = |controller: &mut Phase10Controller<RecordingBackend, DryRunSystem>,
+                     names: &[&str]| {
+            controller.apply_dataplane_generation(
+                trust_ok(),
+                test_runtime_context(),
+                names.iter().map(|name| sample_peer(name)).collect(),
+                Vec::new(),
+                ApplyOptions::default(),
+            )
+        };
+        apply(&mut controller, &["node-b", "node-c"]).expect("first apply");
+        apply(&mut controller, &["node-c"]).expect("second apply");
+        assert_eq!(
+            controller.backend.peers.keys().cloned().collect::<Vec<_>>(),
+            vec![id("node-c")],
+            "the dropped peer must leave the backend"
+        );
+        assert_eq!(controller.managed_peer_ids(), vec![id("node-c")]);
+        apply(&mut controller, &[]).expect("third apply");
+        assert!(controller.backend.peers.is_empty());
+        assert!(controller.managed_peer_ids().is_empty());
+    }
+
+    /// R0b with a pass that then fails: the dropped peer stays removed (the
+    /// assignment that dropped it was verified), the still-named peer stays.
+    #[test]
+    fn a_dropped_peer_stays_removed_when_the_rest_of_the_apply_fails() {
+        let id = |name: &str| NodeId::new(name).expect("node id should parse");
+        let mut controller = Phase10Controller::new(
+            RecordingBackend::default(),
+            DryRunSystem::default(),
+            allow_shared_exit_policy(),
+            TrustPolicy::default(),
+        );
+        controller
+            .apply_dataplane_generation(
+                trust_ok(),
+                test_runtime_context(),
+                vec![sample_peer("node-b"), sample_peer("node-c")],
+                Vec::new(),
+                ApplyOptions::default(),
+            )
+            .expect("first apply");
+        controller
+            .system
+            .fail_on_from_now("apply_peer_endpoint_bypass_routes");
+        controller
+            .apply_dataplane_generation(
+                trust_ok(),
+                test_runtime_context(),
+                vec![sample_peer("node-c")],
+                Vec::new(),
+                ApplyOptions::default(),
+            )
+            .expect_err("second apply must fail after the peer stage");
+        assert_eq!(
+            controller.backend.peers.keys().cloned().collect::<Vec<_>>(),
+            vec![id("node-c")]
+        );
+        assert_eq!(controller.managed_peer_ids(), vec![id("node-c")]);
+    }
+
+    /// R0c: a failed apply over a live generation undoes the peers that pass
+    /// added and leaves the peers that were already serving, whatever their
+    /// ids sort like.
+    #[test]
+    fn a_failed_apply_removes_only_the_peers_that_pass_added() {
+        let id = |name: &str| NodeId::new(name).expect("node id should parse");
+        for (live, extra) in [("node-b", "node-c"), ("node-c", "node-b")] {
+            let mut controller = Phase10Controller::new(
+                RecordingBackend::default(),
+                DryRunSystem::default(),
+                allow_shared_exit_policy(),
+                TrustPolicy::default(),
+            );
+            controller
+                .apply_dataplane_generation(
+                    trust_ok(),
+                    test_runtime_context(),
+                    vec![sample_peer(live)],
+                    Vec::new(),
+                    ApplyOptions::default(),
+                )
+                .expect("first apply should succeed");
+            controller
+                .system
+                .fail_on_from_now("apply_peer_endpoint_bypass_routes");
+            controller
+                .apply_dataplane_generation(
+                    trust_ok(),
+                    test_runtime_context(),
+                    vec![sample_peer(live), sample_peer(extra)],
+                    Vec::new(),
+                    ApplyOptions::default(),
+                )
+                .expect_err("the second apply must fail after the peer stage");
+            assert_eq!(
+                controller.backend.peers.keys().cloned().collect::<Vec<_>>(),
+                vec![id(live)],
+                "live={live} extra={extra}: only the peer the failed pass added may go"
+            );
+            assert_eq!(controller.managed_peer_ids(), vec![id(live)]);
+            assert_eq!(
+                controller.peers_added_by_open_pass, None,
+                "a finished rollback must leave no pass record for a later unwind"
+            );
+        }
+    }
+
+    /// R0c, the other half: unwinding a COMMITTED generation still removes
+    /// every peer, and a pass that failed earlier does not leave a stale
+    /// "added by this pass" list behind for that unwind to use.
+    #[test]
+    fn unwinding_a_committed_generation_removes_every_peer() {
+        let mut controller = Phase10Controller::new(
+            RecordingBackend::default(),
+            DryRunSystem::default(),
+            allow_shared_exit_policy(),
+            TrustPolicy::default(),
+        );
+        controller
+            .apply_dataplane_generation(
+                trust_ok(),
+                test_runtime_context(),
+                vec![sample_peer("node-b"), sample_peer("node-c")],
+                Vec::new(),
+                ApplyOptions::default(),
+            )
+            .expect("apply should succeed");
+        assert_eq!(controller.peers_added_by_open_pass, None);
+        controller.shutdown().expect("shutdown should succeed");
+        assert!(controller.backend.peers.is_empty());
+        assert!(controller.managed_peer_ids().is_empty());
+        assert_eq!(controller.peers_added_by_open_pass, None);
+    }
+
+    /// R0c, a committed unwind that does not go through shutdown: a failed
+    /// host-firewall re-assert unwinds the committed generation, and no peer
+    /// may stay counted as managed after it.
+    #[test]
+    fn a_failed_reassert_leaves_no_managed_peer() {
+        let mut controller = serving_controller_after_apply();
+        assert!(
+            !controller.managed_peer_ids().is_empty(),
+            "the fixture must manage at least one peer"
+        );
+        controller
+            .system
+            .fail_on_from_now("admit_host_firewall_forwarding");
+        controller
+            .reassert_host_firewall_admission()
+            .expect_err("a broken posture must not be swallowed");
+        assert!(
+            controller.managed_peer_ids().is_empty(),
+            "unwinding a committed generation must remove every managed peer: {:?}",
+            controller.managed_peer_ids()
+        );
+        assert_eq!(controller.peers_added_by_open_pass, None);
+    }
+
+    /// PF-1: the sweep removes exactly the managed peers membership does not
+    /// list as Active (revoked, or not listed at all), keeps the others, and
+    /// is a no-op when there is nothing to remove.
+    #[test]
+    fn inactive_managed_peers_are_removed_and_active_ones_kept() {
+        let mut controller = Phase10Controller::new(
+            RecordingBackend::default(),
+            DryRunSystem::default(),
+            allow_shared_exit_policy(),
+            TrustPolicy::default(),
+        );
+        let mut membership = MembershipDirectory::default();
+        for id in ["node-a", "node-b", "node-c"] {
+            membership.set_node_status(id, MembershipStatus::Active);
+        }
+        controller.set_membership(membership);
+        controller
+            .apply_dataplane_generation(
+                trust_ok(),
+                test_runtime_context(),
+                vec![
+                    sample_peer("node-a"),
+                    sample_peer("node-b"),
+                    sample_peer("node-c"),
+                ],
+                Vec::new(),
+                ApplyOptions::default(),
+            )
+            .expect("apply should succeed");
+        let id = |name: &str| NodeId::new(name).expect("node id should parse");
+        assert_eq!(
+            controller
+                .revoke_inactive_managed_peers()
+                .expect("nothing to remove"),
+            Vec::<NodeId>::new()
+        );
+        assert_eq!(controller.backend.peers.len(), 3);
+
+        // node-b is revoked, node-c is no longer listed at all.
+        let mut membership = MembershipDirectory::default();
+        membership.set_node_status("node-a", MembershipStatus::Active);
+        membership.set_node_status("node-b", MembershipStatus::Revoked);
+        controller.set_membership(membership);
+        let op_start = controller.system.operations.len();
+        let removed = controller
+            .revoke_inactive_managed_peers()
+            .expect("teardown should succeed");
+        assert_eq!(removed, vec![id("node-b"), id("node-c")]);
+        assert_eq!(
+            controller.backend.peers.keys().cloned().collect::<Vec<_>>(),
+            vec![id("node-a")],
+            "the backend must hold only the active peer"
+        );
+        assert_eq!(controller.managed_peer_ids(), vec![id("node-a")]);
+        assert!(
+            controller.system.operations[op_start..]
+                .contains(&"apply_peer_endpoint_bypass_routes".to_owned()),
+            "the removed peers' endpoint routes must be rebuilt without them"
+        );
+
+        // A second sweep finds nothing and touches nothing.
+        let op_start = controller.system.operations.len();
+        assert_eq!(
+            controller
+                .revoke_inactive_managed_peers()
+                .expect("nothing to remove"),
+            Vec::<NodeId>::new()
+        );
+        assert_eq!(controller.system.operations.len(), op_start);
+    }
+
+    /// PF-1: a teardown that fails is an error, never a quiet success, and
+    /// the peer is still counted as managed so the next tick tries again.
+    #[test]
+    fn a_failed_inactive_peer_teardown_is_reported_and_retried() {
+        let mut controller = Phase10Controller::new(
+            RecordingBackend::default(),
+            DryRunSystem::default(),
+            allow_shared_exit_policy(),
+            TrustPolicy::default(),
+        );
+        controller
+            .apply_dataplane_generation(
+                trust_ok(),
+                test_runtime_context(),
+                vec![sample_peer("node-b"), sample_peer("node-c")],
+                Vec::new(),
+                ApplyOptions::default(),
+            )
+            .expect("apply should succeed");
+        let mut membership = MembershipDirectory::default();
+        membership.set_node_status("node-b", MembershipStatus::Revoked);
+        membership.set_node_status("node-c", MembershipStatus::Revoked);
+        controller.set_membership(membership);
+        controller.fail_revocation_teardown_for_test();
+        assert!(controller.revoke_inactive_managed_peers().is_err());
+        assert_eq!(controller.managed_peer_ids().len(), 2);
+        controller.restore_revocation_teardown_for_test();
+        assert_eq!(
+            controller
+                .revoke_inactive_managed_peers()
+                .expect("retry should succeed")
+                .len(),
+            2
+        );
+        assert!(controller.backend.peers.is_empty());
+        assert!(controller.managed_peer_ids().is_empty());
+    }
+
+    /// The backend removal of a revoked peer succeeded and the route refresh
+    /// after it failed. The peer is out of `managed_peers` then, so the next
+    /// sweep finds nothing to remove; the stale endpoint pin of the revoked
+    /// peer has to be retried through the debt the failed refresh leaves, and
+    /// the debt has to be paid exactly once.
+    #[test]
+    fn a_route_refresh_that_failed_after_a_removal_is_retried_by_the_next_sweep() {
+        let id = |name: &str| NodeId::new(name).expect("node id should parse");
+        let mut controller = Phase10Controller::new(
+            RecordingBackend::default(),
+            DryRunSystem::default(),
+            allow_shared_exit_policy(),
+            TrustPolicy::default(),
+        );
+        controller
+            .apply_dataplane_generation(
+                trust_ok(),
+                test_runtime_context(),
+                vec![sample_peer("node-b"), sample_peer("node-c")],
+                Vec::new(),
+                ApplyOptions::default(),
+            )
+            .expect("apply should succeed");
+        let mut membership = MembershipDirectory::default();
+        membership.set_node_status("node-b", MembershipStatus::Revoked);
+        membership.set_node_status("node-c", MembershipStatus::Active);
+        controller.set_membership(membership);
+        controller
+            .system
+            .fail_on_from_now("apply_peer_endpoint_bypass_routes");
+
+        // Tick 1: the peer is removed, the refresh fails and is reported.
+        assert!(
+            controller.revoke_inactive_managed_peers().is_err(),
+            "the failed route refresh must be reported"
+        );
+        assert_eq!(controller.managed_peer_ids(), vec![id("node-c")]);
+        assert!(!controller.backend.peers.contains_key(&id("node-b")));
+
+        // Tick 2, fault still present: nothing is left to remove, but the
+        // refresh is tried again and its failure is reported again.
+        let ops_before = controller.system.operations.len();
+        assert!(
+            controller.revoke_inactive_managed_peers().is_err(),
+            "a refresh that still fails must still be reported"
+        );
+        assert!(
+            controller.system.operations[ops_before..]
+                .contains(&"apply_peer_endpoint_bypass_routes".to_owned()),
+            "the next sweep must retry the route refresh"
+        );
+
+        // Tick 3, fault gone: the refresh succeeds and clears the debt.
+        controller.system.fail_operation = None;
+        let ops_before = controller.system.operations.len();
+        assert_eq!(
+            controller
+                .revoke_inactive_managed_peers()
+                .expect("the retried refresh should succeed"),
+            Vec::<NodeId>::new()
+        );
+        let retried = &controller.system.operations[ops_before..];
+        assert!(
+            retried.contains(&"rollback_routes".to_owned())
+                && retried.contains(&"apply_peer_endpoint_bypass_routes".to_owned())
+                && retried.contains(&"apply_routes".to_owned()),
+            "the retry rebuilds the owned routes: {retried:?}"
+        );
+
+        // Tick 4: nothing is owed any more, so nothing is touched.
+        let ops_before = controller.system.operations.len();
+        assert!(
+            controller
+                .revoke_inactive_managed_peers()
+                .expect("a settled sweep succeeds")
+                .is_empty()
+        );
+        assert_eq!(
+            controller.system.operations.len(),
+            ops_before,
+            "a paid debt is not retried again"
+        );
+    }
+
+    /// X87 R0b: a backend that REFUSES to remove a peer the new assignment
+    /// dropped fails the apply. Ignoring the refusal would forget the peer
+    /// (`managed_peers`) while the backend still holds it, the one state no
+    /// later sweep or apply can see or repair.
+    #[test]
+    fn a_refused_removal_of_a_dropped_peer_fails_the_apply_and_keeps_the_peer_managed() {
+        let id = |name: &str| NodeId::new(name).expect("node id should parse");
+        let mut controller = Phase10Controller::new(
+            RecordingBackend::default(),
+            DryRunSystem::default(),
+            allow_shared_exit_policy(),
+            TrustPolicy::default(),
+        );
+        controller
+            .apply_dataplane_generation(
+                trust_ok(),
+                test_runtime_context(),
+                vec![sample_peer("node-b"), sample_peer("node-c")],
+                Vec::new(),
+                ApplyOptions::default(),
+            )
+            .expect("first apply should succeed");
+        controller.backend.fail_remove_peer = true;
+        let err = controller
+            .apply_dataplane_generation(
+                trust_ok(),
+                test_runtime_context(),
+                vec![sample_peer("node-c")],
+                Vec::new(),
+                ApplyOptions::default(),
+            )
+            .expect_err("a refused removal of a dropped peer must fail the apply");
+        assert!(
+            err.to_string().contains("injected remove_peer failure"),
+            "the apply must report the backend's refusal: {err}"
+        );
+        assert_eq!(controller.state(), DataplaneState::FailClosed);
+        assert_eq!(
+            controller.managed_peer_ids(),
+            vec![id("node-b"), id("node-c")],
+            "a peer the backend still holds stays managed"
+        );
+        assert!(controller.backend.peers.contains_key(&id("node-b")));
+        // The fault clears: the next apply drops the peer for real.
+        controller.backend.fail_remove_peer = false;
+        controller
+            .apply_dataplane_generation(
+                trust_ok(),
+                test_runtime_context(),
+                vec![sample_peer("node-c")],
+                Vec::new(),
+                ApplyOptions::default(),
+            )
+            .expect("the apply after the fault should succeed");
+        assert_eq!(controller.managed_peer_ids(), vec![id("node-c")]);
+        assert!(!controller.backend.peers.contains_key(&id("node-b")));
+    }
+
+    /// PF-1 sweep: a peer is forgotten only AFTER the backend removed it. A
+    /// refused removal leaves the peer managed so the next sweep retries it;
+    /// the existing retry test injects the failure above the backend and so
+    /// cannot see the order of the two steps.
+    #[test]
+    fn a_sweep_whose_backend_removal_is_refused_keeps_the_peer_managed_and_retries() {
+        let id = |name: &str| NodeId::new(name).expect("node id should parse");
+        let mut controller = Phase10Controller::new(
+            RecordingBackend::default(),
+            DryRunSystem::default(),
+            allow_shared_exit_policy(),
+            TrustPolicy::default(),
+        );
+        controller
+            .apply_dataplane_generation(
+                trust_ok(),
+                test_runtime_context(),
+                vec![sample_peer("node-b"), sample_peer("node-c")],
+                Vec::new(),
+                ApplyOptions::default(),
+            )
+            .expect("apply should succeed");
+        let mut membership = MembershipDirectory::default();
+        membership.set_node_status("node-b", MembershipStatus::Revoked);
+        membership.set_node_status("node-c", MembershipStatus::Active);
+        controller.set_membership(membership);
+        controller.backend.fail_remove_peer = true;
+        let err = controller
+            .revoke_inactive_managed_peers()
+            .expect_err("a refused removal must be reported");
+        assert!(
+            err.to_string().contains("injected remove_peer failure"),
+            "{err}"
+        );
+        assert_eq!(
+            controller.managed_peer_ids(),
+            vec![id("node-b"), id("node-c")],
+            "the peer the backend still holds must stay managed"
+        );
+        assert!(controller.backend.peers.contains_key(&id("node-b")));
+        controller.backend.fail_remove_peer = false;
+        assert_eq!(
+            controller
+                .revoke_inactive_managed_peers()
+                .expect("the retry should succeed"),
+            vec![id("node-b")]
+        );
+        assert_eq!(controller.managed_peer_ids(), vec![id("node-c")]);
+        assert!(!controller.backend.peers.contains_key(&id("node-b")));
+    }
+
+    /// The sweep's "every inactive peer is attempted even when one fails"
+    /// contract, witnessed against the backend itself: the FIRST revoked
+    /// peer's removal is refused and the SECOND is still attempted and
+    /// removed, and the refused peer stays managed so the next sweep retries
+    /// it. A sweep that stopped at the first error would leave the second
+    /// peer configured and reachable while reporting only the first refusal.
+    #[test]
+    fn a_sweep_that_cannot_remove_the_first_revoked_peer_still_removes_the_rest() {
+        let id = |name: &str| NodeId::new(name).expect("node id should parse");
+        let mut controller = Phase10Controller::new(
+            RecordingBackend::default(),
+            DryRunSystem::default(),
+            allow_shared_exit_policy(),
+            TrustPolicy::default(),
+        );
+        controller
+            .apply_dataplane_generation(
+                trust_ok(),
+                test_runtime_context(),
+                vec![sample_peer("node-b"), sample_peer("node-c")],
+                Vec::new(),
+                ApplyOptions::default(),
+            )
+            .expect("apply should succeed");
+        let mut membership = MembershipDirectory::default();
+        membership.set_node_status("node-b", MembershipStatus::Revoked);
+        membership.set_node_status("node-c", MembershipStatus::Revoked);
+        controller.set_membership(membership);
+        // `managed_peers` iterates in node-id order, so node-b is attempted
+        // first; only ITS removal is refused.
+        controller.backend.fail_remove_peer_for.insert(id("node-b"));
+        let err = controller
+            .revoke_inactive_managed_peers()
+            .expect_err("the refused removal of node-b must be reported");
+        assert!(
+            err.to_string()
+                .contains("injected remove_peer failure for node-b"),
+            "the sweep must report the FIRST peer's refusal: {err}"
+        );
+        assert!(
+            !controller.backend.peers.contains_key(&id("node-c")),
+            "the second revoked peer must still be removed although the \
+             first removal was refused"
+        );
+        assert!(
+            controller.backend.peers.contains_key(&id("node-b")),
+            "the peer whose removal was refused stays configured"
+        );
+        assert_eq!(
+            controller.managed_peer_ids(),
+            vec![id("node-b")],
+            "the refused peer stays managed so the next sweep retries it"
+        );
+        // The fault clears: the next sweep retries exactly the refused peer.
+        controller.backend.fail_remove_peer_for.clear();
+        assert_eq!(
+            controller
+                .revoke_inactive_managed_peers()
+                .expect("the retry should succeed"),
+            vec![id("node-b")]
+        );
+        assert!(controller.backend.peers.is_empty());
+        assert!(controller.managed_peer_ids().is_empty());
+    }
+
+    /// X87 R0b: the dropped peers are removed BEFORE the new peers are
+    /// validated and configured, so a pass that then fails on a new peer has
+    /// still taken the dropped peer's access away (the safe direction, and
+    /// documented at the removal). A removal placed after the configure loop
+    /// would leave the dropped peer configured whenever the loop fails.
+    #[test]
+    fn a_dropped_peer_is_removed_before_a_new_peer_can_fail_the_apply() {
+        let id = |name: &str| NodeId::new(name).expect("node id should parse");
+        let mut controller = Phase10Controller::new(
+            RecordingBackend::default(),
+            DryRunSystem::default(),
+            allow_shared_exit_policy(),
+            TrustPolicy::default(),
+        );
+        controller
+            .apply_dataplane_generation(
+                trust_ok(),
+                test_runtime_context(),
+                vec![sample_peer("node-b"), sample_peer("node-c")],
+                Vec::new(),
+                ApplyOptions::default(),
+            )
+            .expect("first apply should succeed");
+        controller
+            .apply_dataplane_generation(
+                trust_ok(),
+                test_runtime_context(),
+                vec![sample_peer("node-c"), sample_peer("node-not-in-membership")],
+                Vec::new(),
+                ApplyOptions::default(),
+            )
+            .expect_err("a peer membership does not list must fail the apply");
+        assert_eq!(controller.managed_peer_ids(), vec![id("node-c")]);
+        assert_eq!(
+            controller.backend.peers.keys().cloned().collect::<Vec<_>>(),
+            vec![id("node-c")],
+            "the dropped peer is gone from the backend although the pass failed"
+        );
+    }
+
+    /// A backend that is not running holds no peer, so the sweep has nothing
+    /// to remove from it: the peer is forgotten and the routes are rebuilt,
+    /// the same as the removal of a dropped peer at the start of an apply
+    /// treats `NotRunning`. A removal the backend refuses for any other
+    /// reason still fails (`a_sweep_whose_backend_removal_is_refused_...`).
+    #[test]
+    fn a_sweep_treats_a_backend_that_is_not_running_as_holding_no_peer() {
+        let id = |name: &str| NodeId::new(name).expect("node id should parse");
+        let mut controller = Phase10Controller::new(
+            RecordingBackend::default(),
+            DryRunSystem::default(),
+            allow_shared_exit_policy(),
+            TrustPolicy::default(),
+        );
+        controller
+            .apply_dataplane_generation(
+                trust_ok(),
+                test_runtime_context(),
+                vec![sample_peer("node-b"), sample_peer("node-c")],
+                Vec::new(),
+                ApplyOptions::default(),
+            )
+            .expect("apply should succeed");
+        // The backend goes down underneath the controller (as it does while
+        // a recovery restarts it); the controller still lists both peers.
+        controller
+            .backend
+            .shutdown()
+            .expect("the recording backend shuts down");
+        assert!(!controller.backend.started);
+        let mut membership = MembershipDirectory::default();
+        membership.set_node_status("node-b", MembershipStatus::Revoked);
+        membership.set_node_status("node-c", MembershipStatus::Active);
+        controller.set_membership(membership);
+        assert_eq!(
+            controller
+                .revoke_inactive_managed_peers()
+                .expect("a backend that is not running has no peer to remove"),
+            vec![id("node-b")]
+        );
+        assert_eq!(controller.managed_peer_ids(), vec![id("node-c")]);
     }
 
     #[test]

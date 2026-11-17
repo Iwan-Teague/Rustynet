@@ -18730,6 +18730,114 @@ fn deploy_windows_anchor_service(
     ))
 }
 
+/// The reviewed PowerShell exercise body for the Windows anchor
+/// bundle-pull live validation, as a pure `node_id` -> script function so
+/// the controls stay unit-assertable. The body fail-closes
+/// (`$ErrorActionPreference=Stop`) and asserts every control before
+/// emitting `status=pass`. Each pull mints a fresh single-use pull token
+/// ON the anchor through the deployed trust CLI
+/// (`WINDOWS_RUSTYNETD_CLI_PATH anchor mint-pull-token --key-path`);
+/// the key file is never read by this script, and a wrong-token probe
+/// keeps its fixed 32-byte ASCII literal. The minted stdout is
+/// shape-gated in-script (`v1.<32 hex>.<issued>.<expires>.<64 hex>`)
+/// before it is put on the wire.
+fn windows_anchor_bundle_pull_exercise_script(node_id: &str) -> String {
+    format!(
+        "$ErrorActionPreference='Stop'; \
+         $rn='{WINDOWS_RUSTYNETD_EXE_PATH}'; \
+         $cli='{WINDOWS_RUSTYNETD_CLI_PATH}'; \
+         $addr_host='127.0.0.1'; $addr_port={WINDOWS_ANCHOR_BUNDLE_PULL_PORT}; \
+         $token_path='{WINDOWS_ANCHOR_BUNDLE_PULL_TOKEN_PATH}'; \
+         $snap='{WINDOWS_ANCHOR_MEMBERSHIP_SNAPSHOT_PATH}'; \
+         $node='{node_id}'; \
+         function Pull([byte[]]$req){{ \
+           $cli=New-Object System.Net.Sockets.TcpClient; \
+           $cli.Connect($addr_host,$addr_port); \
+           $st=$cli.GetStream(); $st.Write($req,0,$req.Length); \
+           $ms=New-Object System.IO.MemoryStream; \
+           $buf=New-Object 'System.Byte[]' 4096; \
+           $cli.ReceiveTimeout=5000; \
+           while($true){{ \
+             try{{ $n=$st.Read($buf,0,$buf.Length) }}catch{{ break }}; \
+             if($n -le 0){{break}}; \
+             $ms.Write($buf,0,$n); \
+           }}; \
+           $cli.Close(); \
+           return ,$ms.ToArray(); \
+         }}; \
+         function SplitResp([byte[]]$resp){{ \
+           $idx=-1; \
+           for($i=0;$i -lt $resp.Length;$i++){{ if($resp[$i] -eq 10){{$idx=$i;break}} }}; \
+           if($idx -lt 0){{ return @{{header=$resp; body=(New-Object 'System.Byte[]' 0)}} }}; \
+           $he=$idx; if($he -gt 0 -and $resp[$he-1] -eq 13){{$he--}}; \
+           $header=$resp[0..([math]::Max($he-1,0))]; if($he -eq 0){{$header=New-Object 'System.Byte[]' 0}}; \
+           $bs=$idx+1; \
+           if($bs -lt $resp.Length){{ $body=$resp[$bs..($resp.Length-1)] }} else {{ $body=New-Object 'System.Byte[]' 0 }}; \
+           return @{{header=$header; body=$body}}; \
+         }}; \
+         function Sha256Hex([byte[]]$b){{ \
+           $h=[System.Security.Cryptography.SHA256]::Create(); \
+           $d=$h.ComputeHash($b); \
+           return (-join($d|%{{$_.ToString('x2')}})); \
+         }}; \
+         function Contains([byte[]]$hay,[byte[]]$needle){{ \
+           if($needle.Length -eq 0 -or $needle.Length -gt $hay.Length){{return $false}}; \
+           for($i=0;$i -le ($hay.Length-$needle.Length);$i++){{ \
+             $m=$true; for($j=0;$j -lt $needle.Length;$j++){{ if($hay[$i+$j] -ne $needle[$j]){{$m=$false;break}} }}; \
+             if($m){{return $true}}; \
+           }}; \
+           return $false; \
+         }}; \
+         $subchecks=New-Object 'System.Collections.Generic.List[object]'; \
+         $mintOut=(& $cli anchor mint-pull-token --key-path $token_path 2>&1 | Out-String); \
+         if($LASTEXITCODE -ne 0){{throw \"anchor mint-pull-token failed: $mintOut\"}}; \
+         $tokenTrim=($mintOut.TrimEnd(\"`r\",\"`n\")); \
+         if($tokenTrim -notmatch '^v1\\.[0-9a-f]{{32}}\\.[0-9]{{1,10}}\\.[0-9]{{1,10}}\\.[0-9a-f]{{64}}$'){{throw 'anchor mint-pull-token did not print a v1 pull token'}}; \
+         $tokenBytes=[System.Text.Encoding]::ASCII.GetBytes($tokenTrim); \
+         $snapBytes=[IO.File]::ReadAllBytes($snap); \
+         $snapDigest=Sha256Hex $snapBytes; \
+         $req=New-Object 'System.Byte[]' ($tokenBytes.Length+1); \
+         [Array]::Copy($tokenBytes,$req,$tokenBytes.Length); $req[$tokenBytes.Length]=10; \
+         $resp=Pull $req; $sp=SplitResp $resp; \
+         $headerStr=[System.Text.Encoding]::ASCII.GetString($sp.header); \
+         if(-not $headerStr.StartsWith('OK ')){{throw \"loopback pull header not OK: $headerStr\"}}; \
+         $bodyDigest=Sha256Hex $sp.body; \
+         if($bodyDigest -ne $snapDigest){{throw \"loopback pull body digest mismatch: body=$bodyDigest snapshot=$snapDigest\"}}; \
+         $subchecks.Add(@{{name='validate_windows_anchor_bundle_pull_loopback';status='pass';detail=\"bundle_digest=$snapDigest bytes=$($sp.body.Length)\"}}); \
+         $wrong=[System.Text.Encoding]::ASCII.GetBytes('ABCDEFGHIJKLMNOPQRSTUVWXYZ012345'+\"`n\"); \
+         $wr=Pull $wrong; $wsp=SplitResp $wr; $wh=[System.Text.Encoding]::ASCII.GetString($wsp.header); \
+         if($wh.StartsWith('OK ')){{throw \"wrong token unexpectedly served: $wh\"}}; \
+         $short=[System.Text.Encoding]::ASCII.GetBytes('tooshort'+\"`n\"); \
+         $shr=Pull $short; $ssp=SplitResp $shr; $sh=[System.Text.Encoding]::ASCII.GetString($ssp.header); \
+         if($sh.StartsWith('OK ')){{throw \"short token unexpectedly served: $sh\"}}; \
+         $subchecks.Add(@{{name='validate_windows_anchor_bundle_pull_token_gate';status='pass';detail=\"wrong_header=$wh short_header=$sh\"}}); \
+         $lanExit=0; $lanOut=''; \
+         try{{ \
+           $lanOut=(& $rn anchor-bundle-pull-bind-check --addr '0.0.0.0:51822' --allow-lan false --expect reject 2>&1 | Out-String); \
+           $lanExit=$LASTEXITCODE; \
+         }}catch{{ $lanOut=$_.Exception.Message; $lanExit=1 }}; \
+         if($lanExit -ne 0){{throw \"LAN bind validator command failed: $lanOut\"}}; \
+         if($lanOut -notmatch 'loopback'){{throw \"LAN refusal did not cite the loopback-only rule: $lanOut\"}}; \
+         $lanReport=($lanOut | ConvertFrom-Json); \
+         if($lanReport.status -ne 'pass' -or $lanReport.actual -ne 'reject' -or $lanReport.expected -ne 'reject'){{throw \"LAN bind validator did not reject as expected: $lanOut\"}}; \
+         $subchecks.Add(@{{name='validate_windows_anchor_bundle_pull_lan_refused';status='pass';detail=\"lan_bind_refused exit=$lanExit\"}}); \
+         $mintOut2=(& $cli anchor mint-pull-token --key-path $token_path 2>&1 | Out-String); \
+         if($LASTEXITCODE -ne 0){{throw \"anchor mint-pull-token (hygiene re-pull) failed: $mintOut2\"}}; \
+         $tokenTrim2=($mintOut2.TrimEnd(\"`r\",\"`n\")); \
+         if($tokenTrim2 -notmatch '^v1\\.[0-9a-f]{{32}}\\.[0-9]{{1,10}}\\.[0-9]{{1,10}}\\.[0-9a-f]{{64}}$'){{throw 'anchor mint-pull-token did not print a v1 pull token'}}; \
+         $tokenBytes2=[System.Text.Encoding]::ASCII.GetBytes($tokenTrim2); \
+         $req2=New-Object 'System.Byte[]' ($tokenBytes2.Length+1); \
+         [Array]::Copy($tokenBytes2,$req2,$tokenBytes2.Length); $req2[$tokenBytes2.Length]=10; \
+         $resp2=Pull $req2; $sp2=SplitResp $resp2; \
+         if(Contains $sp2.header $tokenBytes2){{throw 'served header leaked the minted pull token'}}; \
+         if(Contains $sp2.body $tokenBytes2){{throw 'served body leaked the minted pull token'}}; \
+         $thumb=(Sha256Hex $tokenBytes2).Substring(0,16); \
+         $subchecks.Add(@{{name='validate_windows_anchor_bundle_pull_secrets_hygiene';status='pass';detail=\"raw_token_in_served_bytes=false token_thumbprint=$thumb\"}}); \
+         $report=[ordered]@{{schema_version=1;stage='live_windows_anchor_bundle_pull';status='pass';platform='windows';node_id=$node;bundle_pull_addr='{WINDOWS_ANCHOR_BUNDLE_PULL_ADDR}';snapshot_path=$snap;subchecks=$subchecks}}; \
+         Write-Output ($report|ConvertTo-Json -Depth 8)"
+    )
+}
+
 /// Drive the LIVE Windows anchor bundle-pull proof — the Windows analogue of
 /// `exercise_macos_anchor_bundle_pull_live` (mod.rs:10758). Runs the
 /// PowerShell body over the normal post-bootstrap SSH transport, presents the
@@ -18788,90 +18896,7 @@ fn exercise_windows_anchor_bundle_pull_live(
     // mutates host state: it calls the daemon's typed bind validator (no
     // listener start, no backend construction) and requires a reject verdict
     // whose reason cites the loopback-only rule.
-    let exercise_script = format!(
-        "$ErrorActionPreference='Stop'; \
-         $rn='{WINDOWS_RUSTYNETD_EXE_PATH}'; \
-         $addr_host='127.0.0.1'; $addr_port={WINDOWS_ANCHOR_BUNDLE_PULL_PORT}; \
-         $token_path='{WINDOWS_ANCHOR_BUNDLE_PULL_TOKEN_PATH}'; \
-         $snap='{WINDOWS_ANCHOR_MEMBERSHIP_SNAPSHOT_PATH}'; \
-         $node='{node_id}'; \
-         function Pull([byte[]]$req){{ \
-           $cli=New-Object System.Net.Sockets.TcpClient; \
-           $cli.Connect($addr_host,$addr_port); \
-           $st=$cli.GetStream(); $st.Write($req,0,$req.Length); \
-           $ms=New-Object System.IO.MemoryStream; \
-           $buf=New-Object 'System.Byte[]' 4096; \
-           $cli.ReceiveTimeout=5000; \
-           while($true){{ \
-             try{{ $n=$st.Read($buf,0,$buf.Length) }}catch{{ break }}; \
-             if($n -le 0){{break}}; \
-             $ms.Write($buf,0,$n); \
-           }}; \
-           $cli.Close(); \
-           return ,$ms.ToArray(); \
-         }}; \
-         function SplitResp([byte[]]$resp){{ \
-           $idx=-1; \
-           for($i=0;$i -lt $resp.Length;$i++){{ if($resp[$i] -eq 10){{$idx=$i;break}} }}; \
-           if($idx -lt 0){{ return @{{header=$resp; body=(New-Object 'System.Byte[]' 0)}} }}; \
-           $he=$idx; if($he -gt 0 -and $resp[$he-1] -eq 13){{$he--}}; \
-           $header=$resp[0..([math]::Max($he-1,0))]; if($he -eq 0){{$header=New-Object 'System.Byte[]' 0}}; \
-           $bs=$idx+1; \
-           if($bs -lt $resp.Length){{ $body=$resp[$bs..($resp.Length-1)] }} else {{ $body=New-Object 'System.Byte[]' 0 }}; \
-           return @{{header=$header; body=$body}}; \
-         }}; \
-         function Sha256Hex([byte[]]$b){{ \
-           $h=[System.Security.Cryptography.SHA256]::Create(); \
-           $d=$h.ComputeHash($b); \
-           return (-join($d|%{{$_.ToString('x2')}})); \
-         }}; \
-         function Contains([byte[]]$hay,[byte[]]$needle){{ \
-           if($needle.Length -eq 0 -or $needle.Length -gt $hay.Length){{return $false}}; \
-           for($i=0;$i -le ($hay.Length-$needle.Length);$i++){{ \
-             $m=$true; for($j=0;$j -lt $needle.Length;$j++){{ if($hay[$i+$j] -ne $needle[$j]){{$m=$false;break}} }}; \
-             if($m){{return $true}}; \
-           }}; \
-           return $false; \
-         }}; \
-         $subchecks=New-Object 'System.Collections.Generic.List[object]'; \
-         $tokenRaw=(Get-Content -LiteralPath $token_path -Raw); \
-         $tokenTrim=$tokenRaw.TrimEnd(\"`r\",\"`n\"); \
-         $tokenBytes=[System.Text.Encoding]::ASCII.GetBytes($tokenTrim); \
-         $snapBytes=[IO.File]::ReadAllBytes($snap); \
-         $snapDigest=Sha256Hex $snapBytes; \
-         $req=New-Object 'System.Byte[]' ($tokenBytes.Length+1); \
-         [Array]::Copy($tokenBytes,$req,$tokenBytes.Length); $req[$tokenBytes.Length]=10; \
-         $resp=Pull $req; $sp=SplitResp $resp; \
-         $headerStr=[System.Text.Encoding]::ASCII.GetString($sp.header); \
-         if(-not $headerStr.StartsWith('OK ')){{throw \"loopback pull header not OK: $headerStr\"}}; \
-         $bodyDigest=Sha256Hex $sp.body; \
-         if($bodyDigest -ne $snapDigest){{throw \"loopback pull body digest mismatch: body=$bodyDigest snapshot=$snapDigest\"}}; \
-         $subchecks.Add(@{{name='validate_windows_anchor_bundle_pull_loopback';status='pass';detail=\"bundle_digest=$snapDigest bytes=$($sp.body.Length)\"}}); \
-         $wrong=[System.Text.Encoding]::ASCII.GetBytes('ABCDEFGHIJKLMNOPQRSTUVWXYZ012345'+\"`n\"); \
-         $wr=Pull $wrong; $wsp=SplitResp $wr; $wh=[System.Text.Encoding]::ASCII.GetString($wsp.header); \
-         if($wh.StartsWith('OK ')){{throw \"wrong token unexpectedly served: $wh\"}}; \
-         $short=[System.Text.Encoding]::ASCII.GetBytes('tooshort'+\"`n\"); \
-         $shr=Pull $short; $ssp=SplitResp $shr; $sh=[System.Text.Encoding]::ASCII.GetString($ssp.header); \
-         if($sh.StartsWith('OK ')){{throw \"short token unexpectedly served: $sh\"}}; \
-         $subchecks.Add(@{{name='validate_windows_anchor_bundle_pull_token_gate';status='pass';detail=\"wrong_header=$wh short_header=$sh\"}}); \
-         $lanExit=0; $lanOut=''; \
-         try{{ \
-           $lanOut=(& $rn anchor-bundle-pull-bind-check --addr '0.0.0.0:51822' --allow-lan false --expect reject 2>&1 | Out-String); \
-           $lanExit=$LASTEXITCODE; \
-         }}catch{{ $lanOut=$_.Exception.Message; $lanExit=1 }}; \
-         if($lanExit -ne 0){{throw \"LAN bind validator command failed: $lanOut\"}}; \
-         if($lanOut -notmatch 'loopback'){{throw \"LAN refusal did not cite the loopback-only rule: $lanOut\"}}; \
-         $lanReport=($lanOut | ConvertFrom-Json); \
-         if($lanReport.status -ne 'pass' -or $lanReport.actual -ne 'reject' -or $lanReport.expected -ne 'reject'){{throw \"LAN bind validator did not reject as expected: $lanOut\"}}; \
-         $subchecks.Add(@{{name='validate_windows_anchor_bundle_pull_lan_refused';status='pass';detail=\"lan_bind_refused exit=$lanExit\"}}); \
-         $resp2=Pull $req; $sp2=SplitResp $resp2; \
-         if(Contains $sp2.header $tokenBytes){{throw 'served header leaked the raw token'}}; \
-         if(Contains $sp2.body $tokenBytes){{throw 'served body leaked the raw token'}}; \
-         $thumb=(Sha256Hex $tokenBytes).Substring(0,16); \
-         $subchecks.Add(@{{name='validate_windows_anchor_bundle_pull_secrets_hygiene';status='pass';detail=\"raw_token_in_served_bytes=false token_thumbprint=$thumb\"}}); \
-         $report=[ordered]@{{schema_version=1;stage='live_windows_anchor_bundle_pull';status='pass';platform='windows';node_id=$node;bundle_pull_addr='{WINDOWS_ANCHOR_BUNDLE_PULL_ADDR}';snapshot_path=$snap;subchecks=$subchecks}}; \
-         Write-Output ($report|ConvertTo-Json -Depth 8)"
-    );
+    let exercise_script = windows_anchor_bundle_pull_exercise_script(node_id.as_str());
     let report_body = capture_remote_shell_command_for_target(
         &target,
         None,
@@ -41922,12 +41947,12 @@ fn kept_after() {}\n\
         RuntimePaths as _, ServiceManager as _, UtmReadinessInputs, VmController, VmGuestExecMode,
         VmGuestPlatform, VmInventoryEntry, VmLabCommandOverallStatus, VmLabDiscoverLocalUtmConfig,
         VmLabStageOutcome, VmLabStageStatus, VmLabValidateLiveLabProfileConfig,
-        VmLabWriteLiveLabProfileConfig, VmRemoteShell, VmServiceManager, WindowsSshReadinessProbe,
-        alias_to_host_map, append_unique_stage_outcomes_collect_new,
-        authorized_keys_fingerprint_supported, authorized_keys_render_fields,
-        build_assignment_refresh_env, build_local_source_extract_script,
-        build_local_source_presync_cleanup_script, build_remote_argv_script,
-        build_remote_argv_script_for_target, build_repo_sync_script,
+        VmLabWriteLiveLabProfileConfig, VmRemoteShell, VmServiceManager,
+        WINDOWS_RUSTYNETD_CLI_PATH, WindowsSshReadinessProbe, alias_to_host_map,
+        append_unique_stage_outcomes_collect_new, authorized_keys_fingerprint_supported,
+        authorized_keys_render_fields, build_assignment_refresh_env,
+        build_local_source_extract_script, build_local_source_presync_cleanup_script,
+        build_remote_argv_script, build_remote_argv_script_for_target, build_repo_sync_script,
         build_repo_sync_script_for_target, build_ssh_powershell_encoded_invocation,
         build_suite_command, build_utm_readiness, build_vendored_cargo_config,
         build_vm_lab_topology, build_windows_local_source_extract_result_script,
@@ -41968,9 +41993,9 @@ fn kept_after() {}\n\
         selected_nodes_readiness_with_libvirt, should_skip_local_source_path,
         ssh_auth_probe_command, summarize_live_lab_report,
         transition_local_utm_vm_with_process_probe, validate_collected_os_version,
-        validate_live_lab_run_artifacts, windows_bootstrap_helper_script_local_path,
-        windows_diagnostics_helper_script_local_path, windows_helper_script_remote_path,
-        windows_relay_service_install_helper_script_local_path,
+        validate_live_lab_run_artifacts, windows_anchor_bundle_pull_exercise_script,
+        windows_bootstrap_helper_script_local_path, windows_diagnostics_helper_script_local_path,
+        windows_helper_script_remote_path, windows_relay_service_install_helper_script_local_path,
         windows_relay_service_uninstall_helper_script_local_path,
         windows_service_host_smoke_helper_script_local_path,
         windows_service_install_helper_script_local_path,
@@ -45694,6 +45719,52 @@ fn execute(&self, ctx: &mut OrchestrationContext) -> StageOutcome {
             windows_relay_service_install_helper_script_local_path().ends_with(Path::new(
                 "scripts/bootstrap/windows/Install-RustyNetWindowsRelayService.ps1"
             ))
+        );
+    }
+
+    #[test]
+    fn windows_anchor_bundle_pull_exercise_script_mints_instead_of_reading_the_key() {
+        let script = windows_anchor_bundle_pull_exercise_script("windows-client-1");
+        // The pull token is minted ON the anchor through the deployed
+        // trust CLI; the key file is never read by this script.
+        assert!(
+            script.contains("$cli anchor mint-pull-token --key-path $token_path"),
+            "mint present: {}",
+            &script[..400]
+        );
+        assert!(script.contains(WINDOWS_RUSTYNETD_CLI_PATH));
+        assert!(
+            !script.contains("Get-Content"),
+            "no key-file read may remain in the exercise script"
+        );
+        // The minted stdout is shape-gated before it goes on the wire
+        // (format! collapses the doubled braces).
+        assert!(script.contains("^v1\\.[0-9a-f]{32}\\.[0-9]{1,10}\\.[0-9]{1,10}\\.[0-9a-f]{64}$"));
+        // The validated node id is interpolated.
+        assert!(script.contains("$node='windows-client-1'"));
+    }
+
+    #[test]
+    fn windows_anchor_bundle_pull_exercise_script_mints_fresh_before_hygiene_re_pull() {
+        let script = windows_anchor_bundle_pull_exercise_script("windows-client-1");
+        let first_mint = script.find("anchor mint-pull-token").expect("first mint");
+        let loopback_req = script.find("$req=New-Object").expect("loopback request");
+        let second_mint = script.find("$mintOut2=").expect("hygiene re-pull mint");
+        let req2 = script.find("$req2=New-Object").expect("fresh request line");
+        let resp2 = script.find("$resp2=Pull $req2").expect("re-pull uses req2");
+        let leak_check = script
+            .find("leaked the minted pull token")
+            .expect("leak check");
+        // Ordering proves the single-use discipline: loopback mint →
+        // loopback pull, then a SECOND mint builds $req2 (never a
+        // reuse of $req) before the hygiene re-pull.
+        assert!(first_mint < loopback_req, "mint before loopback pull");
+        assert!(second_mint < req2, "second mint builds req2");
+        assert!(req2 < resp2, "re-pull sends the fresh request");
+        assert!(resp2 < leak_check, "served bytes scanned for minted token");
+        assert!(
+            !script.contains("$resp2=Pull $req;"),
+            "hygiene re-pull must not reuse the spent loopback token"
         );
     }
 

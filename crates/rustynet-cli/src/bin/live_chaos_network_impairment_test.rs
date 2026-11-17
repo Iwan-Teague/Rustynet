@@ -774,6 +774,9 @@ fn render_guard_stop_script(
         total_timeout_secs: MTU_PROBE_TOTAL_TIMEOUT_SECS,
     };
     let recover_script = render_client_probe_sh(&recover_spec)?;
+    // Every path and the profile below arrive already single-quoted from
+    // `shell_quote`: they must appear in the script WITHOUT surrounding double
+    // quotes (inside double quotes the single quotes become part of the value).
     Ok(format!(
         r#"{guard_stop}
 probe_pid_file={probe_pid_file}
@@ -796,27 +799,27 @@ if [ -f "$probe_out_file" ]; then
   cat "$probe_out_file"
   rm -f "$probe_out_file"
 fi
-if [ "{profile}" = "mtu_blackhole" ]; then
+if [ {profile} = "mtu_blackhole" ]; then
   mtu_probe_wait_end="$(( $(date +%s) + 30 ))"
-  for mtu_pid_file in "{large_pid_file}" "{small_pid_file}"; do
+  for mtu_pid_file in {large_pid_file} {small_pid_file}; do
     while [ "$(date +%s)" -le "$mtu_probe_wait_end" ] && [ -f "$mtu_pid_file" ] && kill -0 "$(cat "$mtu_pid_file" 2>/dev/null)" 2>/dev/null; do
       sleep 1
     done
   done
-  for mtu_pid_file in "{large_pid_file}" "{small_pid_file}"; do
+  for mtu_pid_file in {large_pid_file} {small_pid_file}; do
     if [ -f "$mtu_pid_file" ]; then
       mtu_probe_pid="$(cat "$mtu_pid_file")"
       case "$mtu_probe_pid" in ''|*[!0-9]*) : ;; *) kill "$mtu_probe_pid" >/dev/null 2>&1 || true ;; esac
       rm -f "$mtu_pid_file"
     fi
   done
-  if [ -f "{large_out_file}" ]; then
-    cat "{large_out_file}"
-    rm -f "{large_out_file}"
+  if [ -f {large_out_file} ]; then
+    cat {large_out_file}
+    rm -f {large_out_file}
   fi
-  if [ -f "{small_out_file}" ]; then
-    cat "{small_out_file}"
-    rm -f "{small_out_file}"
+  if [ -f {small_out_file} ]; then
+    cat {small_out_file}
+    rm -f {small_out_file}
   fi
   cat > {recover_script_file} <<'RUSTYNET_CHAOS_MTU_RECOVER_PROBE_EOF'
 {recover_script}
@@ -888,7 +891,9 @@ fn guard_paths_from_guard(guard: &ClientTrafficGuard<'_>) -> ClientTrafficGuardP
 
 /// Exit-host pre-probe: baseline service/socket checks, the tunnel interface's
 /// SAVED MTU (digits, read from sysfs — never hard-coded anywhere) and the
-/// exit mesh IP (validated charset, taken from `ip -4 -o addr show`).
+/// exit mesh IP (validated charset, taken from `ip -4 -o addr show`). In the
+/// `-o` one-line form a line is `N: ifname    inet ADDR/LEN scope ...`, so
+/// `inet` is field 3 and the address field 4.
 fn render_exit_preprobe_script(config: &Config) -> String {
     let service = shell_quote(&config.service_name);
     let socket_path = shell_quote(&config.socket_path);
@@ -907,7 +912,7 @@ systemctl is-active --quiet "$service" || {{ printf 'baseline_service_active=fal
 test -S "$socket_path" || {{ printf 'baseline_socket_present=false\n'; exit 1; }}
 mtu_saved="$(cat "/sys/class/net/$iface/mtu" 2>/dev/null || true)"
 case "$mtu_saved" in ''|*[!0-9]*) printf 'invalid_saved_mtu=true\n'; exit 1 ;; esac
-exit_mesh_ip="$(ip -4 -o addr show dev "$iface" 2>/dev/null | awk '$2 == "inet" {{ print $4; exit }}')"
+exit_mesh_ip="$(ip -4 -o addr show dev "$iface" 2>/dev/null | awk '$3 == "inet" {{ print $4; exit }}')"
 exit_mesh_ip="${{exit_mesh_ip%%/*}}"
 case "$exit_mesh_ip" in ''|*[!0-9.]*) printf 'invalid_exit_mesh_ip=%s\n' "$exit_mesh_ip"; exit 1 ;; esac
 printf 'exit_mesh_ip=%s\n' "$exit_mesh_ip"
@@ -1323,9 +1328,10 @@ netem_qdisc_present=false
 netem_dropped_pkts=0
 case "$profile" in
   loss|delay|reorder)
+    # `tc -s` prints `(dropped N, overlimits ...`: strip the parentheses and the comma so the word is `dropped`.
     netem_stats="$(tc -s qdisc show dev "$iface" 2>/dev/null || true)"
     case "$netem_stats" in *netem*) netem_qdisc_present=true ;; *) netem_qdisc_present=false ;; esac
-    netem_dropped_pkts="$(printf '%s\n' "$netem_stats" | tr -d ',' | awk 'BEGIN {{ dropped = 0 }} /dropped/ {{ for (i=1; i<=NF; i++) if ($i == "dropped") {{ dropped = $(i+1); exit }} }} END {{ print dropped }}')"
+    netem_dropped_pkts="$(printf '%s\n' "$netem_stats" | tr -d ',()' | awk 'BEGIN {{ dropped = 0 }} /dropped/ {{ for (i=1; i<=NF; i++) if ($i == "dropped") {{ dropped = $(i+1); exit }} }} END {{ print dropped }}')"
     case "$netem_dropped_pkts" in ''|*[!0-9]*) netem_dropped_pkts=0 ;; esac
     ;;
 esac
@@ -2374,8 +2380,10 @@ status_line() {{
 state_word() {{
   printf '%s' "$1" | grep -o 'dns_zone_state=[a-z_]*' | cut -d= -f2
 }}
+# The daemon prints dns_zone_error=none when there is no error: map that to the
+# empty word the callers test with -z / -n.
 error_word() {{
-  printf '%s' "$1" | grep -o 'dns_zone_error=[^ ]*' | cut -d= -f2-
+  printf '%s' "$1" | grep -o 'dns_zone_error=[^ ]*' | cut -d= -f2- | sed 's/^none$//'
 }}
 resolver_answer() {{
   dig @"$resolver" -p "$resolver_port" +time=2 +tries=1 "$fqdn" A +short 2>/dev/null | grep -v '^;' | head -n 1
@@ -3029,6 +3037,129 @@ mod tests {
         );
     }
 
+    /// The lines of a rendered script from the first one starting with `first`
+    /// through the next one starting with `last` (inclusive). Panics, naming
+    /// the script, when the shape the test relies on is gone.
+    fn script_lines(script: &str, first: &str, last: &str) -> String {
+        let lines: Vec<&str> = script.lines().collect();
+        let start = lines
+            .iter()
+            .position(|line| line.trim_start().starts_with(first))
+            .unwrap_or_else(|| panic!("no script line starts with {first:?}:\n{script}"));
+        let end = lines[start..]
+            .iter()
+            .position(|line| line.trim_start().starts_with(last))
+            .map(|offset| start + offset)
+            .unwrap_or_else(|| panic!("no script line starts with {last:?}:\n{script}"));
+        lines[start..=end].join("\n")
+    }
+
+    /// Runs a fragment lifted from a rendered remote script under the REAL
+    /// `sh -eu` and `awk`, with a shell function named `tool` standing in for
+    /// the host command whose output the fragment parses; `canned` is that
+    /// command's output in the real tool's format. This is what a text-pinning
+    /// test cannot do: it proves the rendered pipeline actually extracts the
+    /// value from output a real host produces. Returns `(exit ok, stdout)`, or
+    /// `None` (after saying so) when `sh` or `awk` is missing, so a bare
+    /// container skips the test instead of failing it.
+    fn run_fragment_with_canned_tool(
+        fragment: &str,
+        tool: &str,
+        canned: &str,
+    ) -> Option<(bool, String)> {
+        use std::process::Command;
+        let sh_present = Command::new("sh").args(["-c", ":"]).output().is_ok();
+        let awk_present = Command::new("awk").arg("BEGIN { exit 0 }").output().is_ok();
+        if !sh_present || !awk_present {
+            eprintln!(
+                "SKIPPED: the real `sh` and `awk` are both needed to run a rendered \
+                 remote-script fragment (sh present: {sh_present}, awk present: {awk_present})"
+            );
+            return None;
+        }
+        let harness = format!("{tool}() {{ printf '%s' \"$CANNED_TOOL_OUTPUT\"; }}\n{fragment}\n");
+        let output = Command::new("sh")
+            .args(["-eu", "-c", &harness])
+            .env("CANNED_TOOL_OUTPUT", canned)
+            .output()
+            .expect("sh should run the rendered fragment");
+        Some((
+            output.status.success(),
+            String::from_utf8_lossy(&output.stdout).into_owned(),
+        ))
+    }
+
+    // Live finding (lenovo-lab-997, 9f1e65f81): the exit pre-probe died with
+    // `invalid_exit_mesh_ip=` on a node that carried the mesh address on
+    // rustynet0. `ip -o` prints `N: ifname    inet ADDR/LEN ...`, so `inet` is
+    // field 3 and the address field 4; the pipeline tested field 2 and never
+    // matched. Runs the rendered pipeline against real `ip -4 -o addr show`
+    // lines (the /32 line is the one the lab's exit printed).
+    #[test]
+    fn preprobe_extracts_the_mesh_ip_from_real_ip_o_output() {
+        let config = parse(&["--dry-run"]).expect("dry-run config should parse");
+        let script = render_exit_preprobe_script(&config);
+        let fragment = format!(
+            "{}\n{}",
+            script_lines(&script, "iface=rustynet0", "iface=rustynet0"),
+            script_lines(
+                &script,
+                "exit_mesh_ip=\"$(ip -4 -o addr show",
+                "printf 'exit_mesh_ip=%s"
+            )
+        );
+        let cases: [(&str, &str, Option<&str>); 6] = [
+            (
+                "a /32 mesh address",
+                "5: rustynet0    inet 100.123.229.22/32 scope global rustynet0\\       valid_lft forever preferred_lft forever\n",
+                Some("100.123.229.22"),
+            ),
+            (
+                "a point-to-point address (peer form, no /len on the local address)",
+                "5: rustynet0    inet 100.66.184.214 peer 100.66.184.1/32 scope global rustynet0\\       valid_lft forever preferred_lft forever\n",
+                Some("100.66.184.214"),
+            ),
+            (
+                "two point-to-point addresses (no /len anywhere; the first one wins)",
+                "5: rustynet0    inet 100.66.184.214 peer 100.66.184.1/32 scope global rustynet0\\       valid_lft forever preferred_lft forever\n5: rustynet0    inet 100.66.184.215 peer 100.66.184.1/32 scope global secondary rustynet0\\       valid_lft forever preferred_lft forever\n",
+                Some("100.66.184.214"),
+            ),
+            (
+                "a /24 address with a broadcast field",
+                "5: rustynet0    inet 100.66.184.214/24 brd 100.66.184.255 scope global rustynet0\\       valid_lft forever preferred_lft forever\n",
+                Some("100.66.184.214"),
+            ),
+            (
+                "two addresses (the first one wins)",
+                "5: rustynet0    inet 100.66.184.214/32 scope global rustynet0\\       valid_lft forever preferred_lft forever\n5: rustynet0    inet 100.66.184.215/32 scope global secondary rustynet0\\       valid_lft forever preferred_lft forever\n",
+                Some("100.66.184.214"),
+            ),
+            ("no address at all (empty output)", "", None),
+        ];
+        for (name, canned, expected) in cases {
+            let Some((ok, stdout)) = run_fragment_with_canned_tool(&fragment, "ip", canned) else {
+                return;
+            };
+            match expected {
+                Some(address) => {
+                    assert!(ok, "{name}: the pre-probe fragment must succeed:\n{stdout}");
+                    assert_eq!(
+                        stdout,
+                        format!("exit_mesh_ip={address}\n"),
+                        "{name}: wrong mesh ip"
+                    );
+                }
+                None => {
+                    assert!(!ok, "{name}: an empty address must fail closed:\n{stdout}");
+                    assert_eq!(
+                        stdout, "invalid_exit_mesh_ip=\n",
+                        "{name}: the failure must name the empty value"
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn exit_preprobe_extracts_wg_listen_port() {
         let config = parse(&["--dry-run"]).expect("dry-run config should parse");
@@ -3039,6 +3170,184 @@ mod tests {
         );
         assert!(script.contains("wg_listen_port="), "{script}");
         assert!(script.contains("exit_underlay_ip="), "{script}");
+    }
+
+    // `tc -s qdisc show` prints the drop counter as `(dropped N, overlimits ...`:
+    // the word is `(dropped` (with the opening parenthesis) and N carries a
+    // trailing comma. The landed proof for the loss window demands at least
+    // one dropped packet, and the pipeline only stripped the comma, so the
+    // word `dropped` was never found and the counter was always 0. Runs the
+    // rendered pipeline against `tc -s qdisc show dev rustynet0` output in the
+    // real format.
+    #[test]
+    fn netem_counters_are_read_from_real_tc_output() {
+        let script = dry_run_script("loss", 1462);
+        let fragment = format!(
+            "{}\n{}\nprintf 'netem_qdisc_present=%s netem_dropped_pkts=%s\\n' \"$netem_qdisc_present\" \"$netem_dropped_pkts\"",
+            script_lines(&script, "iface=", "iface="),
+            script_lines(
+                &script,
+                "netem_stats=\"$(tc -s qdisc show dev",
+                "case \"$netem_dropped_pkts\" in"
+            )
+        );
+        let cases: [(&str, &str, &str); 5] = [
+            (
+                "a loss window that dropped packets",
+                "qdisc netem 8001: root refcnt 2 limit 1000 loss 60%\n Sent 5880 bytes 60 pkt (dropped 36, overlimits 0 requeues 0) \n backlog 0b 0p requeues 0 \n",
+                "netem_qdisc_present=true netem_dropped_pkts=36\n",
+            ),
+            (
+                "a reorder window that dropped nothing",
+                "qdisc netem 8001: root refcnt 2 limit 1000 delay 200ms  100ms reorder 25% 50% \n Sent 4200 bytes 50 pkt (dropped 0, overlimits 0 requeues 0) \n backlog 0b 0p requeues 0 \n",
+                "netem_qdisc_present=true netem_dropped_pkts=0\n",
+            ),
+            (
+                "a seven-digit counter",
+                "qdisc netem 8001: root refcnt 2 limit 1000 loss 60%\n Sent 99999999 bytes 1999999 pkt (dropped 1234567, overlimits 0 requeues 0) \n backlog 0b 0p requeues 0 \n",
+                "netem_qdisc_present=true netem_dropped_pkts=1234567\n",
+            ),
+            (
+                "the qdisc is gone (the interface's own noqueue)",
+                "qdisc noqueue 0: root refcnt 2 \n Sent 0 bytes 0 pkt (dropped 0, overlimits 0 requeues 0) \n backlog 0b 0p requeues 0 \n",
+                "netem_qdisc_present=false netem_dropped_pkts=0\n",
+            ),
+            (
+                "tc printed nothing",
+                "",
+                "netem_qdisc_present=false netem_dropped_pkts=0\n",
+            ),
+        ];
+        for (name, canned, expected) in cases {
+            let Some((ok, stdout)) = run_fragment_with_canned_tool(&fragment, "tc", canned) else {
+                return;
+            };
+            assert!(ok, "{name}: the netem read must not fail:\n{stdout}");
+            assert_eq!(stdout, expected, "{name}: wrong netem counters");
+        }
+    }
+
+    // The daemon's `status` line prints `dns_zone_error=none` when the zone
+    // has no error (`dns_zone_status_summary`). The DNS poisoning script reads
+    // that word with `error_word` and treats a NON-EMPTY word as "the daemon
+    // saw an error", so the healthy baseline looked like a rejection: the V0
+    // positive control failed, every variant looked rejected before it was
+    // installed, and the restore poll could never see an empty word. Runs the
+    // rendered `error_word` against `status` lines in the daemon's real format.
+    #[test]
+    fn dns_poison_script_reads_no_zone_error_as_an_empty_word() {
+        let config = parse(&["--dry-run"]).expect("dry-run config should parse");
+        let script =
+            render_client_dns_poison_script(&config, false).expect("dns script should render");
+        let fragment = format!(
+            "{}\nresult=\"$(error_word \"$(canned_status)\")\"\nprintf 'zone_error=[%s]\\n' \"$result\"",
+            script_lines(&script, "error_word() {", "}")
+        );
+        let cases: [(&str, &str, &str); 4] = [
+            (
+                "a healthy zone",
+                "node_id=client-1 node_role=client state=Running dns_zone_state=valid dns_zone_record_count=1 dns_zone_error=none traversal_authority=signed\n",
+                "zone_error=[]\n",
+            ),
+            (
+                "a zone the daemon rejected",
+                "node_id=client-1 node_role=client state=Running dns_zone_state=invalid dns_zone_record_count=0 dns_zone_error=dns_zone_bundle_replay_detected traversal_authority=signed\n",
+                "zone_error=[dns_zone_bundle_replay_detected]\n",
+            ),
+            (
+                "an error word that only starts with none",
+                "dns_zone_state=invalid dns_zone_error=none_of_the_records_verified traversal_authority=signed\n",
+                "zone_error=[none_of_the_records_verified]\n",
+            ),
+            (
+                "a status line with no zone fields at all",
+                "node_id=client-1 node_role=client state=Running\n",
+                "zone_error=[]\n",
+            ),
+        ];
+        for (name, canned, expected) in cases {
+            let Some((ok, stdout)) =
+                run_fragment_with_canned_tool(&fragment, "canned_status", canned)
+            else {
+                return;
+            };
+            assert!(
+                ok,
+                "{name}: reading the zone error must not fail:\n{stdout}"
+            );
+            assert_eq!(stdout, expected, "{name}: wrong zone error word");
+        }
+    }
+
+    // The stop script collects the mtu_blackhole probe results only inside
+    // `if [ "{profile}" = "mtu_blackhole" ]`, and looks for the probe pid and
+    // output files as `"{large_pid_file}"` and so on. Those values arrive
+    // already single-quoted from `shell_quote`; inside double quotes the quote
+    // characters become part of the value, so the condition was never true for
+    // the real profile and the files named did not exist. The large, small and
+    // recovery probe results then never reached the observation and the
+    // mtu_blackhole family could not pass. Evaluates the rendered words in the
+    // real `sh`.
+    #[test]
+    fn stop_script_mtu_block_runs_for_its_profile_and_names_the_real_files() {
+        let config = parse(&["--dry-run"]).expect("dry-run config should parse");
+        let paths = guard_paths(&config);
+        let render = |profile: &str| {
+            render_guard_stop_script(&paths, profile, "10.0.0.1", 5, 5)
+                .expect("stop script should render")
+        };
+        for (profile, expected) in [("mtu_blackhole", "taken\n"), ("loss", "skipped\n")] {
+            let script = render(profile);
+            let condition = script
+                .lines()
+                .find(|line| {
+                    line.trim_start().starts_with("if [")
+                        && line.contains("\"mtu_blackhole\" ]; then")
+                })
+                .unwrap_or_else(|| panic!("no mtu_blackhole condition in:\n{script}"));
+            let fragment = format!("{condition}\nprintf 'taken\\n'\nelse\nprintf 'skipped\\n'\nfi");
+            let Some((ok, stdout)) = run_fragment_with_canned_tool(&fragment, "canned_unused", "")
+            else {
+                return;
+            };
+            assert!(
+                ok,
+                "profile {profile}: the condition must evaluate:\n{stdout}"
+            );
+            assert_eq!(
+                stdout, expected,
+                "profile {profile}: wrong branch for the rendered condition"
+            );
+        }
+        let script = render("mtu_blackhole");
+        let files = [
+            MTU_LARGE_PROBE_PID_FILE,
+            MTU_SMALL_PROBE_PID_FILE,
+            MTU_LARGE_PROBE_OUT_FILE,
+            MTU_SMALL_PROBE_OUT_FILE,
+        ];
+        let mut evaluated = 0;
+        for token in script
+            .split_whitespace()
+            .filter(|token| files.iter().any(|file| token.contains(file)))
+        {
+            let word = token.trim_end_matches(';');
+            let fragment = format!("printf '%s' {word}");
+            let Some((ok, stdout)) = run_fragment_with_canned_tool(&fragment, "canned_unused", "")
+            else {
+                return;
+            };
+            assert!(ok, "word {word} must evaluate:\n{stdout}");
+            assert!(
+                files.contains(&stdout.as_str()),
+                "the shell reads {word} as {stdout:?}, not as one of the probe files"
+            );
+            evaluated += 1;
+        }
+        assert!(
+            evaluated >= 8,
+            "expected every use of the four probe files to be checked, saw {evaluated}"
+        );
     }
 
     #[test]

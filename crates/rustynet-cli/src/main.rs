@@ -26,6 +26,9 @@ mod ops_cross_network_preflight;
 // verifier calls its cross-network validators (gating would silently weaken
 // a release-readiness check). Its lab-facing `OpsCommand` surface IS gated,
 // so most items are dead in default builds.
+// The NAT enforcement witness and its judge, called by the cross-network
+// report validator below (and so compiled without `vm-lab`, like it).
+mod ops_cross_network_nat_witness;
 #[cfg_attr(not(feature = "vm-lab"), allow(dead_code))]
 mod ops_cross_network_reports;
 // Stays compiled without `vm-lab`: product paths call into it
@@ -494,6 +497,12 @@ enum AnchorCommand {
         /// `MEMBERSHIP_HEAD_ATTESTATION_MAX_AGE_SECS` — the flag can only
         /// tighten the default, never widen or disable it.
         max_attestation_age_secs: u64,
+    },
+    /// Print one short-lived, one-use bundle-pull token minted from the
+    /// anchor's key file (the value `pull-bundle --token` carries). The key
+    /// is read from the file, never from the command line.
+    MintPullToken {
+        key_path: PathBuf,
     },
     Init {
         config: AnchorInitConfig,
@@ -2971,6 +2980,10 @@ fn parse_ops_command(args: &[String]) -> Result<OpsCommand, String> {
             let required_nat_profiles = parser
                 .value("--required-nat-profiles")
                 .map_or_else(|| split_csv("baseline_lan".to_owned()), split_csv);
+            // The matrix always requires pass-status reports: a failing report is
+            // never matrix evidence. The flag is still accepted so the callers
+            // that pass it keep working, but it no longer selects anything.
+            let _ = parser.has_flag("--require-pass-status");
             Ok(OpsCommand::ValidateCrossNetworkNatMatrix {
                 config: ops_cross_network_reports::ValidateCrossNetworkNatMatrixConfig {
                     reports,
@@ -2981,7 +2994,6 @@ fn parse_ops_command(args: &[String]) -> Result<OpsCommand, String> {
                         ops_cross_network_reports::default_max_evidence_age_seconds(),
                     )?,
                     expected_git_commit: parser.value("--expected-git-commit"),
-                    require_pass_status: parser.has_flag("--require-pass-status"),
                     output: parser.optional_path("--output"),
                 },
             })
@@ -6393,11 +6405,60 @@ fn parse_membership_generic_proposal(
     }
 }
 
+/// Where `ops install-systemd` (Linux) and the macOS anchor installer put
+/// the bundle-pull key file. Elsewhere pass `--key-path`.
+#[cfg(target_os = "macos")]
+const DEFAULT_ANCHOR_BUNDLE_PULL_KEY_PATH: &str =
+    "/usr/local/var/rustynet/anchor-bundle-pull.token";
+#[cfg(not(target_os = "macos"))]
+const DEFAULT_ANCHOR_BUNDLE_PULL_KEY_PATH: &str = "/var/lib/rustynet/anchor-bundle-pull.token";
+
+/// Verb-local argument check for `anchor mint-pull-token`. The generic
+/// OptionParser silently stores a value-less `--key-path` as a bare flag
+/// (falling back to the default key path) and silently ignores any other
+/// option or stray positional (including a secret passed as an unknown
+/// option), so this verb validates its own arguments BEFORE the generic
+/// parser runs. Positions in the messages count option/argument slots
+/// after the verb, 1-based; argument text itself is never echoed.
+fn validate_mint_pull_token_args(rest: &[String]) -> Result<(), String> {
+    let mut index = 0usize;
+    while index < rest.len() {
+        let arg = rest[index].as_str();
+        if arg == "--key-path" {
+            let has_value = index + 1 < rest.len() && !rest[index + 1].starts_with("--");
+            if !has_value {
+                return Err(
+                    "anchor mint-pull-token: --key-path requires a value (the path of the \
+                     bundle-pull key file)"
+                        .to_owned(),
+                );
+            }
+            index += 2;
+        } else if arg.starts_with("--") {
+            return Err(format!(
+                "anchor mint-pull-token: unknown option at position {} (only --key-path \
+                 <path> is accepted)",
+                index + 1
+            ));
+        } else {
+            return Err(format!(
+                "anchor mint-pull-token: unexpected argument at position {} (only --key-path \
+                 <path> is accepted)",
+                index + 1
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn parse_anchor_command(args: &[String]) -> Result<AnchorCommand, String> {
     if args.is_empty() {
         return Err("anchor subcommand is required".to_owned());
     }
     let subcommand = args[0].as_str();
+    if subcommand == "mint-pull-token" {
+        validate_mint_pull_token_args(&args[1..])?;
+    }
     let parser = OptionParser::parse(&args[1..])?;
     let paths = parser.membership_paths();
 
@@ -6452,6 +6513,11 @@ fn parse_anchor_command(args: &[String]) -> Result<AnchorCommand, String> {
                 max_attestation_age_secs,
             })
         }
+        "mint-pull-token" => Ok(AnchorCommand::MintPullToken {
+            key_path: parser
+                .optional_path("--key-path")
+                .unwrap_or_else(|| PathBuf::from(DEFAULT_ANCHOR_BUNDLE_PULL_KEY_PATH)),
+        }),
         "init" => {
             let defaults = AnchorInitConfig::default();
             Ok(AnchorCommand::Init {
@@ -7885,6 +7951,18 @@ fn execute_anchor(command: AnchorCommand) -> Result<String, String> {
             } else {
                 Ok(format!("anchor nodes:\n{}", rows.join("\n")))
             }
+        }
+        AnchorCommand::MintPullToken { key_path } => {
+            // The key file is readable by the service account and root
+            // only, so this verb works for exactly those. The loader is the
+            // daemon's own (regular file, no symlink, size and shape rules).
+            let key = zeroize::Zeroizing::new(
+                rustynetd::daemon::load_anchor_bundle_pull_token(&key_path)
+                    .map_err(|err| format!("anchor mint-pull-token: {err}"))?,
+            );
+            rustynetd::bundle_pull_token::mint_pull_token(key.as_bytes(), unix_now()).map_err(
+                |_| "anchor mint-pull-token: the kernel random source is unavailable".to_owned(),
+            )
         }
         AnchorCommand::PullBundle {
             addr,
@@ -22325,7 +22403,7 @@ fn help_text() -> String {
         "  ops run-live-lab-validations --repo-root <path> --ssh-password-file <path> --sudo-password-file <path> [--ssh-known-hosts-file <path>] [--validations <all|csv>] [--report-dir <path>] [--findings-output <path>] [--schema-output <path>] [--promotion-output <path>] [--summary-output <path>] [--dry-run] [--skip-ssh-reachability-preflight] [--exit-host <user@host>] [--client-host <user@host>] [--entry-host <user@host>] [--aux-host <user@host>] [--extra-host <user@host>] [--probe-host <user@host>] [--dns-bind-addr <host:port>] [--ssh-allow-cidrs <cidr[,cidr...]>] [--probe-port <port>] [--rogue-endpoint-ip <ipv4>] [--socket-path <path>] [--assignment-path <path>] [--connect-timeout-secs <secs>]",
         "  ops generate-cross-network-remote-exit-report --suite <suite> --report-path <path> --log-path <path> --status <pass|fail> [--failure-summary <text>] [--environment <label>] [--implementation-state <label>] [--source-artifact <path>]... [--log-artifact <path>]... [--client-host <host>] [--exit-host <host>] [--relay-host <host>] [--probe-host <host>] [--client-network-id <id>] [--exit-network-id <id>] [--relay-network-id <id>] [--nat-profile <profile>] [--impairment-profile <profile>] [--path-status-line <status-text>] [--path-evidence-report <path>] [--check <name=pass|fail>]...",
         "  ops validate-cross-network-remote-exit-reports [--reports <path[,path...]>] [--artifact-dir <path>] [--output <path>] [--max-evidence-age-seconds <secs>] [--expected-git-commit <sha>] [--require-pass-status]",
-        "  ops validate-cross-network-nat-matrix [--reports <path[,path...]>] [--artifact-dir <path>] [--required-nat-profiles <profile[,profile...]>] [--output <path>] [--max-evidence-age-seconds <secs>] [--expected-git-commit <sha>] [--require-pass-status]",
+        "  ops validate-cross-network-nat-matrix [--reports <path[,path...]>] [--artifact-dir <path>] [--required-nat-profiles <profile[,profile...]>] [--output <path>] [--max-evidence-age-seconds <secs>] [--expected-git-commit <sha>] [--require-pass-status] (--require-pass-status is accepted for compatibility and has no effect: the matrix always requires a pass status)",
         "  ops read-cross-network-report-fields --report-path <path> [--include-status] [--check <name>]... [--network-field <name>]... [--default-value <text>]",
         "  ops classify-cross-network-topology --ip-a <ip> --ip-b <ip> [--ipv4-prefix <n>] [--ipv6-prefix <n>]",
         "  ops choose-cross-network-roam-alias --exit-ip <ip> [--used-ip <ip>]... [--ipv4-prefix <n>] [--ipv6-prefix <n>]",
@@ -27107,6 +27185,29 @@ mod tests {
         let list = parse_command(&["anchor".to_owned(), "list".to_owned()]);
         assert!(matches!(list, CliCommand::Anchor(_)));
 
+        for (args, expected_path) in [
+            (
+                vec!["--key-path", "/tmp/pull.key"],
+                PathBuf::from("/tmp/pull.key"),
+            ),
+            (
+                vec![],
+                PathBuf::from(super::DEFAULT_ANCHOR_BUNDLE_PULL_KEY_PATH),
+            ),
+        ] {
+            let mut argv = vec!["anchor".to_owned(), "mint-pull-token".to_owned()];
+            argv.extend(args.into_iter().map(str::to_owned));
+            match parse_command(&argv) {
+                CliCommand::Anchor(command) => assert_eq!(
+                    *command,
+                    AnchorCommand::MintPullToken {
+                        key_path: expected_path
+                    }
+                ),
+                other => panic!("expected Anchor command, got {other:?}"),
+            }
+        }
+
         let pull = parse_command(&[
             "anchor".to_owned(),
             "pull-bundle".to_owned(),
@@ -27181,6 +27282,142 @@ mod tests {
             CliCommand::Anchor(command)
                 if matches!(*command, AnchorCommand::Init { .. })
         ));
+    }
+
+    /// `anchor mint-pull-token` prints a token the listener's verifier
+    /// accepts exactly once, never the key, and fails closed on a key file
+    /// the daemon itself would refuse.
+    #[test]
+    fn anchor_mint_pull_token_prints_a_one_use_token_and_never_the_key() {
+        use rustynetd::bundle_pull_token::{ConsumedPullTokens, PullTokenRefusal};
+        const KEY: &str = "abcdefghijklmnopqrstuvwxyz012345";
+        let dir = tempfile::tempdir().expect("tempdir");
+        let key_path = dir.path().join("pull.key");
+        std::fs::write(&key_path, format!("{KEY}\n")).expect("write key");
+        let mint = || {
+            execute_anchor(AnchorCommand::MintPullToken {
+                key_path: key_path.clone(),
+            })
+        };
+        let before = unix_now();
+        let token = mint().expect("mint");
+        assert!(!token.contains(KEY), "the key must never be printed");
+        assert!(!token.contains(char::is_whitespace), "{token:?}");
+        let mut consumed = ConsumedPullTokens::new(before);
+        assert_eq!(
+            consumed.verify_and_consume(KEY.as_bytes(), &token, unix_now()),
+            Ok(())
+        );
+        assert_eq!(
+            consumed.verify_and_consume(KEY.as_bytes(), &token, unix_now()),
+            Err(PullTokenRefusal::AlreadyUsed)
+        );
+        let second = mint().expect("mint");
+        assert_ne!(second, token);
+        assert_eq!(
+            consumed.verify_and_consume(KEY.as_bytes(), &second, unix_now()),
+            Ok(())
+        );
+
+        std::fs::write(&key_path, "tooshort\n").expect("write short key");
+        let err = mint().expect_err("a key the daemon refuses mints nothing");
+        assert!(err.starts_with("anchor mint-pull-token: "), "{err}");
+        std::fs::remove_file(&key_path).expect("remove key");
+        let err = mint().expect_err("no key file, no token");
+        assert!(err.starts_with("anchor mint-pull-token: "), "{err}");
+    }
+
+    /// `anchor mint-pull-token` refuses malformed arguments BEFORE the
+    /// generic parser runs: a value-less `--key-path` (which the parser
+    /// would silently turn into the default key path), an unknown option
+    /// carrying a secret (which the parser would silently drop), and a
+    /// stray positional all produce a usage error whose text names the
+    /// POSITION but never echoes the argument text itself.
+    #[test]
+    fn anchor_mint_pull_token_rejects_malformed_arguments_without_echoing_them() {
+        const SECRET: &str = "hush-this-secret-value-must-never-appear";
+        // --key-path with no value: silently minting from the default key
+        // path is exactly the bug this pins against.
+        match parse_command(&[
+            "anchor".to_owned(),
+            "mint-pull-token".to_owned(),
+            "--key-path".to_owned(),
+        ]) {
+            CliCommand::UsageError(message) => {
+                assert!(
+                    message.contains("--key-path requires a value"),
+                    "expected the value-less --key-path refusal, got: {message}"
+                );
+            }
+            other => panic!("expected a usage error for --key-path with no value, got {other:?}"),
+        }
+        // --key-path followed by another option: still no value.
+        match parse_command(&[
+            "anchor".to_owned(),
+            "mint-pull-token".to_owned(),
+            "--key-path".to_owned(),
+            "--node-id".to_owned(),
+        ]) {
+            CliCommand::UsageError(message) => {
+                assert!(message.contains("--key-path requires a value"), "{message}");
+            }
+            other => {
+                panic!("expected a usage error for --key-path before --node-id, got {other:?}")
+            }
+        }
+        // An unknown option carrying a secret: refused, and the secret is
+        // never echoed into the message.
+        match parse_command(&[
+            "anchor".to_owned(),
+            "mint-pull-token".to_owned(),
+            "--key".to_owned(),
+            SECRET.to_owned(),
+        ]) {
+            CliCommand::UsageError(message) => {
+                assert!(
+                    message.contains("unknown option at position"),
+                    "expected the unknown-option refusal, got: {message}"
+                );
+                assert!(
+                    !message.contains(SECRET),
+                    "the message must not echo the secret: {message}"
+                );
+            }
+            other => panic!("expected a usage error for unknown --key option, got {other:?}"),
+        }
+        // A stray positional: refused by position, never echoed.
+        match parse_command(&[
+            "anchor".to_owned(),
+            "mint-pull-token".to_owned(),
+            "stray-positional".to_owned(),
+        ]) {
+            CliCommand::UsageError(message) => {
+                assert!(
+                    message.contains("unexpected argument at position"),
+                    "expected the unexpected-argument refusal, got: {message}"
+                );
+                assert!(
+                    !message.contains("stray-positional"),
+                    "the message must not echo the argument: {message}"
+                );
+            }
+            other => panic!("expected a usage error for a stray positional, got {other:?}"),
+        }
+        // The happy path is unchanged: --key-path <path> parses through.
+        match parse_command(&[
+            "anchor".to_owned(),
+            "mint-pull-token".to_owned(),
+            "--key-path".to_owned(),
+            "/tmp/pull.key".to_owned(),
+        ]) {
+            CliCommand::Anchor(command) => match *command {
+                AnchorCommand::MintPullToken { key_path } => {
+                    assert_eq!(key_path, PathBuf::from("/tmp/pull.key"));
+                }
+                other => panic!("expected mint-pull-token, got {other:?}"),
+            },
+            other => panic!("expected Anchor command, got {other:?}"),
+        }
     }
 
     // ── A4: anchor pull-bundle head-attestation enforcement ─────────────
@@ -28200,6 +28437,52 @@ mod tests {
                 panic!("demoted --relay-forward-candidate-endpoint must be refused, got {other:?}")
             }
         }
+    }
+
+    /// Patch 0431 made the NAT matrix always require pass-status reports and
+    /// dropped the knob from its config: the `--require-pass-status` flag must
+    /// stay accepted (so existing callers keep working) but must not change
+    /// anything. Whatever its form — bare flag or flag with an explicit
+    /// value — the parsed command must be identical to the parse without it.
+    /// The behaviour this used to select is pinned at the executor level by
+    /// `nat_matrix_command_refuses_a_failed_report_and_does_not_count_it` in
+    /// ops_cross_network_reports.rs (a failed report never fills a cell).
+    #[cfg(feature = "vm-lab")]
+    #[test]
+    fn nat_matrix_ignores_require_pass_status_whatever_its_form() {
+        let base = vec![
+            "ops".to_owned(),
+            "validate-cross-network-nat-matrix".to_owned(),
+            "--artifact-dir".to_owned(),
+            "artifacts/phase10".to_owned(),
+            "--required-nat-profiles".to_owned(),
+            "baseline_lan".to_owned(),
+            "--expected-git-commit".to_owned(),
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_owned(),
+        ];
+        let without = parse_command(&base);
+        let mut with_bare_flag = base.clone();
+        with_bare_flag.push("--require-pass-status".to_owned());
+        let with_bare_flag = parse_command(&with_bare_flag);
+        let mut with_false_value = base.clone();
+        with_false_value.push("--require-pass-status".to_owned());
+        with_false_value.push("false".to_owned());
+        let with_false_value = parse_command(&with_false_value);
+        let rendered_without = format!("{without:?}");
+        assert_eq!(rendered_without, format!("{with_bare_flag:?}"));
+        assert_eq!(rendered_without, format!("{with_false_value:?}"));
+        assert!(!rendered_without.contains("require_pass_status"));
+        // The help text must stop advertising the flag as a choice: the
+        // nat-matrix usage line states the compatibility-only contract.
+        let help = help_text();
+        let nat_line = help
+            .lines()
+            .find(|line| line.contains("ops validate-cross-network-nat-matrix"))
+            .expect("nat-matrix usage line in help");
+        assert!(
+            nat_line.contains("accepted for compatibility and has no effect"),
+            "{nat_line}"
+        );
     }
 
     /// Lab-robot ops parsing lives behind the `vm-lab` feature (RNQ-17);

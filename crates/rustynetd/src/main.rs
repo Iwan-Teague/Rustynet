@@ -532,27 +532,203 @@ fn daemon_log_file_path(config: &DaemonConfig) -> Option<PathBuf> {
         .map(|root| root.join("logs").join("rustynetd.log"))
 }
 
+/// Structured-log output format selected by the `RUSTYNET_LOG_FORMAT`
+/// environment setting. `Text` is the historical
+/// `{unix_millis} [level] target: msg` line; `Json` emits one JSON object
+/// per line.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum LogFormat {
+    Text,
+    Json,
+}
+
+/// Maximum serialized message bytes for a JSON log record. Generous on
+/// purpose (daemon logs are read by humans and by the lab), but bounded so a
+/// single oversized record can neither balloon record-path memory nor forge
+/// an unbounded line.
+const JSON_LOG_MESSAGE_MAX_BYTES: usize = 16 * 1024;
+
+/// Strictly parse the `RUSTYNET_LOG_FORMAT` value. Unset or empty selects the
+/// default [`LogFormat::Text`]; only the exact lowercase `text` or `json` are
+/// valid; any other value is rejected so the caller can log a visible
+/// error-level notice in the text format and fall back to `Text` — a typo
+/// must neither stop the daemon nor stay silent. Pure: takes the value as an
+/// argument and never touches the process environment, so it is unit-testable.
+fn parse_log_format(value: Option<&str>) -> Result<LogFormat, String> {
+    match value {
+        None | Some("") | Some("text") => Ok(LogFormat::Text),
+        Some("json") => Ok(LogFormat::Json),
+        Some(other) => Err(other.to_string()),
+    }
+}
+
+/// Render one daemon log record as the line to write (without the trailing
+/// newline). [`LogFormat::Text`] reproduces the historical byte-for-byte
+/// shape `{unix_millis} [{level}] {target}: {message}`; [`LogFormat::Json`]
+/// emits ONE JSON object per line, built with serde_json so every quote,
+/// backslash or control character in `message` is escaped — a hostile
+/// message can never forge a second line or a second field. Messages over
+/// [`JSON_LOG_MESSAGE_MAX_BYTES`] bytes are cut on a char boundary and the
+/// `truncated` field marks that. Pure and panic-free.
+fn format_log_line(
+    format: LogFormat,
+    ts_unix_ms: u64,
+    level: &str,
+    target: &str,
+    message: &str,
+) -> String {
+    match format {
+        LogFormat::Text => format!("{ts_unix_ms} [{level}] {target}: {message}"),
+        LogFormat::Json => {
+            let (message, truncated) =
+                truncate_log_message_on_char_boundary(message, JSON_LOG_MESSAGE_MAX_BYTES);
+            let mut object = serde_json::Map::new();
+            object.insert(
+                "ts_unix_ms".to_string(),
+                serde_json::Value::from(ts_unix_ms),
+            );
+            object.insert("level".to_string(), serde_json::Value::from(level));
+            object.insert("target".to_string(), serde_json::Value::from(target));
+            object.insert("msg".to_string(), serde_json::Value::from(message));
+            object.insert("truncated".to_string(), serde_json::Value::from(truncated));
+            serde_json::Value::Object(object).to_string()
+        }
+    }
+}
+
+/// Cut `message` to at most `max_bytes` bytes, always on a char boundary so
+/// the result stays valid UTF-8 for serde_json. Returns the (possibly
+/// shortened) message and whether truncation happened. Panic-free: a
+/// boundary-losing cut falls back to the empty string rather than panicking.
+fn truncate_log_message_on_char_boundary(message: &str, max_bytes: usize) -> (&str, bool) {
+    if message.len() <= max_bytes {
+        return (message, false);
+    }
+    let mut end = max_bytes;
+    while end > 0 && !message.is_char_boundary(end) {
+        end -= 1;
+    }
+    match message.get(..end) {
+        Some(prefix) => (prefix, true),
+        None => ("", true),
+    }
+}
+
+/// Format `args` into a String holding at most `JSON_LOG_MESSAGE_MAX_BYTES + 1`
+/// bytes so a single oversized record cannot allocate unbounded memory in the
+/// JSON record path (the +1 byte lets [`format_log_line`] observe that its
+/// cap was hit and mark `truncated`). Cuts are char-boundary aligned, so the
+/// result is always valid UTF-8; formatting past the cap is dropped, never a
+/// panic.
+fn collect_args_bounded(args: std::fmt::Arguments<'_>) -> String {
+    struct BoundedFormatter {
+        buffer: Vec<u8>,
+        limit: usize,
+    }
+    impl std::fmt::Write for BoundedFormatter {
+        fn write_str(&mut self, chunk: &str) -> std::fmt::Result {
+            let mut take = self
+                .limit
+                .saturating_sub(self.buffer.len())
+                .min(chunk.len());
+            while take > 0 && !chunk.is_char_boundary(take) {
+                take -= 1;
+            }
+            if let Some(prefix) = chunk.get(..take) {
+                self.buffer.extend_from_slice(prefix.as_bytes());
+            }
+            Ok(())
+        }
+    }
+    let mut sink = BoundedFormatter {
+        buffer: Vec::with_capacity(256),
+        limit: JSON_LOG_MESSAGE_MAX_BYTES + 1,
+    };
+    let _ = std::fmt::write(&mut sink, args);
+    String::from_utf8(sink.buffer).unwrap_or_default()
+}
+
+/// Resolve the `RUSTYNET_LOG_FORMAT` plumbing decision as a pure function:
+/// given the RAW environment value (`None` = unset), return the format to
+/// use plus the startup notice to emit, if any. Reads no process state, so
+/// the unit tests drive every branch without touching the real environment.
+/// A value that is not valid UTF-8 is reported as `<not valid UTF-8>` (the
+/// raw bytes are never echoed); any value [`parse_log_format`] rejects yields
+/// [`LogFormat::Text`] plus a notice whose embedded value is Debug-escaped,
+/// so a mistyped or hostile value can neither stay silent nor forge fields.
+fn resolve_log_format(raw: Option<&std::ffi::OsStr>) -> (LogFormat, Option<String>) {
+    let value = match raw {
+        None => return (LogFormat::Text, None),
+        Some(value) => value,
+    };
+    let rejected = match value.to_str() {
+        Some(value) => match parse_log_format(Some(value)) {
+            Ok(parsed) => return (parsed, None),
+            Err(bad) => bad,
+        },
+        None => "<not valid UTF-8>".to_string(),
+    };
+    (
+        LogFormat::Text,
+        Some(format!(
+            "RUSTYNET_LOG_FORMAT value {rejected:?} was not understood; using the text format (valid values: text, json)"
+        )),
+    )
+}
+
+/// Render one daemon record exactly the way the installed logger closure
+/// does: the message is collected per format (bounded in the JSON branch)
+/// and handed to [`format_log_line`] with the level derived from
+/// `record.level()`. Extracted from the closure so the level-mapping unit
+/// test drives the REAL production rendering, not a re-implementation.
+fn render_daemon_log_record(
+    format: LogFormat,
+    unix_millis: u64,
+    record: &log::Record<'_>,
+) -> String {
+    let message = match format {
+        LogFormat::Text => record.args().to_string(),
+        LogFormat::Json => collect_args_bounded(*record.args()),
+    };
+    format_log_line(
+        format,
+        unix_millis,
+        &record.level().to_string(),
+        record.target(),
+        &message,
+    )
+}
+
 /// Initialise daemon logging. When `log_file` is provided and can be opened,
 /// records are written to that file (truncated at startup) and mirrored to
 /// stderr; otherwise logging falls back to stderr only. Honours `RUST_LOG`
-/// (default level: info). Safe to call once per process.
+/// (default level: info) and `RUSTYNET_LOG_FORMAT` (default `text`; `json`
+/// for one-JSON-object-per-line records; any other value falls back to
+/// `text` with a visible error-level notice). An operator-set `RUST_LOG=off`
+/// also hides that startup notice, because it is delivered through the same
+/// filtered logger — an explicit operator choice, recorded here so the
+/// resulting silence is never mistaken for a dropped notice. Safe to call
+/// once per process.
 fn init_daemon_logging(log_file: Option<&Path>) {
+    let (format, rejected_format) =
+        resolve_log_format(std::env::var_os("RUSTYNET_LOG_FORMAT").as_deref());
     let mut builder = env_logger::Builder::new();
     builder
         .filter_level(log::LevelFilter::Info)
         .parse_default_env()
-        .format(|buf, record| {
+        .format(move |buf, record| {
             use std::io::Write as _;
-            let unix_millis = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|elapsed| elapsed.as_millis())
-                .unwrap_or(0);
+            let unix_millis = u64::try_from(
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|elapsed| elapsed.as_millis())
+                    .unwrap_or(0),
+            )
+            .unwrap_or(u64::MAX);
             writeln!(
                 buf,
-                "{unix_millis} [{}] {}: {}",
-                record.level(),
-                record.target(),
-                record.args()
+                "{}",
+                render_daemon_log_record(format, unix_millis, record)
             )
         });
     if let Some(path) = log_file {
@@ -569,6 +745,489 @@ fn init_daemon_logging(log_file: Option<&Path>) {
         }
     }
     let _ = builder.try_init();
+    // Emitted AFTER try_init so the notice flows through the configured
+    // sinks (log file via TeeLogWriter + stderr mirror, or stderr only). The
+    // selected format is `text` by definition here — the notice is exactly
+    // the historical text shape, whatever the typo looked like. Its full
+    // text is built by `resolve_log_format` and asserted byte-for-byte in
+    // the unit tests below.
+    if let Some(notice) = rejected_format {
+        log::error!("{notice}");
+    }
+}
+
+#[cfg(test)]
+mod log_format_tests {
+    use std::ffi::OsStr;
+
+    use super::{
+        JSON_LOG_MESSAGE_MAX_BYTES, LogFormat, format_log_line, init_daemon_logging,
+        parse_log_format, render_daemon_log_record, resolve_log_format,
+    };
+
+    // End-to-end child-process probe plumbing (see the parent test at the
+    // bottom of this module). The gate has a fixed magic value so an
+    // accidental `1` in the environment does not arm child mode.
+    const PROBE_GATE: &str = "RUSTYNETD_LOG_FORMAT_PROBE_CHILD";
+    const PROBE_GATE_MAGIC: &str = "rustynetd-log-format-probe-child";
+    const PROBE_NONCE_ENV: &str = "RUSTYNETD_LOG_FORMAT_PROBE_NONCE";
+    const PROBE_MARKER: &str = "rustynetd log-format probe marker";
+    /// Wall-clock bound for one spawned probe child. A hung child (for
+    /// example a deadlock on the logging init path) must fail this test, not
+    /// hang the whole cargo test run.
+    const PROBE_CHILD_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
+
+    #[test]
+    fn parse_log_format_strict_values() {
+        assert_eq!(parse_log_format(None), Ok(LogFormat::Text));
+        assert_eq!(parse_log_format(Some("")), Ok(LogFormat::Text));
+        assert_eq!(parse_log_format(Some("text")), Ok(LogFormat::Text));
+        assert_eq!(parse_log_format(Some("json")), Ok(LogFormat::Json));
+        for bad in ["JSON", " json", "json ", "jsonl", "xml"] {
+            assert!(
+                parse_log_format(Some(bad)).is_err(),
+                "RUSTYNET_LOG_FORMAT value {bad:?} must be rejected, not silently accepted"
+            );
+        }
+    }
+
+    #[test]
+    fn text_format_matches_historical_line() {
+        assert_eq!(
+            format_log_line(
+                LogFormat::Text,
+                1700000000123,
+                "INFO",
+                "rustynetd::daemon",
+                "listener bound"
+            ),
+            "1700000000123 [INFO] rustynetd::daemon: listener bound"
+        );
+    }
+
+    #[test]
+    fn json_escapes_hostile_message_into_one_valid_line() {
+        let hostile =
+            "line1\nline2\rcarriage\"quote\\backslash\0null\ttab\x1besc\x7fdel multi-é\u{1F600}";
+        let line = format_log_line(
+            LogFormat::Json,
+            1700000000456,
+            "WARN",
+            "rustynetd::peer",
+            hostile,
+        );
+        assert!(
+            !line.contains('\n'),
+            "a hostile multi-line message must stay ONE log line"
+        );
+        let parsed: serde_json::Value =
+            serde_json::from_str(&line).expect("JSON log line must parse back");
+        assert_eq!(
+            parsed.get("ts_unix_ms").and_then(|v| v.as_u64()),
+            Some(1700000000456)
+        );
+        assert_eq!(parsed.get("level").and_then(|v| v.as_str()), Some("WARN"));
+        assert_eq!(
+            parsed.get("target").and_then(|v| v.as_str()),
+            Some("rustynetd::peer")
+        );
+        assert_eq!(parsed.get("msg").and_then(|v| v.as_str()), Some(hostile));
+        assert_eq!(
+            parsed.get("truncated").and_then(|v| v.as_bool()),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn json_truncates_oversized_message_on_char_boundary() {
+        let oversized = "x".repeat(100 * 1024);
+        let line = format_log_line(LogFormat::Json, 1, "INFO", "t", &oversized);
+        let parsed: serde_json::Value =
+            serde_json::from_str(&line).expect("truncated record must stay valid JSON");
+        assert_eq!(
+            parsed.get("truncated").and_then(|v| v.as_bool()),
+            Some(true)
+        );
+        let msg = parsed
+            .get("msg")
+            .and_then(|v| v.as_str())
+            .expect("msg field must be a string");
+        assert!(msg.len() <= JSON_LOG_MESSAGE_MAX_BYTES);
+        // A boundary-aligned cut loses at most 3 bytes of a 4-byte char.
+        assert!(
+            msg.len() + 3 >= JSON_LOG_MESSAGE_MAX_BYTES,
+            "cut must sit ON the cap's char boundary, not at the start"
+        );
+        assert!(oversized.starts_with(msg));
+
+        // Same cap with a multi-byte message: the cut must keep valid UTF-8
+        // (proven by serde_json parsing it back) and stay near the cap.
+        let multi_byte = "é".repeat(10_000);
+        let line = format_log_line(LogFormat::Json, 1, "INFO", "t", &multi_byte);
+        let parsed: serde_json::Value =
+            serde_json::from_str(&line).expect("multi-byte truncation must stay valid JSON");
+        let msg = parsed
+            .get("msg")
+            .and_then(|v| v.as_str())
+            .expect("msg field must be a string");
+        assert_eq!(
+            parsed.get("truncated").and_then(|v| v.as_bool()),
+            Some(true)
+        );
+        assert!(msg.len() <= JSON_LOG_MESSAGE_MAX_BYTES);
+        assert!(msg.len() + 3 >= JSON_LOG_MESSAGE_MAX_BYTES);
+        assert!(multi_byte.starts_with(msg));
+    }
+
+    #[test]
+    fn json_truncation_never_splits_a_multibyte_char() {
+        // 16383 ASCII bytes then a 2-byte char: the 16384-byte cap lands
+        // INSIDE the trailing char, so the cut must back up one byte.
+        let message = format!("{}é", "x".repeat(JSON_LOG_MESSAGE_MAX_BYTES - 1));
+        assert_eq!(message.len(), JSON_LOG_MESSAGE_MAX_BYTES + 1);
+        let line = format_log_line(LogFormat::Json, 1, "INFO", "t", &message);
+        let parsed: serde_json::Value =
+            serde_json::from_str(&line).expect("boundary-cut record must stay valid JSON");
+        let msg = parsed
+            .get("msg")
+            .and_then(|v| v.as_str())
+            .expect("msg field must be a string");
+        assert_eq!(
+            parsed.get("truncated").and_then(|v| v.as_bool()),
+            Some(true)
+        );
+        assert_eq!(
+            msg.bytes().collect::<Vec<_>>(),
+            "x".repeat(JSON_LOG_MESSAGE_MAX_BYTES - 1).into_bytes(),
+            "cut must back up to the char boundary, keeping the whole ASCII prefix"
+        );
+        assert!(message.starts_with(msg));
+    }
+
+    #[test]
+    fn json_short_message_is_not_marked_truncated() {
+        let line = format_log_line(LogFormat::Json, 7, "ERROR", "rustynetd", "short");
+        let parsed: serde_json::Value =
+            serde_json::from_str(&line).expect("short record must be valid JSON");
+        assert_eq!(
+            parsed.get("truncated").and_then(|v| v.as_bool()),
+            Some(false)
+        );
+        assert_eq!(parsed.get("level").and_then(|v| v.as_str()), Some("ERROR"));
+        assert_eq!(
+            parsed.get("target").and_then(|v| v.as_str()),
+            Some("rustynetd")
+        );
+        assert_eq!(parsed.get("msg").and_then(|v| v.as_str()), Some("short"));
+    }
+
+    #[test]
+    fn resolve_log_format_matches_env_values() {
+        // Unset: the historical default, no notice.
+        assert_eq!(resolve_log_format(None), (LogFormat::Text, None));
+        // Explicit valid values: no notice.
+        assert_eq!(
+            resolve_log_format(Some(OsStr::new(""))),
+            (LogFormat::Text, None)
+        );
+        assert_eq!(
+            resolve_log_format(Some(OsStr::new("text"))),
+            (LogFormat::Text, None)
+        );
+        assert_eq!(
+            resolve_log_format(Some(OsStr::new("json"))),
+            (LogFormat::Json, None)
+        );
+
+        let expected_notice_for = |bad: &str| {
+            format!(
+                "RUSTYNET_LOG_FORMAT value {bad:?} was not understood; using the text format (valid values: text, json)"
+            )
+        };
+        // Every unknown value keeps the text format AND carries exactly the
+        // one startup notice, with the rejected value Debug-escaped.
+        for bad in ["JSON", " json", "json ", "jsonl", "xml"] {
+            let (format, notice) = resolve_log_format(Some(OsStr::new(bad)));
+            assert_eq!(
+                format,
+                LogFormat::Text,
+                "unknown value {bad:?} must fall back to text"
+            );
+            assert_eq!(
+                notice.as_deref(),
+                Some(expected_notice_for(bad).as_str()),
+                "unknown value {bad:?} must produce exactly the startup notice"
+            );
+            assert!(
+                !notice.as_deref().unwrap_or_default().contains('\n'),
+                "the notice must stay one line for {bad:?}"
+            );
+        }
+
+        // A crafted value containing a newline: the notice must NEVER echo
+        // the raw value unescaped — the embedded value is Debug-escaped, so
+        // the newline appears as the two characters `\` + `n`, quoted.
+        let hostile = "json\n<second-line>";
+        let (format, notice) = resolve_log_format(Some(OsStr::new(hostile)));
+        assert_eq!(format, LogFormat::Text);
+        let notice = notice.expect("an unknown value must carry a startup notice");
+        assert_eq!(notice, expected_notice_for(hostile));
+        assert!(
+            !notice.contains('\n'),
+            "the notice must escape the raw value, got: {notice:?}"
+        );
+        assert!(
+            notice.contains("\\n"),
+            "the raw newline must appear escaped, got: {notice:?}"
+        );
+        assert!(
+            notice.contains("\"json\\n<second-line>\""),
+            "the escaped raw value must be quoted, got: {notice:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_log_format_reports_non_utf8_value() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let raw = OsStr::from_bytes(b"json\xff<not-utf8>");
+        let (format, notice) = resolve_log_format(Some(raw));
+        assert_eq!(format, LogFormat::Text);
+        assert_eq!(
+            notice.as_deref(),
+            Some(
+                "RUSTYNET_LOG_FORMAT value \"<not valid UTF-8>\" was not understood; using the text format (valid values: text, json)"
+            ),
+            "a non-UTF-8 value must produce the fixed notice, never the raw bytes"
+        );
+    }
+
+    #[test]
+    fn json_level_field_maps_every_log_level_exactly() {
+        let expected = [
+            (log::Level::Error, "ERROR"),
+            (log::Level::Warn, "WARN"),
+            (log::Level::Info, "INFO"),
+            (log::Level::Debug, "DEBUG"),
+            (log::Level::Trace, "TRACE"),
+        ];
+        for (level, name) in expected {
+            let record = log::Record::builder()
+                .level(level)
+                .args(format_args!("probe marker"))
+                .target("rustynetd::probe")
+                .build();
+            let line = render_daemon_log_record(LogFormat::Json, 1700000000789, &record);
+            let parsed: serde_json::Value = serde_json::from_str(&line).unwrap_or_else(|err| {
+                panic!("JSON record for {level:?} must parse back: {err} — line: {line:?}")
+            });
+            assert_eq!(
+                parsed.get("level").and_then(|v| v.as_str()),
+                Some(name),
+                "log::Level::{level:?} must map to the exact JSON level string {name:?}"
+            );
+            assert_eq!(
+                parsed.get("msg").and_then(|v| v.as_str()),
+                Some("probe marker")
+            );
+        }
+    }
+
+    /// The single place the probe gate is read: the child-entry test the
+    /// parent below spawns. In any other run — gate unset, wrong value, or a
+    /// leaked gate inside a normal `cargo test` — it is a no-op that returns
+    /// at once and cannot disturb sibling tests.
+    #[test]
+    fn daemon_probe_child_entry_emits_nonce_marker() {
+        if std::env::var_os(PROBE_GATE).as_deref() != Some(OsStr::new(PROBE_GATE_MAGIC)) {
+            return;
+        }
+        // Leak detector: only a real spawned child carries the nonce, and the
+        // parent must have scrubbed that child's environment. A removed
+        // `env_clear()` leaves every cargo test variable visible here and
+        // fails this assertion, which fails the whole end-to-end probe.
+        // Without the nonce there is nothing to detect: a leaked-gate
+        // in-process run legitimately carries a full environment.
+        if std::env::var_os(PROBE_NONCE_ENV).is_some() {
+            for key in std::env::vars_os().map(|(key, _)| key) {
+                let allowed = [
+                    OsStr::new(PROBE_GATE),
+                    OsStr::new(PROBE_NONCE_ENV),
+                    OsStr::new("RUSTYNET_LOG_FORMAT"),
+                    OsStr::new("RUST_LOG"),
+                ]
+                .contains(&key.as_os_str());
+                assert!(
+                    allowed,
+                    "probe child environment must contain ONLY the probe whitelist, found stray variable {key:?} (env_clear missing?)"
+                );
+            }
+        }
+        let nonce = std::env::var(PROBE_NONCE_ENV).unwrap_or_else(|_| "nonce-absent".to_owned());
+        // The logger may already be installed when this entry point runs
+        // in-process under a leaked gate; `init_daemon_logging` itself
+        // ignores a failed second install via try_init — so this test must
+        // too, and never panic on it.
+        init_daemon_logging(None);
+        log::info!("{PROBE_MARKER} nonce={nonce}");
+    }
+
+    /// Reap `child` with a hard wall-clock deadline: pipes are drained on
+    /// helper threads so a chatty or hung child cannot block `wait`; on
+    /// timeout the child is killed, reaped, and THIS test fails with the
+    /// captured output instead of hanging the whole cargo test run.
+    fn wait_probe_child_with_deadline(
+        mut child: std::process::Child,
+        deadline: std::time::Duration,
+        what: &str,
+    ) -> (std::process::ExitStatus, String, String) {
+        let mut stdout_pipe = child.stdout.take().expect("probe child stdout was piped");
+        let mut stderr_pipe = child.stderr.take().expect("probe child stderr was piped");
+        let stdout_reader = std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = std::io::Read::read_to_end(&mut stdout_pipe, &mut buf);
+            buf
+        });
+        let stderr_reader = std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = std::io::Read::read_to_end(&mut stderr_pipe, &mut buf);
+            buf
+        });
+        let expires_at = std::time::Instant::now() + deadline;
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) => {
+                    if std::time::Instant::now() >= expires_at {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        let stdout = stdout_reader.join().unwrap_or_default();
+                        let stderr = stderr_reader.join().unwrap_or_default();
+                        panic!(
+                            "probe child ({what}) did not exit within {deadline:?}; killed and reaped. stdout so far: {:?} stderr so far: {:?}",
+                            String::from_utf8_lossy(&stdout),
+                            String::from_utf8_lossy(&stderr),
+                        );
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                Err(err) => panic!("probe child ({what}) wait failed: {err}"),
+            }
+        };
+        let stdout = String::from_utf8_lossy(&stdout_reader.join().expect("stdout reader thread"))
+            .into_owned();
+        let stderr = String::from_utf8_lossy(&stderr_reader.join().expect("stderr reader thread"))
+            .into_owned();
+        (status, stdout, stderr)
+    }
+
+    #[test]
+    fn daemon_probe_emits_notice_and_json_marker_end_to_end() {
+        // PARENT: this test NEVER reads the probe gate and ALWAYS spawns the
+        // real test binary, so a gate leaked into the cargo test environment
+        // cannot turn the end-to-end protection into a trivial pass. Each
+        // child run carries a parent-minted nonce (std only: pid + wall-clock
+        // nanos) that must come back inside the marker, so a no-op child
+        // cannot satisfy the assertions.
+        let exe = std::env::current_exe().unwrap_or_else(|err| {
+            panic!(
+                "daemon_probe: cannot locate the test binary via current_exe ({err}); the end-to-end probe did NOT run. \
+                 A platform where current_exe legitimately fails is not one we support for this test."
+            )
+        });
+        let nonce_prefix = format!(
+            "{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|elapsed| elapsed.subsec_nanos())
+                .unwrap_or(0),
+        );
+        let run_child = |format_value: &str, nonce: &str| {
+            std::process::Command::new(&exe)
+                // The child needs nothing from the cargo test environment and
+                // no PATH (the binary is named absolutely, so no lookup
+                // happens): hand it only the probe's own variables.
+                .env_clear()
+                .env(PROBE_GATE, PROBE_GATE_MAGIC)
+                .env(PROBE_NONCE_ENV, nonce)
+                .env("RUSTYNET_LOG_FORMAT", format_value)
+                .env("RUST_LOG", "info")
+                .args([
+                    "log_format_tests::daemon_probe_child_entry_emits_nonce_marker",
+                    "--exact",
+                    "--test-threads=1",
+                ])
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .unwrap_or_else(|err| {
+                    panic!(
+                        "daemon_probe: could not spawn the test binary ({err}); the end-to-end probe did NOT run. \
+                         A platform where spawn legitimately fails is not one we support for this test."
+                    )
+                })
+        };
+
+        // Arm 1: a bad RUSTYNET_LOG_FORMAT must surface the startup notice on
+        // the daemon's stderr, in the text format, plus the nonce marker that
+        // only a real child run can emit — a refactor that drops or silences
+        // the notice cannot stay green.
+        let nonce_bad = format!("{nonce_prefix}-bad");
+        let bad_notice = "RUSTYNET_LOG_FORMAT value \"not-a-format\" was not understood; using the text format (valid values: text, json)";
+        let (status, _stdout, stderr) = wait_probe_child_with_deadline(
+            run_child("not-a-format", &nonce_bad),
+            PROBE_CHILD_DEADLINE,
+            "bad format",
+        );
+        assert!(
+            status.success(),
+            "probe child (bad format) exited {status:?}; stderr: {stderr:?}",
+        );
+        assert!(
+            stderr.contains(bad_notice),
+            "child stderr must contain the startup notice; got: {stderr:?}"
+        );
+        let expected_text_marker = format!("{PROBE_MARKER} nonce={nonce_bad}");
+        assert!(
+            stderr
+                .lines()
+                .any(|line| line.contains(&expected_text_marker)),
+            "child stderr must contain the nonce marker line (proof a real child ran); got: {stderr:?}"
+        );
+
+        // Arm 2: a valid `json` value must switch the SAME startup path to
+        // one JSON object per line carrying the nonce marker — so a refactor
+        // that forces the logger closure back to text is caught end to end,
+        // not only in unit tests.
+        let nonce_json = format!("{nonce_prefix}-json");
+        let (status, _stdout, stderr) = wait_probe_child_with_deadline(
+            run_child("json", &nonce_json),
+            PROBE_CHILD_DEADLINE,
+            "json",
+        );
+        assert!(
+            status.success(),
+            "probe child (json) exited {status:?}; stderr: {stderr:?}",
+        );
+        let expected_msg = format!("{PROBE_MARKER} nonce={nonce_json}");
+        let json_line = stderr
+            .lines()
+            .find(|line| line.contains(PROBE_MARKER))
+            .expect("child stderr must contain the marker record");
+        let parsed: serde_json::Value = serde_json::from_str(json_line).unwrap_or_else(|err| {
+            panic!("the marker line must be the JSON log format, got {json_line:?}: {err}")
+        });
+        assert_eq!(parsed.get("level").and_then(|v| v.as_str()), Some("INFO"));
+        assert_eq!(
+            parsed.get("msg").and_then(|v| v.as_str()),
+            Some(expected_msg.as_str()),
+        );
+        assert_eq!(
+            parsed.get("truncated").and_then(|v| v.as_bool()),
+            Some(false)
+        );
+    }
 }
 
 fn run_service_daemon_args(args: &[String]) -> Result<(), String> {

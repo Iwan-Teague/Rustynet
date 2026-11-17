@@ -392,25 +392,71 @@ pub fn render_chaos_watchdog_cancel_sh(token: &str) -> Result<String, String> {
 /// previous crashed attempt may have left behind — leftover
 /// `rustynet_chaos_*` nft tables, a stale netem qdisc on the tunnel
 /// interface, `rustynet-chaos-undo-*` watchdog units, and
-/// `/tmp/rustynet-chaos-*` work directories older than 10 minutes — then
-/// prints the bounded counter `stale_state_reaped=<n>`.
+/// `<base>/rustynet-chaos-*` work directories older than 10 minutes — then
+/// prints the bounded counter `stale_state_reaped=<n>`. The work-directory
+/// sweep runs over `/tmp`; [`render_chaos_stale_state_reaper_sh_in`] renders
+/// the same script for another base directory.
 pub fn render_chaos_stale_state_reaper_sh() -> String {
-    r#"reap_count=0
-for table in $(nft list tables 2>/dev/null | grep 'rustynet_chaos_' | awk '{print $1 " " $2}'); do
-  nft delete table $table >/dev/null 2>&1 && reap_count=$((reap_count + 1))
-done
-if tc qdisc show dev rustynet0 2>/dev/null | grep -q ' qdisc netem '; then
+    render_chaos_stale_state_reaper_sh_in("/tmp").expect("the default reaper base is valid")
+}
+
+/// Like [`render_chaos_stale_state_reaper_sh`], but sweeps `base_dir`
+/// instead of `/tmp`. `base_dir` must be an absolute path (it is embedded
+/// single-quoted, so no other character restriction applies); the sweep
+/// still only ever deletes directories named `rustynet-chaos-` followed by
+/// characters `[A-Za-z0-9._-]`, and silently skips anything else — a
+/// crafted name such as `rustynet-chaos-a b` or `rustynet-chaos-*x` must
+/// never steer the `rm -rf`.
+pub fn render_chaos_stale_state_reaper_sh_in(base_dir: &str) -> Result<String, String> {
+    if !base_dir.starts_with('/') {
+        return Err(format!(
+            "chaos reaper base dir {base_dir:?} must be an absolute path"
+        ));
+    }
+    // Shapes the real tools print (measured against their output formats):
+    // `nft list tables` is `table <family> <name>` (the delete needs both, as
+    // two arguments, and only a table whose NAME starts `rustynet_chaos_` is
+    // ours, hence the anchored match); `tc qdisc show` starts its line with `qdisc netem`; and
+    // `systemctl list-units` puts a status bullet in column one of a failed or
+    // inactive unit, so the unit is the field that names it. The table loop
+    // reads a here-document, not a pipe, so `reap_count` survives it; the
+    // stale-directory sweep does the same because a `for ... in $(find)`
+    // word-splits and globs, and `find -print0` is not POSIX sh. The sweep
+    // strips the `<base>/rustynet-chaos-` prefix and refuses the remainder
+    // unless every character is `[A-Za-z0-9._-]`, so names with spaces,
+    // globs or other metacharacters are skipped, not deleted.
+    let reap_base = shell_quote(base_dir);
+    Ok(format!(
+        r#"reap_count=0
+reap_base={reap_base}
+chaos_tables="$(nft list tables 2>/dev/null | grep -E '^table [A-Za-z0-9_]+ rustynet_chaos_' || true)"
+while read -r _ family name; do
+  [ -n "$name" ] || continue
+  nft delete table "$family" "$name" >/dev/null 2>&1 && reap_count=$((reap_count + 1))
+done <<EOF
+$chaos_tables
+EOF
+if tc qdisc show dev rustynet0 2>/dev/null | grep -q 'qdisc netem '; then
   tc qdisc del dev rustynet0 root >/dev/null 2>&1 && reap_count=$((reap_count + 1))
 fi
-for unit in $(systemctl list-units --all --no-legend 'rustynet-chaos-undo-*' 2>/dev/null | awk '{print $1}'); do
+for unit in $(systemctl list-units --all --no-legend 'rustynet-chaos-undo-*' 2>/dev/null | awk '{{ for (i = 1; i <= NF; i++) if ($i ~ /^rustynet-chaos-undo-/) {{ print $i; break }} }}'); do
   systemctl stop "$unit" >/dev/null 2>&1 && reap_count=$((reap_count + 1))
 done
-for stale_dir in $(find /tmp -maxdepth 1 -mindepth 1 -name 'rustynet-chaos-*' -type d -mmin +10 2>/dev/null); do
+stale_dirs="$(find "$reap_base" -maxdepth 1 -mindepth 1 -name 'rustynet-chaos-*' -type d -mmin +10 2>/dev/null || true)"
+while IFS= read -r stale_dir; do
+  [ -n "$stale_dir" ] || continue
+  stale_rest=${{stale_dir#"$reap_base"/rustynet-chaos-}}
+  [ "$stale_rest" != "$stale_dir" ] || continue
+  case $stale_rest in
+    ''|*[!A-Za-z0-9._-]*) continue ;;
+  esac
   rm -rf "$stale_dir" && reap_count=$((reap_count + 1))
-done
+done <<EOF
+$stale_dirs
+EOF
 printf 'stale_state_reaped=%s\n' "$reap_count"
 "#
-    .to_owned()
+    ))
 }
 
 /// Resolves the UNDERLAY capture interface from the default route and
@@ -1013,7 +1059,7 @@ esac
 netem_stats_out="$(tc -s qdisc show dev rustynet0 2>&1 || true)"
 netem_qdisc_present=false
 printf '%s\n' "$netem_stats_out" | grep -q 'qdisc netem' && netem_qdisc_present=true
-netem_sent_pkts="$(printf '%s\n' "$netem_stats_out" | grep -oE 'Sent [0-9]+ bytes [0-9]+ pkt' | head -n 1 | awk '{print $5}')"
+netem_sent_pkts="$(printf '%s\n' "$netem_stats_out" | grep -oE 'Sent [0-9]+ bytes [0-9]+ pkt' | head -n 1 | awk '{print $4}')"
 netem_sent_pkts="${netem_sent_pkts:-0}"
 netem_dropped_pkts="$(printf '%s\n' "$netem_stats_out" | grep -oE 'dropped [0-9]+' | head -n 1 | awk '{print $2}')"
 netem_dropped_pkts="${netem_dropped_pkts:-0}"
@@ -1056,7 +1102,7 @@ fi
 netem_stats_out="$(tc -s qdisc show dev rustynet0 2>&1 || true)"
 netem_qdisc_present=false
 printf '%s\n' "$netem_stats_out" | grep -q 'qdisc netem' && netem_qdisc_present=true
-netem_sent_pkts="$(printf '%s\n' "$netem_stats_out" | grep -oE 'Sent [0-9]+ bytes [0-9]+ pkt' | head -n 1 | awk '{{print $5}}')"
+netem_sent_pkts="$(printf '%s\n' "$netem_stats_out" | grep -oE 'Sent [0-9]+ bytes [0-9]+ pkt' | head -n 1 | awk '{{print $4}}')"
 netem_sent_pkts="${{netem_sent_pkts:-0}}"
 netem_dropped_pkts="$(printf '%s\n' "$netem_stats_out" | grep -oE 'dropped [0-9]+' | head -n 1 | awk '{{print $2}}')"
 netem_dropped_pkts="${{netem_dropped_pkts:-0}}"
@@ -1688,6 +1734,398 @@ mod c6_shared_tests {
         assert!(script.contains("systemctl stop rustynet-chaos-undo-1700-ab.timer"));
         assert!(script.contains("systemctl stop rustynet-chaos-undo-1700-ab.service"));
         assert!(script.contains("chaos_watchdog_cancelled="));
+    }
+
+    /// The lines of a rendered script from the first one starting with `first`
+    /// through the next one starting with `last` (inclusive).
+    fn script_lines(script: &str, first: &str, last: &str) -> String {
+        let lines: Vec<&str> = script.lines().collect();
+        let start = lines
+            .iter()
+            .position(|line| line.starts_with(first))
+            .unwrap_or_else(|| panic!("no script line starts with {first:?}:\n{script}"));
+        let end = lines[start..]
+            .iter()
+            .position(|line| line.starts_with(last))
+            .map(|offset| start + offset)
+            .unwrap_or_else(|| panic!("no script line starts with {last:?}:\n{script}"));
+        lines[start..=end].join("\n")
+    }
+
+    /// The lines of a rendered script from the first one starting with `first`
+    /// up to, but not including, the next one starting with `stop`.
+    fn script_lines_before(script: &str, first: &str, stop: &str) -> String {
+        let lines: Vec<&str> = script.lines().collect();
+        let start = lines
+            .iter()
+            .position(|line| line.starts_with(first))
+            .unwrap_or_else(|| panic!("no script line starts with {first:?}:\n{script}"));
+        let end = lines[start..]
+            .iter()
+            .position(|line| line.starts_with(stop))
+            .map(|offset| start + offset)
+            .unwrap_or_else(|| panic!("no script line starts with {stop:?}:\n{script}"));
+        lines[start..end].join("\n")
+    }
+
+    /// Runs a fragment lifted from a rendered script under the REAL `sh -eu`
+    /// and `awk`, after `stubs` (shell functions standing in for host tools
+    /// such as `nft`, `tc`, `systemctl`; they append to `$CALLS` and read
+    /// their canned output from `$CANNED_*`). Returns `(exit ok, stdout,
+    /// the CALLS log)`, or `None` after saying so when `sh` or `awk` is
+    /// missing. Only fragments that cannot touch the host are run this way:
+    /// every real tool is a stub.
+    fn run_fragment_with_stubs(
+        stubs: &str,
+        fragment: &str,
+        canned: &[(&str, &str)],
+    ) -> Option<(bool, String, String)> {
+        use std::process::Command;
+        let present =
+            |program: &str, probe: &[&str]| Command::new(program).args(probe).output().is_ok();
+        if !present("sh", &["-c", ":"]) || !present("awk", &["BEGIN { exit 0 }"]) {
+            eprintln!(
+                "SKIPPED: the real `sh` and `awk` are both needed to run a rendered fragment"
+            );
+            return None;
+        }
+        let calls = std::env::temp_dir().join(format!(
+            "rn-chaos-stub-calls-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock should be sane")
+                .as_nanos()
+        ));
+        let mut command = Command::new("sh");
+        command
+            .args(["-eu", "-c", &format!("{stubs}\n{fragment}\n")])
+            .env("CALLS", &calls);
+        for (key, value) in canned {
+            command.env(key, value);
+        }
+        let output = command.output().expect("sh should run the fragment");
+        let log = std::fs::read_to_string(&calls).unwrap_or_default();
+        let _ = std::fs::remove_file(&calls);
+        Some((
+            output.status.success(),
+            String::from_utf8_lossy(&output.stdout).into_owned(),
+            log,
+        ))
+    }
+
+    const REAPER_STUBS: &str = "\
+nft() { case \"$1\" in list) printf '%s\\n' \"$CANNED_NFT\" ;; delete) printf 'nft %s\\n' \"$*\" >> \"$CALLS\" ;; esac; }
+tc() { case \"$1\" in qdisc) case \"$2\" in show) printf '%s\\n' \"$CANNED_TC\" ;; del) printf 'tc %s\\n' \"$*\" >> \"$CALLS\" ;; esac ;; esac; }
+systemctl() { case \"$1\" in list-units) printf '%s\\n' \"$CANNED_UNITS\" ;; stop) printf 'systemctl %s\\n' \"$*\" >> \"$CALLS\" ;; esac; }
+";
+
+    // The reaper runs at stage start and is the only thing that clears a
+    // crashed attempt's nft tables, so it must delete them for real: `nft
+    // list tables` prints `table <family> <name>`, and the delete needs the
+    // family AND the name as separate arguments.
+    #[test]
+    fn reaper_deletes_leftover_chaos_tables_from_real_nft_output() {
+        let script = render_chaos_stale_state_reaper_sh();
+        let fragment = format!(
+            "{}\nprintf 'reaped=%s\\n' \"$reap_count\"",
+            script_lines_before(&script, "reap_count=0", "if tc qdisc show")
+        );
+        let nft_listing = "table inet filter\ntable inet rustynet_chaos_asym\ntable ip6 rustynet_chaos_dns\ntable ip other_rustynet_chaos_x";
+        let Some((ok, stdout, calls)) =
+            run_fragment_with_stubs(REAPER_STUBS, &fragment, &[("CANNED_NFT", nft_listing)])
+        else {
+            return;
+        };
+        assert!(ok, "the table loop must run cleanly:\n{stdout}");
+        assert_eq!(
+            calls,
+            "nft delete table inet rustynet_chaos_asym\nnft delete table ip6 rustynet_chaos_dns\n",
+            "exactly the two chaos tables, family and name as separate arguments"
+        );
+        assert_eq!(stdout, "reaped=2\n");
+        let Some((ok, stdout, calls)) =
+            run_fragment_with_stubs(REAPER_STUBS, &fragment, &[("CANNED_NFT", "")])
+        else {
+            return;
+        };
+        assert!(
+            ok && calls.is_empty() && stdout == "reaped=0\n",
+            "{stdout}{calls}"
+        );
+    }
+
+    // `tc qdisc show` prints `qdisc netem 8001: root ...` at the start of the
+    // line: a pattern that needs a space before `qdisc` never matches it.
+    #[test]
+    fn reaper_removes_a_leftover_netem_qdisc_from_real_tc_output() {
+        let script = render_chaos_stale_state_reaper_sh();
+        let fragment = format!(
+            "reap_count=0\n{}\nprintf 'reaped=%s\\n' \"$reap_count\"",
+            script_lines(&script, "if tc qdisc show", "fi")
+        );
+        let cases = [
+            (
+                "qdisc netem 8001: root refcnt 2 limit 1000 loss 60%",
+                "tc qdisc del dev rustynet0 root\n",
+                "reaped=1\n",
+            ),
+            ("qdisc noqueue 0: root refcnt 2", "", "reaped=0\n"),
+            ("", "", "reaped=0\n"),
+        ];
+        for (canned, expected_calls, expected_stdout) in cases {
+            let Some((ok, stdout, calls)) =
+                run_fragment_with_stubs(REAPER_STUBS, &fragment, &[("CANNED_TC", canned)])
+            else {
+                return;
+            };
+            assert!(ok, "{canned:?}: {stdout}");
+            assert_eq!(calls, expected_calls, "{canned:?}");
+            assert_eq!(stdout, expected_stdout, "{canned:?}");
+        }
+    }
+
+    // `systemctl list-units` puts a status bullet in the first column of a
+    // failed or inactive unit, so the unit name is not always field 1.
+    #[test]
+    fn reaper_stops_leftover_watchdog_units_whatever_their_bullet() {
+        let script = render_chaos_stale_state_reaper_sh();
+        let fragment = format!(
+            "reap_count=0\n{}\nprintf 'reaped=%s\\n' \"$reap_count\"",
+            script_lines(&script, "for unit in $(systemctl", "done")
+        );
+        let listing = "\u{25cf} rustynet-chaos-undo-1700-ab.service loaded failed failed Chaos undo\n  rustynet-chaos-undo-1700-ab.timer loaded active waiting Chaos undo timer\n\u{25cb} rustynet-chaos-undo-1701-cd.service loaded inactive dead Chaos undo";
+        let Some((ok, stdout, calls)) =
+            run_fragment_with_stubs(REAPER_STUBS, &fragment, &[("CANNED_UNITS", listing)])
+        else {
+            return;
+        };
+        assert!(ok, "{stdout}");
+        assert_eq!(
+            calls,
+            "systemctl stop rustynet-chaos-undo-1700-ab.service\nsystemctl stop rustynet-chaos-undo-1700-ab.timer\nsystemctl stop rustynet-chaos-undo-1701-cd.service\n"
+        );
+        assert_eq!(stdout, "reaped=3\n");
+    }
+
+    // The APPLY renderer's post-apply verify step (the grep that turns
+    // `tc -s qdisc show` into `netem_qdisc_present`) is what refuses a netem
+    // that silently failed to land. This runs the whole rendered script —
+    // prelude, watchdog arm, replace, verify — under the real `sh` with `tc`
+    // as a stub function, against the real tc output shape
+    // `netem_tallies_read_real_tc_output` pins: a real netem qdisc line must
+    // let the script finish with `netem_applied=true`, and a qdisc show with
+    // no netem must fail the step (non-zero exit, `netem_qdisc_missing=true`,
+    // never `netem_applied=true`). The harness runs `sh -eu`, so the real
+    // `systemd-run` (which needs polkit authentication) would abort the
+    // script: it cannot be stubbed with a function (a hyphenated name is a
+    // syntax error under dash), so the test puts a stub SCRIPT on PATH
+    // instead. The rendered script arms the watchdog BEFORE its own PATH
+    // reset, so the stub is found; `tc` stays a function because it must
+    // survive the reset.
+    const NETEM_APPLY_STUBS: &str = "\
+tc() { case \"$1 $2\" in 'qdisc replace') : ;; '-s qdisc') printf '%s\\n' \"$CANNED_TC\" ;; *) : ;; esac; }
+";
+    #[test]
+    fn netem_apply_verify_passes_on_a_real_netem_qdisc_and_fails_without_one() {
+        let stub_dir = std::env::temp_dir().join(format!(
+            "rn-chaos-netem-stub-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock should be sane")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&stub_dir).expect("netem stub dir");
+        let systemd_run_stub = stub_dir.join("systemd-run");
+        std::fs::write(&systemd_run_stub, "#!/bin/sh\nexit 0\n").expect("systemd-run stub");
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&systemd_run_stub, std::fs::Permissions::from_mode(0o755))
+                .expect("systemd-run stub mode");
+        }
+        let stub_path = format!(
+            "{}:{}",
+            stub_dir.display(),
+            std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_owned())
+        );
+        let drop_stub_dir = || {
+            let _ = std::fs::remove_dir_all(&stub_dir);
+        };
+        let script = render_netem_apply_sh("loss 60%", 20).expect("valid spec");
+        let real_netem_show = "qdisc netem 8001: root refcnt 2 limit 1000 loss 60%\n Sent 123456 bytes 789 pkt (dropped 36, overlimits 0 requeues 0) \n backlog 0b 0p requeues 0";
+        let Some((ok, stdout, _)) = run_fragment_with_stubs(
+            NETEM_APPLY_STUBS,
+            &script,
+            &[("CANNED_TC", real_netem_show), ("PATH", stub_path.as_str())],
+        ) else {
+            drop_stub_dir();
+            return;
+        };
+        assert!(
+            ok,
+            "a landed netem qdisc must pass the verify step:\n{stdout}"
+        );
+        assert_eq!(
+            stdout,
+            "teardown_registered_before_fault=true\n\
+             chaos_watchdog_unit=rustynet-chaos-undo-netem\n\
+             chaos_watchdog_on_active_secs=65\n\
+             netem_qdisc_present=true\n\
+             netem_sent_pkts=789\n\
+             netem_dropped_pkts=36\n\
+             netem_applied=true\n",
+            "{stdout}"
+        );
+        let Some((ok, stdout, _)) = run_fragment_with_stubs(
+            NETEM_APPLY_STUBS,
+            &script,
+            &[
+                ("CANNED_TC", "qdisc noqueue 0: root refcnt 2"),
+                ("PATH", stub_path.as_str()),
+            ],
+        ) else {
+            drop_stub_dir();
+            return;
+        };
+        drop_stub_dir();
+        assert!(
+            !ok,
+            "a qdisc show without netem must fail the verify step: {stdout}"
+        );
+        assert!(stdout.contains("netem_qdisc_missing=true"), "{stdout}");
+        assert!(!stdout.contains("netem_applied=true"), "{stdout}");
+    }
+
+    // The stale-directory sweep must not be steerable by crafted directory
+    // names: an unquoted `for ... in $(find ...)` word-splits and globs, so
+    // `rustynet-chaos-a b` (space) or `rustynet-chaos-*x` (glob) could point
+    // the `rm -rf` elsewhere. The reaper takes the sweep base as a parameter
+    // so this test can run the REAL sh + find + rm over a fixture directory:
+    // only the well-named stale directory may be removed, the crafted ones
+    // are left in place and simply not counted.
+    fn touch_mtimes_fifteen_minutes_back(paths: &[std::path::PathBuf]) -> bool {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let past = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock should be sane")
+            .as_secs()
+            .saturating_sub(900);
+        let (days, secs_of_day) = (past / 86400, past % 86400);
+        // Howard Hinnant's civil_from_days: epoch day number to (y, m, d).
+        let z = (days as i64).checked_add(719_468).expect("sane clock");
+        let era = z.div_euclid(146_097);
+        let doe = z.rem_euclid(146_097);
+        let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp = (5 * doy + 2) / 153;
+        let day = doy - (153 * mp + 2) / 5 + 1;
+        let month = if mp < 10 { mp + 3 } else { mp - 9 };
+        let year = yoe + era * 400 + i64::from(month <= 2);
+        let stamp = format!(
+            "{:04}{:02}{:02}{:02}{:02}.{:02}",
+            year,
+            month,
+            day,
+            secs_of_day / 3600,
+            (secs_of_day % 3600) / 60,
+            secs_of_day % 60
+        );
+        std::process::Command::new("touch")
+            .arg("-t")
+            .arg(&stamp)
+            .args(paths)
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false)
+    }
+    #[test]
+    fn reaper_sweep_skips_crafted_stale_dir_names() {
+        use std::process::Command;
+        let present =
+            |program: &str, probe: &[&str]| Command::new(program).args(probe).output().is_ok();
+        if !present("sh", &["-c", ":"])
+            || !present("find", &["--version"])
+            || !present("touch", &["--version"])
+        {
+            eprintln!("SKIPPED: the real sh, find and touch are needed to run the sweep");
+            return;
+        }
+        let base = std::env::temp_dir().join(format!(
+            "rn-chaos-reaper-fixture-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock should be sane")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&base).expect("fixture base dir");
+        let good = base.join("rustynet-chaos-good");
+        let spaced = base.join("rustynet-chaos-a b");
+        let glob = base.join("rustynet-chaos-*x");
+        for dir in [&good, &spaced, &glob] {
+            std::fs::create_dir(dir).expect("fixture stale dir");
+        }
+        assert!(
+            touch_mtimes_fifteen_minutes_back(&[good.clone(), spaced.clone(), glob.clone()]),
+            "touch must age the fixture directories past -mmin +10"
+        );
+        let script =
+            render_chaos_stale_state_reaper_sh_in(base.to_str().expect("fixture base is utf-8"))
+                .expect("fixture base is absolute");
+        let ran = run_fragment_with_stubs(
+            REAPER_STUBS,
+            &script,
+            &[("CANNED_NFT", ""), ("CANNED_TC", ""), ("CANNED_UNITS", "")],
+        );
+        let leftover_fixture = || {
+            let _ = std::fs::remove_dir_all(&base);
+        };
+        let Some((ok, stdout, calls)) = ran else {
+            leftover_fixture();
+            return;
+        };
+        assert!(ok, "the reaper must run cleanly:\n{stdout}");
+        assert_eq!(calls, "", "only the well-named directory may be rm -rf'd");
+        assert_eq!(stdout, "stale_state_reaped=1\n", "{stdout}");
+        assert!(
+            !good.exists() && spaced.exists() && glob.exists(),
+            "exactly the well-named stale dir is removed; the crafted names survive"
+        );
+        leftover_fixture();
+    }
+
+    // `tc -s qdisc show` prints ` Sent 123456 bytes 789 pkt (dropped 36, ...`:
+    // the packet count is field 4 of the matched `Sent N bytes M pkt`, field 5
+    // is the word `pkt`.
+    #[test]
+    fn netem_tallies_read_real_tc_output() {
+        let stats = render_netem_stats_sh();
+        let apply = render_netem_apply_sh("loss 60%", 20).expect("valid spec");
+        let cases = [
+            (
+                "qdisc netem 8001: root refcnt 2 limit 1000 loss 60%\n Sent 123456 bytes 789 pkt (dropped 36, overlimits 0 requeues 0) \n backlog 0b 0p requeues 0",
+                "netem_qdisc_present=true\nnetem_sent_pkts=789\nnetem_dropped_pkts=36\n",
+            ),
+            (
+                "qdisc noqueue 0: root refcnt 2",
+                "netem_qdisc_present=false\nnetem_sent_pkts=0\nnetem_dropped_pkts=0\n",
+            ),
+        ];
+        for (name, script) in [("stats", &stats), ("apply", &apply)] {
+            let fragment = script_lines(script, "netem_stats_out=", "echo \"netem_dropped_pkts=");
+            for (canned, expected) in cases {
+                let Some((ok, stdout, _)) = run_fragment_with_stubs(
+                    "tc() { printf '%s\\n' \"$CANNED_TC\"; }",
+                    &fragment,
+                    &[("CANNED_TC", canned)],
+                ) else {
+                    return;
+                };
+                assert!(ok, "{name}: {stdout}");
+                assert_eq!(stdout, expected, "{name}: {canned:?}");
+            }
+        }
     }
 
     #[test]

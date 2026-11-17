@@ -1223,6 +1223,21 @@ impl RelayTransport {
         Ok(transport)
     }
 
+    /// The source address a LIVE session's hello came from, for the
+    /// observed-address request (`crate::observed_address`). `None` for an
+    /// unknown session and for one whose token has expired, whether or not
+    /// the cleanup task has removed it yet.
+    pub fn live_session_hello_source(
+        &self,
+        session_id: &SessionId,
+        now_unix: u64,
+    ) -> Option<SocketAddr> {
+        self.sessions
+            .get(session_id)
+            .filter(|session| session.expires_at_unix > now_unix)
+            .map(|session| session.hello_source_addr)
+    }
+
     pub fn set_max_total_sessions(&mut self, max_total_sessions: usize) -> Result<(), String> {
         if max_total_sessions == 0 {
             return Err("max total relay sessions must be greater than 0".to_owned());
