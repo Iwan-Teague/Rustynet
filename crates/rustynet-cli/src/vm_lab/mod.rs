@@ -42645,10 +42645,12 @@ fn kept_after() {}\n\
         // snapshot merge: 98 stage sources (the 96 above plus the QH-87
         // negative_control_rogue_anchor_bundle.rs and QH-88
         // negative_control_wire_forgery.rs stages from development).
+        // Re-measured 2026-11-17: 99 stage sources (cross_network/nat_witness.rs,
+        // the fail-closed parsers of the NAT enforcement witness inputs).
         // Bump this number deliberately when a stage source is added or removed.
         assert_eq!(
-            files_scanned, 98,
-            "expected exactly 98 stage sources under the scan root; found \
+            files_scanned, 99,
+            "expected exactly 99 stage sources under the scan root; found \
              {files_scanned} — the tree moved, or the walk went blind. Re-measure \
              and pin the new count on purpose."
         );

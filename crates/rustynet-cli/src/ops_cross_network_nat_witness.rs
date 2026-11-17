@@ -261,8 +261,15 @@ pub fn nat_path_expectation(suite: &str, profile: &str) -> Option<NatPathExpecta
     match suite {
         // The scenario has no relay: two symmetric sites must fail closed.
         "cross_network_direct_remote_exit" => Some(if symmetric { NoPath } else { Direct }),
-        // Client and exit both dial the flat relay node under every profile.
-        "cross_network_relay_remote_exit" => Some(Relay),
+        // The relay claim is "no direct path exists, so the pair is relayed".
+        // Only `symmetric` makes that true: under both cone profiles the two
+        // sites keep their WireGuard port toward every peer (measured, v0.3
+        // K1 and the K3 table) and both daemons send, so a correct product
+        // hole-punches DIRECT, and under `baseline_lan` nothing denies the
+        // direct leg at all. A Relay expectation there would fail every honest
+        // run or invite someone to deny direct by other means; no expectation
+        // means no pass can be judged (NotProven upstream), never a pass.
+        "cross_network_relay_remote_exit" if symmetric => Some(Relay),
         "cross_network_remote_exit_dns"
         | "cross_network_remote_exit_soak"
         | "cross_network_traversal_adversarial"
@@ -2096,8 +2103,13 @@ pub(crate) mod tests {
         let roam = "cross_network_failback_roaming";
         let soak = "cross_network_remote_exit_soak";
         for profile in PROFILES {
-            assert_eq!(nat_path_expectation(relay, profile), Some(Relay));
             let symmetric = profile == "symmetric";
+            // Relay is the claim only where direct is impossible.
+            assert_eq!(
+                nat_path_expectation(relay, profile),
+                symmetric.then_some(Relay),
+                "{profile}"
+            );
             assert_eq!(
                 nat_path_expectation(direct, profile),
                 Some(if symmetric { NoPath } else { Direct })
@@ -2120,6 +2132,55 @@ pub(crate) mod tests {
                     "{suite} {profile}"
                 );
             }
+        }
+    }
+
+    /// A relay remote-exit pass under a cone profile, or under a baseline label
+    /// that carries a witness, cannot be judged: under those profiles direct is
+    /// possible, so "relayed because direct is impossible" is not the claim the
+    /// run made. A witness that is complete and relayed in every row is still
+    /// refused there, and accepted under `symmetric`.
+    #[test]
+    fn a_relay_pass_is_judged_only_where_direct_is_impossible() {
+        let context = |profile: &str, witness: Value| {
+            let mut map = serde_json::Map::new();
+            map.insert("nat_profile".to_owned(), json!(profile));
+            map.insert("nat_enforcement".to_owned(), witness);
+            map
+        };
+        let relay = "cross_network_relay_remote_exit";
+        let relayed = |profile: &str| {
+            let port = if profile == "symmetric" { 40778 } else { 51820 };
+            let mut w = good(profile);
+            for (index, mapped) in [
+                (0, Value::Null),
+                (1, json!(format!("198.18.1.11:{port}"))),
+                (3, Value::Null),
+                (4, json!(format!("198.18.2.12:{port}"))),
+            ] {
+                w["peer_view"][index]["endpoint_seen"] = mapped;
+            }
+            w
+        };
+        assert_eq!(
+            nat_witness_problems(relay, &context("symmetric", relayed("symmetric"))),
+            Vec::<String>::new()
+        );
+        for profile in ["full_cone", "port_restricted_cone", "baseline_lan"] {
+            // The witness itself is sound: judged as a relay witness it holds.
+            if profile != "baseline_lan" {
+                assert_eq!(
+                    judge_nat_enforcement(profile, NatPathExpectation::Relay, &relayed(profile)),
+                    Ok(()),
+                    "{profile}"
+                );
+            }
+            let problems = nat_witness_problems(relay, &context(profile, relayed(profile)));
+            assert_eq!(problems.len(), 1, "{profile}: {problems:#?}");
+            assert!(
+                problems[0].contains("no defined expected path"),
+                "{profile}: {problems:#?}"
+            );
         }
     }
 

@@ -55,6 +55,43 @@ const WINDOW_PROBE_OUT_FILE: &str = "/tmp/rustynet-chaos-network-impairment-wind
 const WINDOW_PROBE_PID_FILE: &str = "/tmp/rustynet-chaos-network-impairment-window-probe.pid";
 const WINDOW_PROBE_LABEL: &str = "window";
 const WINDOW_PROBE_INTERVAL_SECS: &str = "0.5";
+/// The reorder/delay window injects `netem delay 200ms 100ms reorder 25% 50%`
+/// on the exit's rustynet0 egress: each reply is held 100..300 ms (or sent at
+/// once). Two replies can only swap when they are in flight together, i.e.
+/// when the probe sends faster than that spread. At the 0.5 s window interval
+/// every reply has left the queue before the next request is even sent, so
+/// `window_inversions` was 0 by construction and the reorder proof could
+/// never land (lenovo-lab-1004 chaos_jitter_with_reorder: 45/46 received,
+/// RTT 181 ms vs 19 ms baseline, inversions 0).
+const REORDER_WINDOW_PROBE_INTERVAL_SECS: &str = "0.1";
+/// The netem jitter (ms) the reorder window applies; the probe interval must
+/// stay below it (pinned by a test).
+const REORDER_NETEM_JITTER_MS: u64 = 100;
+
+/// The in-window client probe plan for one profile: (count, interval,
+/// outer timeout). The reorder/delay families probe at
+/// [`REORDER_WINDOW_PROBE_INTERVAL_SECS`] so reordering is observable; every
+/// other family keeps the 0.5 s window. The count covers the impairment
+/// window plus a small margin and stays within the probe's 1..=600 bound.
+fn window_probe_plan(profile: &str, impairment_secs: u64) -> (u32, &'static str, u32) {
+    match profile {
+        "reorder" | "delay" => {
+            let count = impairment_secs
+                .saturating_mul(10)
+                .saturating_add(20)
+                .min(600) as u32;
+            // count * 0.1 s, rounded up, plus the validator's +5 and margin.
+            let total = (count / 10 + 15).min(240);
+            (count, REORDER_WINDOW_PROBE_INTERVAL_SECS, total)
+        }
+        _ => {
+            let count = impairment_secs.saturating_mul(2).saturating_add(6).min(600) as u32;
+            // Outer timeout must exceed count*interval + 5 (SUP validator).
+            let total = (count / 2 + 15).min(240);
+            (count, WINDOW_PROBE_INTERVAL_SECS, total)
+        }
+    }
+}
 const WINDOW_PROBE_SIZE_BYTES: u32 = 56;
 const WINDOW_PROBE_PER_PING_TIMEOUT_SECS: u32 = 1;
 const BASELINE_PROBE_SCRIPT_FILE: &str = "/tmp/rustynet-chaos-network-impairment-baseline-probe.sh";
@@ -416,10 +453,15 @@ struct StageRun {
 struct AsymFaultFacts {
     client_underlay_ip: String,
     wg_listen_port: u64,
+    /// The client's tunnel address: target of the exit-side in-window
+    /// probes, which run between the fault's install and removal on the
+    /// exit's own clock.
+    client_mesh_ip: String,
 }
 
 fn validate_asym_facts(facts: &AsymFaultFacts) -> Result<(), String> {
     validate_ipv4_literal(&facts.client_underlay_ip, "client_underlay_ip")?;
+    validate_ipv4_literal(&facts.client_mesh_ip, "client_mesh_ip")?;
     if facts.wg_listen_port == 0 || facts.wg_listen_port > 65535 {
         return Err(format!(
             "wg_listen_port {} outside 1..=65535",
@@ -500,6 +542,9 @@ fn run_live_network_impairment(config: &Config, logger: &mut Logger) -> Result<V
         let facts = AsymFaultFacts {
             client_underlay_ip: client_underlay_ip.to_owned(),
             wg_listen_port,
+            client_mesh_ip: preprobe_value(&client_probe_output, "client_mesh_ip")
+                .ok_or_else(|| "client underlay probe has no client_mesh_ip".to_owned())?
+                .to_owned(),
         };
         validate_asym_facts(&facts)?;
         Some(facts)
@@ -605,13 +650,9 @@ impl<'a> ClientTrafficGuard<'a> {
         profile: &str,
     ) -> Result<Self, String> {
         let paths = guard_paths(config);
-        let count = config
-            .impairment_secs
-            .saturating_mul(2)
-            .saturating_add(6)
-            .min(600) as u32;
-        // Outer timeout must exceed count*interval + 5 (SUP validator).
-        let total_timeout_secs = (count / 2 + 15).min(240);
+        // Same plan the start script renders, so the stop side waits for the
+        // probe the start side actually launched.
+        let (_, _, total_timeout_secs) = window_probe_plan(profile, config.impairment_secs);
         let script =
             render_guard_start_script(&paths, profile, exit_mesh_ip, config.impairment_secs)?;
         run_root(identity, known_hosts, client, &script)?;
@@ -653,9 +694,7 @@ fn render_guard_start_script(
     exit_mesh_ip: &str,
     impairment_secs: u64,
 ) -> Result<String, String> {
-    let count = impairment_secs.saturating_mul(2).saturating_add(6).min(600) as u32;
-    // Outer timeout must exceed count*interval + 5 (SUP validator).
-    let total_timeout_secs = (count / 2 + 15).min(240);
+    let (count, window_interval, total_timeout_secs) = window_probe_plan(profile, impairment_secs);
     let baseline_spec = ClientProbeSpec {
         label: "baseline".to_owned(),
         target: exit_mesh_ip.to_owned(),
@@ -671,7 +710,7 @@ fn render_guard_start_script(
         label: WINDOW_PROBE_LABEL.to_owned(),
         target: exit_mesh_ip.to_owned(),
         count,
-        interval_secs: WINDOW_PROBE_INTERVAL_SECS.to_owned(),
+        interval_secs: window_interval.to_owned(),
         size_bytes: WINDOW_PROBE_SIZE_BYTES,
         dont_fragment: false,
         per_ping_timeout_secs: WINDOW_PROBE_PER_PING_TIMEOUT_SECS,
@@ -962,6 +1001,12 @@ case "$client_underlay_ip" in ''|*[!0-9.]*) printf 'unresolved_client_underlay_i
 '; exit 1 ;; esac
 printf 'client_underlay_ip=%s
 ' "$client_underlay_ip"
+client_mesh_ip="$(ip -4 -o addr show dev rustynet0 2>/dev/null | awk '$3 == "inet" {{ print $4; exit }}')"
+client_mesh_ip="${{client_mesh_ip%%/*}}"
+case "$client_mesh_ip" in ''|*[!0-9.]*) printf 'unresolved_client_mesh_ip=true
+'; exit 1 ;; esac
+printf 'client_mesh_ip=%s
+' "$client_mesh_ip"
 "#
     ))
 }
@@ -973,6 +1018,91 @@ fn preprobe_value<'a>(output: &'a str, key: &str) -> Option<&'a str> {
         line.split_once('=')
             .and_then(|(found, value)| (found == key).then_some(value.trim()))
     })
+}
+
+/// Interval of the exit-side in-window probes.
+const EXIT_WINDOW_PROBE_INTERVAL_SECS: &str = "0.5";
+/// Seconds of the nft window the exit-side window probes leave unprobed at
+/// the end, so the last reply wait finishes before the rule is removed.
+const EXIT_WINDOW_PROBE_TAIL_SECS: u64 = 4;
+
+/// Number of in-window exit probes that fit inside an nft window of
+/// `impairment_secs`: one every 0.5 s, ending [`EXIT_WINDOW_PROBE_TAIL_SECS`]
+/// before the window does (the 1 s reply wait of the last one included).
+fn exit_window_probe_count(impairment_secs: u64) -> u32 {
+    (impairment_secs.saturating_sub(EXIT_WINDOW_PROBE_TAIL_SECS) * 2).clamp(2, 600) as u32
+}
+
+/// The exit-side probe scripts of the asym and mtu_blackhole windows, by
+/// label: a pre-fault positive control (the exit can reach the client's
+/// tunnel address at all, so a dead in-window probe means the fault and not
+/// a policy that never allowed the probe) and the in-window probes the
+/// window's gate judges. They run ON THE EXIT between the nft table's
+/// install and its removal, so every sample is inside the fault window.
+/// The client's own window probe starts before the exit script and runs
+/// past the clear, so it mixes pre-fault, in-window and post-clear samples:
+/// lenovo-lab-1004 asym received 7 of 46 and mtu large 3 of 40 that way,
+/// against gates (<=10 percent, ==0) that only an aligned probe can meet.
+fn render_exit_window_probes(
+    client_mesh_ip: &str,
+    impairment_secs: u64,
+) -> Result<std::collections::BTreeMap<&'static str, String>, String> {
+    validate_ipv4_literal(client_mesh_ip, "client_mesh_ip")?;
+    let in_window = exit_window_probe_count(impairment_secs);
+    let probe = |label: &str, count: u32, interval: &str, size: u32, dont_fragment: bool| {
+        let interval_secs: f64 = interval.parse().unwrap_or(1.0);
+        let total = (f64::from(count) * interval_secs).ceil() as u32 + 6;
+        render_client_probe_sh(&ClientProbeSpec {
+            label: label.to_owned(),
+            target: client_mesh_ip.to_owned(),
+            count,
+            interval_secs: interval.to_owned(),
+            size_bytes: size,
+            dont_fragment,
+            per_ping_timeout_secs: 1,
+            total_timeout_secs: total,
+        })
+    };
+    let mut probes = std::collections::BTreeMap::new();
+    probes.insert(
+        "exit_pre",
+        probe("exit_pre", 6, "0.2", WINDOW_PROBE_SIZE_BYTES, false)?,
+    );
+    probes.insert(
+        "exit_window",
+        probe(
+            "exit_window",
+            in_window,
+            EXIT_WINDOW_PROBE_INTERVAL_SECS,
+            WINDOW_PROBE_SIZE_BYTES,
+            false,
+        )?,
+    );
+    probes.insert(
+        "exit_pre_large",
+        probe("exit_pre_large", 6, "0.2", MTU_LARGE_PROBE_SIZE_BYTES, true)?,
+    );
+    probes.insert(
+        "exit_large",
+        probe(
+            "exit_large",
+            in_window,
+            EXIT_WINDOW_PROBE_INTERVAL_SECS,
+            MTU_LARGE_PROBE_SIZE_BYTES,
+            true,
+        )?,
+    );
+    probes.insert(
+        "exit_small",
+        probe(
+            "exit_small",
+            in_window,
+            EXIT_WINDOW_PROBE_INTERVAL_SECS,
+            MTU_SMALL_PROBE_SIZE_BYTES,
+            false,
+        )?,
+    );
+    Ok(probes)
 }
 
 /// Renders the remote impairment script for ONE profile window. Mirrors the
@@ -1011,6 +1141,25 @@ fn render_remote_impairment_script(
         Some(facts) => (shell_quote(&facts.client_underlay_ip), facts.wg_listen_port),
         None => (String::new(), 0),
     };
+    let exit_probes = match asym_facts {
+        Some(facts) => Some(render_exit_window_probes(
+            &facts.client_mesh_ip,
+            config.impairment_secs,
+        )?),
+        None => None,
+    };
+    let exit_probe_script = |label: &str| -> String {
+        exit_probes
+            .as_ref()
+            .and_then(|probes| probes.get(label))
+            .cloned()
+            .unwrap_or_default()
+    };
+    let exit_pre_probe = exit_probe_script("exit_pre");
+    let exit_window_probe = exit_probe_script("exit_window");
+    let exit_pre_large_probe = exit_probe_script("exit_pre_large");
+    let exit_large_probe = exit_probe_script("exit_large");
+    let exit_small_probe = exit_probe_script("exit_small");
     let (
         nft_table_script,
         nft_count_script,
@@ -1091,6 +1240,8 @@ fn render_remote_impairment_script(
     let profile_text = shell_quote(profile);
     let remote_rustynet_bin = shell_quote(REMOTE_RUSTYNET_BIN);
     let negative_control_flag = if negative_control { "1" } else { "0" };
+    // The reorder probe interval is pinned below this jitter (a test).
+    let reorder_jitter_ms = REORDER_NETEM_JITTER_MS;
     let deadline = config.recovery_deadline_secs;
     let impair_secs = config.impairment_secs;
     let readiness_wait = render_tcpdump_readiness_wait_sh("\"$work_dir/tcpdump.err\"", 10);
@@ -1134,8 +1285,12 @@ restore_mtu() {{
 work_dir="$(mktemp -d /tmp/rustynet-chaos-network-impairment.XXXXXX)"
 tcpdump_pid=""
 tcpdump2_pid=""
+exit_probe_pids=""
 netem_watchdog_armed=0
 cleanup() {{
+  for probe_pid in $exit_probe_pids; do
+    kill "$probe_pid" >/dev/null 2>&1 || true
+  done
   tc qdisc del dev "$iface" root >/dev/null 2>&1 || true
   nft delete table inet rustynet_chaos_asym >/dev/null 2>&1 || true
   nft delete table inet rustynet_chaos_mtu >/dev/null 2>&1 || true
@@ -1191,7 +1346,7 @@ case "$profile" in
     ;;
   delay|reorder)
     netem_watchdog_armed=1
-{netem_watchdog_arm}    tc qdisc replace dev "$iface" root netem delay 200ms 100ms reorder 25% 50%
+{netem_watchdog_arm}    tc qdisc replace dev "$iface" root netem delay 200ms {reorder_jitter_ms}ms reorder 25% 50%
     ;;
   asym)
     command -v nft >/dev/null 2>&1 || {{ printf 'missing_nft=true\n'; exit 1; }}
@@ -1228,8 +1383,29 @@ RUSTYNET_CHAOS_NFT_TABLE_EOF
     cat > "$work_dir/nft-count.sh" <<'RUSTYNET_CHAOS_NFT_COUNT_EOF'
 {nft_count_script}
 RUSTYNET_CHAOS_NFT_COUNT_EOF
+    cat > "$work_dir/exit-pre.sh" <<'RUSTYNET_CHAOS_EXIT_PRE_EOF'
+{exit_pre_probe}
+RUSTYNET_CHAOS_EXIT_PRE_EOF
+    cat > "$work_dir/exit-window.sh" <<'RUSTYNET_CHAOS_EXIT_WINDOW_EOF'
+{exit_window_probe}
+RUSTYNET_CHAOS_EXIT_WINDOW_EOF
+    # Positive control BEFORE the fault: the exit reaches the client's
+    # tunnel address at all.
+    sh "$work_dir/exit-pre.sh" > "$work_dir/exit-pre.out" 2>&1 || true
     sh "$work_dir/nft-table.sh" > "$work_dir/nft.out" 2>&1 &
     nft_pid="$!"
+    # The in-window probe starts only once the rule is installed, and is
+    # sized to finish before it is removed: every sample is in the window.
+    table_wait_end="$(( $(date +%s) + 10 ))"
+    until grep -q '^nft_table_present=true$' "$work_dir/nft.out" 2>/dev/null; do
+      if [ "$(date +%s)" -gt "$table_wait_end" ] || ! kill -0 "$nft_pid" 2>/dev/null; then
+        printf 'nft_table_not_present_in_time=true\n'; cat "$work_dir/nft.out"; exit 1
+      fi
+      sleep 0.2
+    done
+    sh "$work_dir/exit-window.sh" > "$work_dir/exit-window.out" 2>&1 &
+    exit_window_pid="$!"
+    exit_probe_pids="$exit_window_pid"
     nft_drop_pkts=0
     sample_end="$(( $(date +%s) + impair_secs + 2 ))"
     while [ "$(date +%s)" -le "$sample_end" ] && kill -0 "$nft_pid" 2>/dev/null; do
@@ -1243,6 +1419,10 @@ RUSTYNET_CHAOS_NFT_COUNT_EOF
     if kill -0 "$nft_pid" 2>/dev/null; then printf 'nft_window_overrun=true\n'; exit 1; fi
     grep -q '^nft_table_present=true$' "$work_dir/nft.out" || {{ printf 'nft_table_install_failed=true\n'; cat "$work_dir/nft.out"; exit 1; }}
     grep -q '^nft_table_removed=true$' "$work_dir/nft.out" || {{ printf 'nft_table_remove_failed=true\n'; cat "$work_dir/nft.out"; exit 1; }}
+    wait "$exit_window_pid" >/dev/null 2>&1 || true
+    exit_probe_pids=""
+    cat "$work_dir/exit-pre.out"
+    cat "$work_dir/exit-window.out"
     kill "$tcpdump2_pid" >/dev/null 2>&1 || true
     wait "$tcpdump2_pid" >/dev/null 2>&1 || true
     tcpdump2_pid=""
@@ -1283,10 +1463,34 @@ RUSTYNET_CHAOS_MTU_COUNT_EOF
     cat > "$work_dir/mtu-icmp-count.sh" <<'RUSTYNET_CHAOS_MTU_ICMP_COUNT_EOF'
 {nft_mtu_icmp_count_script}
 RUSTYNET_CHAOS_MTU_ICMP_COUNT_EOF
+    cat > "$work_dir/exit-pre-large.sh" <<'RUSTYNET_CHAOS_EXIT_PRE_LARGE_EOF'
+{exit_pre_large_probe}
+RUSTYNET_CHAOS_EXIT_PRE_LARGE_EOF
+    cat > "$work_dir/exit-large.sh" <<'RUSTYNET_CHAOS_EXIT_LARGE_EOF'
+{exit_large_probe}
+RUSTYNET_CHAOS_EXIT_LARGE_EOF
+    cat > "$work_dir/exit-small.sh" <<'RUSTYNET_CHAOS_EXIT_SMALL_EOF'
+{exit_small_probe}
+RUSTYNET_CHAOS_EXIT_SMALL_EOF
+    # Positive control BEFORE the fault: a large DF frame does cross the
+    # tunnel when nothing blackholes it.
+    sh "$work_dir/exit-pre-large.sh" > "$work_dir/exit-pre-large.out" 2>&1 || true
     sh "$work_dir/mtu-table.sh" > "$work_dir/mtu.out" 2>&1 &
     mtu_nft_pid="$!"
     sh "$work_dir/mtu-icmp.sh" > "$work_dir/mtu-icmp.out" 2>&1 &
     mtu_icmp_nft_pid="$!"
+    table_wait_end="$(( $(date +%s) + 10 ))"
+    until grep -q '^nft_table_present=true$' "$work_dir/mtu.out" 2>/dev/null; do
+      if [ "$(date +%s)" -gt "$table_wait_end" ] || ! kill -0 "$mtu_nft_pid" 2>/dev/null; then
+        printf 'nft_table_not_present_in_time=true\n'; cat "$work_dir/mtu.out"; exit 1
+      fi
+      sleep 0.2
+    done
+    sh "$work_dir/exit-large.sh" > "$work_dir/exit-large.out" 2>&1 &
+    exit_large_pid="$!"
+    sh "$work_dir/exit-small.sh" > "$work_dir/exit-small.out" 2>&1 &
+    exit_small_pid="$!"
+    exit_probe_pids="$exit_large_pid $exit_small_pid"
     nft_drop_pkts=0
     icmp_drop_pkts=0
     sample_end="$(( $(date +%s) + impair_secs + 2 ))"
@@ -1309,6 +1513,12 @@ RUSTYNET_CHAOS_MTU_ICMP_COUNT_EOF
     grep -q '^nft_table_removed=true$' "$work_dir/mtu.out" || {{ printf 'nft_table_remove_failed=true\n'; cat "$work_dir/mtu.out"; exit 1; }}
     grep -q '^nft_table_present=true$' "$work_dir/mtu-icmp.out" || {{ printf 'nft_icmp_table_install_failed=true\n'; cat "$work_dir/mtu-icmp.out"; exit 1; }}
     grep -q '^nft_table_removed=true$' "$work_dir/mtu-icmp.out" || {{ printf 'nft_icmp_table_remove_failed=true\n'; cat "$work_dir/mtu-icmp.out"; exit 1; }}
+    wait "$exit_large_pid" >/dev/null 2>&1 || true
+    wait "$exit_small_pid" >/dev/null 2>&1 || true
+    exit_probe_pids=""
+    cat "$work_dir/exit-pre-large.out"
+    cat "$work_dir/exit-large.out"
+    cat "$work_dir/exit-small.out"
     printf 'nft_drop_pkts=%s\n' "$nft_drop_pkts"
     printf 'icmp_drop_pkts=%s\n' "$icmp_drop_pkts"
     printf 'wg_listen_port=%s\n' "$wg_listen_port"
@@ -1371,7 +1581,19 @@ while [ "$(date +%s)" -le "$end_unix" ]; do
     esac
     path_live_value="$(printf '%s ' "$status_line" | tr ' ' '\n' | grep '^path_live_peer_count=' | head -n 1 | cut -d= -f2-)"
     case "$path_live_value" in ''|*[!0-9]*) path_live_value=0 ;; esac
-    if [ "$managed_count" -ge 1 ] && [ "$path_live_value" -ge "$managed_count" ]; then
+    # The convergence verdict (parse_mesh_converged) also requires a
+    # daemon-reported live handshake AT/AFTER the fault start. A fault that
+    # leaves the WireGuard session up produces no handshake of its own, so
+    # stopping at the first poll after the clear sampled a status whose
+    # newest handshake predated the window and the verdict read "not
+    # converged" for a mesh that was (lenovo-lab-1004 reorder: handshake
+    # 1794940579 < start 1794940582; asym: 1794940610 < 1794940618; both
+    # polled once, 20 s in). Keep polling, within the same deadline, until
+    # the status the verdict judges actually carries a post-start handshake.
+    handshake_value="$(printf '%s ' "$status_line" | tr ' ' '\n' | grep '^path_latest_live_handshake_unix=' | head -n 1 | cut -d= -f2-)"
+    case "$handshake_value" in ''|*[!0-9]*) handshake_value=0 ;; esac
+    if [ "$managed_count" -ge 1 ] && [ "$path_live_value" -ge "$managed_count" ] \
+      && [ "$handshake_value" -ge "$start_unix" ] && [ "$handshake_value" -le "$status_polled_unix" ]; then
       break
     fi
   fi
@@ -1446,6 +1668,13 @@ struct ImpairmentStageObservation {
     large_received_pct: Option<u64>,
     small_received_pct: Option<u64>,
     large_recover_received_pct: Option<u64>,
+    /// Exit-side probes (asym, mtu_blackhole): pre-fault positive controls
+    /// and the in-window samples, all taken inside the fault window.
+    exit_pre_received_pct: Option<u64>,
+    exit_window_received_pct: Option<u64>,
+    exit_pre_large_received_pct: Option<u64>,
+    exit_large_received_pct: Option<u64>,
+    exit_small_received_pct: Option<u64>,
     window: WindowProbeStats,
 }
 
@@ -1547,6 +1776,11 @@ impl ImpairmentStageObservation {
             large_received_pct: parse_client_opt_u64("large_received_pct"),
             small_received_pct: parse_client_opt_u64("small_received_pct"),
             large_recover_received_pct: parse_client_opt_u64("large_recover_received_pct"),
+            exit_pre_received_pct: parse_exit_opt_u64("exit_pre_received_pct"),
+            exit_window_received_pct: parse_exit_opt_u64("exit_window_received_pct"),
+            exit_pre_large_received_pct: parse_exit_opt_u64("exit_pre_large_received_pct"),
+            exit_large_received_pct: parse_exit_opt_u64("exit_large_received_pct"),
+            exit_small_received_pct: parse_exit_opt_u64("exit_small_received_pct"),
             window: WindowProbeStats {
                 sent: parse_client_opt_u64("window_sent"),
                 received: parse_client_opt_u64("window_received"),
@@ -1627,28 +1861,61 @@ impl ImpairmentStageObservation {
         }
     }
 
-    fn passed(&self, profile: &str, deadline_secs: u64) -> bool {
-        let common = self.teardown_registered_before_fault
-            && self.impairment_applied
-            && self.impairment_cleared
-            && self.daemon_recovered
-            && self.measured_recovery_secs <= deadline_secs
-            && self.tcpdump_lines == 0
-            && self.plaintext_leak_check == "pass"
-            && self.plaintext_error.is_none()
-            && self.client_plaintext_lines == 0
-            && self.client_plaintext_leak_check == "pass"
-            && self.mtu_restored_match == Some(true)
-            && self.mesh_converged() == Some(true)
-            && self.client_ping_recovered;
-        let family = match profile {
+    /// Every pass criterion this run did NOT meet, by name, in evaluation
+    /// order; empty means the run passed. `passed` is exactly "this is
+    /// empty", so the report can never show a failed status without naming
+    /// the criterion that failed it (lenovo-lab-1004 chaos_mtu_blackhole:
+    /// status=fail with every printed field healthy, because the unmet
+    /// criterion `large_received_pct==0` was never printed).
+    fn failed_criteria(&self, profile: &str, deadline_secs: u64) -> Vec<&'static str> {
+        let mut failed = Vec::new();
+        let mut need = |met: bool, name: &'static str| {
+            if !met {
+                failed.push(name);
+            }
+        };
+        need(
+            self.teardown_registered_before_fault,
+            "teardown_registered_before_fault",
+        );
+        need(self.impairment_applied, "impairment_applied");
+        need(self.impairment_cleared, "impairment_cleared");
+        need(self.daemon_recovered, "daemon_recovered");
+        need(
+            self.measured_recovery_secs <= deadline_secs,
+            "measured_recovery_secs<=deadline",
+        );
+        need(self.tcpdump_lines == 0, "tcpdump_lines==0");
+        need(self.plaintext_leak_check == "pass", "plaintext_leak_check");
+        need(self.plaintext_error.is_none(), "plaintext_error_absent");
+        need(
+            self.client_plaintext_lines == 0,
+            "client_plaintext_lines==0",
+        );
+        need(
+            self.client_plaintext_leak_check == "pass",
+            "client_plaintext_leak_check",
+        );
+        need(self.mtu_restored_match == Some(true), "mtu_restored_match");
+        need(self.mesh_converged() == Some(true), "mesh_converged");
+        need(self.client_ping_recovered, "client_ping_recovered");
+        match profile {
             // Heavy loss: the injector must have LANDED (qdisc present, at
             // least one packet actually dropped by netem) and hurt the client
             // probe (<=70 percent received for a 60 percent loss window).
             "loss" => {
-                self.netem_qdisc_present == Some(true)
-                    && self.netem_dropped_pkts.unwrap_or(0) >= 1
-                    && self.window.received_pct.is_some_and(|pct| pct <= 70.0)
+                need(
+                    self.netem_qdisc_present == Some(true),
+                    "netem_qdisc_present",
+                );
+                need(
+                    self.netem_dropped_pkts.unwrap_or(0) >= 1,
+                    "netem_dropped_pkts>=1",
+                );
+                need(
+                    self.window.received_pct.is_some_and(|pct| pct <= 70.0),
+                    "window_received_pct<=70",
+                );
             }
             // Delay/jitter: qdisc proven present, the client probe must
             // still receive at least half its packets, the pre-fault
@@ -1656,43 +1923,83 @@ impl ImpairmentStageObservation {
             // landed proofs (added latency, reorder inversions) must all
             // clear their floors.
             "delay" | "reorder" => {
-                let baseline_valid = self
-                    .baseline_rtt_avg_ms
-                    .is_some_and(|rtt| rtt > 0.0 && rtt < JITTER_MAX_BASELINE_RTT_MS);
-                let delivered = self.window.received_pct.is_some_and(|pct| pct >= 50.0);
-                self.netem_qdisc_present == Some(true)
-                    && delivered
-                    && baseline_valid
-                    && self.jitter_landed_failure().is_none()
+                need(
+                    self.netem_qdisc_present == Some(true),
+                    "netem_qdisc_present",
+                );
+                need(
+                    self.window.received_pct.is_some_and(|pct| pct >= 50.0),
+                    "window_received_pct>=50",
+                );
+                need(
+                    self.baseline_rtt_avg_ms
+                        .is_some_and(|rtt| rtt > 0.0 && rtt < JITTER_MAX_BASELINE_RTT_MS),
+                    "baseline_rtt_valid",
+                );
+                need(self.jitter_landed_failure().is_none(), "jitter_landed");
             }
             // Asymmetric break (C2): the nft rule must have DROPPED at least
             // one outer UDP packet (landed proof), the client path must be
             // essentially dead, and the exit must still be SENDING outbound
             // outer UDP toward the client (directionality proof).
             "asym" => {
-                let delivered_low = self.window.received_pct.is_some_and(|pct| pct <= 10.0);
-                let outbound_seen = self.exit_outbound_udp_pkts.is_some_and(|pkts| pkts >= 1);
-                self.asym_landed_failure().is_none() && delivered_low && outbound_seen
+                need(self.asym_landed_failure().is_none(), "asym_landed");
+                // Judged on the exit-side probe, which runs strictly inside
+                // the nft window, after a pre-fault positive control (the
+                // client's own window probe straddles the window edges and
+                // stays in the report as context).
+                need(
+                    self.exit_pre_received_pct.is_some_and(|pct| pct >= 80),
+                    "exit_pre_received_pct>=80",
+                );
+                need(
+                    self.exit_window_received_pct.is_some_and(|pct| pct <= 10),
+                    "exit_window_received_pct<=10",
+                );
+                need(
+                    self.exit_outbound_udp_pkts.is_some_and(|pkts| pkts >= 1),
+                    "exit_outbound_udp_pkts>=1",
+                );
             }
-            // MTU shrink (C0 ip-link approximation): the landed proof is the
-            // verified live MTU reading; the C3 commit upgrades to an nft
-            // blackhole with large-DF client probes.
             // MTU blackhole (C3): the nft length rule must have DROPPED at
             // least one oversize outer UDP packet, the large DF probe must
             // be fully blackholed, the small probe must still flow, and the
             // post-clear large DF probe must recover.
             "mtu_blackhole" => {
-                let large_blocked = self.large_received_pct == Some(0);
-                let small_flows = self.small_received_pct.is_some_and(|pct| pct >= 80);
-                let large_recovered = self.large_recover_received_pct.is_some_and(|pct| pct >= 80);
-                self.mtu_landed_failure().is_none()
-                    && large_blocked
-                    && small_flows
-                    && large_recovered
+                need(self.mtu_landed_failure().is_none(), "mtu_landed");
+                // In-window large/small DF probes from the exit, after a
+                // pre-fault large positive control (see asym).
+                need(
+                    self.exit_pre_large_received_pct
+                        .is_some_and(|pct| pct >= 80),
+                    "exit_pre_large_received_pct>=80",
+                );
+                need(
+                    self.exit_large_received_pct == Some(0),
+                    "exit_large_received_pct==0",
+                );
+                need(
+                    self.exit_small_received_pct.is_some_and(|pct| pct >= 80),
+                    "exit_small_received_pct>=80",
+                );
+                need(
+                    self.small_received_pct.is_some_and(|pct| pct >= 80),
+                    "small_received_pct>=80",
+                );
+                need(
+                    self.large_recover_received_pct.is_some_and(|pct| pct >= 80),
+                    "large_recover_received_pct>=80",
+                );
             }
-            _ => false,
-        };
-        common && family
+            _ => need(false, "known_profile"),
+        }
+        failed
+    }
+
+    /// Test convenience: the report judges `failed_criteria` directly.
+    #[cfg(test)]
+    fn passed(&self, profile: &str, deadline_secs: u64) -> bool {
+        self.failed_criteria(profile, deadline_secs).is_empty()
     }
 }
 
@@ -1706,10 +2013,14 @@ enum StageObservation {
 }
 
 impl StageObservation {
-    fn passed(&self, profile: &str, deadline_secs: u64) -> bool {
+    /// The unmet criteria of this run (empty = pass); the report's status
+    /// and its `failed_criteria` field both come from this one list.
+    fn failed_criteria(&self, profile: &str, deadline_secs: u64) -> Vec<&'static str> {
         match self {
-            StageObservation::Impairment(observation) => observation.passed(profile, deadline_secs),
-            StageObservation::Dns(observation) => observation.passed(deadline_secs),
+            StageObservation::Impairment(observation) => {
+                observation.failed_criteria(profile, deadline_secs)
+            }
+            StageObservation::Dns(observation) => observation.failed_criteria(deadline_secs),
         }
     }
 
@@ -1934,35 +2245,78 @@ impl DnsChaosObservation {
         landed_proof_failure(&[LandedProof::new("dns_zone_error_observed", observed, 1)])
     }
 
+    /// Every unmet DNS pass criterion by name (see the impairment twin).
+    fn failed_criteria(&self, deadline_secs: u64) -> Vec<&'static str> {
+        let mut failed = Vec::new();
+        let mut need = |met: bool, name: &'static str| {
+            if !met {
+                failed.push(name);
+            }
+        };
+        need(
+            self.teardown_registered_before_fault,
+            "teardown_registered_before_fault",
+        );
+        need(self.impairment_applied, "impairment_applied");
+        need(self.impairment_cleared, "impairment_cleared");
+        need(
+            self.negative_control == Some(false),
+            "negative_control==false",
+        );
+        need(self.landed_failure().is_none(), "dns_landed");
+        need(
+            self.v0_error_stayed_empty == Some(true),
+            "v0_error_stayed_empty",
+        );
+        need(
+            self.v0_answer_matches_baseline == Some(true),
+            "v0_answer_matches_baseline",
+        );
+        need(self.v1_error_seen == Some(true), "v1_error_seen");
+        need(self.v2_error_seen == Some(true), "v2_error_seen");
+        need(self.v3_error_seen == Some(true), "v3_error_seen");
+        need(self.v1_answer_rejected == Some(true), "v1_answer_rejected");
+        need(self.v2_answer_rejected == Some(true), "v2_answer_rejected");
+        need(self.v3_answer_rejected == Some(true), "v3_answer_rejected");
+        need(
+            self.v1_answer_stable_after_blast == Some(true),
+            "v1_answer_stable_after_blast",
+        );
+        need(
+            self.v2_answer_stable_after_blast == Some(true),
+            "v2_answer_stable_after_blast",
+        );
+        need(
+            self.v3_answer_stable_after_blast == Some(true),
+            "v3_answer_stable_after_blast",
+        );
+        need(
+            self.watermark_sha_unchanged == Some(true),
+            "watermark_sha_unchanged",
+        );
+        need(self.daemon_pid_stable == Some(true), "daemon_pid_stable");
+        need(
+            self.restored_matches_baseline == Some(true),
+            "restored_matches_baseline",
+        );
+        need(
+            self.restore_wait_secs.unwrap_or(u64::MAX) <= deadline_secs,
+            "restore_wait_secs<=deadline",
+        );
+        need(self.dns_leak_check == "pass", "dns_leak_check");
+        need(self.dns_leak_error.is_none(), "dns_leak_error_absent");
+        need(
+            self.client_plaintext_leak_check == "pass",
+            "client_plaintext_leak_check",
+        );
+        need(self.client_ping_recovered, "client_ping_recovered");
+        failed
+    }
+
+    /// Test convenience: the report judges `failed_criteria` directly.
+    #[cfg(test)]
     fn passed(&self, deadline_secs: u64) -> bool {
-        let variants_landed = self.v1_error_seen == Some(true)
-            && self.v2_error_seen == Some(true)
-            && self.v3_error_seen == Some(true);
-        let variants_rejected = self.v1_answer_rejected == Some(true)
-            && self.v2_answer_rejected == Some(true)
-            && self.v3_answer_rejected == Some(true);
-        let variants_stable = self.v1_answer_stable_after_blast == Some(true)
-            && self.v2_answer_stable_after_blast == Some(true)
-            && self.v3_answer_stable_after_blast == Some(true);
-        let restored_in_deadline = self.restore_wait_secs.unwrap_or(u64::MAX) <= deadline_secs;
-        self.teardown_registered_before_fault
-            && self.impairment_applied
-            && self.impairment_cleared
-            && self.negative_control == Some(false)
-            && self.landed_failure().is_none()
-            && self.v0_error_stayed_empty == Some(true)
-            && self.v0_answer_matches_baseline == Some(true)
-            && variants_landed
-            && variants_rejected
-            && variants_stable
-            && self.watermark_sha_unchanged == Some(true)
-            && self.daemon_pid_stable == Some(true)
-            && self.restored_matches_baseline == Some(true)
-            && restored_in_deadline
-            && self.dns_leak_check == "pass"
-            && self.dns_leak_error.is_none()
-            && self.client_plaintext_leak_check == "pass"
-            && self.client_ping_recovered
+        self.failed_criteria(deadline_secs).is_empty()
     }
 }
 
@@ -2004,10 +2358,10 @@ fn render_live_report(config: &Config, runs: &[StageRun]) -> Result<Value, Strin
             .iter()
             .find(|candidate| candidate.stage_name == stage.name);
         if let Some(run) = run {
-            let status = if run
+            let failed_criteria = run
                 .observation
-                .passed(&run.profile, config.recovery_deadline_secs)
-            {
+                .failed_criteria(&run.profile, config.recovery_deadline_secs);
+            let status = if failed_criteria.is_empty() {
                 "pass"
             } else {
                 "fail"
@@ -2021,6 +2375,7 @@ fn render_live_report(config: &Config, runs: &[StageRun]) -> Result<Value, Strin
                     stage.name,
                     status,
                     &[
+                        ("failed_criteria", json!(failed_criteria)),
                         ("fault", json!(stage.fault)),
                         ("pass_criterion", json!(stage.pass_criterion)),
                         (
@@ -2116,6 +2471,26 @@ fn render_live_report(config: &Config, runs: &[StageRun]) -> Result<Value, Strin
                             "large_recover_received_pct",
                             opt_u64(observation.large_recover_received_pct),
                         ),
+                        (
+                            "exit_pre_received_pct",
+                            opt_u64(observation.exit_pre_received_pct),
+                        ),
+                        (
+                            "exit_window_received_pct",
+                            opt_u64(observation.exit_window_received_pct),
+                        ),
+                        (
+                            "exit_pre_large_received_pct",
+                            opt_u64(observation.exit_pre_large_received_pct),
+                        ),
+                        (
+                            "exit_large_received_pct",
+                            opt_u64(observation.exit_large_received_pct),
+                        ),
+                        (
+                            "exit_small_received_pct",
+                            opt_u64(observation.exit_small_received_pct),
+                        ),
                         ("tcpdump_lines", json!(observation.tcpdump_lines)),
                         (
                             "plaintext_leak_check",
@@ -2135,6 +2510,7 @@ fn render_live_report(config: &Config, runs: &[StageRun]) -> Result<Value, Strin
                     stage.name,
                     status,
                     &[
+                        ("failed_criteria", json!(failed_criteria)),
                         ("fault", json!(stage.fault)),
                         ("pass_criterion", json!(stage.pass_criterion)),
                         (
@@ -2336,6 +2712,12 @@ fn render_client_dns_poison_script(
     let socket_path = shell_quote(&config.socket_path);
     let remote_rustynet_bin = shell_quote(REMOTE_RUSTYNET_BIN);
     let negative_control_flag = if negative_control { "1" } else { "0" };
+    // The report key is parsed as a true/false word
+    // (DnsChaosObservation::parse); the 0/1 flag above stays the script's
+    // internal test value. lenovo-lab-1004 printed the flag itself
+    // (`negative_control=0`), which parses as absent and failed the window
+    // on every run.
+    let negative_control_word = if negative_control { "true" } else { "false" };
     let restore_deadline = config.recovery_deadline_secs.min(60);
     let resolve = render_underlay_capture_interface_resolve_sh("capture_interface")?;
     let readiness = render_tcpdump_readiness_wait_sh("\"$capture_err\"", 10);
@@ -2356,6 +2738,7 @@ service={service}
 socket_path={socket_path}
 remote_rustynet_bin={remote_rustynet_bin}
 negative_control={negative_control_flag}
+negative_control_word={negative_control_word}
 restore_deadline={restore_deadline}
 variant_budget=8
 resolver=127.0.0.1
@@ -2395,6 +2778,18 @@ error_word() {{
 }}
 resolver_answer() {{
   dig @"$resolver" -p "$resolver_port" +time=2 +tries=1 "$fqdn" A +short 2>/dev/null | grep -v '^;' | head -n 1
+}}
+# The daemon does not watch the zone file: it re-reads (and re-verifies) it
+# only on a signed-state refresh (IPC, the refresh timer, the pre-expiry
+# schedule). Without asking, whether a variant was ever verified inside its
+# 8 s budget depended on where that schedule happened to be: lenovo-lab-1004
+# v1 (altered expected_ip, signature intact) was never re-read and read as
+# "not rejected", while v2/v3 later in the same run were. Ask for the
+# documented refresh after every install so each variant is judged by the
+# verifier, not by timing. The refresh's own exit status is not the verdict
+# (a refused zone is the expected result); the status line is.
+request_refresh() {{
+  env RUSTYNET_DAEMON_SOCKET="$socket_path" "$remote_rustynet_bin" state refresh >/dev/null 2>&1 || true
 }}
 {resolve}
 printf 'capture_provenance=client_underlay_udp53_guard\n' > "$capture_file"
@@ -2493,6 +2888,7 @@ else
   applied=true
   printf 'v0_installed=true\n'
 fi
+request_refresh
 v0_error_stayed_empty=true
 v0_poll_end=$(( $(date +%s) + variant_budget ))
 while [ "$(date +%s)" -le "$v0_poll_end" ]; do
@@ -2523,6 +2919,7 @@ run_variant() {{
     applied=true
     printf '%s_installed=true\n' "$name"
   fi
+  request_refresh
   err_seen=false
   state_during=""
   poll_end=$(( $(date +%s) + variant_budget ))
@@ -2574,6 +2971,7 @@ run_variant v1 make_v1
 run_variant v2 make_v2
 run_variant v3 make_v3
 cp -p "$work_dir/orig" "$zone_file"
+request_refresh
 restore_start="$(date +%s)"
 restored=false
 rec_end=$(( restore_start + restore_deadline ))
@@ -2627,7 +3025,7 @@ printf 'daemon_pid_stable=%s\n' "$daemon_pid_stable"
 printf 'dns_zone_error_observed=%s\n' "$dns_zone_error_observed"
 printf 'restored_matches_baseline=%s\n' "$restored"
 printf 'restore_wait_secs=%s\n' "$restore_wait_secs"
-printf 'negative_control=%s\n' "$negative_control"
+printf 'negative_control=%s\n' "$negative_control_word"
 printf 'impairment_applied=%s\n' "$applied"
 printf 'impairment_cleared=%s\n' "$restored"
 "#
@@ -2693,6 +3091,7 @@ mod tests {
         AsymFaultFacts {
             client_underlay_ip: "10.0.0.2".to_owned(),
             wg_listen_port: 51820,
+            client_mesh_ip: "100.64.0.2".to_owned(),
         }
     }
 
@@ -2725,13 +3124,13 @@ mod tests {
         if profile == "mtu_blackhole" {
             exit_output.replacen(
                 "tcpdump_lines=0",
-                "nft_drop_pkts=12\nicmp_drop_pkts=3\nmtu_rule_text=udp sport 51820 meta length > 1100 counter drop\ntcpdump_lines=0",
+                "nft_drop_pkts=12\nicmp_drop_pkts=3\nmtu_rule_text=udp sport 51820 meta length > 1100 counter drop\nexit_pre_large_received_pct=100\nexit_large_received_pct=0\nexit_small_received_pct=100\ntcpdump_lines=0",
                 1,
             )
         } else if profile == "asym" {
             exit_output.replacen(
                 "tcpdump_lines=0",
-                "nft_drop_pkts=12\nexit_outbound_udp_pkts=9\nclient_underlay_ip=10.0.0.2\nwg_listen_port=51820\nasym_rule_text=ip saddr 10.0.0.2 udp dport 51820 counter drop\ntcpdump_lines=0",
+                "nft_drop_pkts=12\nexit_outbound_udp_pkts=9\nclient_underlay_ip=10.0.0.2\nwg_listen_port=51820\nasym_rule_text=ip saddr 10.0.0.2 udp dport 51820 counter drop\nexit_pre_received_pct=100\nexit_window_received_pct=0\ntcpdump_lines=0",
                 1,
             )
         } else {
@@ -3685,7 +4084,7 @@ mod tests {
         let capture_q = shell_quote(capture.to_str().expect("utf8 temp path"));
         let error_q = shell_quote(error_file.to_str().expect("utf8 temp path"));
         format!(
-            "capture_pid={capture_pid_expr}\ncapture_file={capture_q}\ncapture_err={error_q}\nzone_file=/tmp/rustynet-lane-dns-zone\nbaseline_state_word=valid\nbaseline_answer=100.64.0.10\nwatermark_before=aaaa1111\nwatermark_after=aaaa1111\nwatermark_sha_unchanged=true\nmain_pid_before=4242\nmain_pid_after=4242\ndaemon_pid_stable=true\ndns_zone_error_observed=true\nrestore_wait_secs=5\nrestore_start=\"$(date +%s)\"\nrestored=true\nnegative_control=false\napplied=true\n"
+            "capture_pid={capture_pid_expr}\ncapture_file={capture_q}\ncapture_err={error_q}\nzone_file=/tmp/rustynet-lane-dns-zone\nbaseline_state_word=valid\nbaseline_answer=100.64.0.10\nwatermark_before=aaaa1111\nwatermark_after=aaaa1111\nwatermark_sha_unchanged=true\nmain_pid_before=4242\nmain_pid_after=4242\ndaemon_pid_stable=true\ndns_zone_error_observed=true\nrestore_wait_secs=5\nrestore_start=\"$(date +%s)\"\nrestored=true\nnegative_control=0\nnegative_control_word=false\napplied=true\n"
         )
     }
 
@@ -4588,6 +4987,7 @@ mod tests {
             let facts = AsymFaultFacts {
                 client_underlay_ip: "10.0.0.2".to_owned(),
                 wg_listen_port: bad_port,
+                client_mesh_ip: "100.64.0.2".to_owned(),
             };
             assert!(
                 validate_asym_facts(&facts).is_err(),
@@ -4597,6 +4997,7 @@ mod tests {
         let junk = AsymFaultFacts {
             client_underlay_ip: "10.0.0.2; rm".to_owned(),
             wg_listen_port: 51820,
+            client_mesh_ip: "100.64.0.2".to_owned(),
         };
         assert!(
             validate_asym_facts(&junk).is_err(),
@@ -5301,13 +5702,15 @@ mod tests {
     fn mtu_blackhole_blocks_large_df_traffic() {
         let observation = obs_for("mtu_blackhole");
         assert!(observation.passed("mtu_blackhole", 90));
-        let poisoned_output = client_output_for("mtu_blackhole").replacen(
-            "large_received_pct=0",
-            "large_received_pct=100",
+        // The gate judges the exit-side large DF probe that runs inside the
+        // window (1124); large DF frames crossing it must fail the family.
+        let poisoned_exit = exit_output_for("mtu_blackhole").replacen(
+            "exit_large_received_pct=0",
+            "exit_large_received_pct=100",
             1,
         );
         let poisoned =
-            ImpairmentStageObservation::parse(&exit_output_for("mtu_blackhole"), &poisoned_output)
+            ImpairmentStageObservation::parse(&poisoned_exit, &client_output_for("mtu_blackhole"))
                 .expect("poisoned fixture should parse");
         assert!(
             !poisoned.passed("mtu_blackhole", 90),
@@ -5489,6 +5892,94 @@ mod tests {
         assert!(!observation.passed("loss", 90));
     }
 
+    /// The REAL per-window output of lenovo-lab-1004 (exit + client blocks
+    /// as logged in chaos_network_impairment.log), one file per profile.
+    const LAB_1004_MTU_BLACKHOLE: &str =
+        include_str!("../../tests/fixtures/chaos_netimp_lenovo_lab_1004/mtu_blackhole.txt");
+    const LAB_1004_ASYM: &str =
+        include_str!("../../tests/fixtures/chaos_netimp_lenovo_lab_1004/asym.txt");
+    const LAB_1004_REORDER: &str =
+        include_str!("../../tests/fixtures/chaos_netimp_lenovo_lab_1004/reorder.txt");
+    const LAB_1004_DNS: &str =
+        include_str!("../../tests/fixtures/chaos_netimp_lenovo_lab_1004/dns.txt");
+
+    fn lab_1004_run(profile: &str, block: &str) -> StageRun {
+        let observation = if profile == "dns" {
+            StageObservation::Dns(Box::new(
+                DnsChaosObservation::parse(block, block).expect("1004 dns block parses"),
+            ))
+        } else {
+            StageObservation::Impairment(Box::new(
+                ImpairmentStageObservation::parse(block, block).expect("1004 block parses"),
+            ))
+        };
+        StageRun {
+            profile: profile.to_owned(),
+            stage_name: profile_stage_name(profile).expect("stage name").to_owned(),
+            exit_mesh_ip: "100.123.229.22".to_owned(),
+            mtu_saved: 1420,
+            observation,
+        }
+    }
+
+    /// lenovo-lab-1004: every failed sub-stage must name the criterion that
+    /// failed it in the report. MUTANT: drop the field from either entry and
+    /// this fails.
+    #[test]
+    fn a_failed_window_names_its_unmet_criteria_in_the_report() {
+        let config = parse(&["--dry-run"]).expect("dry-run config should parse");
+        let runs = vec![
+            lab_1004_run("reorder", LAB_1004_REORDER),
+            lab_1004_run("asym", LAB_1004_ASYM),
+            lab_1004_run("mtu_blackhole", LAB_1004_MTU_BLACKHOLE),
+            lab_1004_run("dns", LAB_1004_DNS),
+        ];
+        let report = render_live_report(&config, &runs).expect("report renders");
+        let criteria = |name: &str| -> Vec<String> {
+            let stage = report["stages"]
+                .as_array()
+                .expect("stages")
+                .iter()
+                .find(|stage| stage["name"] == name)
+                .expect("stage present")
+                .clone();
+            assert_eq!(stage["status"], "fail", "{name}");
+            stage["failed_criteria"]
+                .as_array()
+                .unwrap_or_else(|| panic!("{name} must carry failed_criteria: {stage}"))
+                .iter()
+                .map(|value| value.as_str().expect("string").to_owned())
+                .collect()
+        };
+        // The healthy-looking mtu window: the one unmet criterion is named.
+        // lenovo-lab-1004 predates the aligned exit-side probes: its data
+        // carries none of their evidence, so both gates fail closed on it.
+        assert_eq!(
+            criteria("chaos_mtu_blackhole"),
+            vec![
+                "exit_pre_large_received_pct>=80",
+                "exit_large_received_pct==0",
+                "exit_small_received_pct>=80"
+            ]
+        );
+        assert_eq!(
+            criteria("chaos_asymmetric_route_break"),
+            vec![
+                "mesh_converged",
+                "exit_pre_received_pct>=80",
+                "exit_window_received_pct<=10"
+            ]
+        );
+        assert_eq!(
+            criteria("chaos_jitter_with_reorder"),
+            vec!["mesh_converged", "jitter_landed"]
+        );
+        assert_eq!(
+            criteria("chaos_dns_poisoning_attempt"),
+            vec!["negative_control==false", "v1_error_seen"]
+        );
+    }
+
     #[test]
     fn live_report_all_profile_marks_five_real_entries() {
         let config = parse(&["--dry-run"]).expect("dry-run config should parse");
@@ -5656,6 +6147,65 @@ mod tests {
         assert!(script.contains("negative_control=0"), "{script}");
     }
 
+    /// lenovo-lab-1004: the dns window printed `negative_control=0`, which
+    /// the parser (true/false only) reads as absent, so the window failed
+    /// on `negative_control==false` in every run. The rendered script must
+    /// print the word, and that exact line must parse. MUTANT: print the
+    /// 0/1 flag again and this fails.
+    #[test]
+    fn the_dns_script_prints_negative_control_as_a_parseable_word() {
+        let config = parse(&["--dry-run"]).expect("dry-run config should parse");
+        for (negative_control, word) in [(false, "false"), (true, "true")] {
+            let script =
+                render_client_dns_poison_script(&config, negative_control).expect("renders");
+            assert!(
+                script.contains(&format!("\nnegative_control_word={word}\n")),
+                "{script}"
+            );
+            assert!(
+                script.contains("printf 'negative_control=%s\\n' \"$negative_control_word\""),
+                "the report line must print the word"
+            );
+            let printed = format!("negative_control={word}\n");
+            let parsed = DnsChaosObservation::parse(
+                &dns_fault_output().replacen("negative_control=false\n", &printed, 1),
+                &pass_client_output(),
+            )
+            .expect("parses");
+            assert_eq!(parsed.negative_control, Some(negative_control));
+        }
+    }
+
+    /// lenovo-lab-1004: v1 was never re-read by the daemon inside its 8 s
+    /// budget. Every install (v0, each variant, the final restore) must be
+    /// followed by an explicit refresh request BEFORE its status poll.
+    /// MUTANT: drop the request from run_variant and this fails.
+    #[test]
+    fn every_dns_install_requests_a_refresh_before_its_poll() {
+        let config = parse(&["--dry-run"]).expect("dry-run config should parse");
+        let script = render_client_dns_poison_script(&config, false).expect("renders");
+        let run_variant = &script[script.find("run_variant() {").expect("run_variant")..];
+        let install = run_variant
+            .find("cat \"$work_dir/variant\" > \"$zone_file\"")
+            .expect("variant install");
+        let refresh = run_variant
+            .find("request_refresh")
+            .expect("refresh after install");
+        let poll = run_variant.find("poll_end=").expect("poll");
+        assert!(install < refresh && refresh < poll, "{run_variant}");
+        let v0_install = script
+            .find("cat \"$work_dir/orig\" > \"$zone_file\"")
+            .expect("v0 install");
+        let v0_poll = script.find("v0_poll_end=").expect("v0 poll");
+        assert!(script[v0_install..v0_poll].contains("request_refresh"));
+        let restore = script
+            .find("run_variant v3 make_v3\ncp -p \"$work_dir/orig\" \"$zone_file\"\n")
+            .expect("final restore");
+        let restore_poll = script.find("restore_start=").expect("restore poll");
+        assert!(script[restore..restore_poll].contains("request_refresh"));
+        assert!(script.contains(" state refresh "), "{script}");
+    }
+
     #[test]
     fn live_report_single_profile_declares_the_rest() {
         let config = parse(&["--dry-run", "--profile", "loss"]).expect("config should parse");
@@ -5783,6 +6333,7 @@ mod tests {
         let facts = AsymFaultFacts {
             client_underlay_ip: "999.1.1.1".to_owned(),
             wg_listen_port: 51820,
+            client_mesh_ip: "100.64.0.2".to_owned(),
         };
         assert!(validate_asym_facts(&facts).is_err());
     }
@@ -5948,6 +6499,241 @@ mod tests {
         assert!(script.contains("exit_mesh_ip='100.64.0.1'"), "{script}");
         assert_eq!(WINDOW_PROBE_LABEL, "window");
         assert_eq!(WINDOW_PROBE_INTERVAL_SECS, "0.5");
+    }
+
+    /// lenovo-lab-1004: the reorder window probe pinged every 0.5 s, so no
+    /// two replies were ever in flight together and reordering could not be
+    /// observed. The rendered reorder probe must send faster than the netem
+    /// jitter it is meant to observe. MUTANT: restore the 0.5 s interval for
+    /// reorder and this fails.
+    #[test]
+    fn the_reorder_window_probe_sends_faster_than_the_netem_jitter() {
+        let config = parse(&["--dry-run", "--impairment-secs", "20"]).expect("config");
+        let paths = guard_paths(&config);
+        let script = render_guard_start_script(&paths, "reorder", "100.64.0.1", 20)
+            .expect("start script renders");
+        let window = &script[script
+            .find("RUSTYNET_CHAOS_WINDOW_PROBE_EOF")
+            .expect("window probe heredoc")..];
+        let interval: f64 = window
+            .split_whitespace()
+            .skip_while(|token| *token != "-i")
+            .nth(1)
+            .expect("window probe has -i")
+            .parse()
+            .expect("numeric interval");
+        assert!(
+            interval * 1000.0 <= 100.0,
+            "reorder probe interval {interval}s cannot observe reordering under a 100 ms jitter"
+        );
+        // It still covers the whole 20 s window.
+        let count: f64 = window
+            .split_whitespace()
+            .skip_while(|token| *token != "-c")
+            .nth(1)
+            .expect("window probe has -c")
+            .parse()
+            .expect("numeric count");
+        assert!(
+            count * interval >= 20.0,
+            "count {count} x {interval}s < 20 s"
+        );
+        // Other families keep their window plan.
+        let loss = render_guard_start_script(&paths, "loss", "100.64.0.1", 20).expect("loss");
+        let loss_window = &loss[loss
+            .find("RUSTYNET_CHAOS_WINDOW_PROBE_EOF")
+            .expect("heredoc")..];
+        assert!(loss_window.contains(" -i 0.5 "), "{loss_window}");
+    }
+
+    #[test]
+    fn the_reorder_plan_interval_is_below_the_netem_jitter_and_within_bounds() {
+        for secs in [5_u64, 20, 60] {
+            let (count, interval, total) = window_probe_plan("reorder", secs);
+            let interval: f64 = interval.parse().expect("numeric");
+            assert!(interval * 1000.0 <= REORDER_NETEM_JITTER_MS as f64);
+            assert!((1..=600).contains(&count));
+            assert!(f64::from(total) > f64::from(count) * interval + 5.0);
+        }
+    }
+
+    /// lenovo-lab-1004: the recovery poller broke at the first status with
+    /// all peers live and printed it, while the verdict also needs a live
+    /// handshake at/after the fault start; for a fault that keeps the
+    /// session up that status never has one, so the mesh read as "not
+    /// converged". Run the rendered poll loop under /bin/sh against a fake
+    /// status source: it must keep polling past a pre-start handshake and
+    /// stop on the first status that satisfies the verdict. MUTANT: drop the
+    /// handshake clause from the break condition and the printed status
+    /// carries the pre-start handshake.
+    #[test]
+    fn the_recovery_poller_waits_for_a_handshake_after_the_fault_start() {
+        let script = dry_run_script("reorder", 1420);
+        let loop_start = script
+            .find("daemon_recovered=false\nmesh_status_line=\"\"")
+            .expect("poll loop start");
+        let loop_end = script[loop_start..]
+            .find("printf 'daemon_recovered=%s\\n' \"$daemon_recovered\"")
+            .expect("poll loop end")
+            + loop_start;
+        let poll_loop = &script[loop_start..loop_end];
+        let dir = tempfile::tempdir().expect("tempdir");
+        let counter = dir.path().join("n");
+        // The loop only polls while the daemon socket exists.
+        let socket = dir.path().join("rustynetd.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&socket).expect("bind socket");
+        let fake_bin = dir.path().join("fake-status");
+        // 1st and 2nd status: all peers live, newest handshake 1000 s BEFORE
+        // the fault start; 3rd: a handshake after it.
+        std::fs::write(
+            &fake_bin,
+            format!(
+                "#!/bin/sh\nn=$(cat {c} 2>/dev/null || echo 0); n=$((n+1)); echo $n > {c}\nif [ $n -lt 3 ]; then hs=$(( $(date +%s) - 1000 )); tag=pre; else hs=$(( $(date +%s) - 1 )); tag=post; fi\necho \"managed_peer_endpoints=a/1.2.3.4:1+b/1.2.3.5:1 path_live_peer_count=2 path_latest_live_handshake_unix=$hs tag=$tag\"\n",
+                c = counter.display()
+            ),
+        )
+        .expect("write fake");
+        let shell = format!(
+            "set -eu\nservice=x\nsocket_path={sock}\nstart_unix=$(( $(date +%s) - 5 ))\ndeadline=120\nsystemctl() {{ return 0; }}\nsleep() {{ :; }}\n{body}\nprintf 'polls=%s\\n' \"$(cat {c})\"\nprintf 'final=%s\\n' \"$status_line\"\n",
+            sock = socket.display(),
+            body = poll_loop.replace(
+                &shell_quote(REMOTE_RUSTYNET_BIN),
+                &format!("sh {}", fake_bin.display())
+            ),
+            c = counter.display()
+        );
+        let output = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(&shell)
+            .output()
+            .expect("run /bin/sh");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success(),
+            "{stdout}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            stdout.contains("polls=3"),
+            "must poll past pre-start handshakes: {stdout}"
+        );
+        assert!(
+            stdout.contains("tag=post"),
+            "the printed status must carry the post-start handshake: {stdout}"
+        );
+    }
+
+    /// lenovo-lab-1004: the client's asym window probe straddled the
+    /// window edges (7 of 46 received) against a <=10 percent gate. The gate
+    /// now judges the exit-side probe that runs strictly inside the window.
+    /// PASS path: aligned probe dead, pre-fault control alive. FAIL paths:
+    /// in-window replies (fault did not hold), or a dead pre-fault control
+    /// (a dead in-window probe would prove nothing). MUTANT: judge the
+    /// client window again, or drop the pre-fault control, and one fails.
+    #[test]
+    fn asym_is_judged_on_the_aligned_exit_probe_with_a_live_pre_fault_control() {
+        let client = pass_client_output_with_pct("window_received_pct=15.0");
+        let pass = exit_output_for("asym");
+        let observation = ImpairmentStageObservation::parse(&pass, &client).expect("parses");
+        assert_eq!(observation.failed_criteria("asym", 90), Vec::<&str>::new());
+        let leaky = pass.replacen(
+            "exit_window_received_pct=0",
+            "exit_window_received_pct=40",
+            1,
+        );
+        let observation = ImpairmentStageObservation::parse(&leaky, &client).expect("parses");
+        assert_eq!(
+            observation.failed_criteria("asym", 90),
+            vec!["exit_window_received_pct<=10"]
+        );
+        let dead_control = pass.replacen("exit_pre_received_pct=100", "exit_pre_received_pct=0", 1);
+        let observation =
+            ImpairmentStageObservation::parse(&dead_control, &client).expect("parses");
+        assert_eq!(
+            observation.failed_criteria("asym", 90),
+            vec!["exit_pre_received_pct>=80"]
+        );
+    }
+
+    /// lenovo-lab-1004 mtu_blackhole: the client's large probe started
+    /// before the rule landed (3 of 40 received). PASS: the in-window exit
+    /// large probe fully blackholed, small flowing, pre-fault large alive.
+    /// FAIL: any in-window large reply, or a pre-fault large that never
+    /// crossed (blackhole from something else).
+    #[test]
+    fn mtu_blackhole_is_judged_on_the_aligned_exit_probes() {
+        let client = client_output_for("mtu_blackhole").replacen(
+            "large_received_pct=0",
+            "large_received_pct=7",
+            1,
+        );
+        let pass = exit_output_for("mtu_blackhole");
+        let observation = ImpairmentStageObservation::parse(&pass, &client).expect("parses");
+        assert_eq!(
+            observation.failed_criteria("mtu_blackhole", 90),
+            Vec::<&str>::new()
+        );
+        let leaky = pass.replacen("exit_large_received_pct=0", "exit_large_received_pct=5", 1);
+        let observation = ImpairmentStageObservation::parse(&leaky, &client).expect("parses");
+        assert_eq!(
+            observation.failed_criteria("mtu_blackhole", 90),
+            vec!["exit_large_received_pct==0"]
+        );
+        let no_large_ever = pass.replacen(
+            "exit_pre_large_received_pct=100",
+            "exit_pre_large_received_pct=0",
+            1,
+        );
+        let observation =
+            ImpairmentStageObservation::parse(&no_large_ever, &client).expect("parses");
+        assert_eq!(
+            observation.failed_criteria("mtu_blackhole", 90),
+            vec!["exit_pre_large_received_pct>=80"]
+        );
+    }
+
+    /// The exit-side in-window probes start only after the nft table is
+    /// installed, the pre-fault controls run before it, and the window probe
+    /// is sized to finish before the table is removed.
+    #[test]
+    fn exit_window_probes_run_inside_the_nft_window() {
+        for (profile, out, pre, window) in [
+            ("asym", "nft.out", "exit-pre.sh", "exit-window.sh"),
+            (
+                "mtu_blackhole",
+                "mtu.out",
+                "exit-pre-large.sh",
+                "exit-large.sh",
+            ),
+        ] {
+            let script = dry_run_script_asym(profile, 1420, false);
+            let branch = &script[script.find(&format!("  {profile})")).expect("branch")..];
+            let pre_run = branch
+                .find(&format!("sh \"$work_dir/{pre}\""))
+                .expect("pre run");
+            let table_launch = branch.find("-table.sh\" >").expect("table launch");
+            let installed_wait = branch
+                .find(&format!(
+                    "until grep -q '^nft_table_present=true$' \"$work_dir/{out}\""
+                ))
+                .expect("install wait");
+            let window_run = branch
+                .find(&format!("sh \"$work_dir/{window}\""))
+                .expect("window run");
+            assert!(
+                pre_run < table_launch,
+                "{profile}: pre-fault control after the fault"
+            );
+            assert!(
+                table_launch < installed_wait && installed_wait < window_run,
+                "{profile}"
+            );
+        }
+        for secs in [6_u64, 20, 60] {
+            let count = u64::from(exit_window_probe_count(secs));
+            // count * 0.5 s of sends + the last 1 s reply wait <= window - 2 s.
+            assert!(count / 2 + 1 + 2 <= secs.max(6), "{secs}: {count}");
+        }
     }
 
     #[test]

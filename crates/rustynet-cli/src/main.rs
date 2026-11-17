@@ -97,6 +97,9 @@ use std::collections::{HashMap, HashSet};
 // this declaration never shares diff context with the crate-root lint preamble.
 #[cfg(feature = "vm-lab")]
 mod ops_vm_lab_substrate_transit;
+// LAB-ONLY: the guest half of the vxlan NAT enforcement witness.
+#[cfg(feature = "vm-lab")]
+mod ops_vm_lab_nat_probe;
 use std::convert::TryFrom;
 use std::fs;
 use std::fs::OpenOptions;
@@ -1034,6 +1037,10 @@ enum OpsCommand {
     },
     #[cfg(feature = "vm-lab")]
     VmLabRemoveSubstrateTransit,
+    #[cfg(feature = "vm-lab")]
+    VmLabNatProbe {
+        config: ops_vm_lab_nat_probe::VmLabNatProbeConfig,
+    },
     #[cfg(feature = "vm-lab")]
     ValidateCrossNetworkForensicsBundle {
         config: ops_live_lab_orchestrator::ValidateCrossNetworkForensicsBundleConfig,
@@ -3222,6 +3229,12 @@ fn parse_ops_command(args: &[String]) -> Result<OpsCommand, String> {
             }
             Ok(OpsCommand::VmLabRemoveSubstrateTransit)
         }
+        #[cfg(feature = "vm-lab")]
+        "vm-lab-nat-probe" => Ok(OpsCommand::VmLabNatProbe {
+            config: ops_vm_lab_nat_probe::parse_vm_lab_nat_probe_args(
+                args.get(1..).unwrap_or(&[]),
+            )?,
+        }),
         #[cfg(feature = "vm-lab")]
         "validate-cross-network-forensics-bundle" => {
             Ok(OpsCommand::ValidateCrossNetworkForensicsBundle {
@@ -9869,6 +9882,10 @@ fn execute_ops(command: OpsCommand) -> Result<String, String> {
         #[cfg(feature = "vm-lab")]
         OpsCommand::VmLabRemoveSubstrateTransit => {
             ops_vm_lab_substrate_transit::execute_ops_vm_lab_remove_substrate_transit()
+        }
+        #[cfg(feature = "vm-lab")]
+        OpsCommand::VmLabNatProbe { config } => {
+            ops_vm_lab_nat_probe::execute_ops_vm_lab_nat_probe(config)
         }
         #[cfg(feature = "vm-lab")]
         OpsCommand::ValidateCrossNetworkForensicsBundle { config } => {

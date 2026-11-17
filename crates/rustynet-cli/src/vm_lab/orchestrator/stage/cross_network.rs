@@ -1,4 +1,5 @@
 #![allow(dead_code)]
+pub mod nat_witness;
 pub mod netns;
 pub mod scenario;
 pub mod slirp;
@@ -1488,9 +1489,25 @@ fn parse_profile_value(value: &str, flag: &str) -> Result<String, String> {
 }
 
 fn build_ssh_command(host: &RemoteHost, remote_script: &str) -> Command {
+    build_ssh_command_with_stdin(host, remote_script, false)
+}
+
+/// The shared ssh command line. `keep_stdin` leaves ssh's standard input as
+/// the caller's pipe, for a remote command that reads a payload from stdin.
+/// Without it ssh gets `-n` and reads /dev/null: a payload streamed into the
+/// child never reaches the guest and the writer sees `Broken pipe`
+/// (lenovo-lab-1004, `ship+verify prebuilt rustynet-netns-probe`: the guest
+/// hashed an empty file against the pin and refused it).
+fn build_ssh_command_with_stdin(
+    host: &RemoteHost,
+    remote_script: &str,
+    keep_stdin: bool,
+) -> Command {
     let mut cmd = Command::new("ssh");
+    if !keep_stdin {
+        cmd.arg("-n");
+    }
     cmd.args([
-        "-n",
         "-F",
         "/dev/null",
         "-o",
@@ -1595,6 +1612,13 @@ fn netns_probe_ship_script(sha256: &str) -> Result<String, String> {
     ))
 }
 
+/// The ssh command that receives the probe: [`netns_probe_ship_script`] on the
+/// guest, with ssh's stdin left open (no `-n`) because the probe travels on it.
+fn netns_probe_ship_command(host: &RemoteHost, sha256: &str) -> Result<Command, String> {
+    let script = netns_probe_ship_script(sha256)?;
+    Ok(build_ssh_command_with_stdin(host, &script, true))
+}
+
 /// Ship the prebuilt probe: re-hash the local copy against its pin, then
 /// stream it over ssh to [`netns_probe_ship_script`].
 fn ship_prebuilt_netns_probe(
@@ -1620,11 +1644,10 @@ fn ship_prebuilt_netns_probe(
             path.display()
         )));
     }
-    let script = match netns_probe_ship_script(sha256) {
-        Ok(script) => script,
+    let mut cmd = match netns_probe_ship_command(host, sha256) {
+        Ok(cmd) => cmd,
         Err(err) => return Some(StageOutcome::Failed(format!("{label}: {err}"))),
     };
-    let mut cmd = build_ssh_command(host, &script);
     cmd.stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
@@ -3025,6 +3048,65 @@ mod tests {
                 .contains("cargo build --release --offline --locked -p rustynet-netns-probe")
         );
         assert!(NETNS_PROBE_OFFLINE_BUILD.contains("install -o root -g root -m 0755"));
+    }
+
+    fn dummy_remote_host() -> RemoteHost {
+        RemoteHost {
+            host: "192.0.2.10".to_string(),
+            port: 22,
+            user: Some("debian".to_string()),
+            identity_file: PathBuf::from("/nonexistent/id"),
+            known_hosts: PathBuf::from("/nonexistent/known_hosts"),
+        }
+    }
+
+    fn ssh_args(cmd: &Command) -> Vec<String> {
+        cmd.get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    /// lenovo-lab-1004: the probe is streamed to the guest on ssh's stdin, but
+    /// the shared ssh command line carried `-n` (stdin from /dev/null), so the
+    /// guest received nothing and the stage failed with `Broken pipe`. The
+    /// streaming command must not carry `-n`; every other remote command still
+    /// does, so none of them can swallow the stage's own stdin.
+    #[test]
+    fn the_probe_ship_command_keeps_stdin_and_every_other_ssh_command_drops_it() {
+        let host = dummy_remote_host();
+        let script = "cat > /x";
+        let streaming = ssh_args(&build_ssh_command_with_stdin(&host, script, true));
+        assert!(!streaming.iter().any(|arg| arg == "-n"), "{streaming:?}");
+        let plain = ssh_args(&build_ssh_command(&host, script));
+        assert_eq!(plain.first().map(String::as_str), Some("-n"), "{plain:?}");
+        // Everything else is identical, so the streaming form loses no
+        // hardening option (batch mode, strict host keys, identity pinning).
+        assert_eq!(streaming, plain[1..].to_vec());
+        for must_have in [
+            "BatchMode=yes",
+            "StrictHostKeyChecking=yes",
+            "IdentitiesOnly=yes",
+        ] {
+            assert!(streaming.iter().any(|arg| arg == must_have), "{must_have}");
+        }
+        assert_eq!(streaming.last().map(String::as_str), Some(script));
+    }
+
+    /// The command the stage really spawns to ship the probe: no `-n` (the
+    /// probe is its stdin), the pinned-hash script as the remote command, and a
+    /// bad pin refused before anything is spawned.
+    #[test]
+    fn the_probe_ship_stage_command_streams_on_stdin_and_runs_the_pinned_script() {
+        let host = dummy_remote_host();
+        let sha = "ab".repeat(32);
+        let cmd = netns_probe_ship_command(&host, &sha).unwrap();
+        let args = ssh_args(&cmd);
+        assert!(!args.iter().any(|arg| arg == "-n"), "{args:?}");
+        assert_eq!(
+            args.last().map(String::as_str),
+            Some(netns_probe_ship_script(&sha).unwrap().as_str())
+        );
+        assert!(netns_probe_ship_command(&host, "not-a-hash").is_err());
     }
 
     #[test]

@@ -939,13 +939,13 @@ fn prefixed_names(stdout: &str, parse: fn(&str) -> Option<&str>) -> Vec<String> 
 }
 
 /// `ip netns list` prints `name (id: 0)` or just `name`.
-fn parse_netns_list(line: &str) -> Option<&str> {
+pub(super) fn parse_netns_list(line: &str) -> Option<&str> {
     let token = line.split_whitespace().next()?;
     (!token.is_empty()).then_some(token)
 }
 
 /// `ip -o link show` prints `3: rnsim-svc-br@if2: <BROADCAST,...> ...`.
-fn parse_ip_link_show(line: &str) -> Option<&str> {
+pub(super) fn parse_ip_link_show(line: &str) -> Option<&str> {
     let after_index = line.split_once(": ")?.1;
     let name = after_index.split(':').next()?.trim();
     let name = name.split('@').next()?.trim();

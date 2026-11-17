@@ -990,6 +990,27 @@ impl VxlanSubstrateProvider {
         let local = handle.underlay_ips[alias].clone();
         let overlay = handle.overlay_ips[alias].clone();
         let mac = overlay_mac(plan_overlay_ips[alias]);
+        // Idempotent pre-sweep of a router site an aborted run left behind
+        // (`apply_nat_profile` moved the vxlan device INTO `VXLAN_ROUTER_NS`).
+        // The root-namespace pre-delete below cannot see a device that lives
+        // in that namespace, and the `ip link add` after it then fails with
+        // "A VXLAN device with the specified VNI already exists" (measured on
+        // the hub kernel, nat-wiring v0.3 K4). Deleting the namespace destroys
+        // the device inside it and the router end of the site veth, and a
+        // veth pair dies with either end. A non-zero exit is tolerated ONLY
+        // when its stderr says the namespace does not exist; any other failure
+        // (permission, busy) means a router site may still hold the device, so
+        // setup stops here with the guest's reason instead of failing later at
+        // the create. A transport failure is never tolerated.
+        let sweep = runner
+            .run(&["sudo", "-n", "ip", "netns", "del", VXLAN_ROUTER_NS])
+            .map_err(|err| format!("{alias}: router-site pre-sweep: {err}"))?;
+        if !sweep.success && !netns_absent(&sweep.stderr) {
+            return Err(format!(
+                "{alias}: router-site pre-sweep: ip netns del {VXLAN_ROUTER_NS} failed: {}",
+                bounded_stderr(&sweep.stderr)
+            ));
+        }
         // Idempotent pre-delete: a leftover device from an aborted run is
         // expected, so a non-zero exit here is fine — but a transport
         // failure is not.
@@ -2285,6 +2306,15 @@ impl CrossNetworkSubstrateProvider for VxlanSubstrateProvider {
                     }
                 }
             }
+            // Third residue class: the kernel objects themselves. Every
+            // deletion above may have "succeeded" as already-gone while the
+            // object lives on where that verb cannot see it (a vxlan device
+            // inside a router namespace the target list did not name, a site
+            // veth whose router end was never moved). So the guest is asked
+            // what is actually there. Both listings fail closed.
+            for err in router_site_residue_errors(runner) {
+                errors.push(format!("{alias}: {err}"));
+            }
         }
         if errors.is_empty() {
             Ok(())
@@ -2346,6 +2376,62 @@ fn substrate_residue_errors(ruleset: &str, attestation_present: bool) -> Vec<Str
         ));
     }
     errors
+}
+
+/// Ask a guest, after teardown, whether any object this substrate creates is
+/// still there: the router namespace in `ip netns list`, the vxlan device or
+/// the site veth in `ip -o link show` (root namespace). Each name found is
+/// residue. A listing that cannot run, or exits non-zero, is reported as
+/// possible residue: "I could not look" must never read as "nothing there".
+fn router_site_residue_errors(runner: &dyn NetLeafRunner) -> Vec<String> {
+    let mut errors = Vec::new();
+    match runner.run(&["sudo", "-n", "ip", "netns", "list"]) {
+        Err(err) => errors.push(format!("ip netns list residue probe: {err}")),
+        Ok(output) if !output.success => {
+            errors.push(format!("ip netns list failed: {}", output.stderr.trim()))
+        }
+        Ok(output) => match listed_names(&output.stdout, super::netns::parse_netns_list) {
+            Err(err) => errors.push(format!("ip netns list: {err}")),
+            Ok(names) => {
+                if names.contains(&VXLAN_ROUTER_NS) {
+                    errors.push(format!("namespace {VXLAN_ROUTER_NS} is still present"));
+                }
+            }
+        },
+    }
+    match runner.run(&["sudo", "-n", "ip", "-o", "link", "show"]) {
+        Err(err) => errors.push(format!("ip -o link show residue probe: {err}")),
+        Ok(output) if !output.success => {
+            errors.push(format!("ip -o link show failed: {}", output.stderr.trim()))
+        }
+        Ok(output) => match listed_names(&output.stdout, super::netns::parse_ip_link_show) {
+            Err(err) => errors.push(format!("ip -o link show: {err}")),
+            Ok(present) => {
+                for name in [VXLAN_LINK_NAME, VXLAN_SITE_LAN_IF] {
+                    if present.contains(&name) {
+                        errors.push(format!("interface {name} is still present"));
+                    }
+                }
+            }
+        },
+    }
+    errors
+}
+
+/// The names a listing prints, one per non-empty line. A non-empty line the
+/// parser cannot read refuses the whole listing: after an output-format
+/// change a lenient walk would yield no names and miss residue silently.
+fn listed_names(stdout: &str, parse: fn(&str) -> Option<&str>) -> Result<Vec<&str>, String> {
+    let mut names = Vec::new();
+    for line in stdout.lines().filter(|line| !line.trim().is_empty()) {
+        names.push(parse(line).ok_or_else(|| {
+            format!(
+                "unreadable listing line {:?}; possible residue",
+                line.chars().take(120).collect::<String>()
+            )
+        })?);
+    }
+    Ok(names)
 }
 
 /// The argv that removes the attestation on a guest (idempotent subcommand).
@@ -2476,9 +2562,31 @@ fn is_vxlan_nat_resource(resource: &CreatedResource, alias: &str) -> bool {
 /// success case; anything else is potential residue and must fail the stage.
 fn already_removed(stderr: &str) -> bool {
     let lowered = stderr.to_ascii_lowercase();
-    lowered.contains("cannot find device")
-        || lowered.contains("no such file or directory")
-        || lowered.contains("cannot remove namespace file")
+    lowered.contains("cannot find device") || lowered.contains("no such file or directory")
+}
+
+/// `ip netns del` of a namespace that does not exist. MEASURED (iproute2
+/// 6.1): `Cannot remove namespace file "/run/netns/<ns>": No such file or
+/// directory`. The prefix alone is NOT absence: the same prefix carries a
+/// real failure (`...: Operation not permitted`, `...: Device or resource
+/// busy`), which is why `already_removed` no longer accepts the prefix.
+fn netns_absent(stderr: &str) -> bool {
+    stderr
+        .to_ascii_lowercase()
+        .contains("no such file or directory")
+}
+
+/// A guest's stderr, trimmed and clipped for an error message.
+fn bounded_stderr(stderr: &str) -> String {
+    const MAX: usize = 300;
+    let trimmed = stderr.trim();
+    if trimmed.chars().count() > MAX {
+        format!("{}...", trimmed.chars().take(MAX).collect::<String>())
+    } else if trimmed.is_empty() {
+        "(no stderr)".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
 }
 
 /// Whether a selected substrate owns the TOPOLOGY-LEVEL seam — i.e. whether
@@ -3656,11 +3764,11 @@ mod tests {
         let mut ctx = empty_ctx();
         // Node "a" provisions fully (its attestation write included); node
         // "b"'s `ip link add` fails. Both must pass the provision gate's
-        // capability probe first: probe = call 0, pre-delete = call 1, so the
-        // link add is call 2.
+        // capability probe first: probe = call 0, router-site sweep = call 1,
+        // pre-delete = call 2, so the link add is call 3.
         let a = substrate_ready_runner();
         let mut b = substrate_ready_runner();
-        b.fail_on = vec![2];
+        b.fail_on = vec![3];
         b.failure_stderr = "RTNETLINK answers: Operation not permitted".to_owned();
         let runners = runner_map(&[("a", &a), ("b", &b)]);
         let topo = topology(&[("a", "192.168.0.30"), ("b", "192.168.64.10")]);
@@ -3969,12 +4077,16 @@ mod tests {
             "every node participates"
         );
         assert_eq!(handle.created_resources.len(), 3);
-        // Per node: del + add + 2 fdb + 2 addr (overlay + transit alias) + up
-        // + route get + write = 9.
+        // Per node: router-site sweep + del + add + 2 fdb + 2 addr (overlay +
+        // transit alias) + up + route get + write = 10.
         let calls = lenovo.recorded();
-        assert_eq!(calls.len(), 9);
+        assert_eq!(calls.len(), 10);
         assert_eq!(
-            calls[1],
+            calls[0],
+            ["sudo", "-n", "ip", "netns", "del", VXLAN_ROUTER_NS]
+        );
+        assert_eq!(
+            calls[2],
             [
                 "sudo",
                 "-n",
@@ -4003,13 +4115,13 @@ mod tests {
             ]
         );
         // fdb mesh entries point at BOTH peers' underlay addresses.
-        let fdb_dsts: Vec<&str> = calls[2..4]
+        let fdb_dsts: Vec<&str> = calls[3..5]
             .iter()
             .map(|argv| argv.last().expect("dst").as_str())
             .collect();
         assert_eq!(fdb_dsts, ["192.168.64.10", "192.168.64.11"]);
         assert_eq!(
-            calls[4],
+            calls[5],
             [
                 "sudo",
                 "-n",
@@ -4024,7 +4136,7 @@ mod tests {
         // The deterministic transit alias rides the SAME device as a second
         // address: 172.20.10.2 → 198.18.10.2, /16, `replace` (idempotent).
         assert_eq!(
-            calls[5],
+            calls[6],
             [
                 "sudo",
                 "-n",
@@ -4037,17 +4149,17 @@ mod tests {
             ]
         );
         assert_eq!(
-            calls[6],
+            calls[7],
             ["sudo", "-n", "ip", "link", "set", VXLAN_LINK_NAME, "up"]
         );
         // The underlay interface is derived ON the guest from its own route
         // to the first peer, then attested with the full mesh peer list.
         assert_eq!(
-            calls[7],
+            calls[8],
             ["sudo", "-n", "ip", "route", "get", "192.168.64.10"]
         );
         assert_eq!(
-            calls[8],
+            calls[9],
             [
                 "sudo",
                 "-n",
@@ -4088,10 +4200,10 @@ mod tests {
     fn vxlan_setup_failure_keeps_partial_created_resources_for_teardown() {
         use mock::MockLeafRunner;
         let lenovo = route_answer_runner();
-        // Second node's `ip link add` (its call index 1, after the pre-delete)
-        // fails.
+        // Second node's `ip link add` (its call index 2, after the router-site
+        // sweep and the pre-delete) fails.
         let utm1 = MockLeafRunner {
-            fail_on: vec![1],
+            fail_on: vec![2],
             failure_stderr: "RTNETLINK answers: Operation not permitted".to_owned(),
             ..MockLeafRunner::default()
         };
@@ -4317,6 +4429,319 @@ mod tests {
             .expect("teardown");
         assert_teardown_order(&joined(&a2), "a (created)");
         assert_teardown_order(&joined(&b2), "b (created)");
+    }
+
+    /// Setup must remove a router site an aborted run left behind BEFORE it
+    /// creates the overlay device: a vxlan device that lives inside
+    /// `rustynet-vxr` is invisible to the root-namespace pre-delete, and the
+    /// create then fails with "VNI already exists" (nat-wiring v0.3 K4).
+    #[test]
+    fn setup_sweeps_a_leftover_router_site_before_creating_the_overlay() {
+        let lenovo = route_answer_runner();
+        let utm1 = route_answer_runner();
+        let utm2 = route_answer_runner();
+        let runners = runner_map(&[("lenovo-1", &lenovo), ("utm-1", &utm1), ("utm-2", &utm2)]);
+        VxlanSubstrateProvider
+            .setup(&two_lan_topology(), &runners)
+            .expect("setup");
+        for (who, runner) in [("lenovo-1", &lenovo), ("utm-1", &utm1), ("utm-2", &utm2)] {
+            let calls = joined(runner);
+            let sweep = position_of(&calls, |call| {
+                call == format!("sudo -n ip netns del {VXLAN_ROUTER_NS}")
+            })
+            .unwrap_or_else(|| panic!("{who}: no router-site sweep in {calls:?}"));
+            let create = position_of(&calls, |call| {
+                call.starts_with(&format!("sudo -n ip link add {VXLAN_LINK_NAME} "))
+            })
+            .unwrap_or_else(|| panic!("{who}: no vxlan create in {calls:?}"));
+            assert_eq!(
+                sweep, 0,
+                "{who}: the sweep must be the first call: {calls:?}"
+            );
+            assert!(sweep < create, "{who}: sweep after create: {calls:?}");
+        }
+    }
+
+    /// The sweep tolerates absence (a non-zero exit) but not a transport
+    /// failure: then the guest's state is unknown and setup fails closed
+    /// before it creates anything.
+    #[test]
+    fn a_router_site_sweep_that_cannot_reach_the_guest_fails_setup_before_any_create() {
+        use mock::MockLeafRunner;
+        let absent = MockLeafRunner {
+            fail_on: vec![0],
+            failure_stderr: "Cannot remove namespace file \"/run/netns/rustynet-vxr\": No such file or directory".to_owned(),
+            stdout_by_match: vec![("ip route get".to_owned(), "1.2.3.4 dev mgmt0 src 1.2.3.5\n".to_owned())],
+            ..MockLeafRunner::default()
+        };
+        let utm1 = route_answer_runner();
+        let utm2 = route_answer_runner();
+        let runners = runner_map(&[("lenovo-1", &absent), ("utm-1", &utm1), ("utm-2", &utm2)]);
+        VxlanSubstrateProvider
+            .setup(&two_lan_topology(), &runners)
+            .expect("an absent router site is the normal case");
+
+        let unreachable = MockLeafRunner {
+            transport_error_on: vec![0],
+            ..MockLeafRunner::default()
+        };
+        let utm1 = route_answer_runner();
+        let utm2 = route_answer_runner();
+        let runners = runner_map(&[
+            ("lenovo-1", &unreachable),
+            ("utm-1", &utm1),
+            ("utm-2", &utm2),
+        ]);
+        let failure = VxlanSubstrateProvider
+            .setup(&two_lan_topology(), &runners)
+            .expect_err("a sweep that cannot reach the guest must fail closed");
+        assert!(
+            failure.message.contains("router-site pre-sweep"),
+            "{}",
+            failure.message
+        );
+        assert_eq!(unreachable.recorded().len(), 1, "nothing after the sweep");
+        assert!(failure.partial.created_resources.is_empty());
+    }
+
+    /// GLM review MEDIUM (natproof 1111): only a namespace that does not exist
+    /// may pass the sweep. The same `Cannot remove namespace file` prefix
+    /// carries real failures, and an empty stderr explains nothing; each of
+    /// those stops setup at the sweep, before anything is created, with the
+    /// guest's reason in the message.
+    #[test]
+    fn a_router_site_sweep_that_fails_for_any_reason_but_absence_stops_setup() {
+        use mock::MockLeafRunner;
+        for stderr in [
+            "Cannot remove namespace file \"/run/netns/rustynet-vxr\": Operation not permitted",
+            "Cannot remove namespace file \"/run/netns/rustynet-vxr\": Device or resource busy",
+            "",
+        ] {
+            let denied = MockLeafRunner {
+                fail_on: vec![0],
+                failure_stderr: stderr.to_owned(),
+                stdout_by_match: vec![(
+                    "ip route get".to_owned(),
+                    "1.2.3.4 dev mgmt0 src 1.2.3.5\n".to_owned(),
+                )],
+                ..MockLeafRunner::default()
+            };
+            let utm1 = route_answer_runner();
+            let utm2 = route_answer_runner();
+            let runners = runner_map(&[("lenovo-1", &denied), ("utm-1", &utm1), ("utm-2", &utm2)]);
+            let failure = VxlanSubstrateProvider
+                .setup(&two_lan_topology(), &runners)
+                .expect_err("a real sweep failure must stop setup");
+            assert!(
+                failure
+                    .message
+                    .contains("router-site pre-sweep: ip netns del rustynet-vxr failed"),
+                "{stderr}: {}",
+                failure.message
+            );
+            let reason = if stderr.is_empty() {
+                "(no stderr)"
+            } else {
+                stderr
+            };
+            assert!(failure.message.contains(reason), "{}", failure.message);
+            assert_eq!(
+                denied.recorded().len(),
+                1,
+                "{stderr}: nothing after the sweep"
+            );
+            assert!(failure.partial.created_resources.is_empty(), "{stderr}");
+        }
+    }
+
+    /// The same tightening in teardown: a namespace deletion refused for a
+    /// reason other than absence is residue, not "already gone".
+    #[test]
+    fn teardown_reports_a_namespace_deletion_refused_for_a_real_reason() {
+        use mock::MockLeafRunner;
+        // Calls 0/1/2 are the attestation removal, limit reset and restart;
+        // call 3 is the router namespace deletion (resume shape: namespace first).
+        let refused = MockLeafRunner {
+            fail_on: vec![3],
+            failure_stderr:
+                "Cannot remove namespace file \"/run/netns/rustynet-vxr\": Operation not permitted"
+                    .to_owned(),
+            ..MockLeafRunner::default()
+        };
+        let ok = MockLeafRunner::default();
+        let err = VxlanSubstrateProvider
+            .teardown(
+                &resume_handle_ab(),
+                &runner_map(&[("a", &refused), ("b", &ok)]),
+            )
+            .expect_err("a refused namespace deletion is possible residue");
+        assert!(
+            err.contains("a: delete rustynet-vxr failed")
+                && err.contains("Operation not permitted"),
+            "{err}"
+        );
+        assert_eq!(
+            joined(&refused)[3],
+            format!("sudo -n ip netns del {VXLAN_ROUTER_NS}")
+        );
+    }
+
+    /// GLM review LOW: a listing line the parser cannot read refuses the
+    /// listing (possible residue) instead of silently yielding no names.
+    #[test]
+    fn an_unreadable_link_listing_fails_the_teardown_closed() {
+        use mock::MockLeafRunner;
+        let garbled = MockLeafRunner {
+            stdout_by_match: vec![(
+                "ip -o link show".to_owned(),
+                "1: lo: <LOOPBACK,UP> mtu 65536\nrustynet-vxl  UP  1500\n".to_owned(),
+            )],
+            ..MockLeafRunner::default()
+        };
+        let ok = MockLeafRunner::default();
+        let err = VxlanSubstrateProvider
+            .teardown(
+                &resume_handle_ab(),
+                &runner_map(&[("a", &garbled), ("b", &ok)]),
+            )
+            .expect_err("an unreadable listing is possible residue");
+        assert!(
+            err.contains("a: ip -o link show: unreadable listing line"),
+            "{err}"
+        );
+        assert!(!err.contains("b: "), "{err}");
+    }
+
+    /// A teardown whose deletions all "succeeded" must still fail when the
+    /// guest shows the router namespace afterwards (e.g. a NAT site applied
+    /// through a handle whose resource list did not name it: the link delete
+    /// in the root namespace then reports already-gone while the device lives
+    /// on inside the namespace).
+    #[test]
+    fn teardown_reports_a_router_namespace_left_behind() {
+        use mock::MockLeafRunner;
+        let a = MockLeafRunner {
+            stdout_by_match: vec![(
+                "ip netns list".to_owned(),
+                format!("other-ns\n{VXLAN_ROUTER_NS} (id: 0)\n"),
+            )],
+            ..MockLeafRunner::default()
+        };
+        let b = MockLeafRunner::default();
+        let runners = runner_map(&[("a", &a), ("b", &b)]);
+        let err = VxlanSubstrateProvider
+            .teardown(&resume_handle_ab(), &runners)
+            .expect_err("a router namespace after teardown is residue");
+        assert!(
+            err.contains(&format!("a: namespace {VXLAN_ROUTER_NS} is still present")),
+            "{err}"
+        );
+        assert!(!err.contains("b: "), "b had no residue: {err}");
+        // The listings run AFTER the last deletion, like the other probes.
+        assert_teardown_order(&joined(&a), "a");
+        let calls = joined(&a);
+        let last_delete = calls
+            .iter()
+            .rposition(|call| {
+                call.starts_with("sudo -n ip link del") || call.starts_with("sudo -n ip netns del")
+            })
+            .expect("a deletion");
+        let listing = position_of(&calls, |call| call == "sudo -n ip netns list")
+            .expect("a namespace listing");
+        assert!(last_delete < listing, "{calls:?}");
+    }
+
+    #[test]
+    fn teardown_reports_a_site_veth_or_vxlan_device_left_behind_by_exact_name() {
+        use mock::MockLeafRunner;
+        let a = MockLeafRunner {
+            stdout_by_match: vec![(
+                "ip -o link show".to_owned(),
+                format!(
+                    "1: lo: <LOOPBACK,UP> mtu 65536\n\
+                     7: {VXLAN_SITE_LAN_IF}@if6: <BROADCAST,MULTICAST,UP> mtu 1450\n\
+                     9: {VXLAN_LINK_NAME}: <BROADCAST,MULTICAST,UP> mtu 1450\n"
+                ),
+            )],
+            ..MockLeafRunner::default()
+        };
+        // Names that merely share a prefix are not this substrate's objects.
+        let b = MockLeafRunner {
+            stdout_by_match: vec![
+                (
+                    "ip -o link show".to_owned(),
+                    "4: rustynet0: <POINTOPOINT,UP> mtu 1420\n5: rustynet-vx01: <UP> mtu 1450\n"
+                        .to_owned(),
+                ),
+                (
+                    "ip netns list".to_owned(),
+                    format!("{VXLAN_ROUTER_NS}2\nrnsim-a (id: 3)\n"),
+                ),
+            ],
+            ..MockLeafRunner::default()
+        };
+        let runners = runner_map(&[("a", &a), ("b", &b)]);
+        let err = VxlanSubstrateProvider
+            .teardown(&resume_handle_ab(), &runners)
+            .expect_err("a leftover site veth or vxlan device is residue");
+        assert!(
+            err.contains(&format!(
+                "a: interface {VXLAN_SITE_LAN_IF} is still present"
+            )),
+            "{err}"
+        );
+        assert!(
+            err.contains(&format!("a: interface {VXLAN_LINK_NAME} is still present")),
+            "{err}"
+        );
+        assert!(
+            !err.contains("b: "),
+            "prefix-sharing names are not residue: {err}"
+        );
+    }
+
+    /// "I could not look" is never "nothing there": a listing that fails or
+    /// cannot run is reported as possible residue.
+    #[test]
+    fn a_residue_listing_that_cannot_run_fails_the_teardown_closed() {
+        use mock::MockLeafRunner;
+        for needle in ["ip netns list", "ip -o link show"] {
+            // Find the listing's call index on a clean run first, then fail it.
+            let probe = MockLeafRunner::default();
+            let ok = MockLeafRunner::default();
+            VxlanSubstrateProvider
+                .teardown(
+                    &resume_handle_ab(),
+                    &runner_map(&[("a", &probe), ("b", &ok)]),
+                )
+                .expect("clean teardown");
+            let index = position_of(&joined(&probe), |call| call.ends_with(needle))
+                .unwrap_or_else(|| panic!("no {needle} call"));
+
+            let failing = MockLeafRunner {
+                fail_on: vec![index],
+                failure_stderr: "permission denied".to_owned(),
+                ..MockLeafRunner::default()
+            };
+            let ok = MockLeafRunner::default();
+            let err = VxlanSubstrateProvider
+                .teardown(
+                    &resume_handle_ab(),
+                    &runner_map(&[("a", &failing), ("b", &ok)]),
+                )
+                .expect_err("a failed listing is possible residue");
+            assert!(err.contains(&format!("a: {needle} failed")), "{err}");
+
+            let cut = MockLeafRunner {
+                transport_error_on: vec![index],
+                ..MockLeafRunner::default()
+            };
+            let ok = MockLeafRunner::default();
+            let err = VxlanSubstrateProvider
+                .teardown(&resume_handle_ab(), &runner_map(&[("a", &cut), ("b", &ok)]))
+                .expect_err("an unreachable listing is possible residue");
+            assert!(err.contains(&format!("a: {needle} residue probe")), "{err}");
+        }
     }
 
     #[test]
@@ -5269,8 +5694,9 @@ mod tests {
         });
         let lenovo = mock::MockLeafRunner::default();
         let utm1 = mock::MockLeafRunner {
-            // Call 0 pre-delete, call 1 link add: fail the link add.
-            fail_on: vec![1],
+            // Call 0 router-site sweep, call 1 pre-delete, call 2 link add:
+            // fail the link add.
+            fail_on: vec![2],
             failure_stderr: "RTNETLINK answers: Operation not permitted".to_owned(),
             ..substrate_ready_runner()
         };
@@ -5600,12 +6026,15 @@ mod tests {
         ]
     }
 
-    /// The two fail-closed residue probes that close every participant's
-    /// teardown, after the link deletions and the egress-pin revert.
+    /// The four fail-closed residue probes that close every participant's
+    /// teardown, after the link deletions and the egress-pin revert: the
+    /// transit ruleset, the attestation, and the two kernel-object listings.
     fn substrate_teardown_tail() -> Vec<String> {
         vec![
             "sudo -n nft list ruleset".to_owned(),
             format!("sudo -n test ! -e {SUBSTRATE_TRANSIT_ATTESTATION_PATH}"),
+            "sudo -n ip netns list".to_owned(),
+            "sudo -n ip -o link show".to_owned(),
         ]
     }
 
@@ -6891,7 +7320,7 @@ mod tests {
     fn setup_fails_closed_when_the_attestation_write_fails() {
         use mock::MockLeafRunner;
         let mut a = route_answer_runner();
-        a.fail_on = vec![7]; // call 7 = the vm-lab-write-substrate-transit argv (0 del, 1 add, 2 fdb, 3 addr, 4 transit alias, 5 up, 6 route get)
+        a.fail_on = vec![8]; // call 8 = the vm-lab-write-substrate-transit argv (0 router-site sweep, 1 del, 2 add, 3 fdb, 4 addr, 5 transit alias, 6 up, 7 route get)
         let b = MockLeafRunner::default();
         let runners = runner_map(&[("a", &a), ("b", &b)]);
         let topo = topology(&[("a", "192.168.64.10"), ("b", "192.168.0.30")]);
