@@ -624,6 +624,8 @@ const FORBIDDEN_DEBUG_SECRET_TYPES: &[&str] = &[
     "EnrollmentToken", // crates/rustynetd/src/enrollment_token.rs:104 — bearer token_id+tag, zeroizing Drop :123
     "ConsumedTokenLedger", // crates/rustynetd/src/enrollment_token.rs:363 — keys are consumed token ids (bearer halves)
     "ConsumedPullTokens", // crates/rustynetd/src/bundle_pull_token.rs — keys are consumed bundle-pull token ids; NO Debug today, listed to guard forward (no reviewed impl)
+    "EnrollmentTokenJournal", // crates/rustynetd/src/enrollment_token_journal.rs — append-only enrollment lifecycle journal; records are keyed by 8-hex token_id prefixes
+    "EnrollmentTokenRevocationSet", // crates/rustynetd/src/enrollment_revocation.rs:81 — keys are revoked token ids (bearer halves until retention lapses)
     "LocalRelaySessionTokenIssuer", // crates/rustynetd/src/relay_client.rs:113 — holds Arc<SigningKey> :114; NO Debug today, listed to guard forward (no reviewed impl)
     // rustynet-cli (vm_lab scenario provisioning)
     "RelayTokenFile", // crates/rustynet-cli/src/vm_lab/orchestrator/stage/cross_network/scenario/provisioning.rs:1486 — name+base64 payload of an issued relay session token (bearer material); NO Debug (deliberately), listed to guard forward (no reviewed impl)
@@ -654,6 +656,8 @@ const FORBIDDEN_DISPLAY_SECRET_TYPES: &[&str] = &[
     "EnrollmentToken",              // crates/rustynetd/src/enrollment_token.rs:104
     "ConsumedTokenLedger",          // crates/rustynetd/src/enrollment_token.rs:363
     "ConsumedPullTokens",           // crates/rustynetd/src/bundle_pull_token.rs
+    "EnrollmentTokenJournal",       // crates/rustynetd/src/enrollment_token_journal.rs
+    "EnrollmentTokenRevocationSet", // crates/rustynetd/src/enrollment_revocation.rs:81
     "LocalRelaySessionTokenIssuer", // crates/rustynetd/src/relay_client.rs:113
     // rustynet-control
     "TokenClaims",             // crates/rustynet-control/src/lib.rs:108
@@ -719,6 +723,18 @@ const REVIEWED_REDACTING_DEBUG_IMPLS: &[(&str, &str, &str, &str)] = &[
         "crates/rustynetd/src/enrollment_token.rs",
         "Debug (AQ-115/F3) prints only consumed_count; ledger keys are consumed token ids — bearer halves (decl :363, impl right after the struct)",
         "consumed_token_ledger_debug_output_redacts_consumed_token_ids",
+    ),
+    (
+        "EnrollmentTokenJournal",
+        "crates/rustynetd/src/enrollment_token_journal.rs",
+        "Debug (enrollment lifecycle, throwaway-account work) prints only the in-memory record count; records carry creator labels and 8-hex token_id prefixes — no secret or token bytes, and Debug redacts every record (decl enrollment_token_journal.rs struct, impl right after)",
+        "enrollment_token_journal_debug_output_redacts_records",
+    ),
+    (
+        "EnrollmentTokenRevocationSet",
+        "crates/rustynetd/src/enrollment_revocation.rs",
+        "Debug (enrollment lifecycle, throwaway-account work) prints only revoked_count; the set keys are revoked token ids — bearer halves — and Debug emits no id bytes (decl enrollment_revocation.rs:81, impl :99)",
+        "enrollment_token_revocation_set_debug_output_redacts_ids",
     ),
     (
         "TokenClaims",
@@ -807,6 +823,11 @@ const REVIEWED_SECRET_VOCABULARY_TYPE_EXEMPTIONS: &[(&str, &str, &str)] = &[
         "RelayTokenReading",
         "crates/rustynet-cli/src/vm_lab/orchestrator/stage/cross_network/scenario/remote_exit_soak.rs",
         "per-sample relay-token COUNT, timestamp offset and flags parsed from the status line; holds no token bytes",
+    ),
+    (
+        "EnrollmentTokenState",
+        "crates/rustynetd/src/enrollment_token_journal.rs",
+        "lifecycle state enum (created/used/expired/revoked); name-only vocabulary match, carries no secret bytes",
     ),
     (
         "SigningPassphraseHostProfile",

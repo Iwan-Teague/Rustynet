@@ -2372,6 +2372,32 @@ fn poll_anchor_bundle_pull_once(
     }
 }
 
+/// Startup expiry sweep (design §1006, lane B patch 1015): before the
+/// anchor enrollment listener binds, the enrollment journal (S1) is swept
+/// under the same exclusive ledger lock the rest of the lifecycle uses:
+/// every `created` mint whose `expires_at` has passed and which has no
+/// terminal transition yet gets exactly one `created -> expired`
+/// transition whose `expired_at` is the token's own `expires_at`
+/// (deterministic) and whose discovery time is now.
+///
+/// Failure policy (fail closed):
+/// * an unreadable, corrupt, oversize or wrong-version journal is a typed
+///   refusal to start the anchor listener — the sweep result is mapped to
+///   `DaemonError::InvalidConfig` by the caller and is never silently
+///   skipped;
+/// * an absent journal loads as empty (part-A semantics), so daemons that
+///   have never enrolled anything sweep nothing;
+/// * an empty or already-swept journal is a no-op: nothing is written,
+///   so restarts cannot cause an event storm.
+fn sweep_enrollment_journal_at_startup(
+    ledger_path: &Path,
+) -> Result<Vec<String>, crate::enrollment_token::EnrollmentSpoolError> {
+    let journal_path = crate::enrollment_token_journal::journal_path_for_ledger(ledger_path);
+    let _ledger_lock = crate::enrollment_token::acquire_ledger_lock(ledger_path)?;
+    let mut journal = crate::enrollment_token_journal::EnrollmentTokenJournal::load(&journal_path)?;
+    journal.sweep_expired(&journal_path, unix_now())
+}
+
 /// Bind the anchor enrollment-consume listener (D-3 §7(1)) if this node is
 /// configured to serve it. Opt-in: `Ok(None)` when no
 /// `--anchor-enrollment-addr` is configured. Modeled on
@@ -2423,6 +2449,19 @@ fn bind_anchor_enrollment_listener(
         return Err(DaemonError::InvalidConfig(
             "anchor enrollment listener requires an enrollment ledger path".to_owned(),
         ));
+    }
+    // Startup expiry sweep (design §1006): the journal sweep runs BEFORE
+    // the listener binds and refuses the listener start (fail closed)
+    // when the journal cannot be loaded. Daemons without an anchor
+    // enrollment listener never reach this (`Ok(None)` above) and
+    // daemons that have never enrolled anything see an absent journal,
+    // which loads as empty and sweeps nothing.
+    if let Some(ledger_path) = config.enrollment_ledger_path.as_deref() {
+        sweep_enrollment_journal_at_startup(ledger_path).map_err(|err| {
+            DaemonError::InvalidConfig(format!(
+                "anchor enrollment startup journal sweep failed: {err}"
+            ))
+        })?;
     }
     // Fail fast on an unresolvable secret (no systemd credential and: not in
     // the OS keystore, plaintext without the explicit lab opt-in, symlinked,
@@ -11285,29 +11324,49 @@ impl DaemonRuntime {
         // consume's ledger write). Mirrors resilience.rs::acquire_lock.
         let _ledger_lock = crate::enrollment_token::acquire_ledger_lock(ledger_path)
             .map_err(|err| enrollment_internal_fault("ledger lock", err))?;
+        // AMENDMENTS 6: S1 (journal) and S2 (revocation set) are loaded
+        // under the SAME exclusive RSA-0023 ledger lock, in the order
+        // lock -> S2 -> S1 -> ledger. Both files are derived from the
+        // configured ledger path and any load failure refuses (fail
+        // closed): a corrupt or unreadable lifecycle store never
+        // downgrades to "assume empty".
+        let journal_path = crate::enrollment_token_journal::journal_path_for_ledger(ledger_path);
+        let revocation_path =
+            crate::enrollment_token_journal::revocation_path_for_ledger(ledger_path);
+        let revocation_set = crate::enrollment_revocation::load_revocation_set(&revocation_path)
+            .map_err(|err| enrollment_internal_fault("revocation load", err))?;
+        let mut journal =
+            crate::enrollment_token_journal::EnrollmentTokenJournal::load(&journal_path)
+                .map_err(|err| enrollment_internal_fault("journal load", err))?;
         let mut ledger = crate::enrollment_token::load_ledger(ledger_path)
             .map_err(|err| enrollment_internal_fault("ledger load", err))?;
-        let outcome = crate::enrollment_consume::consume_and_register_peer(
+        let outcome = crate::enrollment_consume::consume_and_register_peer_with_stores(
             encoded_token,
             &secret,
             &mut ledger,
             Some(ledger_path),
+            &journal_path,
+            &mut journal,
+            Some(&revocation_set),
             enrollee_pubkey,
             push_addr,
             node,
             crate::enrollment_consume::PushAddressPolicy::Strict,
+            unix_now(),
         )
-        .map_err(|err| match err {
-            crate::enrollment_consume::ConsumeError::Token(_) => {
-                "enrollment token rejected".to_owned()
-            }
-            crate::enrollment_consume::ConsumeError::LedgerWriteFailed(_) => {
-                "enrollment ledger persistence failed".to_owned()
-            }
-            crate::enrollment_consume::ConsumeError::UnreachablePushAddress(_) => {
-                "enrollment push address scope rejected".to_owned()
-            }
+        .map_err(|err| {
+            crate::enrollment_consume::enrollment_consume_error_message(&err).to_owned()
         })?;
+        // Design residual F1: at most ONE bounded near-full warning
+        // per daemon run, observed after a successful consume. A
+        // percentage only — never token, node or path material.
+        let capacity_percent =
+            crate::enrollment_token_journal::journal_capacity_used_percent(&journal);
+        if journal_capacity_warning_due(capacity_percent)
+            && !ENROLLMENT_JOURNAL_CAPACITY_WARNED.swap(true, std::sync::atomic::Ordering::Relaxed)
+        {
+            log::warn!("enrollment journal {capacity_percent}% full");
+        }
         // 8-byte hex prefix of the enrollee's node id — fixed-vocab
         // identifier, no PII.
         let prefix: String = outcome
@@ -16393,6 +16452,19 @@ fn enrollment_internal_fault(stage: &'static str, detail: impl fmt::Display) -> 
     format!("enrollment {stage} failed")
 }
 
+/// Design residual F1: the journal near-full warning fires at most
+/// once per daemon run, no matter how many consumes observe the
+/// threshold.
+static ENROLLMENT_JOURNAL_CAPACITY_WARNED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// The near-full threshold as a pure predicate so the boundary is
+/// unit-pinned (mutation-tested): warn at 80% of the 1 MiB write
+/// cap, not before and never "never".
+fn journal_capacity_warning_due(percent: u64) -> bool {
+    percent >= 80
+}
+
 fn load_trust_evidence(
     path: &Path,
     verifier_key_path: &Path,
@@ -20636,6 +20708,183 @@ fn race_outcome_classes(
 
 #[cfg(all(test, not(windows)))]
 mod tests {
+    // ── lane B 1015: startup expiry sweep at anchor bring-up ──
+
+    /// 1015: the startup sweep appends exactly one `created -> expired`
+    /// transition per expired mint, leaves mints that have not expired
+    /// untouched, and stamps the transition's deterministic time with the
+    /// token's own `expires_at` (not the discovery time).
+    #[test]
+    fn startup_sweep_writes_one_expired_event_per_expired_id() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ledger = dir.path().join("enrollment.ledger");
+        let journal_path = crate::enrollment_token_journal::journal_path_for_ledger(&ledger);
+        let now = super::unix_now();
+        let mut journal = crate::enrollment_token_journal::EnrollmentTokenJournal::new();
+        let expiries = [now + 10_000, now - 100, now - 200];
+        for (i, expires_at) in expiries.iter().enumerate() {
+            let mut id = [0u8; 16];
+            id[0] = i as u8 + 1;
+            let mint = crate::enrollment_token_journal::EnrollmentMintRecord::new(
+                &id,
+                "creator",
+                now - 1_000,
+                *expires_at,
+                crate::enrollment_token_journal::EnrollmentMintOrigin::DaemonIpc,
+            );
+            journal
+                .append_mint_record(&journal_path, &mint)
+                .expect("mint append");
+        }
+        let swept = super::sweep_enrollment_journal_at_startup(&ledger).expect("sweep");
+        assert_eq!(swept.len(), 2, "exactly the two expired mints sweep");
+
+        let reloaded = crate::enrollment_token_journal::EnrollmentTokenJournal::load(&journal_path)
+            .expect("reload");
+        let mut expired_seen = 0;
+        for record in reloaded.records() {
+            if let crate::enrollment_token_journal::EnrollmentJournalRecord::Transition(t) = record
+            {
+                assert_eq!(
+                    t.from_state,
+                    crate::enrollment_token_journal::EnrollmentTokenState::Created
+                );
+                assert_eq!(
+                    t.to_state,
+                    crate::enrollment_token_journal::EnrollmentTokenState::Expired
+                );
+                let expires = t
+                    .deterministic_at_unix
+                    .expect("expired transition carries expires_at");
+                assert!(
+                    expires <= now - 100,
+                    "deterministic_at must be the token's own expiry, not discovery"
+                );
+                assert!(t.event_at_unix >= now, "discovery time is the sweep time");
+                expired_seen += 1;
+            }
+        }
+        assert_eq!(expired_seen, 2, "one expired event per expired id");
+        assert_eq!(reloaded.records().len(), 5, "3 mints + 2 transitions");
+        assert_eq!(
+            reloaded.witness_for_token(&[1u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+            crate::enrollment_token_journal::EnrollmentJournalWitness::Unused,
+            "the not-yet-expired mint must stay untouched"
+        );
+    }
+
+    /// 1015: an absent journal (a daemon that never enrolled anything)
+    /// loads as empty, sweeps nothing and WRITES NOTHING — in particular
+    /// the sweep must not create the journal file.
+    #[test]
+    fn startup_sweep_absent_journal_is_a_noop_and_writes_nothing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ledger = dir.path().join("enrollment.ledger");
+        let journal_path = crate::enrollment_token_journal::journal_path_for_ledger(&ledger);
+        let swept = super::sweep_enrollment_journal_at_startup(&ledger).expect("absent is empty");
+        assert!(swept.is_empty());
+        assert!(
+            !journal_path.exists(),
+            "an absent journal must not be created by the startup sweep"
+        );
+    }
+
+    /// 1015: a second sweep over an already-swept journal is a no-op —
+    /// no new events, no file churn.
+    #[test]
+    fn startup_sweep_is_idempotent_on_an_already_swept_journal() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ledger = dir.path().join("enrollment.ledger");
+        let journal_path = crate::enrollment_token_journal::journal_path_for_ledger(&ledger);
+        let now = super::unix_now();
+        let mut id = [0u8; 16];
+        id[0] = 9;
+        let mut journal = crate::enrollment_token_journal::EnrollmentTokenJournal::new();
+        let mint = crate::enrollment_token_journal::EnrollmentMintRecord::new(
+            &id,
+            "creator",
+            now - 1_000,
+            now - 500,
+            crate::enrollment_token_journal::EnrollmentMintOrigin::DaemonIpc,
+        );
+        journal
+            .append_mint_record(&journal_path, &mint)
+            .expect("mint append");
+
+        let first = super::sweep_enrollment_journal_at_startup(&ledger).expect("first");
+        assert_eq!(first.len(), 1);
+        let after_first =
+            crate::enrollment_token_journal::EnrollmentTokenJournal::load(&journal_path)
+                .expect("load")
+                .records()
+                .len();
+
+        let second = super::sweep_enrollment_journal_at_startup(&ledger).expect("second");
+        assert!(second.is_empty(), "already-swept journal sweeps nothing");
+        let reloaded = crate::enrollment_token_journal::EnrollmentTokenJournal::load(&journal_path)
+            .expect("reload");
+        assert_eq!(
+            reloaded.records().len(),
+            after_first,
+            "the second sweep must write nothing"
+        );
+    }
+
+    /// 1015: a corrupt journal is a typed refusal to sweep (and so a typed
+    /// refusal to start the anchor listener) — never a silent skip.
+    #[cfg(unix)]
+    #[test]
+    fn startup_sweep_refuses_a_corrupt_journal_typed() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ledger = dir.path().join("enrollment.ledger");
+        let journal_path = crate::enrollment_token_journal::journal_path_for_ledger(&ledger);
+        std::fs::write(
+            &journal_path,
+            b"version=1\nentry=1|deadbeef|deadbeef|garbage\n",
+        )
+        .expect("write");
+        std::fs::set_permissions(&journal_path, std::fs::Permissions::from_mode(0o600))
+            .expect("chmod");
+        let result = super::sweep_enrollment_journal_at_startup(&ledger);
+        assert!(
+            result.is_err(),
+            "a corrupt journal must refuse the startup sweep"
+        );
+    }
+
+    /// 1015 wiring (source-pinned): the anchor listener binder runs the
+    /// startup sweep BEFORE the secret resolve and BEFORE the bind, and
+    /// maps sweep failure to a typed `InvalidConfig` refusal.
+    #[test]
+    fn anchor_startup_sweep_wiring_is_pinned_by_region_grep() {
+        let source = include_str!("daemon.rs");
+        let code = &source[..source.find("\nmod tests {").unwrap_or(source.len())];
+        let bind_fn_at = code
+            .find("fn bind_anchor_enrollment_listener(")
+            .expect("anchor listener binder");
+        let bind_end = code[bind_fn_at..]
+            .find("Ok(Some(AnchorListenerBinding { listener, tls }))")
+            .map(|at| bind_fn_at + at)
+            .expect("binder tail");
+        let body = &code[bind_fn_at..bind_end];
+        let sweep_call_at = body
+            .find("sweep_enrollment_journal_at_startup(ledger_path)")
+            .expect("binder must run the startup sweep");
+        let secret_at = body
+            .find("resolve_enrollment_secret_configured(")
+            .expect("binder resolves the secret");
+        let bind_at = body.find("TcpListener::bind(addr)").expect("binder binds");
+        assert!(
+            sweep_call_at < secret_at && sweep_call_at < bind_at,
+            "the sweep must run before the secret resolve and the bind"
+        );
+        assert!(
+            code.contains("\"anchor enrollment startup journal sweep failed: {err}\""),
+            "sweep failures must be a typed InvalidConfig refusal"
+        );
+    }
+
     // ── D3 S4: relay transport timeout classification (bounded v1 fallback) ──
 
     /// Only a typed "no reply within timeout" may become
@@ -31615,7 +31864,9 @@ mod tests {
             .expect("secret resolution present in the consume handler");
         let end = start
             + src[start..]
-                .find("let outcome = crate::enrollment_consume::consume_and_register_peer(")
+                .find(
+                    "let outcome = crate::enrollment_consume::consume_and_register_peer_with_stores(",
+                )
                 .expect("consume call present");
         let region = &src[start..end];
         assert!(
@@ -31624,8 +31875,116 @@ mod tests {
         );
         assert_eq!(
             region.matches("enrollment_internal_fault(").count(),
-            3,
-            "secret load, ledger lock and ledger load must all use the helper"
+            5,
+            "secret load, ledger lock, revocation load, journal load and ledger load must all use the helper"
+        );
+        assert!(
+            region.contains("\"revocation load\""),
+            "S2 must load through the internal-fault helper"
+        );
+        assert!(
+            region.contains("\"journal load\""),
+            "S1 must load through the internal-fault helper"
+        );
+    }
+
+    /// AMENDMENTS 6 load-order pin, through the real serve path
+    /// (review fix F8): with a DIRECTORY planted at each lifecycle
+    /// store, the handler must report the FIRST fault in its load
+    /// order lock -> S2 -> S1 -> ledger. A handler that loads S1
+    /// before S2 (or in parallel) replies "journal load" here and is
+    /// killed by the first assertion; a handler that loses the S1
+    /// fault path is killed by the second.
+    #[test]
+    fn enrollment_consume_load_order_pin_reports_the_first_fault_store() {
+        let dir = secure_test_dir("rustynetd-enroll-order-pin");
+        let (config, mut runtime) =
+            enrollment_listener_fixture(&dir, anchor_caps_with_enrollment_endpoint());
+        let ledger_path = config
+            .enrollment_ledger_path
+            .as_deref()
+            .expect("fixture sets a ledger path")
+            .to_path_buf();
+        let journal_path = crate::enrollment_token_journal::journal_path_for_ledger(&ledger_path);
+        let revocation_path =
+            crate::enrollment_token_journal::revocation_path_for_ledger(&ledger_path);
+        // Bind FIRST: the startup expiry sweep refuses a fault store
+        // that is already planted at bind time (it loads the stores
+        // itself), and this pin is about the CONSUME path's S2-before-
+        // S1 consult order. The fault stores are planted after bind.
+        let listener = bind_anchor_enrollment_listener(&config)
+            .expect("bind must succeed")
+            .expect("configured addr + capability ⇒ a listener");
+        std::fs::create_dir(&journal_path).expect("plant journal directory");
+        std::fs::create_dir(&revocation_path).expect("plant revocation directory");
+        let (_, encoded) =
+            crate::enrollment_token::mint_token(&ENROLLMENT_LISTENER_TEST_SECRET, 600)
+                .expect("mint");
+        let response = drive_enrollment_request(
+            &listener,
+            &mut runtime,
+            enrollment_consume_request_line(&encoded),
+        );
+        assert_eq!(
+            response, "ERR enrollment revocation load failed\n",
+            "S2 must be consulted before S1: a swap or parallel load changes this reply"
+        );
+        // Now only S1 is broken: the S1 fault stage must surface with
+        // its own fixed phrase.
+        std::fs::remove_dir(&revocation_path).expect("clear revocation directory");
+        let (_, encoded2) =
+            crate::enrollment_token::mint_token(&ENROLLMENT_LISTENER_TEST_SECRET, 600)
+                .expect("mint");
+        let response = drive_enrollment_request(
+            &listener,
+            &mut runtime,
+            enrollment_consume_request_line(&encoded2),
+        );
+        assert_eq!(
+            response, "ERR enrollment journal load failed\n",
+            "an S1-only fault must name the journal load stage"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Review fix F1 (ii): the near-full warning boundary is 80%.
+    /// Pure predicate pin (mutation-tested): 79 stays silent, 80 and
+    /// everything above warn.
+    #[test]
+    fn journal_capacity_warning_threshold_pins_eighty_percent() {
+        assert!(!super::journal_capacity_warning_due(0));
+        assert!(!super::journal_capacity_warning_due(50));
+        assert!(!super::journal_capacity_warning_due(79));
+        assert!(super::journal_capacity_warning_due(80));
+        assert!(super::journal_capacity_warning_due(99));
+        assert!(super::journal_capacity_warning_due(100));
+    }
+
+    /// Review fix F1 (ii): the handler must actually consult the
+    /// capacity reporter and the once-per-run flag after a successful
+    /// consume, and the warning line must carry a percentage only.
+    #[test]
+    fn enrollment_consume_handler_pins_the_capacity_warning_wiring() {
+        let src = include_str!("daemon.rs");
+        let start = src
+            .find("let outcome = crate::enrollment_consume::consume_and_register_peer_with_stores(")
+            .expect("consume call present");
+        let end = start
+            + src[start..]
+                .find("Ok(format!(\n            \"enrollment accepted node={prefix}")
+                .expect("success reply present after the consume call");
+        let region = &src[start..end];
+        assert!(
+            region.contains("journal_capacity_used_percent(&journal)"),
+            "the handler must measure the journal capacity after a successful consume"
+        );
+        assert!(
+            region.contains("ENROLLMENT_JOURNAL_CAPACITY_WARNED.swap("),
+            "the warning must fire at most once per daemon run"
+        );
+        assert!(
+            region.contains("log::warn!(\"enrollment journal {capacity_percent}% full\")"),
+            "the warning must carry a percentage only, never token or node material"
         );
     }
 

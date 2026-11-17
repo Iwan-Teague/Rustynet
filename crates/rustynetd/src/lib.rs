@@ -24,10 +24,14 @@ pub mod core_hardening;
 pub mod daemon;
 pub mod dataplane_candidates;
 pub mod enrollment_consume;
+#[cfg(test)]
+mod enrollment_lifecycle_audit;
 pub mod enrollment_replay_audit;
+pub mod enrollment_revocation;
 pub mod enrollment_secret_credential;
 pub mod enrollment_secret_custody;
 pub mod enrollment_token;
+pub mod enrollment_token_journal;
 pub mod exit_codes;
 pub mod fetcher;
 mod freshness_anchor;
