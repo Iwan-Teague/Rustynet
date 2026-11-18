@@ -204,25 +204,14 @@ fn run() -> Result<(), String> {
     let assignment_scopes =
         capture_assignment_authority_scopes(&ctx, &host_by_node, &platform_by_node)?;
 
-    let mut mesh_peers = Vec::new();
-    for (node_id, host) in sorted_node_host_pairs(&host_by_node) {
-        mesh_peers.push(ManagedPeerRuntime {
-            node_id,
-            address: LiveLabContext::resolved_target_address(&host)?,
-            pubkey_hex: ctx.collect_pubkey_hex(&host)?,
-        });
-    }
+    let mesh_peers = build_mesh_peers(
+        &config,
+        &host_by_node,
+        LiveLabContext::resolved_target_address,
+        |host| ctx.collect_pubkey_hex(host),
+    )?;
 
-    let nodes_spec = mesh_peers
-        .iter()
-        .map(|peer| {
-            format!(
-                "{}|{}:51820|{}",
-                peer.node_id, peer.address, peer.pubkey_hex
-            )
-        })
-        .collect::<Vec<_>>()
-        .join(";");
+    let nodes_spec = managed_nodes_spec(&mesh_peers);
     let allow_spec = build_authorized_allow_spec(&assignment_scopes, &host_by_node)?;
     ensure_safe_spec("NODES_SPEC", &nodes_spec)?;
     ensure_safe_spec("ALLOW_SPEC", &allow_spec)?;
@@ -935,6 +924,13 @@ struct Config {
     dns_bind_addr: String,
     managed_peers: Vec<ManagedPeerSpec>,
     known_hosts_file: Option<PathBuf>,
+    /// The WireGuard endpoint host the signed traversal bundles carry for the
+    /// signer (`--signer-endpoint-addr`) and for the client
+    /// (`--client-endpoint-addr`), when the mesh was provisioned on addresses
+    /// other than the ones the two ssh targets resolve to. IPv4 literals, given
+    /// together or not at all. See [`Config::endpoint_host_for`].
+    signer_endpoint_addr: Option<String>,
+    client_endpoint_addr: Option<String>,
 }
 
 impl Config {
@@ -954,6 +950,8 @@ impl Config {
             dns_bind_addr: "127.0.0.1:53535".to_owned(),
             managed_peers: Vec::new(),
             known_hosts_file: None,
+            signer_endpoint_addr: None,
+            client_endpoint_addr: None,
         };
 
         let mut iter = args.into_iter();
@@ -972,6 +970,12 @@ impl Config {
                 "--client-host" => config.client_host = next_value(&mut iter, &arg)?,
                 "--signer-node-id" => config.signer_node_id = next_value(&mut iter, &arg)?,
                 "--client-node-id" => config.client_node_id = next_value(&mut iter, &arg)?,
+                "--signer-endpoint-addr" => {
+                    config.signer_endpoint_addr = Some(next_value(&mut iter, &arg)?)
+                }
+                "--client-endpoint-addr" => {
+                    config.client_endpoint_addr = Some(next_value(&mut iter, &arg)?)
+                }
                 "--ssh-allow-cidrs" => config.ssh_allow_cidrs = next_value(&mut iter, &arg)?,
                 "--report-path" => config.report_path = PathBuf::from(next_value(&mut iter, &arg)?),
                 "--log-path" => config.log_path = PathBuf::from(next_value(&mut iter, &arg)?),
@@ -1019,6 +1023,80 @@ impl Config {
             .split_once(':')
             .map_or_else(|| "53535".to_owned(), |(_, port)| port.to_owned())
     }
+
+    /// The WireGuard endpoint host `node_id`'s signed traversal bundle entry
+    /// carries. `resolved` is the address the node's ssh target resolves to.
+    ///
+    /// The validator re-issues the traversal bundles of the whole mesh
+    /// (`refresh_traversal_bundles`) and the daemons take their peer endpoints
+    /// from them at the next restart, which this validator performs several
+    /// times. A caller that provisioned the mesh on other addresses (the NAT
+    /// bracket of the cross-network stages dials the routed overlay addresses
+    /// behind the site routers) names them with `--signer-endpoint-addr` and
+    /// `--client-endpoint-addr`. Without them the bundles carry the management
+    /// addresses, every peer moves onto them, the WireGuard datagrams stop
+    /// crossing the router and the NAT witness reads an empty conntrack
+    /// (lenovo-lab-1020, `cross_network_remote_exit_dns` under `full_cone`).
+    /// A `--managed-peer` has no override: it keeps its resolved address.
+    fn endpoint_host_for(&self, node_id: &str, resolved: String) -> String {
+        let named = if node_id == self.signer_node_id {
+            self.signer_endpoint_addr.as_ref()
+        } else if node_id == self.client_node_id {
+            self.client_endpoint_addr.as_ref()
+        } else {
+            None
+        };
+        named.cloned().unwrap_or(resolved)
+    }
+}
+
+/// One runtime entry per node, in node-id order: the WireGuard endpoint host
+/// its signed traversal bundle entry carries ([`Config::endpoint_host_for`])
+/// and its WireGuard public key. The two lookups are injected so the wiring is
+/// testable without live guests.
+fn build_mesh_peers(
+    config: &Config,
+    host_by_node: &HashMap<String, String>,
+    mut resolve_address: impl FnMut(&str) -> Result<String, String>,
+    mut collect_pubkey_hex: impl FnMut(&str) -> Result<String, String>,
+) -> Result<Vec<ManagedPeerRuntime>, String> {
+    let mut peers = Vec::new();
+    for (node_id, host) in sorted_node_host_pairs(host_by_node) {
+        let resolved = resolve_address(&host)?;
+        peers.push(ManagedPeerRuntime {
+            address: config.endpoint_host_for(&node_id, resolved),
+            pubkey_hex: collect_pubkey_hex(&host)?,
+            node_id,
+        });
+    }
+    Ok(peers)
+}
+
+/// The `NODES_SPEC` the traversal and DNS-zone issuers read: one
+/// `<node-id>|<endpoint-host>:51820|<pubkey-hex>` entry per node, joined by `;`.
+fn managed_nodes_spec(peers: &[ManagedPeerRuntime]) -> String {
+    peers
+        .iter()
+        .map(|peer| {
+            format!(
+                "{}|{}:51820|{}",
+                peer.node_id, peer.address, peer.pubkey_hex
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(";")
+}
+
+/// An endpoint override must be one plain unicast IPv4 literal: it is written
+/// into a `NODES_SPEC` entry the signer's issuer parses as `host:port`.
+fn validate_endpoint_addr(label: &str, value: &str) -> Result<(), String> {
+    let addr = value
+        .parse::<std::net::Ipv4Addr>()
+        .map_err(|_| format!("{label} must be an IPv4 address literal, got {value:?}"))?;
+    if addr.is_unspecified() || addr.is_multicast() || addr.is_broadcast() {
+        return Err(format!("{label} must be a unicast address, got {value}"));
+    }
+    Ok(())
 }
 
 fn validate_targets(config: &Config) -> Result<(), String> {
@@ -1033,6 +1111,25 @@ fn validate_targets(config: &Config) -> Result<(), String> {
         ("dns-bind-addr", config.dns_bind_addr.as_str()),
     ] {
         ensure_safe_token(label, value)?;
+    }
+    // Both endpoint overrides or neither: one alone would issue a mesh whose
+    // two ends were provisioned on different kinds of address.
+    match (&config.signer_endpoint_addr, &config.client_endpoint_addr) {
+        (Some(signer), Some(client)) => {
+            validate_endpoint_addr("signer-endpoint-addr", signer)?;
+            validate_endpoint_addr("client-endpoint-addr", client)?;
+            if signer == client {
+                return Err(format!(
+                    "signer-endpoint-addr and client-endpoint-addr are identical: {signer}"
+                ));
+            }
+        }
+        (None, None) => {}
+        _ => {
+            return Err(
+                "signer-endpoint-addr and client-endpoint-addr must be given together".to_owned(),
+            );
+        }
     }
     let mut seen_node_ids = HashSet::new();
     let mut seen_hosts = HashSet::new();
@@ -3394,7 +3491,7 @@ fn parse_status_field(status: &str, key: &str) -> Option<String> {
 
 fn print_usage() {
     eprintln!(
-        "usage: live_linux_managed_dns_test --ssh-identity-file <path> [options]\n\noptions:\n  --signer-host <user@host>\n  --client-host <user@host>\n  --platform <linux|macos|windows>      (client platform, default linux)\n  --signer-node-id <id>\n  --client-node-id <id>\n  --managed-peer <node-id|user@host>   (repeatable)\n  --ssh-allow-cidrs <cidrs>\n  --report-path <path>\n  --log-path <path>\n  --zone-name <name>\n  --dns-interface <name>\n  --dns-bind-addr <ip:port>"
+        "usage: live_linux_managed_dns_test --ssh-identity-file <path> [options]\n\noptions:\n  --signer-host <user@host>\n  --client-host <user@host>\n  --platform <linux|macos|windows>      (client platform, default linux)\n  --signer-node-id <id>\n  --client-node-id <id>\n  --signer-endpoint-addr <ipv4>         (WireGuard endpoint host of the signer, default: its ssh target address; give both endpoint flags or neither)\n  --client-endpoint-addr <ipv4>         (WireGuard endpoint host of the client, default: its ssh target address)\n  --managed-peer <node-id|user@host>   (repeatable)\n  --ssh-allow-cidrs <cidrs>\n  --report-path <path>\n  --log-path <path>\n  --zone-name <name>\n  --dns-interface <name>\n  --dns-bind-addr <ip:port>"
     );
 }
 
@@ -3407,15 +3504,15 @@ mod tests {
         restore_needed_after_case,
     };
     use super::{
-        Config, DaemonUnit, ManagedDnsRecordTemplate, ManagedPeerSpec, assignment_bundle_path,
-        daemon_socket_env, daemon_socket_path, dns_bundle_install_spec,
-        dns_inspect_matches_expected_state, dns_inspect_readback_ready, dns_query_failed_closed,
-        etc_rustynet_install_dir_args, macos_launchctl_daemon_active, macos_launchctl_target,
-        macos_launchd_label, macos_scutil_advertises_managed_zone,
+        Config, DaemonUnit, ManagedDnsRecordTemplate, ManagedPeerRuntime, ManagedPeerSpec,
+        assignment_bundle_path, build_mesh_peers, daemon_socket_env, daemon_socket_path,
+        dns_bundle_install_spec, dns_inspect_matches_expected_state, dns_inspect_readback_ready,
+        dns_query_failed_closed, etc_rustynet_install_dir_args, macos_launchctl_daemon_active,
+        macos_launchctl_target, macos_launchd_label, macos_scutil_advertises_managed_zone,
         managed_dns_distribution_targets, managed_dns_invalid_state_observed,
-        managed_dns_replay_records, managed_dns_service_active, os_resolver_answer_contains_ip,
-        parse_assignment_authority_scope, parse_managed_peer_spec, parse_status_field,
-        resolver_config_advertises_managed_zone, rewrite_bundle_line_value,
+        managed_dns_replay_records, managed_dns_service_active, managed_nodes_spec,
+        os_resolver_answer_contains_ip, parse_assignment_authority_scope, parse_managed_peer_spec,
+        parse_status_field, resolver_config_advertises_managed_zone, rewrite_bundle_line_value,
         rewrite_bundle_signature, sorted_node_host_pairs, systemd_unit_name, validate_targets,
         windows_dns_client_lists_loopback_server,
     };
@@ -3664,6 +3761,8 @@ mod tests {
             dns_interface: "rustynet0".to_owned(),
             dns_bind_addr: "127.0.0.1:53535".to_owned(),
             managed_peers: Vec::new(),
+            signer_endpoint_addr: None,
+            client_endpoint_addr: None,
         }
     }
 
@@ -3738,6 +3837,372 @@ mod tests {
             err.contains("duplicates an existing host"),
             "unexpected error: {err}"
         );
+    }
+
+    // ── Endpoint override: the traversal bundles this validator re-issues keep
+    //    the WireGuard endpoints the caller provisioned (lenovo-lab-1020,
+    //    `cross_network_remote_exit_dns` under full_cone). ───────────────────
+
+    fn parse_with(extra: &[&str]) -> Result<Config, String> {
+        let mut args = vec![
+            "--ssh-identity-file".to_owned(),
+            "/tmp/rn-test-key".to_owned(),
+        ];
+        args.extend(extra.iter().map(|arg| (*arg).to_owned()));
+        Config::parse(args)
+    }
+
+    /// The two flags land in their own fields and, absent, leave the historic
+    /// behaviour (the ssh-target addresses). MUTATIONS caught: a flag read into
+    /// the other field, a flag left unparsed (an "unknown argument" refusal), a
+    /// default that is not `None`.
+    #[test]
+    fn the_endpoint_flags_are_parsed_into_their_own_fields_and_default_to_none() {
+        let plain = parse_with(&[]).expect("no endpoint flags parses");
+        assert_eq!(plain.signer_endpoint_addr, None);
+        assert_eq!(plain.client_endpoint_addr, None);
+
+        let given = parse_with(&[
+            "--client-endpoint-addr",
+            "172.20.10.2",
+            "--signer-endpoint-addr",
+            "172.20.20.2",
+        ])
+        .expect("both endpoint flags parse");
+        assert_eq!(given.signer_endpoint_addr.as_deref(), Some("172.20.20.2"));
+        assert_eq!(given.client_endpoint_addr.as_deref(), Some("172.20.10.2"));
+
+        let err = parse_with(&["--signer-endpoint-addr"]).expect_err("a flag needs its value");
+        assert_eq!(err, "--signer-endpoint-addr requires a value");
+    }
+
+    /// One endpoint flag alone is refused: it would issue a mesh whose two ends
+    /// were provisioned on different kinds of address. MUTATIONS caught: the
+    /// pairing rule dropped, either half of it dropped.
+    #[test]
+    fn validate_targets_requires_both_endpoint_addrs_or_neither() {
+        let mut config = base_config();
+        validate_targets(&config).expect("neither endpoint flag is the historic case");
+
+        config.signer_endpoint_addr = Some("172.20.20.2".to_owned());
+        config.client_endpoint_addr = Some("172.20.10.2".to_owned());
+        validate_targets(&config).expect("both endpoint flags are accepted");
+
+        config.client_endpoint_addr = None;
+        let err = validate_targets(&config).expect_err("signer endpoint alone must fail");
+        assert!(err.contains("must be given together"), "unexpected: {err}");
+
+        config.client_endpoint_addr = Some("172.20.10.2".to_owned());
+        config.signer_endpoint_addr = None;
+        let err = validate_targets(&config).expect_err("client endpoint alone must fail");
+        assert!(err.contains("must be given together"), "unexpected: {err}");
+    }
+
+    /// An endpoint override is one plain unicast IPv4 literal: it is written
+    /// into a `NODES_SPEC` entry the issuer parses as `host:port`, so a port, a
+    /// host name, an unspecified, multicast or broadcast address, and two nodes
+    /// sharing one address are all refused. MUTATIONS caught: the literal parse
+    /// removed, any one of the address-class checks removed, the distinctness
+    /// check removed.
+    #[test]
+    fn validate_targets_rejects_unusable_endpoint_addrs() {
+        let with = |signer: &str, client: &str| {
+            let mut config = base_config();
+            config.signer_endpoint_addr = Some(signer.to_owned());
+            config.client_endpoint_addr = Some(client.to_owned());
+            validate_targets(&config)
+        };
+        for bad in [
+            "172.20.20.2:51820",
+            "exit.example.test",
+            "",
+            "0.0.0.0",
+            "224.0.0.1",
+            "255.255.255.255",
+            "172.20.20",
+            "fe80::1",
+        ] {
+            let err = with(bad, "172.20.10.2").expect_err("bad signer endpoint must fail");
+            assert!(
+                err.contains("signer-endpoint-addr"),
+                "{bad:?}: unexpected error: {err}"
+            );
+            let err = with("172.20.20.2", bad).expect_err("bad client endpoint must fail");
+            assert!(
+                err.contains("client-endpoint-addr"),
+                "{bad:?}: unexpected error: {err}"
+            );
+        }
+        let err = with("172.20.20.2", "172.20.20.2").expect_err("one address twice must fail");
+        assert!(err.contains("identical"), "unexpected error: {err}");
+    }
+
+    /// The traversal bundle entry host: the override for the signer and for the
+    /// client, the resolved ssh-target address for everything else and for
+    /// every node when no override is set. MUTATIONS caught: signer and client
+    /// swapped, the override ignored, the override applied to a managed peer
+    /// too, a changed default.
+    #[test]
+    fn endpoint_host_for_overrides_only_the_signer_and_the_client() {
+        let mut config = base_config();
+        assert_eq!(
+            config.endpoint_host_for("exit-1", "192.168.64.22".to_owned()),
+            "192.168.64.22"
+        );
+        assert_eq!(
+            config.endpoint_host_for("client-1", "192.168.64.24".to_owned()),
+            "192.168.64.24"
+        );
+
+        config.signer_endpoint_addr = Some("172.20.20.2".to_owned());
+        config.client_endpoint_addr = Some("172.20.10.2".to_owned());
+        assert_eq!(
+            config.endpoint_host_for("exit-1", "192.168.64.22".to_owned()),
+            "172.20.20.2"
+        );
+        assert_eq!(
+            config.endpoint_host_for("client-1", "192.168.64.24".to_owned()),
+            "172.20.10.2"
+        );
+        assert_eq!(
+            config.endpoint_host_for("entry-1", "192.168.64.26".to_owned()),
+            "192.168.64.26",
+            "a managed peer has no override and keeps its resolved address"
+        );
+    }
+
+    /// The mesh the validator re-issues, built the way run() builds it with the
+    /// two lookups stubbed: the bundles carry the provisioned endpoints, not
+    /// the ssh targets (the lenovo-lab-1020 defect), and the NODES_SPEC text is
+    /// byte-for-byte what the issuer parses. MUTATIONS caught: the override not
+    /// applied in the loop, applied to the wrong node, the spec's separators or
+    /// port changed, a pubkey paired with the wrong node.
+    #[test]
+    fn the_re_issued_mesh_carries_the_provisioned_endpoints_not_the_ssh_targets() {
+        let mut config = base_config();
+        config.managed_peers.push(ManagedPeerSpec {
+            node_id: "entry-1".to_owned(),
+            host: "debian@192.168.64.26".to_owned(),
+            platform: LiveLabPlatform::Linux,
+        });
+        let host_by_node: HashMap<String, String> = [
+            ("exit-1", "debian@192.168.64.22"),
+            ("client-1", "debian@192.168.64.24"),
+            ("entry-1", "debian@192.168.64.26"),
+        ]
+        .into_iter()
+        .map(|(node, host)| (node.to_owned(), host.to_owned()))
+        .collect();
+        let resolve = |host: &str| Ok(host.rsplit('@').next().expect("user@host").to_owned());
+        let pubkey = |host: &str| {
+            Ok(format!(
+                "key-of-{}",
+                host.rsplit('.').next().expect("octet")
+            ))
+        };
+
+        // No override: the historic mesh, every node on its ssh-target address.
+        let plain = build_mesh_peers(&config, &host_by_node, resolve, pubkey)
+            .expect("the historic mesh builds");
+        assert_eq!(
+            managed_nodes_spec(&plain),
+            "client-1|192.168.64.24:51820|key-of-24;\
+             entry-1|192.168.64.26:51820|key-of-26;\
+             exit-1|192.168.64.22:51820|key-of-22"
+        );
+
+        // With the override the signer and the client dial the routed overlay
+        // addresses; the managed peer keeps its own.
+        config.signer_endpoint_addr = Some("172.20.20.2".to_owned());
+        config.client_endpoint_addr = Some("172.20.10.2".to_owned());
+        let routed = build_mesh_peers(&config, &host_by_node, resolve, pubkey)
+            .expect("the routed mesh builds");
+        assert_eq!(
+            managed_nodes_spec(&routed),
+            "client-1|172.20.10.2:51820|key-of-24;\
+             entry-1|192.168.64.26:51820|key-of-26;\
+             exit-1|172.20.20.2:51820|key-of-22"
+        );
+    }
+
+    /// A failing address or key lookup fails the whole build (nothing is
+    /// issued from a partial mesh). MUTATIONS caught: a lookup error swallowed.
+    #[test]
+    fn building_the_mesh_fails_closed_when_a_lookup_fails() {
+        let config = base_config();
+        let host_by_node: HashMap<String, String> = [
+            ("exit-1", "debian@192.168.64.22"),
+            ("client-1", "debian@192.168.64.24"),
+        ]
+        .into_iter()
+        .map(|(node, host)| (node.to_owned(), host.to_owned()))
+        .collect();
+        let err = build_mesh_peers(
+            &config,
+            &host_by_node,
+            |host| Err(format!("cannot resolve {host}")),
+            |_| Ok("key".to_owned()),
+        )
+        .expect_err("an address lookup failure must fail the build");
+        assert!(err.contains("cannot resolve"), "unexpected: {err}");
+        let err = build_mesh_peers(
+            &config,
+            &host_by_node,
+            |_| Ok("192.168.64.1".to_owned()),
+            |host| Err(format!("no key on {host}")),
+        )
+        .expect_err("a key lookup failure must fail the build");
+        assert!(err.contains("no key on"), "unexpected: {err}");
+    }
+
+    /// run() wiring: the mesh comes from `build_mesh_peers` and the spec from
+    /// `managed_nodes_spec`, and no other `NODES_SPEC` text is built. The
+    /// refresh path receives that one spec. MUTATIONS caught: an inline loop or
+    /// spec put back in run() with the management addresses.
+    #[test]
+    fn run_builds_the_traversal_spec_only_through_the_endpoint_aware_helpers() {
+        let source = production_source();
+        assert_eq!(source.matches("build_mesh_peers(").count(), 2);
+        assert_eq!(source.matches("managed_nodes_spec(").count(), 2);
+        assert_eq!(
+            source.matches("|{}:51820|{}").count(),
+            1,
+            "the NODES_SPEC entry format exists in managed_nodes_spec only"
+        );
+        assert!(source.contains("let mesh_peers = build_mesh_peers("));
+        assert!(source.contains("let nodes_spec = managed_nodes_spec(&mesh_peers);"));
+        assert!(
+            !source.contains("resolved_target_address(&host)"),
+            "run() must not resolve ssh targets into endpoints inline"
+        );
+    }
+
+    /// run() safety: both traversal specs go through `ensure_safe_spec` before
+    /// anything leaves the process. MUTATIONS caught: dropping the spec safety
+    /// check so a crafted label survives into the guest env and the signer's
+    /// spec parser.
+    #[test]
+    fn run_safety_checks_both_traversal_specs_before_the_signer_sees_them() {
+        let source = production_source();
+        assert!(
+            source.contains("ensure_safe_spec(\"NODES_SPEC\", &nodes_spec)?"),
+            "NODES_SPEC must be safety checked before it is used"
+        );
+        assert!(
+            source.contains("ensure_safe_spec(\"ALLOW_SPEC\", &allow_spec)?"),
+            "ALLOW_SPEC must be safety checked before it is used"
+        );
+        let built = source
+            .find("let nodes_spec = managed_nodes_spec(&mesh_peers);")
+            .expect("nodes_spec built in run()");
+        let checked = source
+            .find("ensure_safe_spec(\"NODES_SPEC\", &nodes_spec)?")
+            .expect("NODES_SPEC safety checked");
+        assert!(
+            checked > built,
+            "the NODES_SPEC check guards the spec that was built"
+        );
+    }
+
+    /// Differential: with the endpoint flags absent the helper pipeline must
+    /// produce the byte-identical spec the pre-patch inline loop produced,
+    /// for every node-set shape the validator supports. The inline shape is
+    /// copied from the pre-patch run(): sorted node-id order, one
+    /// `{id}|{addr}:51820|{key}` entry per node, joined by `;`. With the
+    /// flags present the ONLY delta is the two overridden hosts.
+    #[test]
+    fn flags_absent_spec_matches_the_pre_patch_inline_construction() {
+        let resolve = |host: &str| Ok(host.rsplit('@').next().expect("user@host").to_owned());
+        let pubkey = |host: &str| {
+            Ok(format!(
+                "key-of-{}",
+                host.rsplit('.').next().expect("octet")
+            ))
+        };
+
+        // The pre-patch inline construction, verbatim in shape.
+        let legacy = |host_by_node: &HashMap<String, String>| -> Result<String, String> {
+            let mut mesh_peers = Vec::new();
+            for (node_id, host) in sorted_node_host_pairs(host_by_node) {
+                mesh_peers.push(ManagedPeerRuntime {
+                    node_id,
+                    address: resolve(&host)?,
+                    pubkey_hex: pubkey(&host)?,
+                });
+            }
+            Ok(mesh_peers
+                .iter()
+                .map(|peer| {
+                    format!(
+                        "{}|{}:51820|{}",
+                        peer.node_id, peer.address, peer.pubkey_hex
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(";"))
+        };
+
+        let hosts1: HashMap<String, String> = [("exit-1", "debian@192.168.64.22")]
+            .into_iter()
+            .map(|(node, host)| (node.to_owned(), host.to_owned()))
+            .collect();
+        let hosts2: HashMap<String, String> = [
+            ("exit-1", "debian@192.168.64.22"),
+            ("client-1", "debian@192.168.64.24"),
+        ]
+        .into_iter()
+        .map(|(node, host)| (node.to_owned(), host.to_owned()))
+        .collect();
+        let hosts3: HashMap<String, String> = [
+            ("exit-1", "debian@192.168.64.22"),
+            ("client-1", "debian@192.168.64.24"),
+            ("entry-1", "debian@192.168.64.26"),
+        ]
+        .into_iter()
+        .map(|(node, host)| (node.to_owned(), host.to_owned()))
+        .collect();
+
+        let config = base_config();
+        let mut with_peers = base_config();
+        with_peers.managed_peers.push(ManagedPeerSpec {
+            node_id: "entry-1".to_owned(),
+            host: "debian@192.168.64.26".to_owned(),
+            platform: LiveLabPlatform::Linux,
+        });
+        let flagged = |mut config: Config| {
+            config.signer_endpoint_addr = Some("172.20.20.2".to_owned());
+            config.client_endpoint_addr = Some("172.20.10.2".to_owned());
+            config
+        };
+
+        for (config, hosts) in [
+            (&config, &hosts1),
+            (&config, &hosts2),
+            (&config, &hosts3),
+            (&with_peers, &hosts3),
+            (&flagged(config.clone()), &hosts2),
+            (&flagged(with_peers.clone()), &hosts3),
+        ] {
+            let modern =
+                build_mesh_peers(config, hosts, resolve, pubkey).expect("the modern mesh builds");
+            let reference = legacy(hosts).expect("the legacy mesh builds");
+            if config.signer_endpoint_addr.is_none() {
+                assert_eq!(
+                    managed_nodes_spec(&modern),
+                    reference,
+                    "flags absent: byte-identical to the pre-patch spec"
+                );
+            } else {
+                // Only the two overridden endpoint hosts may differ.
+                assert_eq!(
+                    managed_nodes_spec(&modern)
+                        .replace("172.20.20.2", "192.168.64.22")
+                        .replace("172.20.10.2", "192.168.64.24"),
+                    reference,
+                    "flags present: the override changes only the two endpoint hosts"
+                );
+            }
+        }
     }
 
     #[test]

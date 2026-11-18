@@ -861,6 +861,121 @@ mod tests {
         );
     }
 
+    /// The four-guest soak shape on top of the two-node base fixture: the
+    /// same exit/client pair plus entry-1 and aux-1, the aux node carrying
+    /// the post-reconcile (stale) BlindExit snapshot role. aux's node_id is
+    /// a prefix-distinct `aux-node-id` so NODES_SPEC segments are greppable.
+    fn make_four_node_ctx_with_stale_aux_snapshot() -> OrchestrationContext {
+        let mut ctx = make_two_node_ctx();
+        ctx.assignments.push(NodeRoleAssignment {
+            alias: "entry-1".to_owned(),
+            role: NodeRole::Entry,
+        });
+        ctx.assignments.push(NodeRoleAssignment {
+            alias: "aux-1".to_owned(),
+            role: NodeRole::BlindExit,
+        });
+        ctx.node_ids
+            .insert("entry-1".to_owned(), "entry-node-id-ent".to_owned());
+        ctx.node_ids
+            .insert("aux-1".to_owned(), "aux-node-id-aux".to_owned());
+        ctx.collected_pubkeys
+            .insert("entry-1".to_owned(), WireguardPublicKey("c".repeat(64)));
+        ctx.collected_pubkeys
+            .insert("aux-1".to_owned(), WireguardPublicKey("d".repeat(64)));
+        ctx.endpoints
+            .insert("entry-1".to_owned(), "10.0.0.3:51820".to_owned());
+        ctx.endpoints
+            .insert("aux-1".to_owned(), "10.0.0.4:51820".to_owned());
+        ctx.adapters.insert(
+            "entry-1".to_owned(),
+            Box::new(FakePlatformAdapter {
+                alias: "entry-1",
+                platform: VmGuestPlatform::Linux,
+            }),
+        );
+        ctx.adapters.insert(
+            "aux-1".to_owned(),
+            Box::new(FakePlatformAdapter {
+                alias: "aux-1",
+                platform: VmGuestPlatform::Linux,
+            }),
+        );
+        ctx
+    }
+
+    /// The caps segment for one node out of the minted NODES_SPEC.
+    fn caps_segment<'a>(env: &'a str, node_id: &str) -> &'a str {
+        let spec = env
+            .lines()
+            .find(|l| l.starts_with("NODES_SPEC="))
+            .expect("NODES_SPEC line");
+        spec.trim_start_matches("NODES_SPEC=")
+            .split(';')
+            .find(|segment| segment.starts_with(node_id))
+            .unwrap_or_else(|| panic!("no NODES_SPEC segment for {node_id}"))
+            .split('|')
+            .nth(3)
+            .expect("the segment carries a caps field")
+    }
+
+    /// The HIGH-1 mint regression, at the caps level: minting aux-1 from the
+    /// STALE blind_exit snapshot gives capabilities with NO `client` — the
+    /// daemon (holding role `client` after the soak) would refuse the
+    /// assignment ('assignment target intent lacks required local capability
+    /// client'). Minting from the LIVE-true aux role (what the v2 restore's
+    /// temporary override passes) carries `client` and no blind_exit, and
+    /// the other three nodes' caps must not move between the two states.
+    #[test]
+    fn minting_the_four_guest_aux_from_the_live_role_carries_client() {
+        let stale_ctx = make_four_node_ctx_with_stale_aux_snapshot();
+        let stale_env = build_bundle_env(&stale_ctx, &BundleKind::Assignment).unwrap();
+        let stale_caps = caps_segment(&stale_env, "aux-node-id-aux");
+        assert!(
+            stale_caps.split(',').all(|cap| cap != "client"),
+            "the stale blind_exit mint must lack client (the HIGH-1 refusal): {stale_caps}"
+        );
+        assert!(
+            stale_caps.split(',').any(|cap| cap == "blind_exit"),
+            "the stale mint must still be a blind_exit mint: {stale_caps}"
+        );
+        assert!(
+            stale_caps.split(',').any(|cap| cap == "exit_server"),
+            "the stale mint must carry exit_server: {stale_caps}"
+        );
+        // The v2 override in action: the same fleet, aux-1's role temporarily
+        // the RECORDED ORIGINAL (aux), the other roles untouched.
+        let mut live_ctx = make_four_node_ctx_with_stale_aux_snapshot();
+        for assignment in &mut live_ctx.assignments {
+            if assignment.alias == "aux-1" {
+                assignment.role = NodeRole::Aux;
+            }
+        }
+        let live_env = build_bundle_env(&live_ctx, &BundleKind::Assignment).unwrap();
+        let live_caps = caps_segment(&live_env, "aux-node-id-aux");
+        assert!(
+            live_caps.split(',').any(|cap| cap == "client"),
+            "the live-true mint must carry client (the daemon's live role): {live_caps}"
+        );
+        assert!(
+            live_caps.split(',').all(|cap| cap != "blind_exit"),
+            "an aux mint must not carry blind_exit: {live_caps}"
+        );
+        // The override is scoped to the one node: the other three segments
+        // are byte-identical between the two mints.
+        for node_id in [
+            "exit-node-id-abc",
+            "client-node-id-xyz",
+            "entry-node-id-ent",
+        ] {
+            assert_eq!(
+                caps_segment(&stale_env, node_id),
+                caps_segment(&live_env, node_id),
+                "{node_id} caps must not move with the aux override"
+            );
+        }
+    }
+
     // ── SRFLX_SPEC (cross-NAT, --lab-stun-servers) ─────────────────────────
 
     #[test]

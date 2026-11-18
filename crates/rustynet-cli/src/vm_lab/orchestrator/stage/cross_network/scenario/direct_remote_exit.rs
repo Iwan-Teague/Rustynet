@@ -346,10 +346,7 @@ fn provision(inputs: &ScenarioInputs<'_>, lab: &LabContext) -> Result<(), String
     let phase = "issuing signed direct remote-exit assignments";
     let issue_env = during(
         phase,
-        EnvFile::new()
-            .set("NODES_SPEC", &nodes)?
-            .set("ALLOW_SPEC", &allow)?
-            .set("ASSIGNMENTS_SPEC", &assignments),
+        provisioning::assignment_issue_env(&nodes, &allow, &assignments),
     )?;
     during(
         phase,
@@ -954,6 +951,63 @@ mod tests {
             exit_at < relay_at && relay_at < client_at,
             "enforcement order must be exit, relay, client \
              (exit {exit_at}, relay {relay_at}, client {client_at})"
+        );
+    }
+
+    /// Each spec must land under its OWN key: NODES_SPEC carries the node
+    /// rows (roles included), ASSIGNMENTS_SPEC only `node|exit` pairs.
+    /// MUTANT: a call site passes the three specs in the wrong order.
+    #[test]
+    fn direct_provision_lands_each_spec_under_its_own_key() {
+        let shared = direct_provision_runner(vec![("base64 -w 0".to_owned(), "QUFB".to_owned())]);
+        let inputs = provision_inputs(&shared, &shared, &shared);
+        let lab = provision_lab(Some("/home/relay/Rustynet"));
+
+        provision(&inputs, &lab).expect("a three-node direct provision must succeed");
+
+        let issued: Vec<String> = provisioning::test_support::decoded_writes(&shared)
+            .into_iter()
+            .filter(|text| text.contains("ASSIGNMENTS_SPEC="))
+            .collect();
+        assert!(!issued.is_empty(), "no assignment issuance env was written");
+        for env in &issued {
+            let nodes = env
+                .lines()
+                .find_map(|l| l.strip_prefix("NODES_SPEC=\""))
+                .expect("NODES_SPEC stated");
+            let assignments = env
+                .lines()
+                .find_map(|l| l.strip_prefix("ASSIGNMENTS_SPEC=\""))
+                .expect("ASSIGNMENTS_SPEC stated");
+            assert!(
+                nodes.contains("exit_server"),
+                "NODES_SPEC must carry the node rows with roles: {env}"
+            );
+            assert!(
+                !assignments.contains("exit_server") && assignments.contains('|'),
+                "ASSIGNMENTS_SPEC must carry only node|exit pairs: {env}"
+            );
+        }
+    }
+
+    /// katana-xnet-1563: the direct baseline (the stage's own provisioning and
+    /// the bracket's restore) issues assignments that outlive the refresh
+    /// unit's gate. The direct stages finished inside the 120 s the replaced
+    /// traversal bundle lived; the stage that restores through here must not
+    /// depend on that.
+    /// MUTANTS: the key dropped from the helper, the call site back on an
+    /// inline env without it.
+    #[test]
+    fn direct_provision_issues_assignments_that_outlive_the_refresh_gate() {
+        let shared = direct_provision_runner(vec![("base64 -w 0".to_owned(), "QUFB".to_owned())]);
+        let inputs = provision_inputs(&shared, &shared, &shared);
+        let lab = provision_lab(Some("/home/relay/Rustynet"));
+
+        provision(&inputs, &lab).expect("a three-node direct provision must succeed");
+
+        provisioning::test_support::assert_assignment_issue_outlives_refresh_gate(
+            &shared,
+            "direct baseline provision",
         );
     }
 

@@ -2458,6 +2458,26 @@ fn parse_command(args: &[String]) -> CliCommand {
 /// v2) so the two can never drift.
 const OPS_VERIFY_RELEASE_MANIFEST_USAGE_LINE: &str = "  ops verify-release-manifest --manifest <path> (--pinned-verifier-key-hex <hex> | --pinned-verifier-key-file <path>) [--artifacts-dir <dir>] [--require-artifact <filename>]...";
 
+/// `ops` verbs whose own arm reads bare tokens (a verb word or a positional
+/// path), not only `--flag [value]` pairs. `parse_ops_command` first runs the
+/// generic whole-slice `OptionParser::parse`, which rejects any token that
+/// does not start with `--`, so a verb on this list must be let past that
+/// tokenizer or its arm is unreachable: `vm-lab-nat-probe observe ...` died
+/// with "invalid option token: observe" and the guest NAT probe never ran on
+/// a real guest. Listing a verb only skips the generic rejection; each of
+/// these verbs re-validates its whole argv strictly in its own arm or module
+/// parser and fails closed. The match is EXACT (never a prefix such as
+/// `vm-lab-`). The guard test
+/// `ops_verbs_that_read_raw_args_are_exempt_from_the_generic_tokenizer`
+/// fails when a verb arm reads raw args and is neither listed here nor on its
+/// reviewed flag-only list.
+const OPS_VERBS_WITH_BARE_POSITIONALS: &[&str] = &[
+    "prepare-advisory-db",
+    "create-release-provenance",
+    "vm-lab-launch-on-host",
+    "vm-lab-nat-probe",
+];
+
 fn parse_ops_command(args: &[String]) -> Result<OpsCommand, String> {
     if args.is_empty() {
         return Err("ops subcommand is required".to_owned());
@@ -2490,8 +2510,9 @@ fn parse_ops_command(args: &[String]) -> Result<OpsCommand, String> {
             // vm-lab-launch-on-host re-parses its own flags from the slice before
             // `--` and forwards everything after verbatim, so the whole-slice parse
             // here (which rejects the bare positionals an orchestrator passthrough
-            // can contain) must not block it.
-            if subcommand == "prepare-advisory-db" || subcommand == "vm-lab-launch-on-host" {
+            // can contain) must not block it. The same holds for every verb on
+            // `OPS_VERBS_WITH_BARE_POSITIONALS`: its arm parses its own argv.
+            if OPS_VERBS_WITH_BARE_POSITIONALS.contains(&subcommand) {
                 OptionParser::empty()
             } else {
                 return Err(err);
@@ -2989,6 +3010,7 @@ fn parse_ops_command(args: &[String]) -> Result<OpsCommand, String> {
                     entry_status_line: parser.value("--entry-status-line"),
                     entry_status_uncaptured_reason: None,
                     evidence_notes: Vec::new(),
+                    nat_enforcement: None,
                 },
             })
         }
@@ -34433,6 +34455,436 @@ mod tests {
                 "a `--`-forwarded --help belongs to the inner command, got {command:?}"
             ),
             other => panic!("expected the launch to keep parsing, got {other:?}"),
+        }
+    }
+
+    // ---- bare-positional ops verbs vs the generic tokenizer (patch 1401) ----
+    //
+    // `parse_ops_command` runs the generic `OptionParser::parse` (every token
+    // must start with `--`) before its match. A verb whose own parser reads a
+    // bare token (`vm-lab-nat-probe observe`, `create-release-provenance
+    // <artifact> <track> <out>`) was unreachable: its arm never ran, and the
+    // guest NAT probe failed on a real guest with "invalid option token:
+    // observe". The module parser's own unit tests call it directly, which is
+    // why nothing saw it. These tests go through `parse_ops_command`, the
+    // real entry.
+
+    fn bare_verb_argv(parts: &[&str]) -> Vec<String> {
+        parts.iter().map(|part| (*part).to_owned()).collect()
+    }
+
+    #[cfg(feature = "vm-lab")]
+    fn nat_probe_addr(text: &str) -> std::net::SocketAddrV4 {
+        text.parse().expect("test address parses")
+    }
+
+    #[test]
+    #[cfg(feature = "vm-lab")]
+    fn ops_vm_lab_nat_probe_observe_parses_through_parse_ops_command() {
+        let tag = "0123456789abcdef0123456789abcdef";
+        let argv = bare_verb_argv(&[
+            "vm-lab-nat-probe",
+            "observe",
+            "--bind",
+            "172.20.10.250:38471",
+            "--bind",
+            "198.18.10.250:38471",
+            "--tag",
+            tag,
+            "--wait-ms",
+            "4000",
+            "--ready",
+            "/run/rn-natprobe-x.ready",
+            "--out",
+            "/run/rn-natprobe-x.out",
+        ]);
+        match super::parse_ops_command(&argv) {
+            Ok(OpsCommand::VmLabNatProbe { config }) => assert_eq!(
+                config,
+                super::ops_vm_lab_nat_probe::VmLabNatProbeConfig::Observe {
+                    binds: vec![
+                        nat_probe_addr("172.20.10.250:38471"),
+                        nat_probe_addr("198.18.10.250:38471"),
+                    ],
+                    tags: vec![tag.to_owned()],
+                    wait_ms: 4000,
+                    ready: Some(PathBuf::from("/run/rn-natprobe-x.ready")),
+                    out: Some(PathBuf::from("/run/rn-natprobe-x.out")),
+                }
+            ),
+            other => {
+                panic!("`ops vm-lab-nat-probe observe ...` must parse to the probe: {other:?}")
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "vm-lab")]
+    fn ops_vm_lab_nat_probe_send_parses_through_parse_ops_command() {
+        let tag = "0123456789abcdef0123456789abcdef";
+        let argv = bare_verb_argv(&[
+            "vm-lab-nat-probe",
+            "send",
+            "--bind",
+            "198.18.10.250:38480",
+            "--to",
+            "172.20.10.250:38471",
+            "--to",
+            "198.18.10.250:38471",
+            "--tag",
+            tag,
+        ]);
+        match super::parse_ops_command(&argv) {
+            Ok(OpsCommand::VmLabNatProbe { config }) => assert_eq!(
+                config,
+                super::ops_vm_lab_nat_probe::VmLabNatProbeConfig::Send {
+                    bind: nat_probe_addr("198.18.10.250:38480"),
+                    to: vec![
+                        nat_probe_addr("172.20.10.250:38471"),
+                        nat_probe_addr("198.18.10.250:38471"),
+                    ],
+                    tag: tag.to_owned(),
+                }
+            ),
+            other => panic!("`ops vm-lab-nat-probe send ...` must parse to the probe: {other:?}"),
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "vm-lab")]
+    fn ops_vm_lab_nat_probe_malformed_input_still_fails_closed_in_the_module_parser() {
+        // Letting the verb word past the generic tokenizer must not loosen
+        // anything: the module parser is still strict, and the error that
+        // comes back is ITS error (never the tokenizer's, which would mean the
+        // input did not even reach it).
+        let tag = "0123456789abcdef0123456789abcdef";
+        let bind = "172.20.10.250:38471";
+        for (case, argv, expected) in [
+            ("no verb at all", vec!["vm-lab-nat-probe"], "needs a verb"),
+            (
+                "an option where the verb belongs",
+                vec!["vm-lab-nat-probe", "--bind", bind],
+                "requires a value",
+            ),
+            (
+                "an unknown verb",
+                vec!["vm-lab-nat-probe", "listen", "--bind", bind],
+                "unknown ops vm-lab-nat-probe verb",
+            ),
+            (
+                "an unknown option",
+                vec![
+                    "vm-lab-nat-probe",
+                    "observe",
+                    "--bind",
+                    bind,
+                    "--tag",
+                    tag,
+                    "--wait-ms",
+                    "4000",
+                    "--frobnicate",
+                    "1",
+                ],
+                "unknown ops vm-lab-nat-probe option",
+            ),
+            (
+                "a bare token after the options",
+                vec![
+                    "vm-lab-nat-probe",
+                    "observe",
+                    "--bind",
+                    bind,
+                    "--tag",
+                    tag,
+                    "--wait-ms",
+                    "4000",
+                    "stray",
+                ],
+                "stray",
+            ),
+            (
+                "a bare token between the options",
+                vec![
+                    "vm-lab-nat-probe",
+                    "observe",
+                    "--bind",
+                    bind,
+                    "stray",
+                    "--tag",
+                    tag,
+                    "--wait-ms",
+                    "4000",
+                ],
+                "stray",
+            ),
+            (
+                "observe without --wait-ms",
+                vec!["vm-lab-nat-probe", "observe", "--bind", bind, "--tag", tag],
+                "observe needs --wait-ms",
+            ),
+            (
+                "observe with --to",
+                vec![
+                    "vm-lab-nat-probe",
+                    "observe",
+                    "--bind",
+                    bind,
+                    "--tag",
+                    tag,
+                    "--wait-ms",
+                    "4000",
+                    "--to",
+                    bind,
+                ],
+                "observe takes no --to",
+            ),
+            (
+                "send without --to",
+                vec!["vm-lab-nat-probe", "send", "--bind", bind, "--tag", tag],
+                "send needs 1..=16 --to",
+            ),
+            (
+                "send with --wait-ms",
+                vec![
+                    "vm-lab-nat-probe",
+                    "send",
+                    "--bind",
+                    bind,
+                    "--to",
+                    bind,
+                    "--tag",
+                    tag,
+                    "--wait-ms",
+                    "4000",
+                ],
+                "send takes no",
+            ),
+            (
+                "a relative ready path",
+                vec![
+                    "vm-lab-nat-probe",
+                    "observe",
+                    "--bind",
+                    bind,
+                    "--tag",
+                    tag,
+                    "--wait-ms",
+                    "4000",
+                    "--ready",
+                    "x.ready",
+                ],
+                "must be an absolute path",
+            ),
+            (
+                "an upper-case tag",
+                vec![
+                    "vm-lab-nat-probe",
+                    "observe",
+                    "--bind",
+                    bind,
+                    "--tag",
+                    "BAD",
+                    "--wait-ms",
+                    "4000",
+                ],
+                "may only hold",
+            ),
+        ] {
+            let err = super::parse_ops_command(&bare_verb_argv(&argv))
+                .expect_err(&format!("{case} must be refused"));
+            assert!(
+                !err.contains("invalid option token"),
+                "{case}: the input must reach the module parser, got the tokenizer error: {err}"
+            );
+            assert!(
+                err.contains(expected),
+                "{case}: expected the module parser's error containing {expected:?}, got {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn ops_generic_tokenizer_still_rejects_bare_tokens_for_every_other_verb() {
+        // The exemption is EXACT. A verb that is not on the list, a prefix of
+        // a listed verb, a longer name, and the rest of the `vm-lab-` family
+        // all still meet the generic tokenizer and still fail on the first
+        // bare token.
+        for (argv, bare) in [
+            (vec!["generate-release-sbom", "stray"], "stray"),
+            (
+                vec!["write-daemon-env", "stray", "--config-path", "/tmp/c"],
+                "stray",
+            ),
+            (vec!["no-such-verb", "stray"], "stray"),
+            (vec!["vm-lab-list", "observe"], "observe"),
+            (vec!["vm-lab-nat-probes", "observe"], "observe"),
+            (vec!["vm-lab-nat-probe-x", "observe"], "observe"),
+            (vec!["vm-lab-nat-prob", "observe"], "observe"),
+            (vec!["vm-lab-launch-on-host-x", "stray"], "stray"),
+            (vec!["prepare-advisory-db-x", "/tmp/db"], "/tmp/db"),
+            (vec!["create-release-provenance-x", "a", "beta", "b"], "a"),
+        ] {
+            let err = super::parse_ops_command(&bare_verb_argv(&argv))
+                .expect_err(&format!("{argv:?} must be refused by the tokenizer"));
+            assert_eq!(
+                err,
+                format!("invalid option token: {bare}"),
+                "{argv:?}: a verb off the exemption list must keep the generic tokenizer error"
+            );
+        }
+    }
+
+    #[test]
+    fn ops_create_release_provenance_positionals_parse_through_parse_ops_command() {
+        // Same defect class as the nat probe: three bare positionals the
+        // generic tokenizer rejected, so `phase5_gates` and
+        // `create_provenance` could never reach this arm.
+        let argv = bare_verb_argv(&[
+            "create-release-provenance",
+            "target/debug/rustynetd",
+            "beta",
+            "artifacts/release/rustynetd.provenance.json",
+        ]);
+        match super::parse_ops_command(&argv) {
+            Ok(OpsCommand::CreateReleaseProvenance { config }) => {
+                assert_eq!(
+                    config.artifact_path,
+                    PathBuf::from("target/debug/rustynetd")
+                );
+                assert_eq!(config.track, "beta");
+                assert_eq!(
+                    config.output_json,
+                    PathBuf::from("artifacts/release/rustynetd.provenance.json")
+                );
+            }
+            other => panic!("create-release-provenance must parse its positionals: {other:?}"),
+        }
+        // The arm stays strict: exactly three positionals.
+        for argv in [
+            vec!["create-release-provenance"],
+            vec!["create-release-provenance", "a", "beta"],
+            vec!["create-release-provenance", "a", "beta", "b", "extra"],
+        ] {
+            let err = super::parse_ops_command(&bare_verb_argv(&argv))
+                .expect_err(&format!("{argv:?} must be a usage error"));
+            assert!(
+                err.starts_with("usage: ops create-release-provenance"),
+                "{argv:?}: the arm's own usage error expected, got {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn ops_verbs_that_read_raw_args_are_exempt_from_the_generic_tokenizer() {
+        // The guard for the whole class. Read the verb arms of
+        // `parse_ops_command` and find every arm that reads the raw argument
+        // slice itself (an `args[N]` positional, `args.get(1..)`, `&args[1..]`
+        // handed to its own parser, or a loop over `args`) rather than only
+        // asking the tokenized `parser` or a `--flag` collector. Such an arm
+        // is unreachable unless its verb is on `OPS_VERBS_WITH_BARE_POSITIONALS`
+        // (the tokenizer would reject its bare tokens first) or on the
+        // reviewed flag-only list below (it only ever reads `--flags`, which
+        // the tokenizer accepts).
+        const FLAG_ONLY_RAW_ARG_VERBS: &[&str] = &[
+            // Reviewed 2026-11-18: each of the install-* verbs loops over its
+            // tokens and rejects any token that is not `--uninstall` or
+            // `--dry-run`; verify-release-manifest only looks for `--help`
+            // and reads everything else through the tokenized parser.
+            "install-systemd-relay",
+            "install-macos-relay",
+            "install-macos-anchor",
+            "install-systemd-exit",
+            "install-macos-exit",
+            "verify-release-manifest",
+        ];
+        let source = include_str!("main.rs");
+        let start = source
+            .find("\nfn parse_ops_command(")
+            .expect("parse_ops_command exists");
+        let end = start
+            + source[start..]
+                .find("\nfn parse_membership_command(")
+                .expect("the next function marks the end of parse_ops_command");
+        let function = &source[start..end];
+        let match_at = function
+            .find("\n    match subcommand {")
+            .expect("parse_ops_command matches on the subcommand");
+        // An arm starts at exactly eight spaces then a quote; its verb names
+        // are the quoted strings before the `=>`.
+        let mut arms: Vec<(Vec<String>, String)> = Vec::new();
+        for line in function[match_at..].lines() {
+            if line.starts_with("        \"") {
+                let head = line.split("=>").next().unwrap_or(line);
+                let verbs: Vec<String> = head
+                    .split('"')
+                    .enumerate()
+                    .filter(|(index, _)| index % 2 == 1)
+                    .map(|(_, verb)| verb.to_owned())
+                    .collect();
+                arms.push((verbs, String::new()));
+            }
+            if let Some((_, text)) = arms.last_mut() {
+                text.push_str(line);
+                text.push('\n');
+            }
+        }
+        assert!(
+            arms.len() > 100,
+            "the arm scan must find the whole verb table, found {} arms",
+            arms.len()
+        );
+        let reads_raw_args = |arm: &str| -> bool {
+            let code: String = arm
+                .lines()
+                .filter(|line| !line.trim_start().starts_with("//"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let mut compact: String = code.split_whitespace().collect();
+            // `--flag value` collectors ignore every other token, so a call
+            // to one is not a raw read.
+            for collector in [
+                "collect_repeated_option_values(&args[1..]",
+                "collect_repeated_option_values_allow_leading_dash(&args[1..]",
+                "collect_repeated_option_values(args.get(1..)",
+            ] {
+                compact = compact.replace(collector, "");
+            }
+            compact.contains("args[1..]")
+                || compact.contains("args.get(1..")
+                || (1..=9).any(|index| compact.contains(&format!("args[{index}]")))
+        };
+        let verbs_that_read_raw_args: Vec<&str> = arms
+            .iter()
+            .filter(|(_, text)| reads_raw_args(text))
+            .flat_map(|(verbs, _)| verbs.iter().map(String::as_str))
+            .collect();
+        for verb in &verbs_that_read_raw_args {
+            assert!(
+                super::OPS_VERBS_WITH_BARE_POSITIONALS.contains(verb)
+                    || FLAG_ONLY_RAW_ARG_VERBS.contains(verb),
+                "`ops {verb}` reads raw args in its arm but is not on \
+                 OPS_VERBS_WITH_BARE_POSITIONALS: the generic tokenizer rejects \
+                 its bare tokens before the arm runs. Add it there if it takes a \
+                 positional or verb word, or to the flag-only list if it only \
+                 reads `--flags`."
+            );
+        }
+        // Neither list may rot: every entry names a real arm that reads raw
+        // args, and no verb is on both.
+        for verb in super::OPS_VERBS_WITH_BARE_POSITIONALS
+            .iter()
+            .chain(FLAG_ONLY_RAW_ARG_VERBS)
+        {
+            assert!(
+                verbs_that_read_raw_args.contains(verb),
+                "`{verb}` is on an exemption list but has no verb arm that reads raw args"
+            );
+        }
+        for verb in super::OPS_VERBS_WITH_BARE_POSITIONALS {
+            assert!(
+                !FLAG_ONLY_RAW_ARG_VERBS.contains(verb),
+                "`{verb}` is on both lists"
+            );
         }
     }
 

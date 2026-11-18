@@ -527,6 +527,7 @@ pub(crate) fn execute_ops_install_systemd() -> Result<String, String> {
                 .map(String::as_str),
         ),
         selected_exit_endpoint.as_deref(),
+        wireguard_interface.as_str(),
     )?;
     if resolved_egress.interface.trim().is_empty() {
         return Err(
@@ -1915,14 +1916,23 @@ fn read_lab_transit_attestation_at(
 
 /// Egress interface for a selected exit endpoint, honoring the lab substrate
 /// attestation: when the route to the exit endpoint lands on the attested
-/// overlay interface, the underlay interface is what traffic must use.
+/// overlay interface, the underlay interface is what traffic must use. A
+/// route answer equal to the configured tunnel interface carries no
+/// information about the physical route — the running daemon's policy table
+/// captured the lookup — so with an attestation it swaps to the underlay for
+/// exactly the same reason; without one the answer is returned unchanged
+/// (fail closed: never a swap from an untrusted source).
 #[cfg(feature = "vm-lab")]
 fn resolve_endpoint_derived_egress(
     route_derived: &str,
     lab_transit: Option<&LabTransitAttestation>,
+    tunnel_interface: &str,
 ) -> String {
     match lab_transit {
-        Some(attestation) if attestation.overlay_interface == route_derived => {
+        Some(attestation)
+            if attestation.overlay_interface == route_derived
+                || route_derived == tunnel_interface =>
+        {
             attestation.underlay_interface.clone()
         }
         _ => route_derived.to_owned(),
@@ -1931,13 +1941,20 @@ fn resolve_endpoint_derived_egress(
 
 /// The egress interface the selected exit endpoint routes through. Without
 /// the lab feature this is exactly the route-derived interface; with it, the
-/// lab substrate attestation may substitute the underlay for the overlay (see
-/// [`resolve_endpoint_derived_egress`]).
-fn derive_endpoint_egress(endpoint: &str) -> Result<String, String> {
+/// lab substrate attestation may substitute the underlay for the overlay —
+/// or for a tunnel-captured route answer (see
+/// [`resolve_endpoint_derived_egress`]). `tunnel_interface` is the CONFIGURED
+/// tunnel name (`RUSTYNET_WG_INTERFACE`), never a hard-coded literal.
+fn derive_endpoint_egress(
+    endpoint: &str,
+    #[cfg(feature = "vm-lab")] tunnel_interface: &str,
+    #[cfg(not(feature = "vm-lab"))] _tunnel_interface: &str,
+) -> Result<String, String> {
     #[cfg(feature = "vm-lab")]
     {
         derive_endpoint_egress_with(
             endpoint,
+            tunnel_interface,
             &detect_egress_interface_for_endpoint,
             Path::new(LAB_SUBSTRATE_TRANSIT_PATH),
             0,
@@ -1955,6 +1972,7 @@ fn derive_endpoint_egress(endpoint: &str) -> Result<String, String> {
 #[cfg(feature = "vm-lab")]
 fn derive_endpoint_egress_with(
     endpoint: &str,
+    tunnel_interface: &str,
     detect: &dyn Fn(&str) -> Result<String, String>,
     attestation_path: &Path,
     required_uid: u32,
@@ -1964,6 +1982,7 @@ fn derive_endpoint_egress_with(
     Ok(resolve_endpoint_derived_egress(
         &route_derived,
         attestation.as_ref(),
+        tunnel_interface,
     ))
 }
 
@@ -1994,13 +2013,18 @@ fn resolve_egress_interface(
     existing_egress: Option<String>,
     existing_provenance: EgressPinProvenance,
     selected_exit_endpoint: Option<&str>,
+    tunnel_interface: &str,
 ) -> Result<ResolvedEgressInterface, String> {
+    // The seam keeps its `Fn(&str)` shape: the configured tunnel name is
+    // captured here so the endpoint-derived egress can recognise a
+    // tunnel-captured route answer without threading another parameter
+    // through every seam consumer.
     resolve_egress_interface_with(
         explicit_egress,
         existing_egress,
         existing_provenance,
         selected_exit_endpoint,
-        &derive_endpoint_egress,
+        &|endpoint| derive_endpoint_egress(endpoint, tunnel_interface),
     )
 }
 
@@ -3322,6 +3346,7 @@ mod tests {
             Some("rustynet-vx0".to_owned()),
             EgressPinProvenance::Derived,
             None,
+            "rustynet0",
         )
         .expect("explicit value should resolve");
         assert_eq!(
@@ -3340,9 +3365,14 @@ mod tests {
     #[test]
     fn an_inherited_egress_interface_carries_its_recorded_provenance_forward() {
         for provenance in [EgressPinProvenance::Derived, EgressPinProvenance::Operator] {
-            let resolved =
-                resolve_egress_interface(None, Some("rustynet-vx0".to_owned()), provenance, None)
-                    .expect("existing value should resolve");
+            let resolved = resolve_egress_interface(
+                None,
+                Some("rustynet-vx0".to_owned()),
+                provenance,
+                None,
+                "rustynet0",
+            )
+            .expect("existing value should resolve");
             assert_eq!(
                 resolved,
                 ResolvedEgressInterface {
@@ -3354,9 +3384,11 @@ mod tests {
         }
     }
 
-    /// The lab substrate attestation rewrites the endpoint-derived egress ONLY
-    /// when the route lands on the attested overlay interface; every other
-    /// route (and every no-attestation run) must resolve unchanged.
+    /// The lab substrate attestation rewrites the endpoint-derived egress
+    /// ONLY when the route lands on the attested overlay interface or was
+    /// captured by the tunnel's own policy table (the answer equals the
+    /// CONFIGURED tunnel interface); every other route — and every
+    /// no-attestation run — must resolve unchanged.
     #[cfg(feature = "vm-lab")]
     #[test]
     fn lab_transit_substitutes_underlay_only_for_the_attested_overlay() {
@@ -3365,20 +3397,61 @@ mod tests {
             underlay_interface: "mgmt0".to_owned(),
         };
         assert_eq!(
-            resolve_endpoint_derived_egress("rustynet-vx0", Some(&attestation)),
+            resolve_endpoint_derived_egress("rustynet-vx0", Some(&attestation), "rustynet0"),
             "mgmt0"
         );
+        // A tunnel-captured route answer (the lookup fell through to the
+        // daemon's policy table and answered `default dev rustynet0`) carries
+        // no information about the physical route: swap to the underlay.
         assert_eq!(
-            resolve_endpoint_derived_egress("rustynet-vxl", Some(&attestation)),
+            resolve_endpoint_derived_egress("rustynet0", Some(&attestation), "rustynet0"),
+            "mgmt0",
+            "a tunnel-captured answer with an attestation swaps to the underlay"
+        );
+        // Without an attestation the tunnel answer is NEVER swapped.
+        assert_eq!(
+            resolve_endpoint_derived_egress("rustynet0", None, "rustynet0"),
+            "rustynet0",
+            "a tunnel-captured answer without an attestation stays the tunnel name"
+        );
+        assert_eq!(
+            resolve_endpoint_derived_egress("rustynet-vxl", Some(&attestation), "rustynet0"),
             "rustynet-vxl"
         );
         assert_eq!(
-            resolve_endpoint_derived_egress("eth0", Some(&attestation)),
+            resolve_endpoint_derived_egress("eth0", Some(&attestation), "rustynet0"),
             "eth0"
         );
         assert_eq!(
-            resolve_endpoint_derived_egress("rustynet-vx0", None),
+            resolve_endpoint_derived_egress("rustynet-vx0", None, "rustynet0"),
             "rustynet-vx0"
+        );
+    }
+
+    /// The comparison is against the CONFIGURED tunnel name, never a
+    /// hard-coded literal: with `RUSTYNET_WG_INTERFACE=rn7` a lookup that
+    /// answers `rn7` swaps, while a lookup that answers `rustynet0` does not.
+    #[cfg(feature = "vm-lab")]
+    #[test]
+    fn tunnel_captured_lookup_swaps_only_against_the_configured_name() {
+        let attestation = LabTransitAttestation {
+            overlay_interface: "rustynet-vx0".to_owned(),
+            underlay_interface: "mgmt0".to_owned(),
+        };
+        assert_eq!(
+            resolve_endpoint_derived_egress("rn7", Some(&attestation), "rn7"),
+            "mgmt0",
+            "the configured custom tunnel name captures the lookup and swaps"
+        );
+        assert_eq!(
+            resolve_endpoint_derived_egress("rustynet0", Some(&attestation), "rn7"),
+            "rustynet0",
+            "the default tunnel name must not swap for a custom configuration"
+        );
+        // The attested overlay keeps swapping regardless of the tunnel config.
+        assert_eq!(
+            resolve_endpoint_derived_egress("rustynet-vx0", Some(&attestation), "rn7"),
+            "mgmt0"
         );
     }
 
@@ -3478,54 +3551,95 @@ mod tests {
         let overlay = |_: &str| Ok("rustynet-vx0".to_owned());
         let (path, uid) = scratch_attestation("glue", 0o644, GOOD_ATTESTATION);
         assert_eq!(
-            derive_endpoint_egress_with("100.64.0.1:51820", &overlay, &path, uid).unwrap(),
+            derive_endpoint_egress_with("100.64.0.1:51820", "rustynet0", &overlay, &path, uid)
+                .unwrap(),
             "mgmt0",
             "the attested underlay replaces the attested overlay"
         );
         // Route lands elsewhere: untouched.
         let nic = |_: &str| Ok("eth0".to_owned());
         assert_eq!(
-            derive_endpoint_egress_with("100.64.0.1:51820", &nic, &path, uid).unwrap(),
+            derive_endpoint_egress_with("100.64.0.1:51820", "rustynet0", &nic, &path, uid).unwrap(),
             "eth0"
+        );
+        // A detector answering the CONFIGURED tunnel name swaps to the
+        // underlay — and so does a detector answering a custom-configured
+        // name, while any other answer keeps a non-swap.
+        let tunneled = |_: &str| Ok("rustynet0".to_owned());
+        assert_eq!(
+            derive_endpoint_egress_with("100.64.0.1:51820", "rustynet0", &tunneled, &path, uid)
+                .unwrap(),
+            "mgmt0",
+            "a tunnel-captured answer is replaced by the attested underlay"
+        );
+        let custom = |_: &str| Ok("rn7".to_owned());
+        assert_eq!(
+            derive_endpoint_egress_with("e", "rn7", &custom, &path, uid).unwrap(),
+            "mgmt0",
+            "a custom-configured tunnel name is honoured through the real file"
         );
         // A route-detection failure propagates untouched.
         let failing = |_: &str| Err("no route".to_owned());
         assert_eq!(
-            derive_endpoint_egress_with("100.64.0.1:51820", &failing, &path, uid).unwrap_err(),
+            derive_endpoint_egress_with("100.64.0.1:51820", "rustynet0", &failing, &path, uid)
+                .unwrap_err(),
             "no route"
         );
         // Untrustworthy or absent attestations never substitute: wrong owner,
-        // group/other-writable, a symlink, a directory, a missing file.
+        // group/other-writable, a symlink, a directory, a missing file. The
+        // tunnel answer stays the tunnel name in every one of those cases
+        // (fail closed: never a swap from an untrusted file).
         assert_eq!(
-            derive_endpoint_egress_with("e", &overlay, &path, uid.wrapping_add(1)).unwrap(),
+            derive_endpoint_egress_with("e", "rustynet0", &overlay, &path, uid.wrapping_add(1))
+                .unwrap(),
             "rustynet-vx0",
             "wrong owner"
         );
         let (loose, loose_uid) = scratch_attestation("glue-loose", 0o664, GOOD_ATTESTATION);
         assert_eq!(
-            derive_endpoint_egress_with("e", &overlay, &loose, loose_uid).unwrap(),
+            derive_endpoint_egress_with("e", "rustynet0", &overlay, &loose, loose_uid).unwrap(),
             "rustynet-vx0",
             "group-writable"
+        );
+        assert_eq!(
+            derive_endpoint_egress_with("e", "rustynet0", &tunneled, &loose, loose_uid).unwrap(),
+            "rustynet0",
+            "group-writable file never swaps a tunnel answer"
         );
         let link = path.with_file_name("link");
         std::os::unix::fs::symlink(&path, &link).unwrap();
         assert_eq!(
-            derive_endpoint_egress_with("e", &overlay, &link, uid).unwrap(),
+            derive_endpoint_egress_with("e", "rustynet0", &overlay, &link, uid).unwrap(),
             "rustynet-vx0",
             "symlink"
         );
+        assert_eq!(
+            derive_endpoint_egress_with("e", "rustynet0", &tunneled, &link, uid).unwrap(),
+            "rustynet0",
+            "symlink never swaps a tunnel answer"
+        );
         let missing = path.with_file_name("nope");
         assert_eq!(
-            derive_endpoint_egress_with("e", &overlay, &missing, uid).unwrap(),
+            derive_endpoint_egress_with("e", "rustynet0", &overlay, &missing, uid).unwrap(),
             "rustynet-vx0",
             "absent"
+        );
+        assert_eq!(
+            derive_endpoint_egress_with("e", "rustynet0", &tunneled, &missing, uid).unwrap(),
+            "rustynet0",
+            "absent attestation never swaps a tunnel answer"
         );
         assert!(read_lab_transit_attestation_at(path.parent().unwrap(), uid).is_none());
         let (bad, bad_uid) = scratch_attestation("glue-bad", 0o644, "version=2\n");
         assert_eq!(
-            derive_endpoint_egress_with("e", &overlay, &bad, bad_uid).unwrap(),
+            derive_endpoint_egress_with("e", "rustynet0", &overlay, &bad, bad_uid).unwrap(),
             "rustynet-vx0",
             "unparseable"
+        );
+        assert_eq!(
+            derive_endpoint_egress_with("e", "rustynet0", &tunneled, &bad, bad_uid).unwrap(),
+            "rustynet0",
+            "unparseable attestation never swaps a tunnel answer"
         );
     }
 
@@ -3537,7 +3651,13 @@ mod tests {
     fn explicit_egress_is_compared_against_the_substituted_interface() {
         let (path, uid) = scratch_attestation("explicit", 0o644, GOOD_ATTESTATION);
         let derive = |endpoint: &str| {
-            derive_endpoint_egress_with(endpoint, &|_| Ok("rustynet-vx0".to_owned()), &path, uid)
+            derive_endpoint_egress_with(
+                endpoint,
+                "rustynet0",
+                &|_| Ok("rustynet-vx0".to_owned()),
+                &path,
+                uid,
+            )
         };
         let ok = resolve_egress_interface_with(
             Some("mgmt0".to_owned()),
@@ -3570,6 +3690,170 @@ mod tests {
         .unwrap();
         assert_eq!(derived.interface, "mgmt0");
         assert_eq!(derived.provenance, EgressPinProvenance::Derived);
+    }
+
+    /// End to end through a real attestation file with the route detector
+    /// answering the CONFIGURED tunnel name: the explicit-vs-derived
+    /// comparison keeps its exact behaviour, but against the SUBSTITUTED
+    /// underlay — an operator pin naming the raw tunnel answer is refused,
+    /// and a differing explicit egress errors exactly as before.
+    #[cfg(feature = "vm-lab")]
+    #[test]
+    fn explicit_egress_is_compared_against_the_tunnel_substituted_interface() {
+        let (path, uid) = scratch_attestation("explicit-tunnel", 0o644, GOOD_ATTESTATION);
+        let derive = |endpoint: &str| {
+            derive_endpoint_egress_with(
+                endpoint,
+                "rustynet0",
+                &|_| Ok("rustynet0".to_owned()),
+                &path,
+                uid,
+            )
+        };
+        // The underlay (the substituted value) is accepted as operator config.
+        let ok = resolve_egress_interface_with(
+            Some("mgmt0".to_owned()),
+            None,
+            EgressPinProvenance::Derived,
+            Some("100.64.0.1:51820"),
+            &derive,
+        )
+        .unwrap();
+        assert_eq!(ok.interface, "mgmt0");
+        assert_eq!(ok.provenance, EgressPinProvenance::Operator);
+        assert!(!ok.inherited);
+        // The raw tunnel answer is NOT accepted: the pin would steer traffic
+        // into the tunnel, so it must be refused with the established text.
+        let err = resolve_egress_interface_with(
+            Some("rustynet0".to_owned()),
+            None,
+            EgressPinProvenance::Derived,
+            Some("100.64.0.1:51820"),
+            &derive,
+        )
+        .unwrap_err();
+        assert_eq!(
+            err,
+            "explicit egress interface rustynet0 does not route to selected exit endpoint \
+             100.64.0.1:51820; expected mgmt0"
+        );
+        // An explicit value differing from the substituted interface errors
+        // exactly as before.
+        let err = resolve_egress_interface_with(
+            Some("wlan0".to_owned()),
+            None,
+            EgressPinProvenance::Derived,
+            Some("100.64.0.1:51820"),
+            &derive,
+        )
+        .unwrap_err();
+        assert_eq!(
+            err,
+            "explicit egress interface wlan0 does not route to selected exit endpoint \
+             100.64.0.1:51820; expected mgmt0"
+        );
+        // No explicit value: the substituted interface is recorded as derived.
+        let derived = resolve_egress_interface_with(
+            None,
+            None,
+            EgressPinProvenance::Derived,
+            Some("100.64.0.1:51820"),
+            &derive,
+        )
+        .unwrap();
+        assert_eq!(derived.interface, "mgmt0");
+        assert_eq!(derived.provenance, EgressPinProvenance::Derived);
+    }
+
+    /// The production egress derivation must compare a tunnel-captured route
+    /// answer against the CONFIGURED tunnel interface name, never a
+    /// hard-coded literal. The derivation runs real `ip` commands and the
+    /// attestation lives at a root-owned path, so the wiring cannot be
+    /// exercised behaviourally in-process; this file's established
+    /// source-pin convention (see
+    /// `install_systemd_source_pins_credentials_workspace_provisioning`)
+    /// pins both the forwarding closure and the call site that hands the
+    /// configured name in.
+    #[test]
+    fn install_systemd_source_pins_configured_tunnel_name_in_egress_derivation() {
+        let source = include_str!("ops_install_systemd.rs");
+        // The fragments are assembled with concat! so this assertion's own
+        // source text does not satisfy contains(): the pin must reflect the
+        // production occurrences only.
+        let forward_fragment = concat!(
+            "&|endpoint| derive_endpoint_egress(endpoint, ",
+            "tunnel_interface)"
+        );
+        assert!(
+            source.contains(forward_fragment),
+            "resolve_egress_interface must forward the configured tunnel interface name \
+             into derive_endpoint_egress (tunnel-captured route answers may swap only \
+             against the configured RUSTYNET_WG_INTERFACE value)"
+        );
+        let call_site_fragment = concat!("wireguard_interface", ".as_str(),");
+        assert!(
+            source.contains(call_site_fragment),
+            "the install call site must pass the configured RUSTYNET_WG_INTERFACE value \
+             into resolve_egress_interface"
+        );
+    }
+
+    /// The tunnel comparison is an exact, case-sensitive, whole-name match
+    /// and an empty configured name matches nothing: near-miss lookups and an
+    /// empty name must never swap to the underlay.
+    #[cfg(feature = "vm-lab")]
+    #[test]
+    fn tunnel_capture_is_an_exact_name_match_only() {
+        let attestation = LabTransitAttestation {
+            overlay_interface: "rustynet-vx0".to_owned(),
+            underlay_interface: "mgmt0".to_owned(),
+        };
+        for (lookup, tunnel) in [
+            ("RUSTYNET0", "rustynet0"),
+            ("rustynet0", "RUSTYNET0"),
+            ("rustynet01", "rustynet0"),
+            ("rustynet0-bak", "rustynet0"),
+            ("rn70", "rn7"),
+            ("eth0", ""),
+            ("rustynet0", ""),
+            ("", "rustynet0"),
+        ] {
+            assert_eq!(
+                resolve_endpoint_derived_egress(lookup, Some(&attestation), tunnel),
+                lookup,
+                "lookup {lookup:?} with configured tunnel {tunnel:?} must not swap"
+            );
+        }
+    }
+
+    /// Text pin on the production wiring with comments stripped, so a
+    /// trailing comment cannot keep a pin satisfied while the code passes
+    /// something else: the install call site hands the configured
+    /// RUSTYNET_WG_INTERFACE binding to `resolve_egress_interface`, and the
+    /// lab derivation reads the attestation as root (uid 0).
+    #[test]
+    fn production_egress_wiring_is_pinned_without_comments() {
+        let source = include_str!("ops_install_systemd.rs");
+        let production = source
+            .split_once("\n#[cfg(test)]\nmod tests {")
+            .expect("test module marker must exist")
+            .0;
+        let compact: String = production
+            .lines()
+            .map(|line| line.split("//").next().unwrap_or(""))
+            .flat_map(|line| line.split_whitespace())
+            .collect();
+        assert!(
+            compact.contains(concat!(
+                "selected_exit_endpoint.as_deref(),",
+                "wireguard_interface.as_str(),)?;"
+            )),
+            "the install call site must pass the configured tunnel name as the last argument"
+        );
+        assert!(
+            compact.contains(concat!("Path::new(LAB_SUBSTRATE_TRANSIT_PATH),", "0,)")),
+            "the production lab derivation must require a root-owned attestation (uid 0)"
+        );
     }
 
     /// The installer must never ignore an attestation the daemon accepts: a

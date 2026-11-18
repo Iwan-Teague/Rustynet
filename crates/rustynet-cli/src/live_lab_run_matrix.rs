@@ -1948,6 +1948,15 @@ fn parse_role_snapshot_reconciled_line(line: &str) -> Option<(String, PromotedRo
     ))
 }
 
+/// Test seam for the LAN-toggle stage's tests: what the stage WRITES must be
+/// what this STRICT reader accepts (alias, from, to).
+#[cfg(test)]
+pub(crate) fn role_snapshot_reconciled_evidence_for_test(
+    line: &str,
+) -> Option<(String, String, String)> {
+    parse_role_snapshot_reconciled_line(line).map(|(alias, role)| (alias, role.from, role.to))
+}
+
 /// Read the documented aux/extra -> blind_exit promotions from the LAN-toggle
 /// stage log, keyed by node alias. A missing or unreadable log yields an
 /// empty map (fail closed: no evidence, no tolerance).
@@ -5091,6 +5100,35 @@ mod tests {
                 &promoted
             )
             .is_err()
+        );
+    }
+
+    #[test]
+    /// STRICTNESS PIN (review mutant m13): an unknown key must REJECT the
+    /// whole line, never be silently skipped — a forged `extra=` look-alike
+    /// must not parse as valid promotion evidence. The blanket
+    /// `_ => return None` arm is what makes the reader strict; this test is
+    /// the only witness for it.
+    fn promotion_reader_rejects_unknown_keys_in_a_reconciled_line() {
+        let prefix = crate::vm_lab::orchestrator::stage::live_lan_toggle_validation::
+            ROLE_SNAPSHOT_RECONCILED_LINE_PREFIX;
+        assert!(
+            super::parse_role_snapshot_reconciled_line(&format!(
+                "{prefix} alias=n1 from=aux to=blind_exit extra=1"
+            ))
+            .is_none(),
+            "an unknown key must reject the whole line"
+        );
+        assert!(
+            super::parse_role_snapshot_reconciled_line(&format!("{prefix} junk=1")).is_none(),
+            "a line with only unknown keys must be rejected"
+        );
+        assert!(
+            super::parse_role_snapshot_reconciled_line(&format!(
+                "{prefix} alias=n1 alias=n2 from=aux to=blind_exit"
+            ))
+            .is_none(),
+            "a duplicate key must still reject the whole line"
         );
     }
 

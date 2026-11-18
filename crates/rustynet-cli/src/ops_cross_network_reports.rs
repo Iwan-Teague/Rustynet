@@ -278,6 +278,12 @@ pub struct GenerateCrossNetworkRemoteExitReportConfig {
     /// report as an `evidence_notes` array. Never consulted by any verdict
     /// or schema gate; omitted while empty.
     pub evidence_notes: Vec<String>,
+    /// The collected and judged NAT enforcement witness, recorded as
+    /// `network_context.nat_enforcement`. Only the NAT bracket supplies it.
+    /// The generator records what it is given and judges nothing itself: a
+    /// `pass` report under a NAT label is validated against it by
+    /// `nat_witness_problems` (a label without a witness proves nothing).
+    pub nat_enforcement: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2562,6 +2568,24 @@ fn discover_matrix_records(
 /// A cell is filled only by a JUDGED record whose report passed: a record whose
 /// report failed the validator or the NAT witness judge, or whose status is not
 /// pass, never counts, whatever the caller does with the loader's errors.
+/// The NAT profile that needs no NAT: every suite is required under it.
+const MATRIX_BASELINE_PROFILE: &str = "baseline_lan";
+
+/// Whether the matrix must hold a judged pass for this (suite, NAT profile)
+/// cell. `baseline_lan` always; any other profile only where the judge defines a
+/// pass shape for the suite (`nat_path_expectation` answers a direct or a
+/// relayed path, see `nat_expectation_defines_a_pass`). A cell the judge does not
+/// define has no claim a report could prove, so demanding a pass for it can only
+/// fail; it is not demanded, and it is not counted as proven either.
+///
+/// The one place the matrix reads which cells exist. It carries no table of its
+/// own: the table is the judge's.
+fn matrix_cell_required(suite: &str, profile: &str) -> bool {
+    profile == MATRIX_BASELINE_PROFILE
+        || crate::ops_cross_network_nat_witness::nat_path_expectation(suite, profile)
+            .is_some_and(crate::ops_cross_network_nat_witness::nat_expectation_defines_a_pass)
+}
+
 fn validate_matrix(records: &[ReportRecord], required_nat_profiles: &[String]) -> Vec<String> {
     let mut errors = Vec::new();
     if required_nat_profiles.is_empty() {
@@ -2569,17 +2593,42 @@ fn validate_matrix(records: &[ReportRecord], required_nat_profiles: &[String]) -
         return errors;
     }
 
+    // A profile with no required cell in any suite would demand nothing, and a
+    // matrix that demands nothing proves nothing: a typo, or a profile the judge
+    // defines no claim for, must fail here, not pass empty.
+    for profile in required_nat_profiles {
+        if !REPORT_SPECS
+            .iter()
+            .any(|spec| matrix_cell_required(spec.suite, profile))
+        {
+            errors.push(format!(
+                "required NAT profile `{profile}` has no cell with a defined pass shape in any suite, so the matrix cannot prove it"
+            ));
+        }
+    }
+
     for spec in REPORT_SPECS {
         for profile in required_nat_profiles {
-            let found = records.iter().any(|record| {
-                record.judged
-                    && record.status == CHECK_PASS
-                    && record.suite == spec.suite
-                    && record.nat_profile == *profile
-            });
-            if !found {
+            let in_cell = |record: &&ReportRecord| {
+                record.suite == spec.suite && record.nat_profile == *profile
+            };
+            let found = records
+                .iter()
+                .filter(in_cell)
+                .any(|record| record.judged && record.status == CHECK_PASS);
+            if matrix_cell_required(spec.suite, profile) {
+                if !found {
+                    errors.push(format!(
+                        "missing matrix evidence: suite={} nat_profile={}",
+                        spec.suite, profile
+                    ));
+                }
+            } else if !found && records.iter().any(|record| in_cell(&record)) {
+                // Absence is tolerated for a cell the judge does not define; a
+                // record that is present is not: it must be a judged pass like
+                // any other, whatever the caller does with the loader's errors.
                 errors.push(format!(
-                    "missing matrix evidence: suite={} nat_profile={}",
+                    "matrix record for a cell with no defined pass shape is not a judged pass: suite={} nat_profile={}",
                     spec.suite, profile
                 ));
             }
@@ -2785,6 +2834,9 @@ pub fn execute_ops_generate_cross_network_remote_exit_report(
             "impairment_profile".to_owned(),
             Value::String(config.impairment_profile.trim().to_owned()),
         );
+    }
+    if let Some(witness) = config.nat_enforcement {
+        network_context.insert("nat_enforcement".to_owned(), witness);
     }
 
     let mut source_artifact_inputs = Vec::with_capacity(config.source_artifacts.len());
@@ -3552,6 +3604,112 @@ mod tests {
         }
     }
 
+    /// The report a composed baseline writes inside a NAT bracket carries a
+    /// reserved label that claims no NAT profile: it is valid only for the two
+    /// baselines a stage composes and only without a witness, and every other
+    /// report still has to carry a judged witness under its NAT label.
+    #[test]
+    fn validate_report_payload_takes_the_bracket_child_label_only_without_a_witness_and_only_for_its_suites()
+     {
+        use crate::ops_cross_network_nat_witness::{NAT_LABEL_BRACKET_CHILD, tests::good};
+        let temp_dir = TempDir::create().expect("temp dir");
+        let now = Some(unix_now());
+        for spec in REPORT_SPECS {
+            let report_path = temp_dir.path().join(spec.filename);
+            let mut payload =
+                report_payload_for_test(spec, temp_dir.path(), CHECK_PASS).expect("test payload");
+            payload["network_context"]["nat_profile"] = json!(NAT_LABEL_BRACKET_CHILD);
+            let composable = matches!(
+                spec.suite,
+                "cross_network_direct_remote_exit" | "cross_network_relay_remote_exit"
+            );
+            let errors = validate_report_payload(&report_path, &payload, Some(60), now);
+            assert_eq!(errors.is_empty(), composable, "{}: {errors:?}", spec.suite);
+            if composable {
+                // A witness cannot ride on the label, however good: that would
+                // be a NAT claim, and a NAT claim is judged under a profile.
+                payload["network_context"]["nat_enforcement"] = good("full_cone");
+                let errors = validate_report_payload(&report_path, &payload, Some(60), now);
+                assert!(
+                    errors.iter().any(|entry| entry.contains("must not carry")),
+                    "{}: {errors:?}",
+                    spec.suite
+                );
+            }
+            // The outer report of the same suite under a NAT label without a
+            // witness is still refused, composable or not.
+            let mut outer =
+                report_payload_for_test(spec, temp_dir.path(), CHECK_PASS).expect("test payload");
+            outer["network_context"]["nat_profile"] = json!("full_cone");
+            let errors = validate_report_payload(&report_path, &outer, Some(60), now);
+            assert!(
+                errors.iter().any(|entry| entry.contains("nat_profile")),
+                "{}: {errors:?}",
+                spec.suite
+            );
+        }
+    }
+
+    /// The child report sits in the same evidence directory as the stage's
+    /// own report, and the matrix loader reads every report it finds there.
+    /// The child must load as a valid record that fills no cell, and the
+    /// label cannot be demanded as a profile.
+    #[test]
+    fn the_bracket_child_label_fills_no_matrix_cell_and_cannot_be_required() {
+        use crate::ops_cross_network_nat_witness::NAT_LABEL_BRACKET_CHILD;
+        let temp_dir = TempDir::create().expect("temp dir");
+        let spec =
+            report_spec_by_suite("cross_network_direct_remote_exit").expect("direct spec exists");
+        let mut payload =
+            report_payload_for_test(spec, temp_dir.path(), CHECK_PASS).expect("test payload");
+        payload["network_context"]["nat_profile"] = json!(NAT_LABEL_BRACKET_CHILD);
+        let path = temp_dir.path().join(spec.filename);
+        fs::write(
+            &path,
+            serde_json::to_string_pretty(&payload).expect("render"),
+        )
+        .expect("write report");
+        let (records, loader_errors) = discover_matrix_records(&[path], 60, None);
+        assert_eq!(
+            loader_errors,
+            Vec::<String>::new(),
+            "the child is a valid record"
+        );
+        assert_eq!(records.len(), 1);
+        for profile in ["baseline_lan", "full_cone", "port_restricted_cone"] {
+            let errors = validate_matrix(&records, &[profile.to_owned()]);
+            assert!(
+                errors.iter().any(|entry| entry.contains(&format!(
+                    "missing matrix evidence: suite=cross_network_direct_remote_exit nat_profile={profile}"
+                ))),
+                "{profile}: the child filled the cell: {errors:?}"
+            );
+        }
+        let errors = validate_matrix(&records, &[NAT_LABEL_BRACKET_CHILD.to_owned()]);
+        assert!(
+            errors
+                .iter()
+                .any(|entry| entry.contains("has no cell with a defined pass shape")),
+            "{errors:?}"
+        );
+    }
+
+    /// The reserved label names no NAT profile: the profile parser refuses
+    /// it, so it can never be demanded as a required profile (a survivor of
+    /// mutant M15 of the glm-xrev-natcones-20261118 review, which added it to
+    /// KNOWN_NAT_PROFILES). The parser lives in the vm-lab modules, so the test
+    /// exists only in builds with that feature: the default-feature bin test
+    /// target has no `crate::vm_lab` (the landing gate compiles it that way).
+    #[cfg(feature = "vm-lab")]
+    #[test]
+    fn the_bracket_child_label_is_not_a_parseable_nat_profile() {
+        use crate::ops_cross_network_nat_witness::NAT_LABEL_BRACKET_CHILD;
+        use crate::vm_lab::orchestrator::stage::cross_network::substrate::NatProfileId;
+        let err = NatProfileId::parse(NAT_LABEL_BRACKET_CHILD)
+            .expect_err("the reserved label is not a NAT profile");
+        assert!(err.contains("unknown NAT profile"), "{err}");
+    }
+
     #[test]
     fn validate_report_payload_accepts_a_nat_label_only_with_its_judged_witness() {
         use crate::ops_cross_network_nat_witness::tests::good;
@@ -3719,6 +3877,487 @@ mod tests {
                 .iter()
                 .any(|entry| entry.contains("one witness cannot fill two matrix cells")),
             "{errors:?}"
+        );
+    }
+
+    // ---- Which matrix cells are demanded -------------------------------------
+    //
+    // The matrix demands exactly the cells the judge defines (dossier 9.4):
+    // `baseline_lan` for every suite, and under a NAT profile only the suites
+    // whose claim has a pass shape there. The expectations below are written out
+    // by hand so a change of the judge's table or of this rule shows up here;
+    // `the_matrix_reads_the_judge_table_and_keeps_no_table_of_its_own` ties them
+    // to `nat_path_expectation`.
+
+    const SUITE_DIRECT: &str = "cross_network_direct_remote_exit";
+    const SUITE_RELAY: &str = "cross_network_relay_remote_exit";
+    const SUITE_FAILBACK: &str = "cross_network_failback_roaming";
+    const SUITE_ADVERSARIAL: &str = "cross_network_traversal_adversarial";
+    const SUITE_DNS: &str = "cross_network_remote_exit_dns";
+    const SUITE_SOAK: &str = "cross_network_remote_exit_soak";
+
+    /// The suites the matrix demands under a profile, by hand.
+    fn demanded_suites(profile: &str) -> Vec<&'static str> {
+        match profile {
+            "baseline_lan" => vec![
+                SUITE_DIRECT,
+                SUITE_RELAY,
+                SUITE_FAILBACK,
+                SUITE_ADVERSARIAL,
+                SUITE_DNS,
+                SUITE_SOAK,
+            ],
+            "full_cone" | "port_restricted_cone" => {
+                vec![SUITE_DIRECT, SUITE_ADVERSARIAL, SUITE_DNS, SUITE_SOAK]
+            }
+            "symmetric" => vec![SUITE_RELAY],
+            _ => Vec::new(),
+        }
+    }
+
+    fn matrix_record(
+        suite: &str,
+        profile: &str,
+        status: &str,
+        judged: bool,
+        nonce: Option<&str>,
+    ) -> ReportRecord {
+        ReportRecord {
+            path: PathBuf::from(format!("{suite}.{profile}.json")),
+            suite: suite.to_owned(),
+            nat_profile: profile.to_owned(),
+            impairment_profile: "none".to_owned(),
+            status: status.to_owned(),
+            nat_run_nonce: nonce.map(str::to_owned),
+            judged,
+        }
+    }
+
+    fn passing(suite: &str, profile: &str) -> ReportRecord {
+        matrix_record(suite, profile, CHECK_PASS, true, None)
+    }
+
+    fn profiles_of(names: &[&str]) -> Vec<String> {
+        names.iter().map(|name| (*name).to_owned()).collect()
+    }
+
+    fn missing(suite: &str, profile: &str) -> String {
+        format!("missing matrix evidence: suite={suite} nat_profile={profile}")
+    }
+
+    /// `validate_matrix` as it was before the matrix demanded exactly the
+    /// defined cells, verbatim, for the differential tests below.
+    fn legacy_validate_matrix(
+        records: &[ReportRecord],
+        required_nat_profiles: &[String],
+    ) -> Vec<String> {
+        let mut errors = Vec::new();
+        if required_nat_profiles.is_empty() {
+            errors.push("required_nat_profiles must not be empty".to_owned());
+            return errors;
+        }
+
+        for spec in REPORT_SPECS {
+            for profile in required_nat_profiles {
+                let found = records.iter().any(|record| {
+                    record.judged
+                        && record.status == CHECK_PASS
+                        && record.suite == spec.suite
+                        && record.nat_profile == *profile
+                });
+                if !found {
+                    errors.push(format!(
+                        "missing matrix evidence: suite={} nat_profile={}",
+                        spec.suite, profile
+                    ));
+                }
+            }
+        }
+
+        let mut seen_nonces = HashSet::new();
+        for record in records {
+            if let Some(nonce) = record.nat_run_nonce.as_deref()
+                && !seen_nonces.insert(nonce)
+            {
+                errors.push(format!(
+                    "{}: NAT witness run_nonce is also carried by another report; one witness cannot fill two matrix cells",
+                    record.path.display()
+                ));
+            }
+        }
+
+        errors
+    }
+
+    /// Every (suite, profile) pair against the hand-written table: 15 of the 30
+    /// cells under the five known profiles are demanded, and an unknown profile
+    /// name demands nothing.
+    #[test]
+    fn the_matrix_demands_exactly_the_defined_cells() {
+        let suites: Vec<&str> = REPORT_SPECS.iter().map(|spec| spec.suite).collect();
+        assert_eq!(
+            suites,
+            vec![
+                SUITE_DIRECT,
+                SUITE_RELAY,
+                SUITE_FAILBACK,
+                SUITE_ADVERSARIAL,
+                SUITE_DNS,
+                SUITE_SOAK
+            ],
+            "a suite was added or removed: write its cells into `demanded_suites`"
+        );
+        let mut demanded = 0;
+        for profile in [
+            "baseline_lan",
+            "full_cone",
+            "port_restricted_cone",
+            "symmetric",
+            "double_nat_cgnat",
+            "no_such_nat_profile",
+        ] {
+            let expected = demanded_suites(profile);
+            for suite in &suites {
+                let want = expected.contains(suite);
+                assert_eq!(
+                    matrix_cell_required(suite, profile),
+                    want,
+                    "{suite} x {profile}"
+                );
+                demanded += usize::from(want);
+            }
+        }
+        assert_eq!(demanded, 6 + 4 + 4 + 1, "fifteen cells are demanded");
+    }
+
+    /// The rule is the judge's table and nothing else: a non-baseline cell is
+    /// demanded exactly when `nat_path_expectation` answers a direct or a relayed
+    /// path, and `NoPath` and no answer are not cells.
+    #[test]
+    fn the_matrix_reads_the_judge_table_and_keeps_no_table_of_its_own() {
+        use crate::ops_cross_network_nat_witness::{NatPathExpectation, nat_path_expectation};
+        for spec in REPORT_SPECS {
+            for profile in [
+                "full_cone",
+                "port_restricted_cone",
+                "symmetric",
+                "double_nat_cgnat",
+            ] {
+                let defined = matches!(
+                    nat_path_expectation(spec.suite, profile),
+                    Some(NatPathExpectation::Direct | NatPathExpectation::Relay)
+                );
+                assert_eq!(
+                    matrix_cell_required(spec.suite, profile),
+                    defined,
+                    "{} x {profile}",
+                    spec.suite
+                );
+            }
+            assert!(matrix_cell_required(spec.suite, "baseline_lan"));
+        }
+        // The one NoPath cell of the table is not a cell.
+        assert_eq!(
+            nat_path_expectation(SUITE_DIRECT, "symmetric"),
+            Some(NatPathExpectation::NoPath)
+        );
+        assert!(!matrix_cell_required(SUITE_DIRECT, "symmetric"));
+    }
+
+    /// Default required set: behaviour is byte-identical to before. Golden for
+    /// the empty matrix, and a differential against the verbatim old function
+    /// over record sets that touch every branch.
+    #[test]
+    fn the_default_required_set_behaves_exactly_as_before() {
+        let default = normalize_required_nat_profiles(&[]);
+        assert_eq!(default, profiles_of(&["baseline_lan"]));
+        assert_eq!(
+            validate_matrix(&[], &default),
+            vec![
+                "missing matrix evidence: suite=cross_network_direct_remote_exit nat_profile=baseline_lan",
+                "missing matrix evidence: suite=cross_network_relay_remote_exit nat_profile=baseline_lan",
+                "missing matrix evidence: suite=cross_network_failback_roaming nat_profile=baseline_lan",
+                "missing matrix evidence: suite=cross_network_traversal_adversarial nat_profile=baseline_lan",
+                "missing matrix evidence: suite=cross_network_remote_exit_dns nat_profile=baseline_lan",
+                "missing matrix evidence: suite=cross_network_remote_exit_soak nat_profile=baseline_lan",
+            ]
+        );
+
+        let all_pass = || -> Vec<ReportRecord> {
+            REPORT_SPECS
+                .iter()
+                .map(|spec| passing(spec.suite, "baseline_lan"))
+                .collect()
+        };
+        let mut families: Vec<Vec<ReportRecord>> = vec![Vec::new(), all_pass()];
+        for skipped in 0..REPORT_SPECS.len() {
+            let mut records = all_pass();
+            records.remove(skipped);
+            families.push(records);
+            let mut failing = all_pass();
+            failing[skipped].status = CHECK_FAIL.to_owned();
+            families.push(failing);
+            let mut unjudged = all_pass();
+            unjudged[skipped].judged = false;
+            families.push(unjudged);
+        }
+        // One witness offered for two cells.
+        let mut shared = all_pass();
+        shared[0].nat_run_nonce = Some("n".to_owned());
+        shared[1].nat_run_nonce = Some("n".to_owned());
+        families.push(shared);
+        // Records under profiles nobody asked for, in cells the judge defines
+        // and in cells it does not: both versions ignore them.
+        let mut stray = all_pass();
+        for profile in ["full_cone", "symmetric", "double_nat_cgnat"] {
+            for spec in REPORT_SPECS {
+                stray.push(passing(spec.suite, profile));
+                stray.push(matrix_record(spec.suite, profile, CHECK_FAIL, false, None));
+            }
+        }
+        families.push(stray);
+        for (idx, records) in families.iter().enumerate() {
+            assert_eq!(
+                validate_matrix(records, &default),
+                legacy_validate_matrix(records, &default),
+                "record set {idx}"
+            );
+        }
+        assert_eq!(
+            validate_matrix(&[], &[]),
+            legacy_validate_matrix(&[], &[]),
+            "an empty required set is still refused"
+        );
+    }
+
+    /// Beyond the default set the only difference from the old function is that
+    /// the cells the judge does not define are no longer demanded: every other
+    /// line, in the same order, is the same.
+    #[test]
+    fn a_nat_request_differs_from_the_old_matrix_only_in_the_undefined_cells() {
+        let required = profiles_of(&[
+            "baseline_lan",
+            "full_cone",
+            "port_restricted_cone",
+            "symmetric",
+        ]);
+        for records in [
+            Vec::new(),
+            REPORT_SPECS
+                .iter()
+                .map(|spec| passing(spec.suite, "baseline_lan"))
+                .collect::<Vec<_>>(),
+            vec![
+                passing(SUITE_DIRECT, "full_cone"),
+                matrix_record(SUITE_SOAK, "port_restricted_cone", CHECK_PASS, false, None),
+            ],
+        ] {
+            let old = legacy_validate_matrix(&records, &required);
+            let kept: Vec<String> = old
+                .iter()
+                .filter(|line| {
+                    REPORT_SPECS.iter().all(|spec| {
+                        required.iter().all(|profile| {
+                            **line != missing(spec.suite, profile)
+                                || matrix_cell_required(spec.suite, profile)
+                        })
+                    })
+                })
+                .cloned()
+                .collect();
+            assert_eq!(validate_matrix(&records, &required), kept);
+            assert!(kept.len() <= old.len());
+        }
+    }
+
+    #[test]
+    fn symmetric_demands_only_the_relay_cell() {
+        let required = profiles_of(&["symmetric"]);
+        assert_eq!(
+            validate_matrix(&[], &required),
+            vec![missing(SUITE_RELAY, "symmetric")]
+        );
+        assert_eq!(
+            validate_matrix(&[passing(SUITE_RELAY, "symmetric")], &required),
+            Vec::<String>::new()
+        );
+        // Direct under symmetric is the judge's NoPath cell: not demanded, so a
+        // run that passes only the relay claim fills the matrix for symmetric.
+        assert!(
+            !validate_matrix(&[], &required)
+                .iter()
+                .any(|line| line.contains(SUITE_DIRECT))
+        );
+    }
+
+    #[test]
+    fn the_cones_demand_direct_dns_soak_and_adversarial_but_not_relay_or_failback() {
+        for profile in ["full_cone", "port_restricted_cone"] {
+            let required = profiles_of(&[profile]);
+            let errors = validate_matrix(&[], &required);
+            assert_eq!(
+                errors,
+                vec![
+                    missing(SUITE_DIRECT, profile),
+                    missing(SUITE_ADVERSARIAL, profile),
+                    missing(SUITE_DNS, profile),
+                    missing(SUITE_SOAK, profile),
+                ],
+                "{profile}"
+            );
+            assert!(errors.contains(&format!(
+                "missing matrix evidence: suite=cross_network_traversal_adversarial nat_profile={profile}"
+            )));
+            for suite in [SUITE_RELAY, SUITE_FAILBACK] {
+                assert!(
+                    !errors.iter().any(|line| line.contains(suite)),
+                    "{suite} x {profile} is not a cell"
+                );
+            }
+            // The four defined cells filled: the matrix is complete without
+            // relay and failback.
+            let filled: Vec<ReportRecord> =
+                [SUITE_DIRECT, SUITE_ADVERSARIAL, SUITE_DNS, SUITE_SOAK]
+                    .iter()
+                    .map(|suite| passing(suite, profile))
+                    .collect();
+            assert_eq!(validate_matrix(&filled, &required), Vec::<String>::new());
+            // ... and the adversarial cell alone missing still fails it (N12
+            // keeps blocking while that stage is closed).
+            let without_adversarial: Vec<ReportRecord> = [SUITE_DIRECT, SUITE_DNS, SUITE_SOAK]
+                .iter()
+                .map(|suite| passing(suite, profile))
+                .collect();
+            assert_eq!(
+                validate_matrix(&without_adversarial, &required),
+                vec![missing(SUITE_ADVERSARIAL, profile)]
+            );
+        }
+    }
+
+    /// `double_nat_cgnat` (and any name the judge defines nothing for) has no
+    /// cell: a request for it must fail, never pass by demanding nothing.
+    #[test]
+    fn a_profile_with_no_defined_cell_cannot_be_required() {
+        for profile in ["double_nat_cgnat", "no_such_nat_profile"] {
+            let alone = validate_matrix(&[], &profiles_of(&[profile]));
+            assert_eq!(
+                alone,
+                vec![format!(
+                    "required NAT profile `{profile}` has no cell with a defined pass shape in any suite, so the matrix cannot prove it"
+                )],
+                "{profile}"
+            );
+            // Beside a complete baseline matrix the profile is still refused.
+            let baseline: Vec<ReportRecord> = REPORT_SPECS
+                .iter()
+                .map(|spec| passing(spec.suite, "baseline_lan"))
+                .collect();
+            let mixed = validate_matrix(&baseline, &profiles_of(&["baseline_lan", profile]));
+            assert_eq!(mixed.len(), 1, "{mixed:?}");
+            assert!(mixed[0].contains(profile), "{mixed:?}");
+        }
+    }
+
+    /// Absence is tolerated for an undefined cell; a record that is present is
+    /// not ignored: it must be a judged pass, like a record of a demanded cell.
+    #[test]
+    fn a_present_record_of_an_undefined_cell_is_still_checked() {
+        let required = profiles_of(&["full_cone"]);
+        let defined = || -> Vec<ReportRecord> {
+            [SUITE_DIRECT, SUITE_ADVERSARIAL, SUITE_DNS, SUITE_SOAK]
+                .iter()
+                .map(|suite| passing(suite, "full_cone"))
+                .collect()
+        };
+        let with = |extra: ReportRecord| -> Vec<String> {
+            let mut records = defined();
+            records.push(extra);
+            validate_matrix(&records, &required)
+        };
+        let bad = "matrix record for a cell with no defined pass shape is not a judged pass";
+        // Not judged, not a pass, or both: refused, for relay and for failback.
+        for suite in [SUITE_RELAY, SUITE_FAILBACK] {
+            let unjudged = with(matrix_record(suite, "full_cone", CHECK_PASS, false, None));
+            assert_eq!(
+                unjudged,
+                vec![format!("{bad}: suite={suite} nat_profile=full_cone")]
+            );
+            let failed = with(matrix_record(suite, "full_cone", CHECK_FAIL, true, None));
+            assert_eq!(
+                failed,
+                vec![format!("{bad}: suite={suite} nat_profile=full_cone")]
+            );
+            // A judged pass is not an error (the judge itself decides whether
+            // such a report can be judged at all).
+            assert_eq!(
+                with(passing(suite, "full_cone")),
+                Vec::<String>::new(),
+                "{suite}"
+            );
+        }
+        // A record under a profile nobody required stays ignored, as before.
+        assert_eq!(
+            with(matrix_record(
+                SUITE_RELAY,
+                "symmetric",
+                CHECK_FAIL,
+                false,
+                None
+            )),
+            Vec::<String>::new()
+        );
+        // A good record beside a bad one for the same undefined cell: the cell
+        // has a judged pass, so it is not reported (the demanded-cell rule).
+        let mut records = defined();
+        records.push(matrix_record(
+            SUITE_RELAY,
+            "full_cone",
+            CHECK_FAIL,
+            false,
+            None,
+        ));
+        records.push(passing(SUITE_RELAY, "full_cone"));
+        assert_eq!(validate_matrix(&records, &required), Vec::<String>::new());
+    }
+
+    /// A missing demanded cell keeps its error line and still fails the
+    /// command: `execute_ops_validate_cross_network_nat_matrix` returns Err, the
+    /// process exits non-zero, and the stage maps that to Failed.
+    #[test]
+    fn a_missing_demanded_cell_still_fails_the_matrix_command() {
+        let temp_dir = TempDir::create().expect("temp dir");
+        let error =
+            execute_ops_validate_cross_network_nat_matrix(ValidateCrossNetworkNatMatrixConfig {
+                reports: Vec::new(),
+                artifact_dir: Some(temp_dir.path().to_path_buf()),
+                required_nat_profiles: profiles_of(&["symmetric"]),
+                max_evidence_age_seconds: 60,
+                expected_git_commit: None,
+                output: None,
+            })
+            .expect_err("no report: the relay cell is missing");
+        assert!(
+            error.contains("missing matrix evidence: suite=cross_network_relay_remote_exit nat_profile=symmetric"),
+            "{error}"
+        );
+        assert!(
+            !error.contains(SUITE_DIRECT),
+            "the NoPath cell is not demanded: {error}"
+        );
+        let vacuous =
+            execute_ops_validate_cross_network_nat_matrix(ValidateCrossNetworkNatMatrixConfig {
+                reports: Vec::new(),
+                artifact_dir: Some(temp_dir.path().to_path_buf()),
+                required_nat_profiles: profiles_of(&["double_nat_cgnat"]),
+                max_evidence_age_seconds: 60,
+                expected_git_commit: None,
+                output: None,
+            })
+            .expect_err("a profile with no defined cell cannot pass empty");
+        assert!(
+            vacuous.contains("has no cell with a defined pass shape"),
+            "{vacuous}"
         );
     }
 
@@ -3901,6 +4540,7 @@ mod tests {
             entry_status_line: None,
             entry_status_uncaptured_reason: None,
             evidence_notes: Vec::new(),
+            nat_enforcement: None,
         };
 
         execute_ops_generate_cross_network_remote_exit_report(config)
@@ -3918,6 +4558,60 @@ mod tests {
             payload.get("path_evidence").is_none(),
             "fail report should omit inherited path evidence when child evidence is unavailable"
         );
+    }
+
+    /// The generator records the NAT witness the bracket hands it under
+    /// `network_context.nat_enforcement`, verbatim, and writes nothing there
+    /// when it is given none. It judges nothing itself: a `pass` report is
+    /// held to the witness by the validator (`nat_witness_problems`).
+    #[test]
+    fn generate_report_records_the_nat_witness_it_is_given_and_nothing_otherwise() {
+        for witness in [
+            None,
+            Some(json!({"schema": 2, "marker": "witness-under-test"})),
+        ] {
+            let temp_dir = TempDir::create().expect("temp dir");
+            let source_path = temp_dir.path().join("source.log");
+            let report_path = temp_dir.path().join("report.json");
+            fs::write(&source_path, "source\n").expect("write source artifact");
+            let config = GenerateCrossNetworkRemoteExitReportConfig {
+                suite: "cross_network_remote_exit_dns".to_owned(),
+                report_path: report_path.clone(),
+                log_path: temp_dir.path().join("report.log"),
+                status: CHECK_FAIL.to_owned(),
+                failure_summary: "scenario failed under NAT".to_owned(),
+                environment: "unit_test".to_owned(),
+                implementation_state: "live_measured_validator".to_owned(),
+                source_artifacts: vec![source_path],
+                log_artifacts: Vec::new(),
+                client_host: Some("client-host".to_owned()),
+                exit_host: Some("exit-host".to_owned()),
+                relay_host: None,
+                probe_host: None,
+                client_network_id: Some("client-net".to_owned()),
+                exit_network_id: Some("exit-net".to_owned()),
+                relay_network_id: None,
+                nat_profile: "full_cone".to_owned(),
+                impairment_profile: "none".to_owned(),
+                check_overrides: Vec::new(),
+                path_status_line: None,
+                path_evidence_report: None,
+                entry_status_line: None,
+                entry_status_uncaptured_reason: None,
+                evidence_notes: Vec::new(),
+                nat_enforcement: witness.clone(),
+            };
+            execute_ops_generate_cross_network_remote_exit_report(config)
+                .expect("a fail report under a NAT label is written");
+            let payload =
+                parse_report_payload(report_path.as_path()).expect("parse generated report");
+            let context = payload
+                .get("network_context")
+                .and_then(Value::as_object)
+                .expect("network_context");
+            assert_eq!(context.get("nat_profile"), Some(&json!("full_cone")));
+            assert_eq!(context.get("nat_enforcement"), witness.as_ref());
+        }
     }
 
     #[test]
@@ -3977,6 +4671,7 @@ mod tests {
             entry_status_line: None,
             entry_status_uncaptured_reason: None,
             evidence_notes: Vec::new(),
+            nat_enforcement: None,
         };
 
         let err = execute_ops_generate_cross_network_remote_exit_report(config)
@@ -4153,6 +4848,7 @@ mod tests {
                 "entry-posture evidence write failed at relay_stage_enforced: disk full"
                     .to_owned(),
             ],
+            nat_enforcement: None,
         };
 
         execute_ops_generate_cross_network_remote_exit_report(config)
@@ -4233,6 +4929,7 @@ mod tests {
                 entry_status_line,
                 entry_status_uncaptured_reason: None,
                 evidence_notes: Vec::new(),
+                nat_enforcement: None,
             };
 
             execute_ops_generate_cross_network_remote_exit_report(config)
@@ -4287,6 +4984,7 @@ mod tests {
                     .to_owned(),
             ),
             evidence_notes: Vec::new(),
+            nat_enforcement: None,
         };
 
         execute_ops_generate_cross_network_remote_exit_report(config)

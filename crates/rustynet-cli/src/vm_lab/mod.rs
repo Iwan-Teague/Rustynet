@@ -42647,10 +42647,16 @@ fn kept_after() {}\n\
         // negative_control_wire_forgery.rs stages from development).
         // Re-measured 2026-11-17: 99 stage sources (cross_network/nat_witness.rs,
         // the fail-closed parsers of the NAT enforcement witness inputs).
+        // Re-measured 2026-11-18: 100 stage sources (cross_network/nat_bracket.rs,
+        // the steps that wrap a scenario run so a NAT profile can be proven).
+        // Re-measured 2026-11-18: 101 stage sources (cross_network/scenario/
+        // relay_three_party.rs, the relay stage as a three-party claim).
+        // Re-measured 2026-11-18: 102 stage sources (cross_network/
+        // nat_diagnostic.rs, the diagnostic file a NOT PROVEN NAT cell leaves).
         // Bump this number deliberately when a stage source is added or removed.
         assert_eq!(
-            files_scanned, 99,
-            "expected exactly 99 stage sources under the scan root; found \
+            files_scanned, 102,
+            "expected exactly 102 stage sources under the scan root; found \
              {files_scanned} — the tree moved, or the walk went blind. Re-measure \
              and pin the new count on purpose."
         );

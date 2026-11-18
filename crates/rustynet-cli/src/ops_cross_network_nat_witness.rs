@@ -25,6 +25,16 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 pub const NAT_ENFORCEMENT_SCHEMA: u64 = 1;
+/// Schema 2, the routed probe placement (natproof design P1-P3): the probe
+/// runs from a probe host behind the site's router (`10.G.H.3`), and the
+/// flat phase is the routed control (router present, no NAT rule), so a
+/// flat observation is seen from the probe host's own LAN address. Defined
+/// for NAT profiles only. Every schema-1 rule applies unchanged; the one
+/// row that differs is the flat source address, which is an equality
+/// either way, and schema 2 adds the probe-host address rule. Schema 2 also
+/// lets `flow.guard_counters` be null (schema 1 requires it): the routed
+/// collector has no source for it, and no rule reads its values.
+pub const NAT_ENFORCEMENT_SCHEMA_ROUTED: u64 = 2;
 /// First and last UDP port a `full_cone` site forwards to its host
 /// (`NAT_WAN_UDP_PORTS` in the vxlan substrate).
 pub const NAT_FORWARD_PORT_FIRST: u16 = 51820;
@@ -126,6 +136,9 @@ struct Site {
     lan_addr: Option<Ipv4Addr>,
     wan_addrs: Vec<Ipv4Addr>,
     router_ns_id: Option<RouterNsId>,
+    /// Schema 2 only: the probe host's address, `10.G.H.3` of the site.
+    #[serde(default)]
+    probe_host_addr: Option<Ipv4Addr>,
     structure: Structure,
     probe_flat: Probe,
     probe_applied: Option<Probe>,
@@ -206,9 +219,13 @@ struct Flow {
     conntrack: Vec<Conntrack>,
     counters_before: Option<Counters>,
     counters_after: Option<Counters>,
-    /// Recorded for the reader; no rule of the judge reads it.
-    #[allow(dead_code)]
-    guard_counters: GuardCounters,
+    /// Recorded for the reader; no rule of the judge reads its VALUES. Under
+    /// schema 1 the key must carry an object (a schema-1 collector had the
+    /// management-NIC guard to read it from). Under schema 2 the key may be
+    /// `null` or absent: the routed collector has no honest source for it
+    /// until the Q1 guard exists, and a counter without a source must not be
+    /// written as zeros. A value that is present must still be well formed.
+    guard_counters: Option<GuardCounters>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -283,6 +300,37 @@ pub fn nat_path_expectation(suite: &str, profile: &str) -> Option<NatPathExpecta
     }
 }
 
+/// Whether an expected path is one a run can PASS under: a direct path or a
+/// relayed one. `NoPath` is the judge's answer for a claim that has to fail
+/// closed (the scenario has no relay), so no pass shape exists for it and it is
+/// not a cell any matrix can fill. This is the one place that says which cells
+/// are defined; the stage that opens a cell and the matrix that demands one both
+/// read it, so they cannot disagree.
+pub fn nat_expectation_defines_a_pass(expectation: NatPathExpectation) -> bool {
+    matches!(
+        expectation,
+        NatPathExpectation::Direct | NatPathExpectation::Relay
+    )
+}
+
+/// The `network_context.nat_profile` of the report a composed baseline writes
+/// when its composing stage runs inside a NAT bracket
+/// (`scenario::baseline::compose`).
+///
+/// The composed baseline is the stage's own bootstrap: it runs the plain direct
+/// (or relay) scenario to get a working path before the stage perturbs it. It
+/// runs while the bracket's NAT is already in place, but it is not the scenario
+/// the bracket's witness is collected for and it proves nothing about the NAT.
+/// Under the outer profile's label it would be a report that claims a NAT
+/// profile without a witness, which [`nat_witness_problems`] refuses (the
+/// composing stage then failed before it started: katana-xnet-1565,
+/// remote_exit_dns and remote_exit_soak); under `baseline_lan` it would claim
+/// a flat LAN it did not run on and could fill the baseline cell of the
+/// matrix. This label claims neither: it names no profile, so no matrix cell
+/// ever counts it, and [`nat_witness_problems`] accepts it only for the two
+/// suites a stage can compose, and only for a report that carries no witness.
+pub const NAT_LABEL_BRACKET_CHILD: &str = "nat_bracket_child";
+
 /// What a `pass` report must add about its NAT label. Empty means the label
 /// is backed by a judged witness (or is `baseline_lan` without one, which
 /// stays accepted until the scenarios ride the overlay).
@@ -298,6 +346,9 @@ pub fn nat_witness_problems(
     let witness = network_context.get("nat_enforcement");
     if profile == "baseline_lan" && witness.is_none() {
         return Vec::new();
+    }
+    if profile == NAT_LABEL_BRACKET_CHILD {
+        return bracket_child_problems(suite, witness.is_some());
     }
     let Some(expectation) = nat_path_expectation(suite, profile) else {
         return vec![format!(
@@ -318,6 +369,27 @@ pub fn nat_witness_problems(
         Ok(()) => Vec::new(),
         Err(problems) => problems,
     }
+}
+
+/// What a report under [`NAT_LABEL_BRACKET_CHILD`] must satisfy: it is one of
+/// the two baselines a stage composes, and it carries no witness (a witness
+/// would make it a NAT claim that has to be judged under a real profile).
+fn bracket_child_problems(suite: &str, carries_a_witness: bool) -> Vec<String> {
+    let mut problems = Vec::new();
+    if !matches!(
+        suite,
+        "cross_network_direct_remote_exit" | "cross_network_relay_remote_exit"
+    ) {
+        problems.push(format!(
+            "nat_profile {NAT_LABEL_BRACKET_CHILD:?}: {suite} is not a baseline a stage composes, so the label is not defined for it"
+        ));
+    }
+    if carries_a_witness {
+        problems.push(format!(
+            "nat_profile {NAT_LABEL_BRACKET_CHILD:?}: a composed baseline claims no NAT profile and must not carry network_context.nat_enforcement"
+        ));
+    }
+    problems
 }
 
 /// The run nonce of a report's witness, for the matrix rule that one witness
@@ -414,10 +486,16 @@ fn judge_nat_enforcement_with(
     let w: Witness = serde_json::from_value(witness.clone())
         .map_err(|err| vec![format!("nat_enforcement: malformed witness: {err}")])?;
     let mut problems = Vec::new();
-    if w.schema != NAT_ENFORCEMENT_SCHEMA {
+    if w.schema != NAT_ENFORCEMENT_SCHEMA && w.schema != NAT_ENFORCEMENT_SCHEMA_ROUTED {
         problems.push(format!(
-            "nat_enforcement: schema {} is not {NAT_ENFORCEMENT_SCHEMA}",
+            "nat_enforcement: schema {} is not {NAT_ENFORCEMENT_SCHEMA} or {NAT_ENFORCEMENT_SCHEMA_ROUTED}",
             w.schema
+        ));
+    }
+    if w.schema == NAT_ENFORCEMENT_SCHEMA_ROUTED && !prof.is_nat() {
+        problems.push(format!(
+            "nat_enforcement: schema {NAT_ENFORCEMENT_SCHEMA_ROUTED} (routed probe) is defined for NAT profiles only, not {}",
+            w.profile
         ));
     }
     if w.substrate != "vxlan" {
@@ -754,7 +832,30 @@ fn judge_site(
         }
     }
 
-    // B. The flat probe is complete and looks flat for every profile (C6).
+    // Schema 2: the probe host must be exactly the site's 10.G.H.3, and only
+    // schema 2 may name one.
+    let routed = w.schema == NAT_ENFORCEMENT_SCHEMA_ROUTED;
+    let o = node.overlay_addr.octets();
+    let probe_host = Ipv4Addr::new(10, o[2], o[3], 3);
+    match (routed, site.probe_host_addr) {
+        (true, Some(addr)) if addr == probe_host => {}
+        (true, other) => problems.push(format!(
+            "B behaviour: {alias} probe_host_addr is {other:?}, schema {NAT_ENFORCEMENT_SCHEMA_ROUTED} requires {probe_host}"
+        )),
+        (false, None) => {}
+        (false, Some(_)) => problems.push(format!(
+            "B behaviour: {alias} names a probe host under schema {}, which has none",
+            w.schema
+        )),
+    }
+    // B. The flat probe is complete and looks flat for every profile (C6):
+    // schema 1 from the site's public address (no router), schema 2 from the
+    // probe host's LAN address (the routed control: router, no NAT rule).
+    let flat_seen = if routed {
+        SeenFrom::Lan(probe_host)
+    } else {
+        SeenFrom::Public
+    };
     let flat = probe_facts(w, node, &site.probe_flat, PHASE_FLAT, false, problems);
     if let Some(flat) = &flat {
         problems.extend(
@@ -763,6 +864,7 @@ fn judge_site(
                 deliveries(Profile::BaselineLan),
                 node,
                 flat,
+                flat_seen,
             )
             .into_iter()
             .map(|row| format!("C6 flat probe: {row}")),
@@ -776,11 +878,17 @@ fn judge_site(
         (true, None) => problems.push(format!("B behaviour: {alias} has no applied probe")),
         (true, Some(applied)) => {
             if let Some(facts) = probe_facts(w, node, applied, PHASE_APPLIED, true, problems) {
-                problems.extend(behaviour_rows(prof, deliveries(prof), node, &facts));
+                problems.extend(behaviour_rows(
+                    prof,
+                    deliveries(prof),
+                    node,
+                    &facts,
+                    SeenFrom::Public,
+                ));
             }
             // Control A: the instrument must tell this profile from no NAT.
             if let Some(flat) = &flat
-                && behaviour_rows(prof, deliveries(prof), node, flat).is_empty()
+                && behaviour_rows(prof, deliveries(prof), node, flat, SeenFrom::Public).is_empty()
             {
                 problems.push(format!(
                     "control A: {alias} flat probe satisfies the {} rows, so the probe cannot tell this NAT from none",
@@ -792,6 +900,11 @@ fn judge_site(
 
     // F.
     let f = &site.flow;
+    if w.schema == NAT_ENFORCEMENT_SCHEMA && f.guard_counters.is_none() {
+        problems.push(format!(
+            "F flow: {alias} guard_counters is required under schema {NAT_ENFORCEMENT_SCHEMA} (only schema {NAT_ENFORCEMENT_SCHEMA_ROUTED} may leave it null)"
+        ));
+    }
     if prof.is_nat() {
         if f.conntrack.is_empty() {
             problems.push(format!(
@@ -1022,6 +1135,15 @@ fn probe_facts(
     })
 }
 
+/// Which source address a probe's observations must show.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SeenFrom {
+    /// The site's WAN address in the destination's pool.
+    Public,
+    /// The probe host's own LAN address (schema 2 routed control).
+    Lan(Ipv4Addr),
+}
+
 /// The B rows of `prof` over a complete probe. Empty means the probe shows
 /// exactly that profile's mapping and filtering class. `expected` is the
 /// profile's delivery row (`Profile::deliveries`), passed in so the judge's
@@ -1031,12 +1153,22 @@ fn behaviour_rows(
     expected: [bool; 4],
     subject: &Node,
     facts: &ProbeFacts,
+    seen_from: SeenFrom,
 ) -> Vec<String> {
     let mut rows = Vec::new();
     let alias = &subject.alias;
     for (dst, seen_addr, _) in &facts.seen {
-        if wan_addr_toward(subject, *dst) != Some(*seen_addr) {
-            rows.push(format!("B behaviour: {alias} was seen from {seen_addr} by {dst}, not from its public address in that pool"));
+        match seen_from {
+            SeenFrom::Public => {
+                if wan_addr_toward(subject, *dst) != Some(*seen_addr) {
+                    rows.push(format!("B behaviour: {alias} was seen from {seen_addr} by {dst}, not from its public address in that pool"));
+                }
+            }
+            SeenFrom::Lan(lan) => {
+                if *seen_addr != lan {
+                    rows.push(format!("B behaviour: {alias} was seen from {seen_addr} by {dst}, not from its probe host {lan} (routed control)"));
+                }
+            }
         }
     }
     let ports: Vec<u16> = facts.seen.iter().map(|(_, _, port)| *port).collect();
@@ -1341,6 +1473,173 @@ pub(crate) mod tests {
                 problems.iter().any(|problem| problem.contains(needle)),
                 "{profile}: expected a problem naming {needle:?}, got {problems:#?}"
             );
+        }
+    }
+
+    /// The accepted witness of `profile` in the routed placement (schema 2):
+    /// each site names its probe host and the flat (routed-control) probe is
+    /// seen from that host's LAN address.
+    fn good_routed(profile: &str) -> Value {
+        let mut w = good(profile);
+        w["schema"] = json!(NAT_ENFORCEMENT_SCHEMA_ROUTED);
+        for (index, (g, h)) in [(1u8, 11u8), (2, 12)].into_iter().enumerate() {
+            let host = format!("10.{g}.{h}.3");
+            let site = &mut w["sites"][index];
+            site["probe_host_addr"] = json!(host);
+            for observation in site["probe_flat"]["observations"].as_array_mut().unwrap() {
+                observation["seen_src_addr"] = json!(host);
+            }
+        }
+        w
+    }
+
+    #[test]
+    fn the_routed_witness_of_every_nat_profile_is_accepted() {
+        for profile in NAT_PROFILES {
+            assert_eq!(judge(profile, &good_routed(profile)), Ok(()), "{profile}");
+        }
+        // And the report validator accepts it as a pass witness.
+        let mut map = serde_json::Map::new();
+        map.insert("nat_profile".to_owned(), json!("port_restricted_cone"));
+        map.insert(
+            "nat_enforcement".to_owned(),
+            good_routed("port_restricted_cone"),
+        );
+        assert_eq!(
+            nat_witness_problems("cross_network_direct_remote_exit", &map),
+            Vec::<String>::new()
+        );
+    }
+
+    /// The redefined control must still catch a site where no NAT rule was
+    /// applied: an applied probe that looks like the routed control (seen
+    /// from the probe host, port kept, everything delivered, no drop counted)
+    /// is rejected under every NAT profile.
+    #[test]
+    fn a_routed_witness_whose_applied_phase_had_no_nat_rule_is_rejected() {
+        for profile in NAT_PROFILES {
+            let mut w = good_routed(profile);
+            let applied_nonce = nat_phase_nonce(NONCE, PHASE_APPLIED);
+            for index in 0..2 {
+                let mut applied = w["sites"][index]["probe_flat"].clone();
+                for observation in applied["observations"].as_array_mut().unwrap() {
+                    observation["phase_nonce"] = json!(applied_nonce);
+                }
+                for case in applied["filtering"].as_array_mut().unwrap() {
+                    case["probe_new_drop_before"] = json!(7);
+                    case["probe_new_drop_after"] = json!(7);
+                }
+                w["sites"][index]["probe_applied"] = applied;
+            }
+            let problems = judge(profile, &w).expect_err(profile);
+            assert!(
+                problems
+                    .iter()
+                    .any(|p| p.contains("not from its public address in that pool")),
+                "{profile}: {problems:#?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_routed_schema_is_strict_about_its_probe_host_and_its_profile() {
+        // A flat probe seen from the public address is not the routed control.
+        rejected(&NAT_PROFILES, "C6 flat probe", |w| {
+            let routed = good_routed(w["profile"].as_str().unwrap());
+            *w = routed;
+            for observation in w["sites"][0]["probe_flat"]["observations"]
+                .as_array_mut()
+                .unwrap()
+            {
+                let dst = observation["dst_addr"].as_str().unwrap().to_owned();
+                observation["seen_src_addr"] = json!(if dst.starts_with("198.18.") {
+                    "198.18.1.11"
+                } else {
+                    "172.20.1.11"
+                });
+            }
+        });
+        // The probe host must be exactly 10.G.H.3: not the daemon host, not absent.
+        rejected(&NAT_PROFILES, "probe_host_addr", |w| {
+            *w = good_routed(w["profile"].as_str().unwrap());
+            w["sites"][1]["probe_host_addr"] = json!("10.2.12.2");
+        });
+        rejected(&NAT_PROFILES, "probe_host_addr", |w| {
+            *w = good_routed(w["profile"].as_str().unwrap());
+            w["sites"][0]
+                .as_object_mut()
+                .unwrap()
+                .remove("probe_host_addr");
+        });
+        // Schema 1 names no probe host.
+        rejected(&PROFILES, "names a probe host", |w| {
+            w["sites"][0]["probe_host_addr"] = json!("10.1.11.3");
+        });
+        // Schema 2 is defined for NAT profiles only.
+        let mut baseline = good("baseline_lan");
+        baseline["schema"] = json!(NAT_ENFORCEMENT_SCHEMA_ROUTED);
+        let problems = judge("baseline_lan", &baseline).unwrap_err();
+        assert!(
+            problems.iter().any(|p| p.contains("NAT profiles only")),
+            "{problems:#?}"
+        );
+        // An unknown schema is still refused.
+        rejected(&PROFILES, "schema 3 is not", |w| w["schema"] = json!(3));
+    }
+
+    /// `flow.guard_counters` has no honest source in the routed placement
+    /// until the Q1 guard exists, so schema 2 may leave it null (or absent)
+    /// and a collector must not write zeros in its place. Schema 1 keeps it
+    /// required, and a value that is present is well formed under both.
+    #[test]
+    fn guard_counters_may_be_null_only_under_the_routed_schema() {
+        for profile in NAT_PROFILES {
+            let mut null = good_routed(profile);
+            let mut absent = good_routed(profile);
+            for index in 0..2 {
+                null["sites"][index]["flow"]["guard_counters"] = Value::Null;
+                absent["sites"][index]["flow"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("guard_counters");
+            }
+            assert_eq!(judge(profile, &null), Ok(()), "{profile}: null");
+            assert_eq!(judge(profile, &absent), Ok(()), "{profile}: absent");
+            assert_eq!(
+                judge(profile, &good_routed(profile)),
+                Ok(()),
+                "{profile}: present"
+            );
+        }
+        // Schema 1 still requires it, null and absent alike, for every profile.
+        rejected(
+            &PROFILES,
+            "guard_counters is required under schema 1",
+            |w| {
+                w["sites"][0]["flow"]["guard_counters"] = Value::Null;
+            },
+        );
+        rejected(
+            &PROFILES,
+            "guard_counters is required under schema 1",
+            |w| {
+                w["sites"][1]["flow"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("guard_counters");
+            },
+        );
+        // A present value must still be the exact object, under schema 2 too.
+        for bad in [
+            json!({"wg_underlay_out": 0}),
+            json!({"wg_underlay_out": -1, "wg_underlay_in": 0}),
+            json!({"wg_underlay_out": 0, "wg_underlay_in": 0, "extra": 1}),
+            json!(0),
+        ] {
+            rejected(&NAT_PROFILES, "malformed witness", |w| {
+                *w = good_routed(w["profile"].as_str().unwrap());
+                w["sites"][0]["flow"]["guard_counters"] = bad.clone();
+            });
         }
     }
 
@@ -1665,13 +1964,23 @@ pub(crate) mod tests {
             )
             .unwrap();
             let prof = Profile::parse(profile).unwrap();
-            assert!(!behaviour_rows(prof, prof.deliveries(), &w.topology[0], &facts).is_empty());
+            assert!(
+                !behaviour_rows(
+                    prof,
+                    prof.deliveries(),
+                    &w.topology[0],
+                    &facts,
+                    SeenFrom::Public
+                )
+                .is_empty()
+            );
             assert!(
                 behaviour_rows(
                     Profile::BaselineLan,
                     Profile::BaselineLan.deliveries(),
                     &w.topology[0],
-                    &facts
+                    &facts,
+                    SeenFrom::Public
                 )
                 .is_empty()
             );

@@ -34,17 +34,50 @@
 //! # Checks the shell performed that are now structural
 //!
 //! The ones common to every scenario (see the module docs), plus `live_lab_init`
-//! / `live_lab_push_sudo_password` on both hosts. Note this scenario runs **no
-//! remote commands of its own** — both children drive their own transport — so
-//! it is the one ported scenario that never builds a `NetLeafRunner`.
+//! / `live_lab_push_sudo_password` on both hosts. Both children drive their own
+//! transport; the one remote command this scenario issues itself is the single
+//! read of the client's peer table after the second child (below), so it is
+//! still the one ported scenario that never builds a `NetLeafRunner` of its own.
+//!
+//! # The managed-DNS child must leave the peers where the baseline put them
+//!
+//! The managed-DNS child re-issues the mesh's signed traversal bundles and
+//! restarts both daemons several times, and a daemon takes the WireGuard
+//! endpoint it dials for a peer from the bundle installed last. Before the
+//! child was told which endpoints the mesh was provisioned on it wrote the
+//! address each ssh target resolves to — the management address. On the flat
+//! `baseline_lan` those are the same address, so nothing showed. Under a NAT
+//! profile the baseline provisions the routed overlay addresses behind the site
+//! routers, so the child's bundles moved every peer onto the management path,
+//! the WireGuard datagrams stopped crossing the routers, and the NAT witness
+//! found no conntrack entry for the WireGuard port and refused the cell
+//! (`C9 flow ... no conntrack entry for its WireGuard port`, lenovo-lab-1020 and
+//! katana-xnet-1571, `full_cone`). The refusal was correct; the stage was
+//! validating DNS on a different path from the one it claimed.
+//!
+//! Two guards keep that from recurring. The child is passed the endpoints the
+//! baseline used (`--signer-endpoint-addr` / `--client-endpoint-addr`), and
+//! after the child this scenario reads the client's peer table and requires the
+//! exit's provisioned endpoint to still be in it
+//! (`remote_exit_endpoint_preserved`). The second is a check, not a repair: a
+//! child that ever moves the peers again fails this stage with the endpoint it
+//! found instead of surfacing as a witness refusal.
+//!
+//! The report's required `managed_dns_resolution_success` reads `fail` too when
+//! the guard fails: DNS was not validated on the path the cell names, and the
+//! report generator refuses a `fail` report in which every required check
+//! passes (the guard's own check is not a required one), which would bury the
+//! guard's message under "status=fail requires at least one required check to
+//! fail". The verdict still names the child's own results first.
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use super::baseline::{self, BaselinePaths, BaselineScenario};
 use super::host::{CHECK_PASS, ScenarioHost, all_pass};
 use super::provisioning::{self, LabContext, during};
 use super::remote_exit_common::write_trust_summary;
-use super::{Checks, ScenarioInputs, ScenarioOutcome};
+use super::{Checks, ScenarioInputs, ScenarioNode, ScenarioOutcome, capture_peer_endpoints};
 
 /// The scenario name used in fail-closed errors and the report suite field.
 pub const SUITE: &str = "cross_network_remote_exit_dns";
@@ -57,6 +90,9 @@ pub const CHECKS: &[&str] = &[
     "cross_network_topology_heuristic",
     "direct_remote_exit_ready",
     "managed_dns_child_ready",
+    // Not in the shell: added with the endpoint guard (module docs), last so the
+    // shell's emission order is untouched.
+    "remote_exit_endpoint_preserved",
 ];
 
 /// The checks read out of the managed-DNS child's report, in the shell's order.
@@ -87,6 +123,14 @@ pub const DEFAULT_DNS_INTERFACE: &str = super::TUNNEL_INTERFACE;
 /// The shell's `--dns-bind-addr` default: loopback only, so the managed
 /// resolver is never reachable off-box.
 pub const DEFAULT_DNS_BIND_ADDR: &str = "127.0.0.1:53535";
+
+/// How many times the client's peer table is read after the managed-DNS child,
+/// and how far apart. The first read normally settles it; the rest only absorb a
+/// daemon that was restarted moments ago and has not answered with its peers
+/// yet. A peer that is really on another endpoint stays there, so the retries
+/// delay that verdict by `(ATTEMPTS - 1) * PAUSE` and never change it.
+const ENDPOINT_CHECK_ATTEMPTS: u32 = 3;
+const ENDPOINT_CHECK_PAUSE: Duration = Duration::from_secs(2);
 
 /// Artifact basename of the composed direct baseline's report.
 const BASELINE_REPORT_FILE: &str = "cross_network_remote_exit_dns_direct_remote_exit_report.json";
@@ -162,7 +206,8 @@ pub fn run(
     };
     outcome.source_artifacts = source_artifacts;
     outcome.log_artifacts = log_artifacts;
-    // The managed-DNS scenario runs no client commands of its own, so it has no
+    // The managed-DNS scenario takes no client netcheck of its own (its one
+    // remote read is the peer table after the second child), so it has no
     // netcheck line; its path evidence is the direct baseline's. The shell
     // passed `--path-evidence-report "$DIRECT_REPORT_PATH"` for exactly this and
     // the port dropped it, so every passing run failed to write its report
@@ -209,6 +254,7 @@ fn execute(
     baseline_composed: &mut bool,
 ) -> Result<(), String> {
     options.validate()?;
+    validate_endpoint_inputs(inputs)?;
 
     let phase = "verifying pinned host-key and passwordless-sudo prerequisites";
     during(
@@ -265,13 +311,46 @@ fn execute(
 
     // ── child 2: managed DNS, on that path ──
     let evidence = run_managed_dns_child(host, inputs, lab, options, paths)?;
+    // The child re-issued the mesh's traversal bundles and restarted both
+    // daemons: prove the client still dials the exit where the baseline put it
+    // before concluding anything about "DNS on that path" (module docs).
+    let endpoint_held = peer_endpoint_held(
+        &inputs.client,
+        &inputs.exit,
+        ENDPOINT_CHECK_ATTEMPTS,
+        ENDPOINT_CHECK_PAUSE,
+    );
+    conclude(checks, &evidence, endpoint_held)
+}
+
+/// Record the second child's results and reach the verdict. Split out of
+/// [`execute`] so the verdict order — including where the endpoint guard sits —
+/// is testable without a lab.
+fn conclude(
+    checks: &mut Checks,
+    evidence: &ManagedDnsEvidence,
+    endpoint_held: Result<(), String>,
+) -> Result<(), String> {
     // Zero-indexed, because the status is no longer prepended — see the module
     // docs. `all_pass` on an empty slice is false, so a report that yielded
     // nothing cannot pass either half.
     let (resolution, fail_closed) = split_managed_dns_checks(&evidence.checks);
+    let resolution_ok = all_pass(resolution);
+    let endpoint_ok = endpoint_held.is_ok();
     checks.record_bool("managed_dns_child_ready", evidence.status == CHECK_PASS);
-    checks.record_bool("managed_dns_resolution_success", all_pass(resolution));
+    // The report's required `managed_dns_resolution_success` says DNS resolved on
+    // the remote-exit client. A child that moved the peers off the provisioned
+    // endpoint did not validate DNS on that path, so the check cannot read pass.
+    // The report generator also refuses a `fail` report in which every required
+    // check passes, so without this the guard's own failure would surface as
+    // "status=fail requires at least one required check to fail" and its message
+    // would be lost. The verdict below still names the child's own result first.
+    checks.record_bool(
+        "managed_dns_resolution_success",
+        resolution_ok && endpoint_ok,
+    );
     checks.record_bool("remote_exit_dns_fail_closed", all_pass(fail_closed));
+    checks.record_bool("remote_exit_endpoint_preserved", endpoint_ok);
 
     // ── verdict, in the shell's order ──
     //
@@ -284,7 +363,7 @@ fn execute(
             "managed DNS child validator did not produce a passing managed DNS runtime".to_owned(),
         );
     }
-    if !checks.passed("managed_dns_resolution_success") {
+    if !resolution_ok {
         return Err("managed DNS did not resolve securely on the remote-exit client".to_owned());
     }
     if !checks.passed("remote_exit_dns_fail_closed") {
@@ -303,7 +382,61 @@ fn execute(
                 .to_owned(),
         );
     }
+    // Last, so every verdict the shell reached keeps its place and message; a run
+    // that passed all of the above now also has to show the path it validated DNS
+    // on is still the one the baseline proved.
+    if let Err(why) = endpoint_held {
+        return Err(format!(
+            "managed DNS validation left the client off the exit endpoint the direct baseline \
+             provisioned, so DNS was not validated on the remote-exit path: {why}"
+        ));
+    }
     Ok(())
+}
+
+/// The client must still dial the exit on the endpoint the direct baseline
+/// provisioned ([`ScenarioNode::wireguard_endpoint`]).
+///
+/// The read is [`capture_peer_endpoints`] on the client: the same source and the
+/// same spelling the baseline's own endpoint assertion used, one endpoint per
+/// line. A line must equal the expected endpoint — a substring would let
+/// `10.172.20.20.2:51820` pass for `172.20.20.2:51820`. A capture that fails is
+/// a failed check, never a pass.
+fn peer_endpoint_held(
+    client: &ScenarioNode<'_>,
+    exit: &ScenarioNode<'_>,
+    attempts: u32,
+    pause: Duration,
+) -> Result<(), String> {
+    let expected = exit.wireguard_endpoint();
+    let attempts = attempts.max(1);
+    let mut last = String::new();
+    for attempt in 1..=attempts {
+        match capture_peer_endpoints(client.runner) {
+            Ok(endpoints) if endpoints.lines().any(|line| line.trim() == expected) => {
+                return Ok(());
+            }
+            Ok(endpoints) => {
+                last = format!(
+                    "the client's peer table is [{}], not the provisioned exit endpoint {expected}",
+                    endpoints.lines().collect::<Vec<_>>().join(", ")
+                );
+            }
+            Err(err) => last = err,
+        }
+        if attempt < attempts {
+            std::thread::sleep(pause);
+        }
+    }
+    Err(last)
+}
+
+/// The endpoints the child is told to put in the traversal bundles go into a
+/// `NODES_SPEC` entry on the signer, so they are held to the spec-field rules
+/// before they can reach its argv.
+fn validate_endpoint_inputs(inputs: &ScenarioInputs<'_>) -> Result<(), String> {
+    provisioning::validate_spec_field("exit endpoint address", &inputs.exit.address)?;
+    provisioning::validate_spec_field("client endpoint address", &inputs.client.address)
 }
 
 /// What the managed-DNS child reported.
@@ -339,6 +472,13 @@ fn run_managed_dns_child(
         inputs.exit.node_id.as_str(),
         "--client-node-id",
         inputs.client.node_id.as_str(),
+        // The endpoints the mesh was provisioned on. The child re-issues the
+        // traversal bundles and, told nothing, would write each ssh target's own
+        // address — the management path, behind the NAT routers (module docs).
+        "--signer-endpoint-addr",
+        inputs.exit.address.as_str(),
+        "--client-endpoint-addr",
+        inputs.client.address.as_str(),
         "--ssh-allow-cidrs",
         lab.ssh_allow_cidrs.as_str(),
         "--zone-name",
@@ -587,6 +727,12 @@ mod tests {
                 "exit-1",
                 "--client-node-id",
                 "client-1",
+                // The endpoints the mesh was provisioned on: the exit (signer)
+                // and the client, in that order, NOT the ssh targets.
+                "--signer-endpoint-addr",
+                "192.168.19.40",
+                "--client-endpoint-addr",
+                "192.168.18.40",
                 "--ssh-allow-cidrs",
                 "192.168.18.0/24",
                 "--zone-name",
@@ -718,5 +864,628 @@ mod tests {
             ..RemoteExitDnsOptions::default()
         };
         assert!(empty.validate().is_err());
+    }
+
+    // ── The managed-DNS child must leave the peers where the baseline put them
+    //    (lenovo-lab-1020 and katana-xnet-1571, full_cone). ───────────────────
+
+    /// The value that follows `flag` in a recorded argv.
+    fn flag_value(argv: &[String], flag: &str) -> String {
+        let at = argv
+            .iter()
+            .position(|arg| arg == flag)
+            .unwrap_or_else(|| panic!("{flag} is missing from {argv:?}"));
+        argv[at + 1].clone()
+    }
+
+    /// Under a NAT profile the baseline provisions the routed overlay addresses,
+    /// and the child must be told THOSE, not the ssh targets' addresses it would
+    /// otherwise write into the traversal bundles it re-issues. The signer is the
+    /// exit. MUTATIONS caught: the flags dropped (the lab-1020 defect), signer and
+    /// client swapped, the ssh-target host passed instead of the node address.
+    #[test]
+    fn the_child_is_told_the_routed_endpoints_the_baseline_provisioned() {
+        let host = host_with(values(9, CHECK_PASS));
+        let lab = super::super::node_network_switch::test_support::lab("/tmp/rustynet-cn3-tests");
+        let paths = Paths::in_dir(&lab.artifact_dir);
+        let (client_runner, exit_runner) = (MockLeafRunner::default(), MockLeafRunner::default());
+        let inputs = ScenarioInputs {
+            client: super::super::ScenarioNode::new(&client_runner, "client-1", "172.20.10.2"),
+            exit: super::super::ScenarioNode::new(&exit_runner, "exit-1", "172.20.20.2"),
+            relay: None,
+            probe: None,
+            nat_profile: nat_profile(),
+            impairment_profile: "none".to_owned(),
+        };
+        run_managed_dns_child(
+            &host,
+            &inputs,
+            &lab,
+            &RemoteExitDnsOptions::default(),
+            &paths,
+        )
+        .expect("the child ran and left evidence");
+        let managed = host
+            .recorded()
+            .into_iter()
+            .find_map(|call| match call {
+                HostCall::ValidatorBin { bin, args } if bin == provisioning::BIN_MANAGED_DNS => {
+                    Some(args)
+                }
+                _ => None,
+            })
+            .expect("the managed DNS child must be invoked");
+        assert_eq!(
+            flag_value(&managed, "--signer-endpoint-addr"),
+            "172.20.20.2"
+        );
+        assert_eq!(
+            flag_value(&managed, "--client-endpoint-addr"),
+            "172.20.10.2"
+        );
+        // The ssh targets stay what they were: where to SSH, not what to dial.
+        assert_eq!(flag_value(&managed, "--signer-host"), lab.exit_ssh_target);
+        assert_eq!(flag_value(&managed, "--client-host"), lab.client_ssh_target);
+    }
+
+    /// An endpoint address that could be read as a flag, is empty, or carries a
+    /// spec delimiter is refused before the first command: it would reach the
+    /// child's argv and a `NODES_SPEC` entry on the signer. MUTATIONS caught: the
+    /// up-front validation dropped, either node's address left unchecked.
+    #[test]
+    fn a_hostile_endpoint_address_is_refused_before_any_command() {
+        let lab = super::super::node_network_switch::test_support::lab("/tmp/rustynet-cn3-tests");
+        for bad in ["-oProxyCommand=x", "", "10.0.0.1;evil", "10.0.0.1|evil"] {
+            for hostile_exit in [true, false] {
+                let host = host_with(values(9, CHECK_PASS));
+                let (client_runner, exit_runner) =
+                    (MockLeafRunner::default(), MockLeafRunner::default());
+                let mut inputs = dns_inputs(&client_runner, &exit_runner);
+                if hostile_exit {
+                    inputs.exit.address = bad.to_owned();
+                } else {
+                    inputs.client.address = bad.to_owned();
+                }
+                let outcome = run(&host, &inputs, &lab, &RemoteExitDnsOptions::default());
+                assert!(!outcome.is_pass(), "{bad:?} must not pass");
+                let which = if hostile_exit { "exit" } else { "client" };
+                assert!(
+                    outcome
+                        .failure_summary
+                        .contains(&format!("{which} endpoint address")),
+                    "{bad:?}: {}",
+                    outcome.failure_summary
+                );
+                assert!(
+                    host.recorded().is_empty(),
+                    "{bad:?}: no host call may precede the refusal"
+                );
+                assert!(client_runner.recorded().is_empty());
+                assert!(exit_runner.recorded().is_empty());
+            }
+        }
+    }
+
+    /// A client whose `wg show` lists the exit's provisioned endpoint.
+    fn runner_dialling(endpoint: &str) -> MockLeafRunner {
+        MockLeafRunner {
+            stdout_by_match: vec![("wg show".to_owned(), format!("PEERKEY=\t{endpoint}\n"))],
+            ..MockLeafRunner::default()
+        }
+    }
+
+    /// How many `rustynet status` / `wg show` reads the runner served.
+    fn reads_of(runner: &MockLeafRunner, needle: &str) -> usize {
+        runner
+            .recorded()
+            .iter()
+            .filter(|argv| argv.join(" ").contains(needle))
+            .count()
+    }
+
+    fn exit_at<'a>(runner: &'a MockLeafRunner, address: &str) -> ScenarioNode<'a> {
+        ScenarioNode::new(runner, "exit-1", address)
+    }
+
+    /// The healthy case: the client's peer table still holds the exit's
+    /// provisioned endpoint after the child. MUTATIONS caught: a guard that
+    /// always fails, one that looks at the wrong node's endpoint.
+    #[test]
+    fn a_client_still_dialling_the_provisioned_exit_endpoint_passes() {
+        let client = runner_dialling("172.20.20.2:51820");
+        let exit = MockLeafRunner::default();
+        peer_endpoint_held(
+            &ScenarioNode::new(&client, "client-1", "172.20.10.2"),
+            &exit_at(&exit, "172.20.20.2"),
+            1,
+            Duration::ZERO,
+        )
+        .expect("the provisioned exit endpoint is in the client's peer table");
+        assert_eq!(reads_of(&client, "wg show"), 1);
+        assert!(
+            exit.recorded().is_empty(),
+            "only the client's table is read"
+        );
+    }
+
+    /// The lenovo-lab-1020 / katana-xnet-1571 state: after the child the client
+    /// dials the exit's MANAGEMENT address, behind no router. The failure says
+    /// what the client dials. MUTATIONS caught: the guard removed or inverted, a
+    /// failure that names nothing.
+    #[test]
+    fn a_client_moved_onto_the_management_address_fails_and_names_it() {
+        let client = runner_dialling("192.168.122.31:51820");
+        let exit = MockLeafRunner::default();
+        let err = peer_endpoint_held(
+            &ScenarioNode::new(&client, "client-1", "172.20.10.2"),
+            &exit_at(&exit, "172.20.20.2"),
+            1,
+            Duration::ZERO,
+        )
+        .expect_err("a client on the management address is off the NAT path");
+        assert!(err.contains("192.168.122.31:51820"), "{err}");
+        assert!(err.contains("172.20.20.2:51820"), "{err}");
+    }
+
+    /// The comparison is whole-line: an endpoint that merely ends with the
+    /// expected one is another host. MUTATIONS caught: a substring `contains`.
+    #[test]
+    fn an_endpoint_that_only_ends_with_the_expected_one_is_not_it() {
+        let client = runner_dialling("110.0.0.9:51820");
+        let exit = MockLeafRunner::default();
+        peer_endpoint_held(
+            &ScenarioNode::new(&client, "client-1", "10.0.0.1"),
+            &exit_at(&exit, "10.0.0.9"),
+            1,
+            Duration::ZERO,
+        )
+        .expect_err("110.0.0.9 is not 10.0.0.9");
+    }
+
+    /// A peer table that cannot be read is a failed check carrying the capture's
+    /// own named error, never a pass. MUTATIONS caught: an unreadable table
+    /// treated as "nothing moved".
+    #[test]
+    fn an_unreadable_peer_table_fails_closed() {
+        let client = MockLeafRunner::default();
+        let exit = MockLeafRunner::default();
+        let err = peer_endpoint_held(
+            &ScenarioNode::new(&client, "client-1", "172.20.10.2"),
+            &exit_at(&exit, "172.20.20.2"),
+            1,
+            Duration::ZERO,
+        )
+        .expect_err("no endpoints at all is not a pass");
+        assert!(err.contains("peer endpoints unavailable"), "{err}");
+    }
+
+    /// A daemon restarted moments ago may answer without its peers once: the
+    /// second read settles it. MUTATIONS caught: no retry at all, a retry that
+    /// keeps the first answer.
+    #[test]
+    fn a_daemon_that_answers_late_is_given_another_read() {
+        let client = MockLeafRunner {
+            stdout_seq_by_match: vec![(
+                "status".to_owned(),
+                vec![
+                    "node_id=c state=ExitActive managed_peer_endpoints=none".to_owned(),
+                    "node_id=c state=ExitActive managed_peer_endpoints=exit-1/172.20.20.2:51820"
+                        .to_owned(),
+                ],
+            )],
+            ..MockLeafRunner::default()
+        };
+        let exit = MockLeafRunner::default();
+        peer_endpoint_held(
+            &ScenarioNode::new(&client, "client-1", "172.20.10.2"),
+            &exit_at(&exit, "172.20.20.2"),
+            3,
+            Duration::ZERO,
+        )
+        .expect("the second read shows the provisioned endpoint");
+        assert_eq!(reads_of(&client, "status"), 2, "stops at the first pass");
+    }
+
+    /// A peer that really moved stays moved: every attempt is spent, no more and
+    /// no fewer, and the verdict is the failure. MUTATIONS caught: an off-by-one
+    /// attempt count, an early give-up, an unbounded loop, the last read ignored.
+    #[test]
+    fn a_peer_that_stays_moved_uses_every_attempt_and_fails() {
+        let client = runner_dialling("192.168.122.31:51820");
+        let exit = MockLeafRunner::default();
+        peer_endpoint_held(
+            &ScenarioNode::new(&client, "client-1", "172.20.10.2"),
+            &exit_at(&exit, "172.20.20.2"),
+            3,
+            Duration::ZERO,
+        )
+        .expect_err("a persistent move fails");
+        assert_eq!(reads_of(&client, "wg show"), 3);
+    }
+
+    /// Zero attempts still reads once: a configuration of 0 must not turn the
+    /// guard into a vacuous pass. MUTATIONS caught: dropping the `.max(1)`.
+    #[test]
+    fn zero_attempts_still_read_the_peer_table_once() {
+        let client = runner_dialling("192.168.122.31:51820");
+        let exit = MockLeafRunner::default();
+        peer_endpoint_held(
+            &ScenarioNode::new(&client, "client-1", "172.20.10.2"),
+            &exit_at(&exit, "172.20.20.2"),
+            0,
+            Duration::ZERO,
+        )
+        .expect_err("0 attempts must not pass");
+        assert_eq!(reads_of(&client, "wg show"), 1);
+    }
+
+    /// A client can hold several peers (a relay, an aux node): the exit's
+    /// provisioned endpoint only has to be one of them. MUTATIONS caught: a
+    /// guard that wants every endpoint in the table to be the exit's.
+    #[test]
+    fn the_exit_endpoint_may_be_one_of_several_peers() {
+        let client = MockLeafRunner {
+            stdout_by_match: vec![(
+                "wg show".to_owned(),
+                "RELAYKEY=\t172.20.30.2:51820\nEXITKEY=\t172.20.20.2:51820\n".to_owned(),
+            )],
+            ..MockLeafRunner::default()
+        };
+        let exit = MockLeafRunner::default();
+        peer_endpoint_held(
+            &ScenarioNode::new(&client, "client-1", "172.20.10.2"),
+            &exit_at(&exit, "172.20.20.2"),
+            1,
+            Duration::ZERO,
+        )
+        .expect("one of the client's peers is the provisioned exit endpoint");
+    }
+
+    /// When none of the client's peers is the exit's provisioned endpoint the
+    /// failure lists every endpoint the table holds, so the operator sees where
+    /// the client really dials. MUTATIONS caught: a failure that names only the
+    /// first endpoint.
+    #[test]
+    fn a_failure_lists_every_endpoint_the_client_holds() {
+        let client = MockLeafRunner {
+            stdout_by_match: vec![(
+                "wg show".to_owned(),
+                "RELAYKEY=\t172.20.30.2:51820\nOTHERKEY=\t192.168.122.31:51820\n".to_owned(),
+            )],
+            ..MockLeafRunner::default()
+        };
+        let exit = MockLeafRunner::default();
+        let err = peer_endpoint_held(
+            &ScenarioNode::new(&client, "client-1", "172.20.10.2"),
+            &exit_at(&exit, "172.20.20.2"),
+            1,
+            Duration::ZERO,
+        )
+        .expect_err("neither peer is the provisioned exit endpoint");
+        assert!(err.contains("172.20.30.2:51820"), "{err}");
+        assert!(err.contains("192.168.122.31:51820"), "{err}");
+        assert!(err.contains("172.20.20.2:51820"), "{err}");
+    }
+
+    /// The reads are spaced by the pause: a retry exists for a daemon that has
+    /// not answered yet, and back-to-back reads would give it no time. The bound
+    /// is a lower one, which `thread::sleep` guarantees, so a loaded machine
+    /// cannot flake it. MUTATIONS caught: the pause dropped.
+    #[test]
+    fn the_reads_are_spaced_by_the_pause() {
+        let client = runner_dialling("192.168.122.31:51820");
+        let exit = MockLeafRunner::default();
+        let pause = Duration::from_millis(40);
+        let started = std::time::Instant::now();
+        peer_endpoint_held(
+            &ScenarioNode::new(&client, "client-1", "172.20.10.2"),
+            &exit_at(&exit, "172.20.20.2"),
+            3,
+            pause,
+        )
+        .expect_err("a persistent move fails");
+        // Three reads leave two gaps.
+        assert!(
+            started.elapsed() >= pause * 2,
+            "two pauses between three reads, took {:?}",
+            started.elapsed()
+        );
+        assert_eq!(reads_of(&client, "wg show"), 3);
+    }
+
+    /// The production retry budget stays short and bounded: it only absorbs a
+    /// daemon that is still answering, and must not become a way to wait out a
+    /// real move. MUTATIONS caught: a budget raised without a decision.
+    #[test]
+    fn the_endpoint_check_budget_is_a_few_seconds() {
+        assert_eq!(ENDPOINT_CHECK_ATTEMPTS, 3);
+        assert_eq!(ENDPOINT_CHECK_PAUSE, Duration::from_secs(2));
+    }
+
+    /// Checks for a run whose baseline child proved the path: the three checks
+    /// `execute` records from it before the second child runs.
+    fn checks_after_a_proven_baseline() -> Checks {
+        let mut checks = Checks::new();
+        checks.declare(CHECKS);
+        checks.record_bool("direct_remote_exit_ready", true);
+        checks.record_bool("remote_exit_no_underlay_leak", true);
+        checks.record_bool("cross_network_topology_heuristic", true);
+        checks
+    }
+
+    fn evidence_of(status: &str, managed: Vec<String>) -> ManagedDnsEvidence {
+        ManagedDnsEvidence {
+            status: status.to_owned(),
+            checks: managed,
+        }
+    }
+
+    fn moved() -> Result<(), String> {
+        Err(
+            "the client's peer table is [192.168.122.31:51820], not the provisioned exit \
+             endpoint 172.20.20.2:51820"
+                .to_owned(),
+        )
+    }
+
+    /// Every DNS check passes and the endpoint is held: the stage passes and the
+    /// report carries the endpoint check as a pass. MUTATIONS caught: the check
+    /// never recorded, recorded inverted.
+    #[test]
+    fn a_passing_child_on_the_provisioned_endpoint_concludes_ok() {
+        let mut checks = checks_after_a_proven_baseline();
+        conclude(
+            &mut checks,
+            &evidence_of(CHECK_PASS, values(9, CHECK_PASS)),
+            Ok(()),
+        )
+        .expect("everything held");
+        for name in CHECKS {
+            assert!(checks.passed(name), "{name} must be pass");
+        }
+    }
+
+    /// The defect itself, at the verdict: a child whose every DNS check passed
+    /// but which left the client off the provisioned endpoint fails the stage,
+    /// says why, and the endpoint check fails with it, and so does the report's
+    /// required resolution check (a failing report needs a failing required
+    /// check). MUTATIONS caught: the guard's verdict ignored, its message lost
+    /// behind the resolution message, the required check left passing.
+    #[test]
+    fn a_child_that_moved_the_peers_fails_the_stage_even_with_every_dns_check_passing() {
+        let mut checks = checks_after_a_proven_baseline();
+        let err = conclude(
+            &mut checks,
+            &evidence_of(CHECK_PASS, values(9, CHECK_PASS)),
+            moved(),
+        )
+        .expect_err("a moved endpoint must fail the stage");
+        assert!(
+            err.contains("left the client off the exit endpoint"),
+            "{err}"
+        );
+        assert!(err.contains("192.168.122.31:51820"), "{err}");
+        assert!(!checks.passed("remote_exit_endpoint_preserved"));
+        assert!(
+            !checks.passed("managed_dns_resolution_success"),
+            "DNS was not validated on the provisioned path"
+        );
+        for other in [
+            "managed_dns_child_ready",
+            "remote_exit_dns_fail_closed",
+            "direct_remote_exit_ready",
+        ] {
+            assert!(checks.passed(other), "{other} is independent of the guard");
+        }
+    }
+
+    /// The guard comes LAST: every verdict the shell reached keeps its message
+    /// when the endpoint also moved, so existing triage reads unchanged.
+    /// MUTATIONS caught: the guard moved earlier in the chain, any one of the five
+    /// earlier conditions removed.
+    #[test]
+    fn every_earlier_verdict_keeps_its_message_when_the_endpoint_also_moved() {
+        // (what is broken, the message fragment that verdict has always carried)
+        let cases: [(&str, &str); 5] = [
+            (
+                "child_status",
+                "did not produce a passing managed DNS runtime",
+            ),
+            ("resolution", "did not resolve securely"),
+            ("fail_closed", "did not fail closed"),
+            ("leak", "underlay leak resistance"),
+            ("topology", "did not credibly prove a cross-network claim"),
+        ];
+        for (broken, fragment) in cases {
+            let mut checks = checks_after_a_proven_baseline();
+            let mut managed = values(9, CHECK_PASS);
+            let mut status = CHECK_PASS;
+            match broken {
+                "child_status" => status = "fail",
+                "resolution" => managed[3] = "fail".to_owned(),
+                "fail_closed" => managed[6] = "fail".to_owned(),
+                "leak" => checks.record_bool("remote_exit_no_underlay_leak", false),
+                "topology" => checks.record_bool("cross_network_topology_heuristic", false),
+                other => panic!("unknown case {other}"),
+            }
+            let err = conclude(&mut checks, &evidence_of(status, managed), moved())
+                .expect_err("something is broken");
+            assert!(err.contains(fragment), "{broken}: {err}");
+            assert!(
+                !err.contains("left the client off"),
+                "{broken}: the earlier verdict must win: {err}"
+            );
+            assert!(
+                !checks.passed("remote_exit_endpoint_preserved"),
+                "{broken}: the guard still records its own result"
+            );
+        }
+    }
+
+    /// A scratch directory unique to one call, removed on drop.
+    struct Scratch(std::path::PathBuf);
+
+    impl Scratch {
+        fn new(tag: &str) -> Self {
+            static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |elapsed| elapsed.as_nanos());
+            let path = std::env::temp_dir().join(format!(
+                "rustynet-dns-guard-{tag}-{}-{nanos}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            ));
+            std::fs::create_dir_all(&path).expect("create the scratch directory");
+            Self(path)
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Hand `checks` to the real report generator as a failing run of this suite.
+    fn generate_fail_report(checks: &Checks, summary: &str, tag: &str) -> Result<String, String> {
+        let dir = Scratch::new(tag);
+        let source = dir.0.join("source.log");
+        std::fs::write(&source, "source\n").expect("write the source artifact");
+        crate::ops_cross_network_reports::execute_ops_generate_cross_network_remote_exit_report(
+            crate::ops_cross_network_reports::GenerateCrossNetworkRemoteExitReportConfig {
+                suite: "cross_network_remote_exit_dns".to_owned(),
+                report_path: dir.0.join("report.json"),
+                log_path: dir.0.join("report.log"),
+                status: "fail".to_owned(),
+                failure_summary: summary.to_owned(),
+                environment: "unit_test".to_owned(),
+                implementation_state: "live_measured_validator".to_owned(),
+                source_artifacts: vec![source],
+                log_artifacts: Vec::new(),
+                client_host: Some("client-host".to_owned()),
+                exit_host: Some("exit-host".to_owned()),
+                relay_host: None,
+                probe_host: None,
+                client_network_id: Some("client-net".to_owned()),
+                exit_network_id: Some("exit-net".to_owned()),
+                relay_network_id: None,
+                nat_profile: "baseline_lan".to_owned(),
+                impairment_profile: "none".to_owned(),
+                check_overrides: checks.as_report_args(),
+                path_status_line: None,
+                path_evidence_report: None,
+                entry_status_line: None,
+                entry_status_uncaptured_reason: None,
+                evidence_notes: Vec::new(),
+                nat_enforcement: None,
+            },
+        )
+    }
+
+    /// The guard's failure must be a report the generator accepts, so the stage
+    /// says why instead of "writing the report failed". The generator refuses a
+    /// `fail` report in which every required check passes; the second half pins
+    /// that rule, which is why the guard also fails the required resolution
+    /// check. MUTATIONS caught: the resolution check left independent of the
+    /// guard.
+    #[test]
+    fn a_moved_endpoint_failure_is_a_report_the_generator_accepts() {
+        let mut checks = checks_after_a_proven_baseline();
+        let err = conclude(
+            &mut checks,
+            &evidence_of(CHECK_PASS, values(9, CHECK_PASS)),
+            moved(),
+        )
+        .expect_err("a moved endpoint must fail the stage");
+        let written = generate_fail_report(&checks, &err, "moved")
+            .expect("a failing run with a failing required check is a valid report");
+        assert!(written.contains("status=fail"), "{written}");
+
+        // The shape the fold replaces: only the guard's own, non-required check fails.
+        let mut only_guard = checks_after_a_proven_baseline();
+        for name in [
+            "managed_dns_child_ready",
+            "managed_dns_resolution_success",
+            "remote_exit_dns_fail_closed",
+        ] {
+            only_guard.record_bool(name, true);
+        }
+        only_guard.record_bool("remote_exit_endpoint_preserved", false);
+        let refused = generate_fail_report(&only_guard, &err, "only-guard")
+            .expect_err("every required check passing makes a fail report invalid");
+        assert!(
+            refused.contains("requires at least one required check to fail"),
+            "{refused}"
+        );
+    }
+
+    /// A run that never reached the guard (it stopped earlier) reports the
+    /// endpoint check as FAILED, not absent: a check that was not reached has not
+    /// passed. MUTATIONS caught: the check missing from `CHECKS`.
+    #[test]
+    fn a_run_that_stopped_before_the_guard_reports_it_as_failed() {
+        let host = host_with(values(9, CHECK_PASS));
+        let lab = super::super::node_network_switch::test_support::lab("/tmp/rustynet-cn3-tests");
+        let (client_runner, exit_runner) = (MockLeafRunner::default(), MockLeafRunner::default());
+        let inputs = dns_inputs(&client_runner, &exit_runner);
+        let outcome = run(&host, &inputs, &lab, &RemoteExitDnsOptions::default());
+        assert!(!outcome.is_pass());
+        assert!(
+            outcome
+                .checks
+                .as_report_args()
+                .contains(&"remote_exit_endpoint_preserved=fail".to_owned()),
+            "{:?}",
+            outcome.checks.as_report_args()
+        );
+        assert_eq!(CHECKS.len(), 7);
+        assert_eq!(
+            CHECKS.last().copied(),
+            Some("remote_exit_endpoint_preserved"),
+            "added after the shell's six, so their order is untouched"
+        );
+    }
+
+    /// `execute` wiring (it needs a live lab): the guard reads the client's peer
+    /// table AFTER the second child and its result reaches the verdict. MUTATIONS
+    /// caught: the guard moved before the child (it would read the baseline's
+    /// state), its result dropped, the verdict inlined back without it, the guard
+    /// pointed at the exit's table, the budget replaced by literals.
+    #[test]
+    fn execute_reads_the_peer_table_after_the_child_and_hands_it_to_the_verdict() {
+        let production =
+            crate::vm_lab::implementation_source_slice(include_str!("remote_exit_dns.rs"))
+                .expect("the implementation slice of this file");
+        let execute = &production[production.find("\nfn execute(").expect("execute exists")
+            ..production.find("\nfn conclude(").expect("conclude exists")];
+        let child = execute
+            .find("run_managed_dns_child(host, inputs, lab, options, paths)")
+            .expect("the second child runs in execute");
+        let guard = execute
+            .find("peer_endpoint_held(")
+            .expect("the guard runs in execute");
+        let verdict = execute
+            .find("conclude(checks, &evidence, endpoint_held)")
+            .expect("the verdict receives the guard's result");
+        assert!(
+            child < guard && guard < verdict,
+            "child, then guard, then verdict"
+        );
+        // The guard reads the CLIENT's table for the EXIT's endpoint, with the
+        // production budget. Whitespace-insensitive, so rustfmt cannot break it.
+        let call: String = execute[guard..]
+            .split(");")
+            .next()
+            .expect("the guard call ends")
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        assert_eq!(
+            call.trim_end_matches(','),
+            "peer_endpoint_held(&inputs.client,&inputs.exit,ENDPOINT_CHECK_ATTEMPTS,ENDPOINT_CHECK_PAUSE"
+        );
+        assert_eq!(production.matches("peer_endpoint_held(").count(), 2);
+        assert!(production.contains("validate_endpoint_inputs(inputs)?;"));
     }
 }

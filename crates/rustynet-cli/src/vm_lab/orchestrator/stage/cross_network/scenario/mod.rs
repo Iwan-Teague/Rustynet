@@ -56,6 +56,7 @@ pub mod host;
 pub mod node_network_switch;
 pub mod provisioning;
 pub mod relay_remote_exit;
+pub mod relay_three_party;
 pub mod remote_exit_common;
 pub mod remote_exit_dns;
 pub mod remote_exit_soak;
@@ -1732,6 +1733,56 @@ pub fn advertise_default_route(
         ROUTE_ADVERTISE_ATTEMPTS,
         sleep,
     )
+}
+
+// ───────────────────────── route withdrawal ─────────────────────────
+
+/// What [`withdraw_default_route`] found on a node and did about it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DefaultRouteWithdrawal {
+    /// The node was not serving an exit route; nothing was changed on it.
+    NotServing,
+    /// The node was serving an exit route and the retract took it away.
+    Retracted,
+}
+
+/// Make a node stop serving an exit route, if it serves one.
+///
+/// A daemon persists the routes it advertises and restores them on every
+/// start (`restore_state`), and an `admin` node that holds `0.0.0.0/0` serves
+/// an exit (`serving_exit_node=true`). `e2e-enforce-host` restarts the daemon
+/// but neither advertises nor retracts, so a node that was an exit in an
+/// EARLIER stage of the same run (the two-hop stage advertises on the entry
+/// relay) comes back from every enforce still serving. A stage that claims a
+/// node is not an exit has to start from a node that is not one.
+///
+/// This reads the node's own status and, only when it serves, runs
+/// `rustynet role set admin` (the public Exit to Admin transition: the exit
+/// preflight is undeployed, `0.0.0.0/0` is retracted and the retract is
+/// persisted), then reads the status again and refuses to go on if the node
+/// still serves. `ops apply-role-coupling --enable-exit-advertise false` is not
+/// a substitute: it never retracts. A node that serves nothing is not touched.
+///
+/// Call it AFTER the daemon restart that would restore the advertisement.
+/// It does not replace a stage's own check of the claim, which reads the status
+/// again once the stage has settled.
+pub fn withdraw_default_route(
+    runner: &dyn NetLeafRunner,
+) -> Result<DefaultRouteWithdrawal, String> {
+    if !exit_serving_route(&status(runner)?) {
+        return Ok(DefaultRouteWithdrawal::NotServing);
+    }
+    rustynet_capture(runner, &["role", "set", "admin"]).map_err(|err| {
+        format!("`rustynet role set admin` (retract the default route) failed: {err}")
+    })?;
+    if exit_serving_route(&status(runner)?) {
+        return Err(
+            "the node still reports serving_exit_node=true after `rustynet role set admin` \
+             retracted its default route"
+                .to_owned(),
+        );
+    }
+    Ok(DefaultRouteWithdrawal::Retracted)
 }
 
 #[cfg(test)]

@@ -2871,6 +2871,137 @@ mod tests {
         }
     }
 
+    /// RN-13: the userspace WireGuard engine must bound handshake
+    /// initiations. The live flood guard is boringtun's per-tunnel
+    /// `RateLimiter`, consulted on every inbound datagram inside
+    /// `Tunn::decapsulate` (third_party/boringtun/src/noise/mod.rs:276-296)
+    /// with the documented default limit `PEER_HANDSHAKE_RATE_LIMIT = 10`
+    /// (noise/mod.rs:23-24). This drives the ENGINE's real inbound path
+    /// (`process_inbound_ciphertext` → dispatch → `Tunn::decapsulate`) with
+    /// more initiations per reset period than the documented limit and
+    /// asserts the bounded behaviour the code promises: initiations under
+    /// the limit are accepted and answered with a 92-byte handshake
+    /// response; the first initiation past the limit cannot carry a valid
+    /// cookie mac2, so the responder emits a 64-byte cookie reply instead.
+    #[test]
+    fn handshake_flood_past_documented_rate_limit_gets_cookie_replies_below_it_gets_responses() {
+        use boringtun::noise::{Tunn, TunnResult};
+        use boringtun::x25519::{PublicKey, StaticSecret};
+        let _mock_clock_guard = mock_clock_test_lease();
+
+        let engine_secret = StaticSecret::from([9u8; 32]);
+        let engine_public = PublicKey::from(&engine_secret);
+        let attacker_public_bytes = *PublicKey::from(&StaticSecret::from([0x55; 32])).as_bytes();
+        // The helper pins the peer endpoint to 203.0.113.80:51820; a
+        // handshake initiation carries no receiver index, so the engine
+        // dispatches it by source address against that endpoint.
+        let attacker_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 80)), 51820);
+        let node_id = NodeId::new("flood-peer").expect("node id");
+
+        let mut engine = fresh_engine(9);
+        engine
+            .configure_peer(&psk_peer_config_real_key(
+                &node_id,
+                attacker_public_bytes,
+                None,
+            ))
+            .expect("peer configures");
+        // The flooder is the REGISTERED peer: the responder refuses any other
+        // static key with WrongKey (handshake.rs receive_handshake_initialization),
+        // so flooding one tunnel with initiations is exactly the RN-13
+        // per-tunnel scenario the limiter must bound.
+        let mut attacker_tunnel = Tunn::new(
+            StaticSecret::from([0x55; 32]),
+            engine_public,
+            None,
+            None,
+            0,
+            None,
+        );
+
+        // Documented limit: noise/mod.rs:23-24 `PEER_HANDSHAKE_RATE_LIMIT = 10`
+        // (comment: "The default value to use for rate limiting"), used for
+        // every `Tunn` that is not given an explicit limiter. Message types:
+        // HANDSHAKE_INIT = 1, HANDSHAKE_RESPONSE = 2, COOKIE_REPLY = 3
+        // (noise/mod.rs:77-79); msg2 is 92 bytes, a cookie reply is
+        // COOKIE_REPLY_SZ = 64 bytes.
+        const DOCUMENTED_RATE_LIMIT: usize = 10;
+        const HANDSHAKE_RESPONSE_TYPE: u8 = 2;
+        const COOKIE_REPLY_TYPE: u8 = 3;
+
+        let mut init_buf = [0u8; 148];
+        let mut responses = 0usize;
+        let mut cookie_replies = 0usize;
+        for i in 0..=DOCUMENTED_RATE_LIMIT {
+            // Advance the frozen mock clock between initiations so each one
+            // carries a strictly increasing TAI64N timestamp — the responder
+            // rejects a non-increasing timestamp as a replay
+            // (handshake.rs:552-557) and the flood must be bounded by the
+            // rate limiter, not by timestamp replay.
+            if i > 0 {
+                advance_engine_clock(std::time::Duration::from_millis(1));
+            }
+            let initiation = match attacker_tunnel.format_handshake_initiation(&mut init_buf, true)
+            {
+                TunnResult::WriteToNetwork(packet) => packet.to_vec(),
+                other => panic!("initiation formats, got {other:?}"),
+            };
+            let mut sink = RecordingSink::default();
+            let _observed = engine
+                .process_inbound_ciphertext(attacker_addr, attacker_addr, &initiation, 1, &mut sink)
+                .expect("inbound initiation never errors");
+
+            let mut response_seen = false;
+            let mut cookie_seen = false;
+            for event in &sink.events {
+                let SinkEvent::Ciphertext { payload, .. } = event else {
+                    continue;
+                };
+                match (payload.first().copied(), payload.len()) {
+                    (Some(HANDSHAKE_RESPONSE_TYPE), 92) => response_seen = true,
+                    (Some(COOKIE_REPLY_TYPE), 64) => cookie_seen = true,
+                    other => panic!("unexpected inbound-answer payload {other:?}"),
+                }
+            }
+            if i < DOCUMENTED_RATE_LIMIT {
+                assert_eq!(
+                    sink.events.len(),
+                    1,
+                    "initiation {i} (under the limit) must draw exactly one answer, got {:?}",
+                    sink.events
+                );
+                assert!(
+                    response_seen && !cookie_seen,
+                    "initiation {i} under the documented limit must be accepted with a \
+                     handshake response, got response_seen={response_seen} cookie_seen={cookie_seen}"
+                );
+                responses += 1;
+            } else {
+                assert_eq!(
+                    sink.events.len(),
+                    1,
+                    "the first initiation past the limit must draw exactly one answer, got {:?}",
+                    sink.events
+                );
+                assert!(
+                    cookie_seen && !response_seen,
+                    "initiation {i} past the documented limit must draw a cookie reply instead \
+                     of a handshake response, got response_seen={response_seen} cookie_seen={cookie_seen}"
+                );
+                cookie_replies += 1;
+            }
+        }
+
+        assert_eq!(
+            responses, DOCUMENTED_RATE_LIMIT,
+            "exactly the documented limit of initiations may be accepted per reset period"
+        );
+        assert_eq!(
+            cookie_replies, 1,
+            "the first initiation past the documented limit must draw a cookie reply"
+        );
+    }
+
     fn configure_peer_at(
         engine: &mut UserspaceEngine,
         name: &str,

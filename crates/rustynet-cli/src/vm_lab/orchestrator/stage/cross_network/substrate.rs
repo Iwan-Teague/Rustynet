@@ -91,6 +91,35 @@ pub const VXLAN_ROUTER_NS: &str = "rustynet-vxr";
 pub const VXLAN_SITE_LAN_IF: &str = "rustynet-vxl";
 /// Router-namespace end of the same pair (the site's default gateway).
 pub const VXLAN_ROUTER_LAN_IF: &str = "rustynet-vxg";
+/// The bridge that is the router's LAN side (P1 of the natproof design): the
+/// site host's veth and the probe host's veth are both its ports, and it
+/// carries the gateway address. Lives in the router namespace.
+pub const VXLAN_LAN_BRIDGE: &str = "rustynet-vxb";
+/// The probe host's namespace on a NATed site: a second LAN host behind the
+/// same router as `rustynetd`, outside the daemon's killswitch, so the
+/// witness probe crosses the router the WireGuard flow crosses.
+pub const VXLAN_PROBE_NS: &str = "rustynet-vxp";
+/// Router-namespace end (a bridge port) of the probe host's veth pair.
+pub const VXLAN_PROBE_ROUTER_IF: &str = "rustynet-vxq";
+/// Probe-namespace end of the same pair.
+pub const VXLAN_PROBE_HOST_IF: &str = "rustynet-vxpl";
+/// The observer's namespace on a FLAT guest (P3): its own overlay node,
+/// attached to the overlay L2 by a macvlan child of `rustynet-vx0`, outside
+/// the daemon's killswitch.
+pub const VXLAN_OBSERVER_NS: &str = "rustynet-vxo";
+/// The observer's macvlan interface (created in the root namespace on the
+/// overlay device, then moved into the observer namespace).
+pub const VXLAN_OBSERVER_IF: &str = "rustynet-vxom";
+/// Overlay host octet reserved for a group's observer (`172.20.G.250`, and
+/// its transit twin `198.18.G.250`). `plan_overlay` never hands out
+/// `.250`-`.254`.
+pub const OBSERVER_HOST_OCTET: u8 = 250;
+/// Highest host octet `plan_overlay` assigns to a node.
+pub const MAX_NODE_HOST_OCTET: u8 = 249;
+/// The probe host's local port. Under `full_cone` it is forwarded to the
+/// probe host, not to the site host, so the probe measures the router the
+/// way the daemon's own port is treated.
+pub const PROBE_LOCAL_PORT: u16 = 51897;
 /// The nftables table the router namespace's NAT rules live in.
 pub const VXLAN_NAT_TABLE: &str = "rustynet_vxnat";
 /// The WireGuard/relay UDP range `full_cone` DNATs inbound to the site host,
@@ -103,6 +132,69 @@ pub const NAT_COUNTER_LAN_OUT: &str = "lan_out";
 pub const NAT_COUNTER_WAN_IN: &str = "wan_in";
 pub const NAT_COUNTER_WAN_NEW_DROP: &str = "wan_new_drop";
 pub const NAT_COUNTER_PROBE_NEW_DROP: &str = "probe_new_drop";
+/// The two counters the relay stage adds to the EXIT's router (see
+/// [`RelayCounters`]): datagrams to the exit's WireGuard port that the router
+/// forwards from the peer's own public addresses (a DIRECT path), and from
+/// the relay's transit alias (a RELAYED path).
+pub const NAT_COUNTER_DIRECT_FROM_PEER: &str = "direct_from_peer";
+pub const NAT_COUNTER_RELAY_FORWARDED: &str = "relay_forwarded";
+/// The WireGuard UDP port every lab daemon listens on, as nft text.
+const NAT_WIREGUARD_PORT: &str = "51820";
+/// What a router site counts in addition to the NAT witness counters, for the
+/// relay stage's claim that the exit's WireGuard datagrams arrived through the
+/// relay and not directly. Passed EXPLICITLY to
+/// [`VxlanSubstrateProvider::apply_nat_profile_with_relay_counters`]: every
+/// other apply renders the same ruleset as before.
+///
+/// Both counters are plain counting rules at the head of the forward chain,
+/// with no verdict, so they change no packet's fate. A datagram dropped in the
+/// input chain never reaches them on purpose: only what the router would
+/// forward to the exit host is counted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RelayCounters {
+    /// The public addresses of the peer site (its overlay address and its
+    /// transit alias): a datagram forwarded from one of them reached the exit
+    /// without the relay.
+    peer_addrs: Vec<Ipv4Addr>,
+    /// The relay's transit alias: a datagram forwarded from it was relayed.
+    relay_addr: Ipv4Addr,
+}
+
+impl RelayCounters {
+    /// Refuses an empty or duplicated peer list and a relay address that is
+    /// also a peer address, because the two counters would then count the same
+    /// datagram and the claim built on them would mean nothing.
+    pub fn new(peer_addrs: Vec<Ipv4Addr>, relay_addr: Ipv4Addr) -> Result<Self, String> {
+        if peer_addrs.is_empty() {
+            return Err("relay counters need at least one peer address".to_owned());
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for addr in &peer_addrs {
+            if !seen.insert(*addr) {
+                return Err(format!("relay counters name peer address {addr} twice"));
+            }
+        }
+        if seen.contains(&relay_addr) {
+            return Err(format!(
+                "the relay address {relay_addr} is also a peer address: the direct and the \
+                 relayed counter would count the same datagrams"
+            ));
+        }
+        Ok(Self {
+            peer_addrs,
+            relay_addr,
+        })
+    }
+
+    pub fn peer_addrs(&self) -> &[Ipv4Addr] {
+        &self.peer_addrs
+    }
+
+    pub fn relay_addr(&self) -> Ipv4Addr {
+        self.relay_addr
+    }
+}
+
 /// UDP source ports the witness probe reserves for the datagrams a NAT must
 /// refuse. Nothing else in the lab sends from them, so the probe counter
 /// counts the probe and nothing else. (It cannot match on the destination
@@ -811,9 +903,12 @@ pub fn plan_overlay(topology: &SubstrateTopology) -> Result<Option<OverlayPlan>,
     for (group_index, (_, mut aliases)) in groups.into_iter().enumerate() {
         aliases.sort();
         let third_octet = 10 * (group_index as u8 + 1);
-        if aliases.len() > 253 {
+        // Host octets 2..=MAX_NODE_HOST_OCTET; .250-.254 are reserved for the
+        // lab instruments (the observer at OBSERVER_HOST_OCTET).
+        if aliases.len() > usize::from(MAX_NODE_HOST_OCTET) - 1 {
             return Err(format!(
-                "vxlan overlay group {} has {} nodes; at most 253 fit in a /24",
+                "vxlan overlay group {} has {} nodes; at most 248 fit in a /24 \
+                 (.250-.254 are reserved for lab instruments)",
                 group_index + 1,
                 aliases.len()
             ));
@@ -1148,7 +1243,11 @@ impl VxlanSubstrateProvider {
         ns: &str,
         argv: &[&str],
     ) -> Result<(), String> {
-        let output = runner
+        // `ip netns exec` itself needs root (setns needs CAP_SYS_ADMIN), so
+        // the WHOLE command runs under `sudo -n`. Without the outer sudo the
+        // guest refuses at `ip netns exec` before the inner `sudo -n` is ever
+        // reached: every in-namespace step of a router site would fail.
+        let output = super::netns::SudoRunner::new(runner)
             .in_netns(ns, argv)
             .map_err(|err| format!("{alias}: {ns}: {argv:?}: {err}"))?;
         if output.success {
@@ -1361,6 +1460,19 @@ impl VxlanSubstrateProvider {
             alias,
             &["sudo", "-n", "ip", "link", "del", VXLAN_SITE_LAN_IF],
         )?;
+        // The probe host (P1): its veth died with the router namespace; its own
+        // namespace does not, and a probe veth that never left the root
+        // namespace (a failure part-way through the build) is removed here.
+        Self::run_optional(
+            runner,
+            alias,
+            &["sudo", "-n", "ip", "netns", "del", VXLAN_PROBE_NS],
+        )?;
+        Self::run_optional(
+            runner,
+            alias,
+            &["sudo", "-n", "ip", "link", "del", VXLAN_PROBE_ROUTER_IF],
+        )?;
         // Re-assert the flat addressing. `replace` is idempotent, and this is
         // what restores the overlay address after the device came back from the
         // namespace (moving a device between namespaces drops its addresses).
@@ -1407,8 +1519,9 @@ impl VxlanSubstrateProvider {
         handle: &mut SubstrateHandle,
         alias: &str,
         plan: &SiteAddressing,
-        profile: &NatProfileId,
+        profile: Option<&NatProfileId>,
         modifiers: &NatModifiers,
+        relay_counters: Option<&RelayCounters>,
     ) -> Result<(), String> {
         Self::run_required(
             runner,
@@ -1536,10 +1649,30 @@ impl VxlanSubstrateProvider {
             alias,
             &["sudo", "-n", "ip", "link", "set", VXLAN_SITE_LAN_IF, "up"],
         )?;
-        Self::run_required_in_ns(
-            runner,
-            alias,
-            VXLAN_ROUTER_NS,
+        // The router's LAN is a bridge (P1): the site host's veth and the
+        // probe host's veth are its ports and the gateway address sits on it,
+        // so both hosts are behind the same router and the same rules.
+        for argv in [
+            &[
+                "sudo",
+                "-n",
+                "ip",
+                "link",
+                "add",
+                VXLAN_LAN_BRIDGE,
+                "type",
+                "bridge",
+            ][..],
+            &[
+                "sudo",
+                "-n",
+                "ip",
+                "link",
+                "set",
+                VXLAN_ROUTER_LAN_IF,
+                "master",
+                VXLAN_LAN_BRIDGE,
+            ],
             &[
                 "sudo",
                 "-n",
@@ -1548,15 +1681,14 @@ impl VxlanSubstrateProvider {
                 "replace",
                 &plan.gateway_cidr,
                 "dev",
-                VXLAN_ROUTER_LAN_IF,
+                VXLAN_LAN_BRIDGE,
             ],
-        )?;
-        Self::run_required_in_ns(
-            runner,
-            alias,
-            VXLAN_ROUTER_NS,
             &["sudo", "-n", "ip", "link", "set", VXLAN_ROUTER_LAN_IF, "up"],
-        )?;
+            &["sudo", "-n", "ip", "link", "set", VXLAN_LAN_BRIDGE, "up"],
+        ] {
+            Self::run_required_in_ns(runner, alias, VXLAN_ROUTER_NS, argv)?;
+        }
+        Self::build_probe_host(runner, handle, alias, plan)?;
         // Only the overlay pool goes through the router — management/SSH keeps
         // using the guest's ordinary default route, which is what keeps the
         // control plane reachable while the dataplane is behind NAT.
@@ -1617,8 +1749,135 @@ impl VxlanSubstrateProvider {
             )?;
         }
 
-        Self::install_nat_rules(runner, alias, plan, profile)?;
-        Self::apply_modifiers(runner, alias, plan, modifiers)
+        match profile {
+            // The routed control (P2): router present, NAT rules absent.
+            None => Ok(()),
+            Some(profile) => {
+                Self::install_nat_rules_with(runner, alias, plan, profile, relay_counters)?;
+                Self::apply_modifiers(runner, alias, plan, modifiers)
+            }
+        }
+    }
+
+    /// The probe host (P1): its own namespace, a veth into the router's LAN
+    /// bridge, address `10.G.H.3`, default route via the router. Recorded as
+    /// it is created so a failure part-way still leaves teardown its targets.
+    fn build_probe_host(
+        runner: &dyn NetLeafRunner,
+        handle: &mut SubstrateHandle,
+        alias: &str,
+        plan: &SiteAddressing,
+    ) -> Result<(), String> {
+        Self::run_required(
+            runner,
+            alias,
+            &["sudo", "-n", "ip", "netns", "add", VXLAN_PROBE_NS],
+        )?;
+        handle
+            .created_resources
+            .push(CreatedResource::netns(alias, VXLAN_PROBE_NS));
+        Self::run_required(
+            runner,
+            alias,
+            &[
+                "sudo",
+                "-n",
+                "ip",
+                "link",
+                "add",
+                VXLAN_PROBE_ROUTER_IF,
+                "type",
+                "veth",
+                "peer",
+                "name",
+                VXLAN_PROBE_HOST_IF,
+            ],
+        )?;
+        // Created in the root namespace; it leaves it on the next two steps.
+        // Recorded so a failure before the moves is still removed.
+        handle
+            .created_resources
+            .push(CreatedResource::link(alias, VXLAN_PROBE_ROUTER_IF));
+        Self::run_required(
+            runner,
+            alias,
+            &[
+                "sudo",
+                "-n",
+                "ip",
+                "link",
+                "set",
+                VXLAN_PROBE_ROUTER_IF,
+                "netns",
+                VXLAN_ROUTER_NS,
+            ],
+        )?;
+        Self::run_required(
+            runner,
+            alias,
+            &[
+                "sudo",
+                "-n",
+                "ip",
+                "link",
+                "set",
+                VXLAN_PROBE_HOST_IF,
+                "netns",
+                VXLAN_PROBE_NS,
+            ],
+        )?;
+        for argv in [
+            &[
+                "sudo",
+                "-n",
+                "ip",
+                "link",
+                "set",
+                VXLAN_PROBE_ROUTER_IF,
+                "master",
+                VXLAN_LAN_BRIDGE,
+            ][..],
+            &[
+                "sudo",
+                "-n",
+                "ip",
+                "link",
+                "set",
+                VXLAN_PROBE_ROUTER_IF,
+                "up",
+            ],
+        ] {
+            Self::run_required_in_ns(runner, alias, VXLAN_ROUTER_NS, argv)?;
+        }
+        for argv in [
+            &["sudo", "-n", "ip", "link", "set", "lo", "up"][..],
+            &[
+                "sudo",
+                "-n",
+                "ip",
+                "addr",
+                "replace",
+                &plan.probe_cidr,
+                "dev",
+                VXLAN_PROBE_HOST_IF,
+            ],
+            &["sudo", "-n", "ip", "link", "set", VXLAN_PROBE_HOST_IF, "up"],
+            &[
+                "sudo",
+                "-n",
+                "ip",
+                "route",
+                "replace",
+                "default",
+                "via",
+                &plan.gateway_ip,
+                "dev",
+                VXLAN_PROBE_HOST_IF,
+            ],
+        ] {
+            Self::run_required_in_ns(runner, alias, VXLAN_PROBE_NS, argv)?;
+        }
+        Ok(())
     }
 
     /// The per-profile nftables ruleset, matching
@@ -1628,6 +1887,19 @@ impl VxlanSubstrateProvider {
         alias: &str,
         plan: &SiteAddressing,
         profile: &NatProfileId,
+    ) -> Result<(), String> {
+        Self::install_nat_rules_with(runner, alias, plan, profile, None)
+    }
+
+    /// [`Self::install_nat_rules`], optionally with the relay stage's two
+    /// extra counters. `None` renders exactly the ruleset every other stage
+    /// has always had.
+    fn install_nat_rules_with(
+        runner: &dyn NetLeafRunner,
+        alias: &str,
+        plan: &SiteAddressing,
+        profile: &NatProfileId,
+        relay_counters: Option<&RelayCounters>,
     ) -> Result<(), String> {
         // Classify the profile BEFORE the first command: a profile with no
         // rule set must be refused while the router namespace is still
@@ -1721,6 +1993,32 @@ impl VxlanSubstrateProvider {
                     "{ type nat hook prerouting priority dstnat; policy accept; }",
                 ],
             )?;
+            // The probe host's port first (P1): the witness probe must see the
+            // forwarding the daemon's own port gets, on the host that sent.
+            let probe_port = PROBE_LOCAL_PORT.to_string();
+            Self::run_required_in_ns(
+                runner,
+                alias,
+                VXLAN_ROUTER_NS,
+                &[
+                    "sudo",
+                    "-n",
+                    "nft",
+                    "add",
+                    "rule",
+                    "ip",
+                    VXLAN_NAT_TABLE,
+                    "pre",
+                    "iifname",
+                    VXLAN_LINK_NAME,
+                    "udp",
+                    "dport",
+                    &probe_port,
+                    "dnat",
+                    "to",
+                    &plan.probe_ip,
+                ],
+            )?;
             Self::run_required_in_ns(
                 runner,
                 alias,
@@ -1745,7 +2043,7 @@ impl VxlanSubstrateProvider {
                 ],
             )?;
         }
-        Self::install_nat_filter_rules(runner, alias)
+        Self::install_nat_filter_rules(runner, alias, relay_counters)
     }
 
     /// The filter half of every NAT profile, and the counters the enforcement
@@ -1767,14 +2065,22 @@ impl VxlanSubstrateProvider {
     /// The chains are named `vxfwd` and `vxin`: `fwd` is a reserved word of
     /// the nft grammar and `nft add chain ... fwd` is a syntax error
     /// (measured, nftables 1.0.9).
-    fn install_nat_filter_rules(runner: &dyn NetLeafRunner, alias: &str) -> Result<(), String> {
+    ///
+    /// With `relay_counters` the two relay counters are created with the
+    /// others and their rules sit at the head of `vxfwd`, before any accept.
+    fn install_nat_filter_rules(
+        runner: &dyn NetLeafRunner,
+        alias: &str,
+        relay_counters: Option<&RelayCounters>,
+    ) -> Result<(), String> {
         let nft_add = |tail: &[&str]| -> Result<(), String> {
             let mut argv = vec!["sudo", "-n", "nft", "add"];
             argv.extend_from_slice(tail);
             Self::run_required_in_ns(runner, alias, VXLAN_ROUTER_NS, &argv)
         };
         let table = VXLAN_NAT_TABLE;
-        let (wan, lan) = (VXLAN_LINK_NAME, VXLAN_ROUTER_LAN_IF);
+        // Routed traffic from a bridge port is seen on the bridge itself.
+        let (wan, lan) = (VXLAN_LINK_NAME, VXLAN_LAN_BRIDGE);
         for counter in [
             NAT_COUNTER_LAN_OUT,
             NAT_COUNTER_WAN_IN,
@@ -1783,6 +2089,11 @@ impl VxlanSubstrateProvider {
         ] {
             nft_add(&["counter", "ip", table, counter])?;
         }
+        if relay_counters.is_some() {
+            for counter in [NAT_COUNTER_DIRECT_FROM_PEER, NAT_COUNTER_RELAY_FORWARDED] {
+                nft_add(&["counter", "ip", table, counter])?;
+            }
+        }
         nft_add(&[
             "chain",
             "ip",
@@ -1790,6 +2101,42 @@ impl VxlanSubstrateProvider {
             "vxfwd",
             "{ type filter hook forward priority filter; policy drop; }",
         ])?;
+        if let Some(relay_counters) = relay_counters {
+            let peers = format!(
+                "{{ {} }}",
+                relay_counters
+                    .peer_addrs()
+                    .iter()
+                    .map(Ipv4Addr::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+            let relay = relay_counters.relay_addr().to_string();
+            for (saddr, counter) in [
+                (peers.as_str(), NAT_COUNTER_DIRECT_FROM_PEER),
+                (relay.as_str(), NAT_COUNTER_RELAY_FORWARDED),
+            ] {
+                nft_add(&[
+                    "rule",
+                    "ip",
+                    table,
+                    "vxfwd",
+                    "iifname",
+                    wan,
+                    "oifname",
+                    lan,
+                    "ip",
+                    "saddr",
+                    saddr,
+                    "udp",
+                    "dport",
+                    NAT_WIREGUARD_PORT,
+                    "counter",
+                    "name",
+                    counter,
+                ])?;
+            }
+        }
         nft_add(&[
             "rule",
             "ip",
@@ -1952,7 +2299,9 @@ impl VxlanSubstrateProvider {
                     "replace",
                     &gateway_cidr,
                     "dev",
-                    VXLAN_ROUTER_LAN_IF,
+                    // The LAN gateway lives on the bridge (a bridge port's own
+                    // L3 address is not the router's LAN address).
+                    VXLAN_LAN_BRIDGE,
                 ],
             )?;
             Self::run_required(
@@ -1992,6 +2341,235 @@ impl VxlanSubstrateProvider {
         }
         Ok(())
     }
+
+    /// The site's overlay address, or a typed failure naming why there is none.
+    fn site_overlay(handle: &SubstrateHandle, site: &SiteRef) -> Result<Ipv4Addr, NatApplyError> {
+        if !handle.record.provisioned {
+            return Err(NatApplyError::Failed(format!(
+                "cannot reshape site '{site}': the vxlan substrate provisioned no overlay for \
+                 this topology"
+            )));
+        }
+        let overlay = handle.overlay_ips.get(site.as_str()).ok_or_else(|| {
+            NatApplyError::Failed(format!(
+                "no vxlan overlay address for site '{site}'; it is not a participating node"
+            ))
+        })?;
+        overlay.parse().map_err(|_| {
+            NatApplyError::Failed(format!(
+                "vxlan overlay address for site '{site}' is not an IPv4 literal: {overlay:?}"
+            ))
+        })
+    }
+
+    /// The routed control of the NAT witness (P2): the same router site as a
+    /// NAT profile (router namespace, LAN bridge, site host, probe host,
+    /// forwarding, `rp_filter`), with NO nftables rule at all. A probe from
+    /// the probe host is then seen from its own LAN address with its own
+    /// port, and everything is delivered: the behaviour of "no NAT" on the
+    /// very path the NAT profiles shape. Reset first, like `apply_nat_profile`.
+    pub fn apply_routed_control(
+        &self,
+        handle: &mut SubstrateHandle,
+        site: &SiteRef,
+        runners: &BTreeMap<String, &dyn NetLeafRunner>,
+    ) -> Result<(), NatApplyError> {
+        let overlay = Self::site_overlay(handle, site)?;
+        let alias = site.as_str();
+        let plan = SiteAddressing::for_overlay(overlay);
+        let runner =
+            Self::runner_for(runners, alias).map_err(|err| NatApplyError::Failed(err.clone()))?;
+        Self::reset_site_to_flat(runner, alias, &plan.overlay_cidr, &plan.transit_alias_cidr)
+            .map_err(NatApplyError::Failed)?;
+        handle
+            .created_resources
+            .retain(|resource| !is_vxlan_nat_resource(resource, alias));
+        Self::build_router_site(
+            runner,
+            handle,
+            alias,
+            &plan,
+            None,
+            &NatModifiers::none(),
+            None,
+        )
+        .map_err(NatApplyError::Failed)?;
+        Self::write_transit_attestation(runner, alias, VXLAN_SITE_LAN_IF, handle)
+            .map_err(NatApplyError::Failed)
+    }
+
+    /// Stand up the observer (P3) on a FLAT participant: namespace
+    /// `rustynet-vxo` holding a macvlan child of that guest's `rustynet-vx0`
+    /// with the group's reserved observer addresses. Fails closed when the
+    /// guest's overlay device is not in its root namespace (a NATed site
+    /// cannot host the observer: the create then fails on the guest).
+    pub fn provision_observer(
+        &self,
+        handle: &mut SubstrateHandle,
+        alias: &str,
+        runners: &BTreeMap<String, &dyn NetLeafRunner>,
+    ) -> Result<ObserverAddressing, String> {
+        let site = SiteRef::new(alias)?;
+        let overlay = Self::site_overlay(handle, &site).map_err(|err| err.message())?;
+        let addressing = ObserverAddressing::for_group_of(overlay);
+        let runner = Self::runner_for(runners, alias)?;
+        let mac = overlay_mac(addressing.overlay);
+        Self::run_required(
+            runner,
+            alias,
+            &["sudo", "-n", "ip", "netns", "add", VXLAN_OBSERVER_NS],
+        )?;
+        handle
+            .created_resources
+            .push(CreatedResource::netns(alias, VXLAN_OBSERVER_NS));
+        Self::run_required(
+            runner,
+            alias,
+            &[
+                "sudo",
+                "-n",
+                "ip",
+                "link",
+                "add",
+                VXLAN_OBSERVER_IF,
+                "link",
+                VXLAN_LINK_NAME,
+                "address",
+                &mac,
+                "type",
+                "macvlan",
+                "mode",
+                "bridge",
+            ],
+        )?;
+        handle
+            .created_resources
+            .push(CreatedResource::link(alias, VXLAN_OBSERVER_IF));
+        Self::run_required(
+            runner,
+            alias,
+            &[
+                "sudo",
+                "-n",
+                "ip",
+                "link",
+                "set",
+                VXLAN_OBSERVER_IF,
+                "netns",
+                VXLAN_OBSERVER_NS,
+            ],
+        )?;
+        let overlay_cidr = format!("{}/{OVERLAY_PREFIX_LEN}", addressing.overlay);
+        let transit_cidr = format!("{}/{TRANSIT_ALIAS_PREFIX_LEN}", addressing.transit);
+        for argv in [
+            &["sudo", "-n", "ip", "link", "set", "lo", "up"][..],
+            &[
+                "sudo",
+                "-n",
+                "ip",
+                "addr",
+                "replace",
+                &overlay_cidr,
+                "dev",
+                VXLAN_OBSERVER_IF,
+            ],
+            &[
+                "sudo",
+                "-n",
+                "ip",
+                "addr",
+                "replace",
+                &transit_cidr,
+                "dev",
+                VXLAN_OBSERVER_IF,
+            ],
+            &["sudo", "-n", "ip", "link", "set", VXLAN_OBSERVER_IF, "up"],
+        ] {
+            Self::run_required_in_ns(runner, alias, VXLAN_OBSERVER_NS, argv)?;
+        }
+        Ok(addressing)
+    }
+
+    /// Give the observer a route to one site's LAN through that site's WAN
+    /// (overlay) address, so the routed control's replies reach the probe
+    /// host. Only the observer namespace learns the route.
+    pub fn observer_route_to_site(
+        &self,
+        observer_alias: &str,
+        site_overlay: Ipv4Addr,
+        runners: &BTreeMap<String, &dyn NetLeafRunner>,
+    ) -> Result<(), String> {
+        let runner = Self::runner_for(runners, observer_alias)?;
+        let o = site_overlay.octets();
+        let lan = format!("10.{}.{}.0/24", o[2], o[3]);
+        let via = site_overlay.to_string();
+        Self::run_required_in_ns(
+            runner,
+            observer_alias,
+            VXLAN_OBSERVER_NS,
+            &[
+                "sudo",
+                "-n",
+                "ip",
+                "route",
+                "replace",
+                &lan,
+                "via",
+                &via,
+                "dev",
+                VXLAN_OBSERVER_IF,
+            ],
+        )
+    }
+
+    /// Remove the observer. Deleting the namespace destroys its macvlan.
+    /// Only an absent namespace is tolerated.
+    pub fn remove_observer(
+        &self,
+        handle: &mut SubstrateHandle,
+        alias: &str,
+        runners: &BTreeMap<String, &dyn NetLeafRunner>,
+    ) -> Result<(), String> {
+        let runner = Self::runner_for(runners, alias)?;
+        let output = runner
+            .run(&["sudo", "-n", "ip", "netns", "del", VXLAN_OBSERVER_NS])
+            .map_err(|err| format!("{alias}: remove observer: {err}"))?;
+        if !output.success && !netns_absent(&output.stderr) {
+            return Err(format!(
+                "{alias}: ip netns del {VXLAN_OBSERVER_NS} failed: {}",
+                bounded_stderr(&output.stderr)
+            ));
+        }
+        handle.created_resources.retain(|resource| {
+            !(resource.alias == alias
+                && matches!(
+                    (resource.kind, resource.name.as_str()),
+                    (ResourceKind::Netns, VXLAN_OBSERVER_NS)
+                        | (ResourceKind::Link, VXLAN_OBSERVER_IF)
+                ))
+        });
+        Ok(())
+    }
+}
+
+/// The observer's reserved addresses in the overlay group of a host
+/// (`172.20.G.250` and its transit twin `198.18.G.250`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ObserverAddressing {
+    pub overlay: Ipv4Addr,
+    pub transit: Ipv4Addr,
+}
+
+impl ObserverAddressing {
+    /// The observer of the group `host_overlay` belongs to.
+    pub fn for_group_of(host_overlay: Ipv4Addr) -> Self {
+        let group = host_overlay.octets()[2];
+        let overlay = Ipv4Addr::new(172, 20, group, OBSERVER_HOST_OCTET);
+        Self {
+            overlay,
+            transit: transit_alias_ip(overlay),
+        }
+    }
 }
 
 /// The private site addressing a NAT'd vxlan node sits on, derived
@@ -2008,6 +2586,9 @@ pub struct SiteAddressing {
     pub gateway_cidr: String,
     pub host_ip: String,
     pub host_cidr: String,
+    /// The probe host behind the same router: `10.G.H.3`.
+    pub probe_ip: String,
+    pub probe_cidr: String,
 }
 
 impl SiteAddressing {
@@ -2016,6 +2597,7 @@ impl SiteAddressing {
         let o = overlay.octets();
         let gateway_ip = format!("10.{}.{}.1", o[2], o[3]);
         let host_ip = format!("10.{}.{}.2", o[2], o[3]);
+        let probe_ip = format!("10.{}.{}.3", o[2], o[3]);
         Self {
             overlay_cidr: format!("{overlay}/{OVERLAY_PREFIX_LEN}"),
             transit_alias_cidr: format!("{}/{TRANSIT_ALIAS_PREFIX_LEN}", transit_alias_ip(overlay)),
@@ -2023,7 +2605,95 @@ impl SiteAddressing {
             gateway_ip,
             host_cidr: format!("{host_ip}/24"),
             host_ip,
+            probe_cidr: format!("{probe_ip}/24"),
+            probe_ip,
         }
+    }
+}
+
+impl VxlanSubstrateProvider {
+    /// [`CrossNetworkSubstrateProvider::apply_nat_profile`], optionally adding
+    /// the relay stage's two counters to the router site's forward chain.
+    /// `None` is exactly the trait method. The counters are part of the
+    /// ruleset the witness hashes, so they are installed here, at apply time,
+    /// and never afterwards.
+    pub fn apply_nat_profile_with_relay_counters(
+        &self,
+        handle: &mut SubstrateHandle,
+        site: &SiteRef,
+        profile: &NatProfileId,
+        modifiers: &NatModifiers,
+        relay_counters: Option<&RelayCounters>,
+        runners: &BTreeMap<String, &dyn NetLeafRunner>,
+    ) -> Result<(), NatApplyError> {
+        // Refuse BEFORE the first leaf command: a refusal must never leave a
+        // half-applied ruleset behind.
+        let support = self.supports_with_modifiers(profile, modifiers);
+        if !support.is_supported() {
+            return Err(NatApplyError::Refused(support));
+        }
+        if !handle.record.provisioned {
+            return Err(NatApplyError::Failed(format!(
+                "cannot apply NAT profile '{profile}' to site '{site}': the vxlan substrate \
+                 provisioned no overlay for this topology"
+            )));
+        }
+        // A vxlan site IS a participating node alias.
+        let alias = site.as_str();
+        let overlay = handle.overlay_ips.get(alias).cloned().ok_or_else(|| {
+            NatApplyError::Failed(format!(
+                "no vxlan overlay address for site '{site}'; it is not a participating node"
+            ))
+        })?;
+        let overlay: Ipv4Addr = overlay.parse().map_err(|_| {
+            NatApplyError::Failed(format!(
+                "vxlan overlay address for site '{site}' is not an IPv4 literal: {overlay:?}"
+            ))
+        })?;
+        let plan = SiteAddressing::for_overlay(overlay);
+        let runner =
+            Self::runner_for(runners, alias).map_err(|err| NatApplyError::Failed(err.clone()))?;
+
+        // Reset first, always: the ruleset after this call must be a pure
+        // function of its arguments, not of whatever the last one left.
+        Self::reset_site_to_flat(runner, alias, &plan.overlay_cidr, &plan.transit_alias_cidr)
+            .map_err(NatApplyError::Failed)?;
+        // Anything the previous profile created is gone now, so the recorded
+        // resource list must stop naming it.
+        handle
+            .created_resources
+            .retain(|resource| !is_vxlan_nat_resource(resource, alias));
+        if profile.as_str() == "baseline_lan" {
+            // The site is back to flat L2: the daemon-facing overlay is the
+            // vxlan link in the ROOT namespace again, so the attestation
+            // must say so (a stale vxl attestation would leave transit
+            // enabled against an interface the daemon no longer owns).
+            if let Err(err) =
+                Self::write_transit_attestation(runner, alias, VXLAN_LINK_NAME, handle)
+            {
+                return Err(NatApplyError::Failed(err));
+            }
+            return Ok(());
+        }
+        if let Err(err) = Self::build_router_site(
+            runner,
+            handle,
+            alias,
+            &plan,
+            Some(profile),
+            modifiers,
+            relay_counters,
+        ) {
+            return Err(NatApplyError::Failed(err));
+        }
+        // With a router site applied the vxlan device LIVES in the router
+        // namespace and the daemon-facing overlay is the site LAN veth —
+        // rewrite the attestation so the daemon's transit rules follow it.
+        if let Err(err) = Self::write_transit_attestation(runner, alias, VXLAN_SITE_LAN_IF, handle)
+        {
+            return Err(NatApplyError::Failed(err));
+        }
+        Ok(())
     }
 }
 
@@ -2095,67 +2765,7 @@ impl CrossNetworkSubstrateProvider for VxlanSubstrateProvider {
         modifiers: &NatModifiers,
         runners: &BTreeMap<String, &dyn NetLeafRunner>,
     ) -> Result<(), NatApplyError> {
-        // Refuse BEFORE the first leaf command: a refusal must never leave a
-        // half-applied ruleset behind.
-        let support = self.supports_with_modifiers(profile, modifiers);
-        if !support.is_supported() {
-            return Err(NatApplyError::Refused(support));
-        }
-        if !handle.record.provisioned {
-            return Err(NatApplyError::Failed(format!(
-                "cannot apply NAT profile '{profile}' to site '{site}': the vxlan substrate \
-                 provisioned no overlay for this topology"
-            )));
-        }
-        // A vxlan site IS a participating node alias.
-        let alias = site.as_str();
-        let overlay = handle.overlay_ips.get(alias).cloned().ok_or_else(|| {
-            NatApplyError::Failed(format!(
-                "no vxlan overlay address for site '{site}'; it is not a participating node"
-            ))
-        })?;
-        let overlay: Ipv4Addr = overlay.parse().map_err(|_| {
-            NatApplyError::Failed(format!(
-                "vxlan overlay address for site '{site}' is not an IPv4 literal: {overlay:?}"
-            ))
-        })?;
-        let plan = SiteAddressing::for_overlay(overlay);
-        let runner =
-            Self::runner_for(runners, alias).map_err(|err| NatApplyError::Failed(err.clone()))?;
-
-        // Reset first, always: the ruleset after this call must be a pure
-        // function of its arguments, not of whatever the last one left.
-        Self::reset_site_to_flat(runner, alias, &plan.overlay_cidr, &plan.transit_alias_cidr)
-            .map_err(NatApplyError::Failed)?;
-        // Anything the previous profile created is gone now, so the recorded
-        // resource list must stop naming it.
-        handle
-            .created_resources
-            .retain(|resource| !is_vxlan_nat_resource(resource, alias));
-        if profile.as_str() == "baseline_lan" {
-            // The site is back to flat L2: the daemon-facing overlay is the
-            // vxlan link in the ROOT namespace again, so the attestation
-            // must say so (a stale vxl attestation would leave transit
-            // enabled against an interface the daemon no longer owns).
-            if let Err(err) =
-                Self::write_transit_attestation(runner, alias, VXLAN_LINK_NAME, handle)
-            {
-                return Err(NatApplyError::Failed(err));
-            }
-            return Ok(());
-        }
-        if let Err(err) = Self::build_router_site(runner, handle, alias, &plan, profile, modifiers)
-        {
-            return Err(NatApplyError::Failed(err));
-        }
-        // With a router site applied the vxlan device LIVES in the router
-        // namespace and the daemon-facing overlay is the site LAN veth —
-        // rewrite the attestation so the daemon's transit rules follow it.
-        if let Err(err) = Self::write_transit_attestation(runner, alias, VXLAN_SITE_LAN_IF, handle)
-        {
-            return Err(NatApplyError::Failed(err));
-        }
-        Ok(())
+        self.apply_nat_profile_with_relay_counters(handle, site, profile, modifiers, None, runners)
     }
 
     fn setup(
@@ -2189,7 +2799,16 @@ impl CrossNetworkSubstrateProvider for VxlanSubstrateProvider {
                         // Namespace first: it owns the vxlan device while a NAT
                         // profile is applied, and the link removal below is the
                         // idempotent no-op when no profile ever was.
+                        CreatedResource::netns(alias, VXLAN_OBSERVER_NS),
+                        CreatedResource::netns(alias, VXLAN_PROBE_NS),
                         CreatedResource::netns(alias, VXLAN_ROUTER_NS),
+                        // The observer's macvlan is created in the ROOT
+                        // namespace and only then moved into the observer
+                        // namespace. A provision that died between the two
+                        // leaves it in the root namespace, where deleting the
+                        // namespace does not reach it.
+                        CreatedResource::link(alias, VXLAN_OBSERVER_IF),
+                        CreatedResource::link(alias, VXLAN_PROBE_ROUTER_IF),
                         CreatedResource::link(alias, VXLAN_SITE_LAN_IF),
                         CreatedResource::link(alias, VXLAN_LINK_NAME),
                     ]
@@ -2379,9 +2998,9 @@ fn substrate_residue_errors(ruleset: &str, attestation_present: bool) -> Vec<Str
 }
 
 /// Ask a guest, after teardown, whether any object this substrate creates is
-/// still there: the router namespace in `ip netns list`, the vxlan device or
-/// the site veth in `ip -o link show` (root namespace). Each name found is
-/// residue. A listing that cannot run, or exits non-zero, is reported as
+/// still there: the router, probe and observer namespaces in `ip netns list`,
+/// the vxlan device, the site veth or the observer's macvlan in
+/// `ip -o link show` (root namespace). Each name found is residue. A listing that cannot run, or exits non-zero, is reported as
 /// possible residue: "I could not look" must never read as "nothing there".
 fn router_site_residue_errors(runner: &dyn NetLeafRunner) -> Vec<String> {
     let mut errors = Vec::new();
@@ -2393,8 +3012,10 @@ fn router_site_residue_errors(runner: &dyn NetLeafRunner) -> Vec<String> {
         Ok(output) => match listed_names(&output.stdout, super::netns::parse_netns_list) {
             Err(err) => errors.push(format!("ip netns list: {err}")),
             Ok(names) => {
-                if names.contains(&VXLAN_ROUTER_NS) {
-                    errors.push(format!("namespace {VXLAN_ROUTER_NS} is still present"));
+                for ns in [VXLAN_ROUTER_NS, VXLAN_PROBE_NS, VXLAN_OBSERVER_NS] {
+                    if names.contains(&ns) {
+                        errors.push(format!("namespace {ns} is still present"));
+                    }
                 }
             }
         },
@@ -2407,7 +3028,7 @@ fn router_site_residue_errors(runner: &dyn NetLeafRunner) -> Vec<String> {
         Ok(output) => match listed_names(&output.stdout, super::netns::parse_ip_link_show) {
             Err(err) => errors.push(format!("ip -o link show: {err}")),
             Ok(present) => {
-                for name in [VXLAN_LINK_NAME, VXLAN_SITE_LAN_IF] {
+                for name in [VXLAN_LINK_NAME, VXLAN_SITE_LAN_IF, VXLAN_OBSERVER_IF] {
                     if present.contains(&name) {
                         errors.push(format!("interface {name} is still present"));
                     }
@@ -2554,7 +3175,10 @@ fn is_vxlan_nat_resource(resource: &CreatedResource, alias: &str) -> bool {
     resource.alias == alias
         && matches!(
             (resource.kind, resource.name.as_str()),
-            (ResourceKind::Netns, VXLAN_ROUTER_NS) | (ResourceKind::Link, VXLAN_SITE_LAN_IF)
+            (ResourceKind::Netns, VXLAN_ROUTER_NS)
+                | (ResourceKind::Link, VXLAN_SITE_LAN_IF)
+                | (ResourceKind::Netns, VXLAN_PROBE_NS)
+                | (ResourceKind::Link, VXLAN_PROBE_ROUTER_IF)
         )
 }
 
@@ -3561,6 +4185,12 @@ pub(crate) mod mock {
         /// gets `seq[n]` (clamped to the last entry) — how a test scripts
         /// `is-active` answering `activating`, then `active`, then `active`.
         pub stdout_seq_by_match: Vec<(String, Vec<String>)>,
+        /// Stateful stdout, `(after, needle, stdout)`: once an EARLIER call
+        /// whose argv contains `after` has been recorded, a call containing
+        /// `needle` answers `stdout` (checked before every other script) —
+        /// how a test says "the guest reports something else once this
+        /// command has run", without counting the calls before it.
+        pub stdout_after: Vec<(String, String, String)>,
     }
 
     impl MockLeafRunner {
@@ -3569,6 +4199,14 @@ pub(crate) mod mock {
                 return text.clone();
             }
             let joined = argv.join(" ");
+            if let Some((_, _, text)) = self.stdout_after.iter().find(|(after, needle, _)| {
+                joined.contains(needle.as_str())
+                    && self.calls.lock().expect("mock runner lock")[..index]
+                        .iter()
+                        .any(|call| call.join(" ").contains(after.as_str()))
+            }) {
+                return text.clone();
+            }
             if let Some((needle, seq)) = self
                 .stdout_seq_by_match
                 .iter()
@@ -3917,8 +4555,11 @@ mod tests {
             provisioned: true,
             participants: vec!["a".to_owned()],
         });
+        // Resume shape: 0 removal, 1 limit reset, 2 restart, 3..=9 the seven
+        // well-known deletions (the observer macvlan joined them), 10 the
+        // egress-pin revert.
         let td_a = MockLeafRunner {
-            fail_on: vec![6],
+            fail_on: vec![10],
             failure_stderr: "sed: couldn't open temporary file: Read-only file system".to_owned(),
             ..MockLeafRunner::default()
         };
@@ -4287,7 +4928,10 @@ mod tests {
         // targeted too and their absence is the idempotent success case.
         // Plus the egress-pin revert and the substrate-transit tail
         // (attestation removal + the two residue probes) per participant.
-        let expected_td_len = 4 + substrate_teardown_head().len() + substrate_teardown_tail().len();
+        // Seven well-known deletions per participant (observer, probe and
+        // router namespaces; observer macvlan, probe veth, site LAN, vxlan
+        // link) + the revert.
+        let expected_td_len = 8 + substrate_teardown_head().len() + substrate_teardown_tail().len();
         assert_eq!(a.recorded().len(), expected_td_len);
         assert_eq!(b.recorded().len(), expected_td_len);
     }
@@ -4307,9 +4951,9 @@ mod tests {
             created_resources: Vec::new(),
         };
         // Calls 0/1/2 are the attestation removal + limit reset + daemon
-        // restart; 3..=5 are the three link/netns deletions.
+        // restart; 3..=9 are the seven link/netns deletions.
         let gone = MockLeafRunner {
-            fail_on: vec![3, 4, 5],
+            fail_on: vec![3, 4, 5, 6, 7, 8, 9],
             failure_stderr: "Cannot find device \"rustynet-vx0\"".to_owned(),
             ..MockLeafRunner::default()
         };
@@ -4334,7 +4978,7 @@ mod tests {
         // plus its egress-pin revert and substrate-transit tail.
         assert_eq!(
             ok2.recorded().len(),
-            4 + substrate_teardown_head().len() + substrate_teardown_tail().len()
+            8 + substrate_teardown_head().len() + substrate_teardown_tail().len()
         );
     }
 
@@ -4560,9 +5204,10 @@ mod tests {
     fn teardown_reports_a_namespace_deletion_refused_for_a_real_reason() {
         use mock::MockLeafRunner;
         // Calls 0/1/2 are the attestation removal, limit reset and restart;
-        // call 3 is the router namespace deletion (resume shape: namespace first).
+        // calls 3/4/5 are the observer, probe and router namespace deletions
+        // (resume shape: namespaces first).
         let refused = MockLeafRunner {
-            fail_on: vec![3],
+            fail_on: vec![5],
             failure_stderr:
                 "Cannot remove namespace file \"/run/netns/rustynet-vxr\": Operation not permitted"
                     .to_owned(),
@@ -4581,7 +5226,7 @@ mod tests {
             "{err}"
         );
         assert_eq!(
-            joined(&refused)[3],
+            joined(&refused)[5],
             format!("sudo -n ip netns del {VXLAN_ROUTER_NS}")
         );
     }
@@ -4649,6 +5294,62 @@ mod tests {
         let listing = position_of(&calls, |call| call == "sudo -n ip netns list")
             .expect("a namespace listing");
         assert!(last_delete < listing, "{calls:?}");
+    }
+
+    /// A `provision_observer` that dies after `ip link add ... type macvlan`
+    /// and before the move into the observer namespace leaves the macvlan in
+    /// the root namespace. The resume-shape teardown must delete it by name
+    /// (deleting the namespace does not reach it), before the vxlan device.
+    #[test]
+    fn teardown_after_a_resume_deletes_an_observer_link_stranded_in_the_root_namespace() {
+        use mock::MockLeafRunner;
+        let a = MockLeafRunner::default();
+        let b = MockLeafRunner::default();
+        VxlanSubstrateProvider
+            .teardown(&resume_handle_ab(), &runner_map(&[("a", &a), ("b", &b)]))
+            .expect("a clean teardown");
+        for (who, runner) in [("a", &a), ("b", &b)] {
+            let calls = joined(runner);
+            let link = position_of(&calls, |call| {
+                call == format!("sudo -n ip link del {VXLAN_OBSERVER_IF}")
+            })
+            .unwrap_or_else(|| panic!("{who}: the observer macvlan is never deleted: {calls:#?}"));
+            let overlay = position_of(&calls, |call| {
+                call == format!("sudo -n ip link del {VXLAN_LINK_NAME}")
+            })
+            .expect("the vxlan device is deleted");
+            assert!(link < overlay, "{who}: {calls:#?}");
+            assert_teardown_order(&calls, who);
+        }
+    }
+
+    /// An observer macvlan that is still in the root namespace after the
+    /// teardown is residue, by exact name (the listing prints it with its
+    /// parent: `rustynet-vxom@rustynet-vx0`).
+    #[test]
+    fn teardown_reports_an_observer_link_left_in_the_root_namespace() {
+        use mock::MockLeafRunner;
+        let a = MockLeafRunner {
+            stdout_by_match: vec![(
+                "ip -o link show".to_owned(),
+                format!(
+                    "1: lo: <LOOPBACK,UP> mtu 65536\n\
+                     12: {VXLAN_OBSERVER_IF}@{VXLAN_LINK_NAME}: <BROADCAST,MULTICAST,UP> mtu 1450\n"
+                ),
+            )],
+            ..MockLeafRunner::default()
+        };
+        let b = MockLeafRunner::default();
+        let err = VxlanSubstrateProvider
+            .teardown(&resume_handle_ab(), &runner_map(&[("a", &a), ("b", &b)]))
+            .expect_err("a stranded observer macvlan is residue");
+        assert!(
+            err.contains(&format!(
+                "a: interface {VXLAN_OBSERVER_IF} is still present"
+            )),
+            "{err}"
+        );
+        assert!(!err.contains("b: "), "b had no residue: {err}");
     }
 
     #[test]
@@ -4921,7 +5622,7 @@ mod tests {
                         || call.starts_with("sudo -n ip netns del")
                 })
                 .count(),
-            3,
+            7,
             "deletions still run: {calls:?}"
         );
     }
@@ -6166,8 +6867,14 @@ mod tests {
             );
             let filter_start = if with_dnat {
                 assert!(calls[3].contains(pre), "{name}: {calls:#?}");
-                assert!(calls[4].ends_with(dnat), "{name}: {calls:#?}");
-                5
+                // The probe host's port is forwarded to the probe host BEFORE
+                // the range rule, or the range would take it to the daemon host.
+                assert!(
+                    calls[4].ends_with("udp dport 51897 dnat to 10.10.2.3"),
+                    "{name}: {calls:#?}"
+                );
+                assert!(calls[5].ends_with(dnat), "{name}: {calls:#?}");
+                6
             } else {
                 assert!(
                     calls
@@ -6269,6 +6976,378 @@ mod tests {
                         .contains(&CreatedResource::link("lenovo-1", VXLAN_SITE_LAN_IF)),
                 "{:?}",
                 handle.created_resources
+            );
+        }
+    }
+
+    /// P1: every shaping profile puts the router's LAN on a bridge carrying
+    /// the gateway, with the site host's veth and a probe host behind it, and
+    /// the forward filter keys on the bridge (routed traffic from a bridge
+    /// port is seen on the bridge). Under `full_cone` the probe's own port is
+    /// forwarded to the probe host before the range rule.
+    #[test]
+    fn a_nat_site_carries_a_lan_bridge_and_a_probe_host_behind_the_same_router() {
+        for name in ["port_restricted_cone", "symmetric", "full_cone"] {
+            let runner = route_answer_runner();
+            let runners = runner_map(&[("lenovo-1", &runner)]);
+            let mut handle = provisioned_handle();
+            VxlanSubstrateProvider
+                .apply_nat_profile(
+                    &mut handle,
+                    &site("lenovo-1"),
+                    &profile(name),
+                    &NatModifiers::none(),
+                    &runners,
+                )
+                .unwrap_or_else(|err| panic!("{name}: {err}"));
+            let calls = joined(&runner);
+            let at = |needle: &str| {
+                position_of(&calls, |call| call.ends_with(needle))
+                    .unwrap_or_else(|| panic!("{name}: no {needle:?} in {calls:#?}"))
+            };
+            // `ip netns exec` needs root itself: every in-namespace step runs
+            // under an outer `sudo -n`, or the guest refuses it as the ssh user.
+            assert!(
+                calls
+                    .iter()
+                    .filter(|call| call.contains("ip netns exec"))
+                    .all(|call| call.starts_with("sudo -n ip netns exec ")),
+                "{name}: {calls:#?}"
+            );
+            let in_router = |tail: &str| format!("ip netns exec {VXLAN_ROUTER_NS} sudo -n {tail}");
+            let in_probe = |tail: &str| format!("ip netns exec {VXLAN_PROBE_NS} sudo -n {tail}");
+            let bridge = at(&in_router(&format!(
+                "ip link add {VXLAN_LAN_BRIDGE} type bridge"
+            )));
+            let enslave = at(&in_router(&format!(
+                "ip link set {VXLAN_ROUTER_LAN_IF} master {VXLAN_LAN_BRIDGE}"
+            )));
+            let gateway = at(&in_router(&format!(
+                "ip addr replace 10.10.2.1/24 dev {VXLAN_LAN_BRIDGE}"
+            )));
+            assert!(bridge < enslave && enslave < gateway, "{name}: {calls:#?}");
+            assert!(
+                !calls
+                    .iter()
+                    .any(|call| call.ends_with(&format!("10.10.2.1/24 dev {VXLAN_ROUTER_LAN_IF}"))),
+                "{name}: the gateway must sit on the bridge, not on the veth: {calls:#?}"
+            );
+            let probe_ns = at(&format!("sudo -n ip netns add {VXLAN_PROBE_NS}"));
+            let probe_port = at(&in_router(&format!(
+                "ip link set {VXLAN_PROBE_ROUTER_IF} master {VXLAN_LAN_BRIDGE}"
+            )));
+            let probe_addr = at(&in_probe(&format!(
+                "ip addr replace 10.10.2.3/24 dev {VXLAN_PROBE_HOST_IF}"
+            )));
+            let probe_route = at(&in_probe(&format!(
+                "ip route replace default via 10.10.2.1 dev {VXLAN_PROBE_HOST_IF}"
+            )));
+            assert!(
+                gateway < probe_ns && probe_ns < probe_port,
+                "{name}: {calls:#?}"
+            );
+            assert!(
+                probe_port < probe_addr && probe_addr < probe_route,
+                "{name}: {calls:#?}"
+            );
+            // The forward filter keys on the bridge, never on the old veth end.
+            let forward_rules: Vec<&String> = calls
+                .iter()
+                .filter(|call| call.contains(" vxfwd iifname"))
+                .collect();
+            assert!(!forward_rules.is_empty(), "{name}: {calls:#?}");
+            assert!(
+                forward_rules
+                    .iter()
+                    .all(|call| !call.contains(VXLAN_ROUTER_LAN_IF)),
+                "{name}: {forward_rules:#?}"
+            );
+            assert!(
+                forward_rules.iter().any(|call| call.contains(&format!(
+                    "iifname {VXLAN_LAN_BRIDGE} oifname {VXLAN_LINK_NAME}"
+                ))),
+                "{name}: {forward_rules:#?}"
+            );
+            let probe_dnat = position_of(&calls, |call| {
+                call.ends_with("udp dport 51897 dnat to 10.10.2.3")
+            });
+            let range_dnat = position_of(&calls, |call| {
+                call.ends_with("udp dport 51820-51900 dnat to 10.10.2.2")
+            });
+            if name == "full_cone" {
+                assert!(probe_dnat.unwrap() < range_dnat.unwrap(), "{calls:#?}");
+            } else {
+                assert!(
+                    probe_dnat.is_none() && range_dnat.is_none(),
+                    "{name}: {calls:#?}"
+                );
+            }
+            for resource in [
+                CreatedResource::netns("lenovo-1", VXLAN_PROBE_NS),
+                CreatedResource::link("lenovo-1", VXLAN_PROBE_ROUTER_IF),
+            ] {
+                assert!(
+                    handle.created_resources.contains(&resource),
+                    "{name}: {resource:?}"
+                );
+            }
+        }
+    }
+
+    /// P2: the routed control is the same router site with no nftables rule
+    /// at all; and a NAT profile applied after it replaces it whole.
+    #[test]
+    fn the_routed_control_builds_the_router_site_without_any_nft_rule() {
+        let runner = route_answer_runner();
+        let runners = runner_map(&[("lenovo-1", &runner)]);
+        let mut handle = provisioned_handle();
+        VxlanSubstrateProvider
+            .apply_routed_control(&mut handle, &site("lenovo-1"), &runners)
+            .expect("routed control applies");
+        let calls = joined(&runner);
+        assert!(calls.iter().all(|call| !call.contains("nft")), "{calls:#?}");
+        for needle in [
+            format!(
+                "ip netns exec {VXLAN_ROUTER_NS} sudo -n ip link add {VXLAN_LAN_BRIDGE} type bridge"
+            ),
+            format!(
+                "ip netns exec {VXLAN_PROBE_NS} sudo -n ip addr replace 10.10.2.3/24 dev {VXLAN_PROBE_HOST_IF}"
+            ),
+            format!("ip netns exec {VXLAN_ROUTER_NS} sudo -n sysctl -qw net.ipv4.ip_forward=1"),
+            "vm-lab-write-substrate-transit --overlay-interface rustynet-vxl".to_owned(),
+        ] {
+            assert!(
+                calls.iter().any(|call| call.contains(&needle)),
+                "{needle}: {calls:#?}"
+            );
+        }
+        let created = handle.created_resources.clone();
+        for resource in [
+            CreatedResource::netns("lenovo-1", VXLAN_ROUTER_NS),
+            CreatedResource::link("lenovo-1", VXLAN_SITE_LAN_IF),
+            CreatedResource::netns("lenovo-1", VXLAN_PROBE_NS),
+            CreatedResource::link("lenovo-1", VXLAN_PROBE_ROUTER_IF),
+        ] {
+            assert!(created.contains(&resource), "{resource:?} in {created:?}");
+        }
+        // A NAT profile after the control resets first and does not double
+        // the recorded objects.
+        let runner2 = route_answer_runner();
+        let runners2 = runner_map(&[("lenovo-1", &runner2)]);
+        VxlanSubstrateProvider
+            .apply_nat_profile(
+                &mut handle,
+                &site("lenovo-1"),
+                &profile("symmetric"),
+                &NatModifiers::none(),
+                &runners2,
+            )
+            .expect("symmetric after the control");
+        assert_eq!(
+            handle
+                .created_resources
+                .iter()
+                .filter(|r| **r == CreatedResource::netns("lenovo-1", VXLAN_PROBE_NS))
+                .count(),
+            1
+        );
+        let refused = VxlanSubstrateProvider.apply_routed_control(
+            &mut provisioned_handle(),
+            &site("nope-9"),
+            &runners2,
+        );
+        assert!(
+            matches!(refused, Err(NatApplyError::Failed(_))),
+            "{refused:?}"
+        );
+    }
+
+    /// The reset removes the probe host's namespace and a probe veth that
+    /// never left the root namespace.
+    #[test]
+    fn the_reset_removes_the_probe_host_too() {
+        let runner = route_answer_runner();
+        let runners = runner_map(&[("lenovo-1", &runner)]);
+        let mut handle = provisioned_handle();
+        VxlanSubstrateProvider
+            .apply_nat_profile(
+                &mut handle,
+                &site("lenovo-1"),
+                &profile("baseline_lan"),
+                &NatModifiers::none(),
+                &runners,
+            )
+            .expect("baseline_lan applies");
+        let calls = joined(&runner);
+        for needle in [
+            format!("sudo -n ip netns del {VXLAN_PROBE_NS}"),
+            format!("sudo -n ip link del {VXLAN_PROBE_ROUTER_IF}"),
+        ] {
+            assert!(
+                calls.iter().any(|call| call == &needle),
+                "{needle}: {calls:#?}"
+            );
+        }
+    }
+
+    /// P3: the observer is its own overlay node on a flat guest, at the
+    /// group's reserved `.250`, on a macvlan child of the overlay device, with
+    /// a deterministic MAC; it learns a route to a site LAN only via that
+    /// site's WAN address; removal tolerates only absence.
+    #[test]
+    fn the_observer_is_a_reserved_overlay_node_in_its_own_namespace() {
+        let runner = route_answer_runner();
+        let runners = runner_map(&[("lenovo-1", &runner)]);
+        let mut handle = provisioned_handle();
+        let addressing = VxlanSubstrateProvider
+            .provision_observer(&mut handle, "lenovo-1", &runners)
+            .expect("observer");
+        assert_eq!(addressing.overlay, Ipv4Addr::new(172, 20, 10, 250));
+        assert_eq!(addressing.transit, Ipv4Addr::new(198, 18, 10, 250));
+        let calls = joined(&runner);
+        assert_eq!(
+            calls,
+            [
+                format!("sudo -n ip netns add {VXLAN_OBSERVER_NS}"),
+                format!(
+                    "sudo -n ip link add {VXLAN_OBSERVER_IF} link {VXLAN_LINK_NAME} address \
+                     02:52:ac:14:0a:fa type macvlan mode bridge"
+                ),
+                format!("sudo -n ip link set {VXLAN_OBSERVER_IF} netns {VXLAN_OBSERVER_NS}"),
+                format!("sudo -n ip netns exec {VXLAN_OBSERVER_NS} sudo -n ip link set lo up"),
+                format!(
+                    "sudo -n ip netns exec {VXLAN_OBSERVER_NS} sudo -n ip addr replace \
+                     172.20.10.250/16 dev {VXLAN_OBSERVER_IF}"
+                ),
+                format!(
+                    "sudo -n ip netns exec {VXLAN_OBSERVER_NS} sudo -n ip addr replace \
+                     198.18.10.250/16 dev {VXLAN_OBSERVER_IF}"
+                ),
+                format!(
+                    "sudo -n ip netns exec {VXLAN_OBSERVER_NS} sudo -n ip link set {VXLAN_OBSERVER_IF} up"
+                ),
+            ]
+        );
+        assert!(
+            handle
+                .created_resources
+                .contains(&CreatedResource::netns("lenovo-1", VXLAN_OBSERVER_NS))
+        );
+        VxlanSubstrateProvider
+            .observer_route_to_site("lenovo-1", Ipv4Addr::new(172, 20, 20, 2), &runners)
+            .expect("route");
+        assert_eq!(
+            joined(&runner).last().unwrap(),
+            &format!(
+                "sudo -n ip netns exec {VXLAN_OBSERVER_NS} sudo -n ip route replace 10.20.2.0/24 \
+                 via 172.20.20.2 dev {VXLAN_OBSERVER_IF}"
+            )
+        );
+        VxlanSubstrateProvider
+            .remove_observer(&mut handle, "lenovo-1", &runners)
+            .expect("remove");
+        assert!(
+            !handle
+                .created_resources
+                .iter()
+                .any(|r| r.name == VXLAN_OBSERVER_NS || r.name == VXLAN_OBSERVER_IF)
+        );
+        let refused = mock::MockLeafRunner {
+            fail_on: vec![0],
+            failure_stderr:
+                "Cannot remove namespace file \"/run/netns/rustynet-vxo\": Device or resource busy"
+                    .to_owned(),
+            ..mock::MockLeafRunner::default()
+        };
+        let err = VxlanSubstrateProvider
+            .remove_observer(
+                &mut provisioned_handle(),
+                "lenovo-1",
+                &runner_map(&[("lenovo-1", &refused)]),
+            )
+            .unwrap_err();
+        assert!(err.contains("Device or resource busy"), "{err}");
+        let absent = mock::MockLeafRunner {
+            fail_on: vec![0],
+            failure_stderr: "Cannot remove namespace file \"/run/netns/rustynet-vxo\": No such file or directory".to_owned(),
+            ..mock::MockLeafRunner::default()
+        };
+        VxlanSubstrateProvider
+            .remove_observer(
+                &mut provisioned_handle(),
+                "lenovo-1",
+                &runner_map(&[("lenovo-1", &absent)]),
+            )
+            .expect("absent is removed");
+    }
+
+    #[test]
+    fn plan_overlay_never_hands_out_the_reserved_instrument_octets() {
+        let mut nodes = Vec::new();
+        for index in 0..248u32 {
+            nodes.push((
+                format!("a{index:03}"),
+                Ipv4Addr::from(u32::from(Ipv4Addr::new(192, 168, 1, 0)) + index % 250),
+            ));
+        }
+        nodes.push(("z-other".to_owned(), Ipv4Addr::new(192, 168, 9, 9)));
+        let topology = SubstrateTopology {
+            nodes: nodes.iter().cloned().collect(),
+        };
+        let plan = plan_overlay(&topology)
+            .expect("248 fit")
+            .expect("two groups");
+        assert!(
+            plan.overlay_ips
+                .values()
+                .all(|ip| ip.octets()[3] >= 2 && ip.octets()[3] <= MAX_NODE_HOST_OCTET),
+            "no node may take .250-.254"
+        );
+        let mut too_many = topology.clone();
+        too_many
+            .nodes
+            .insert("a999".to_owned(), Ipv4Addr::new(192, 168, 1, 249));
+        let err = plan_overlay(&too_many).unwrap_err();
+        assert!(err.contains("at most 248"), "{err}");
+        assert_eq!(
+            ObserverAddressing::for_group_of(Ipv4Addr::new(172, 20, 20, 7)),
+            ObserverAddressing {
+                overlay: Ipv4Addr::new(172, 20, 20, OBSERVER_HOST_OCTET),
+                transit: Ipv4Addr::new(198, 18, 20, OBSERVER_HOST_OCTET),
+            }
+        );
+    }
+
+    #[test]
+    fn teardown_reports_a_probe_or_observer_namespace_left_behind() {
+        use mock::MockLeafRunner;
+        let a = MockLeafRunner {
+            stdout_by_match: vec![(
+                "ip netns list".to_owned(),
+                format!("{VXLAN_PROBE_NS} (id: 2)\n{VXLAN_OBSERVER_NS}\n"),
+            )],
+            ..MockLeafRunner::default()
+        };
+        let b = MockLeafRunner::default();
+        let err = VxlanSubstrateProvider
+            .teardown(&resume_handle_ab(), &runner_map(&[("a", &a), ("b", &b)]))
+            .expect_err("instrument namespaces after teardown are residue");
+        assert!(
+            err.contains(&format!("a: namespace {VXLAN_PROBE_NS} is still present")),
+            "{err}"
+        );
+        assert!(
+            err.contains(&format!(
+                "a: namespace {VXLAN_OBSERVER_NS} is still present"
+            )),
+            "{err}"
+        );
+        // The resume shape targets them by their well-known names.
+        let calls = joined(&b);
+        for ns in [VXLAN_OBSERVER_NS, VXLAN_PROBE_NS, VXLAN_ROUTER_NS] {
+            assert!(
+                calls.contains(&format!("sudo -n ip netns del {ns}")),
+                "{ns}: {calls:#?}"
             );
         }
     }
@@ -6462,9 +7541,9 @@ mod tests {
             "sudo -n nft add counter ip rustynet_vxnat wan_new_drop",
             "sudo -n nft add counter ip rustynet_vxnat probe_new_drop",
             "sudo -n nft add chain ip rustynet_vxnat vxfwd { type filter hook forward priority filter; policy drop; }",
-            "sudo -n nft add rule ip rustynet_vxnat vxfwd iifname rustynet-vxg oifname rustynet-vx0 counter name lan_out accept",
-            "sudo -n nft add rule ip rustynet_vxnat vxfwd iifname rustynet-vx0 oifname rustynet-vxg ct state established,related counter name wan_in accept",
-            "sudo -n nft add rule ip rustynet_vxnat vxfwd iifname rustynet-vx0 oifname rustynet-vxg ct status dnat counter name wan_in accept",
+            "sudo -n nft add rule ip rustynet_vxnat vxfwd iifname rustynet-vxb oifname rustynet-vx0 counter name lan_out accept",
+            "sudo -n nft add rule ip rustynet_vxnat vxfwd iifname rustynet-vx0 oifname rustynet-vxb ct state established,related counter name wan_in accept",
+            "sudo -n nft add rule ip rustynet_vxnat vxfwd iifname rustynet-vx0 oifname rustynet-vxb ct status dnat counter name wan_in accept",
             "sudo -n nft add rule ip rustynet_vxnat vxfwd counter name wan_new_drop drop",
             "sudo -n nft add chain ip rustynet_vxnat vxin { type filter hook input priority filter; policy accept; }",
             "sudo -n nft add rule ip rustynet_vxnat vxin iifname rustynet-vx0 udp sport { 51898, 51899 } ct state new counter name probe_new_drop drop",
@@ -6484,7 +7563,7 @@ mod tests {
                 )
                 .unwrap_or_else(|err| panic!("{name} must apply: {err}"));
             let calls = joined(&runner);
-            let prefix = format!("ip netns exec {VXLAN_ROUTER_NS} ");
+            let prefix = format!("sudo -n ip netns exec {VXLAN_ROUTER_NS} ");
             // Exactly these, in this order, each once, all inside the router
             // namespace: the generic drop must come after the probe's rule
             // and after the accepts, or it would shadow them.
@@ -6662,7 +7741,8 @@ mod tests {
             // the head of every apply drops what the previous one created.
             assert_eq!(
                 handle.created_resources.len(),
-                before.len() + 2,
+                // router netns, site veth, probe netns, probe veth
+                before.len() + 4,
                 "{:?}",
                 handle.created_resources
             );
@@ -6680,6 +7760,150 @@ mod tests {
         assert_eq!(
             handle.created_resources, before,
             "reset must restore the pre-NAT resource list exactly"
+        );
+    }
+
+    fn relay_counters_for_tests() -> RelayCounters {
+        RelayCounters::new(
+            vec![Ipv4Addr::new(172, 20, 20, 2), Ipv4Addr::new(198, 18, 20, 2)],
+            Ipv4Addr::new(198, 18, 30, 2),
+        )
+        .expect("valid relay counters")
+    }
+
+    #[test]
+    fn relay_counters_refuse_an_empty_duplicated_or_ambiguous_address_set() {
+        let relay = Ipv4Addr::new(198, 18, 30, 2);
+        let peer = Ipv4Addr::new(172, 20, 20, 2);
+        assert!(RelayCounters::new(Vec::new(), relay).is_err());
+        let err = RelayCounters::new(vec![peer, peer], relay).expect_err("duplicate");
+        assert!(err.contains("twice"), "{err}");
+        let err = RelayCounters::new(vec![peer, relay], relay).expect_err("ambiguous");
+        assert!(err.contains("also a peer address"), "{err}");
+        let counters = relay_counters_for_tests();
+        assert_eq!(counters.peer_addrs().len(), 2);
+        assert_eq!(counters.relay_addr(), relay);
+    }
+
+    /// The two relay counters are plain counting rules at the head of the
+    /// forward chain: created before they are referenced, placed before the
+    /// first accept, carrying no verdict, and the rest of the ruleset is the
+    /// ruleset every other stage gets.
+    #[test]
+    fn relay_counters_add_two_counting_rules_ahead_of_every_accept() {
+        let plan = SiteAddressing::for_overlay(Ipv4Addr::new(172, 20, 10, 2));
+        let counters = relay_counters_for_tests();
+        let with = mock::MockLeafRunner::default();
+        VxlanSubstrateProvider::install_nat_rules_with(
+            &with,
+            "lenovo-1",
+            &plan,
+            &profile("symmetric"),
+            Some(&counters),
+        )
+        .expect("symmetric installs with relay counters");
+        let without = mock::MockLeafRunner::default();
+        VxlanSubstrateProvider::install_nat_rules(
+            &without,
+            "lenovo-1",
+            &plan,
+            &profile("symmetric"),
+        )
+        .expect("symmetric installs");
+        let calls = joined(&with);
+        let direct_rule = "nft add rule ip rustynet_vxnat vxfwd iifname rustynet-vx0 oifname \
+                           rustynet-vxb ip saddr { 172.20.20.2, 198.18.20.2 } udp dport 51820 \
+                           counter name direct_from_peer";
+        let relay_rule = "nft add rule ip rustynet_vxnat vxfwd iifname rustynet-vx0 oifname \
+                          rustynet-vxb ip saddr 198.18.30.2 udp dport 51820 counter name \
+                          relay_forwarded";
+        let at = |needle: &str| {
+            calls
+                .iter()
+                .position(|call| call.ends_with(needle))
+                .unwrap_or_else(|| panic!("{needle}: {calls:#?}"))
+        };
+        let (direct, relay) = (at(direct_rule), at(relay_rule));
+        let first_accept = calls
+            .iter()
+            .position(|call| call.contains(" vxfwd ") && call.ends_with(" accept"))
+            .expect("an accept rule");
+        assert!(direct < relay && relay < first_accept, "{calls:#?}");
+        for counter in ["direct_from_peer", "relay_forwarded"] {
+            let object = at(&format!("nft add counter ip rustynet_vxnat {counter}"));
+            assert!(object < direct, "{counter}: the counter object comes first");
+        }
+        for rule in [direct, relay] {
+            assert!(
+                !calls[rule].contains("accept") && !calls[rule].contains("drop"),
+                "a counting rule has no verdict: {}",
+                calls[rule]
+            );
+        }
+        let stripped: Vec<String> = calls
+            .iter()
+            .filter(|call| !call.contains("direct_from_peer") && !call.contains("relay_forwarded"))
+            .cloned()
+            .collect();
+        assert_eq!(stripped, joined(&without), "nothing else changed");
+        assert!(
+            joined(&without)
+                .iter()
+                .all(|call| !call.contains("direct_from_peer") && !call.contains("relay_forwarded")),
+            "the default apply must not carry the relay counters"
+        );
+    }
+
+    /// Only the explicit apply installs them: the trait method, which every
+    /// other stage calls, never does.
+    #[test]
+    fn only_the_explicit_relay_apply_installs_the_relay_counters() {
+        let counters = relay_counters_for_tests();
+        let plain = route_answer_runner();
+        let mut handle = provisioned_handle();
+        VxlanSubstrateProvider
+            .apply_nat_profile(
+                &mut handle,
+                &site("lenovo-1"),
+                &profile("symmetric"),
+                &NatModifiers::none(),
+                &runner_map(&[("lenovo-1", &plain)]),
+            )
+            .expect("plain apply");
+        assert!(
+            joined(&plain)
+                .iter()
+                .all(|call| !call.contains("direct_from_peer")),
+            "the trait apply installed relay counters"
+        );
+        let counting = route_answer_runner();
+        let mut handle = provisioned_handle();
+        VxlanSubstrateProvider
+            .apply_nat_profile_with_relay_counters(
+                &mut handle,
+                &site("lenovo-1"),
+                &profile("symmetric"),
+                &NatModifiers::none(),
+                Some(&counters),
+                &runner_map(&[("lenovo-1", &counting)]),
+            )
+            .expect("counting apply");
+        let calls = joined(&counting);
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|call| call.contains("counter name direct_from_peer"))
+                .count(),
+            1,
+            "{calls:#?}"
+        );
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|call| call.contains("counter name relay_forwarded"))
+                .count(),
+            1,
+            "{calls:#?}"
         );
     }
 
@@ -6706,7 +7930,7 @@ mod tests {
         assert!(
             calls.iter().any(|call| call
                 == &format!(
-                    "ip netns exec {VXLAN_ROUTER_NS} sudo -n miniupnpd -i {VXLAN_LINK_NAME} -a \
+                    "sudo -n ip netns exec {VXLAN_ROUTER_NS} sudo -n miniupnpd -i {VXLAN_LINK_NAME} -a \
                      10.10.2.1 -N"
                 )),
             "uPnP must listen on the site LAN gateway and map through the overlay device: \
@@ -6856,6 +8080,8 @@ mod tests {
             .expect("teardown");
         let mut expected_lenovo = substrate_teardown_head();
         expected_lenovo.extend([
+            format!("sudo -n ip link del {VXLAN_PROBE_ROUTER_IF}"),
+            format!("sudo -n ip netns del {VXLAN_PROBE_NS}"),
             format!("sudo -n ip link del {VXLAN_SITE_LAN_IF}"),
             format!("sudo -n ip netns del {VXLAN_ROUTER_NS}"),
             format!("sudo -n ip link del {VXLAN_LINK_NAME}"),
@@ -6904,11 +8130,12 @@ mod tests {
             underlay_ips: BTreeMap::new(),
             created_resources: Vec::new(),
         };
-        // The namespace and the site LAN were never created on this guest.
+        // The namespaces and the veths were never created on this guest.
         // (Calls 0/1/2 are the attestation removal + limit reset + restart;
-        // 3/4 are the netns and site-LAN deletions.)
+        // 3..=8 are the observer, probe and router namespaces and the
+        // observer macvlan, the probe veth and the site-LAN veth.)
         let a = MockLeafRunner {
-            fail_on: vec![3, 4],
+            fail_on: vec![3, 4, 5, 6, 7, 8],
             failure_stderr: "Cannot remove namespace file: No such file or directory".to_owned(),
             ..MockLeafRunner::default()
         };
@@ -6918,7 +8145,11 @@ mod tests {
             .expect("absent NAT objects are the idempotent success case");
         let mut expected = substrate_teardown_head();
         expected.extend([
+            format!("sudo -n ip netns del {VXLAN_OBSERVER_NS}"),
+            format!("sudo -n ip netns del {VXLAN_PROBE_NS}"),
             format!("sudo -n ip netns del {VXLAN_ROUTER_NS}"),
+            format!("sudo -n ip link del {VXLAN_OBSERVER_IF}"),
+            format!("sudo -n ip link del {VXLAN_PROBE_ROUTER_IF}"),
             format!("sudo -n ip link del {VXLAN_SITE_LAN_IF}"),
             format!("sudo -n ip link del {VXLAN_LINK_NAME}"),
             format!(
@@ -7274,15 +8505,15 @@ mod tests {
             created_resources: Vec::new(),
         };
         let residue = mock::MockLeafRunner {
-            // Call 9 is the nft probe (0 removal, 1 limit reset, 2 restart,
-            // 3..=5 deletions, 6 egress-pin revert): its stdout carries a
+            // Call 11 is the nft probe (0 removal, 1 limit reset, 2 restart,
+            // 3..=9 deletions, 10 egress-pin revert): its stdout carries a
             // transit rule.
             stdout_by_match: vec![(
                 "nft list ruleset".to_owned(),
                 "... comment \"rustynet_substrate_transit\" ...".to_owned(),
             )],
-            // Call 8 is `test ! -e`: failing it means the file is STILL there.
-            fail_on: vec![8],
+            // Call 12 is `test ! -e`: failing it means the file is STILL there.
+            fail_on: vec![12],
             ..MockLeafRunner::default()
         };
         let runners = runner_map(&[("a", &residue)]);

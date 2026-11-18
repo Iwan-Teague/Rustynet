@@ -3,6 +3,7 @@ use crate::vm_lab::VmGuestPlatform;
 use crate::vm_lab::orchestrator::context::OrchestrationContext;
 use crate::vm_lab::orchestrator::error::StageOutcome;
 use crate::vm_lab::orchestrator::role::NodeRole;
+use crate::vm_lab::orchestrator::stage::live_lan_toggle_validation::FleetRestorer;
 use crate::vm_lab::orchestrator::stage::{
     OrchestrationStage, StageFanout, StageId, desktop_platform_tag,
 };
@@ -86,14 +87,87 @@ impl OrchestrationStage for LiveExtendedSoakValidationStage {
         {
             return skip;
         }
-        let soak = clear_stale_soak_substep_reports(&ctx.report_dir)
-            .and_then(|()| run_extended_soak(ctx))
-            .and_then(|()| write_soak_report(&ctx.report_dir))
-            .and_then(|()| verify_report_artifact(&ctx.report_dir));
-        match soak {
-            Ok(()) => StageOutcome::Passed,
-            Err(err) => StageOutcome::Failed(err),
+        // AUX-RESTORE (katana-xnet-1575): every completed soak ran its
+        // lan_toggle substep, whose binary issues NARROWED signed
+        // assignment/traversal/dns-zone bundles, and its reboot_recovery
+        // substep re-applies narrowed bundles by re-running the two-hop check
+        // at boot. Nothing else restores the fleet, so the next fleet-wide
+        // consumer (the chaos stage's zone refresh) fails closed against the
+        // narrowed state. The restore therefore runs here, AFTER the whole
+        // soak chain (a restore inside or before the chain would be narrowed
+        // again by the later substeps), through
+        // `chain_then_restore`: only a PASSING soak restores (a restore is
+        // never run against a mid-scenario fleet — its live roles there are
+        // unknown, and minting against them is the xnet-186 brick class), and
+        // a failed restore fails this stage — never a pass.
+        //
+        // The role snapshot is NOT trusted as the mint source: the LAN-toggle
+        // VALIDATION stage reconciles its candidate's snapshot role to
+        // BlindExit, but the soak then drives that same node as its second
+        // client (four-guest shape) and its last operation leaves the daemon
+        // holding role `client`. The live-role wrapper
+        // (`restore_fleet_signed_state_from_live_roles`) probes the LIVE
+        // daemon role of every reachable blind-exit candidate before the
+        // restore and applies the needed role overrides TEMPORARILY, only
+        // around the restore call: later stages keep seeing exactly the
+        // pre-soak snapshot.
+        chain_then_restore(
+            ctx,
+            self.name(),
+            &|ctx| {
+                clear_stale_soak_substep_reports(&ctx.report_dir)
+                    .and_then(|()| run_extended_soak(ctx))
+                    .and_then(|()| write_soak_report(&ctx.report_dir))
+                    .and_then(|()| verify_report_artifact(&ctx.report_dir))
+            },
+            &crate::vm_lab::orchestrator::stage::live_lan_toggle_validation::
+                restore_fleet_signed_state_from_live_roles,
+        )
+    }
+}
+
+/// AUX-RESTORE (katana-xnet-1575): run the soak chain, restore the fleet's
+/// signed state ONLY when the whole chain passed, and compose both with the
+/// pure [`soak_outcome_after_restore`]. A seam so every wiring property
+/// below is pinned by behaviour (the tests pass doubles) instead of by
+/// reading this file's text:
+/// - the restore is never evaluated for a failed chain, and the chain's own
+///   error survives verbatim;
+/// - a failed restore after a passing chain fails the stage with the
+///   reviewed prefix plus the restore's own text — never dropped, never a
+///   pass, never a skip.
+fn chain_then_restore(
+    ctx: &mut OrchestrationContext,
+    stage_name: &str,
+    chain: &dyn Fn(&OrchestrationContext) -> Result<(), String>,
+    restore: FleetRestorer<'_>,
+) -> StageOutcome {
+    match chain(ctx) {
+        Err(err) => StageOutcome::Failed(err),
+        Ok(()) => {
+            let restore_result = restore(ctx, stage_name);
+            soak_outcome_after_restore(Ok(()), restore_result)
         }
+    }
+}
+
+/// AUX-RESTORE (katana-xnet-1575): compose the soak result with the mandatory
+/// post-soak fleet signed-state restore. Fail-closed in both directions: a
+/// failed soak keeps its own error verbatim (the restore is skipped, never
+/// run, so it cannot mask or replace the soak failure), and a failed restore
+/// fails the stage even when the soak itself passed.
+fn soak_outcome_after_restore(
+    soak: Result<(), String>,
+    restore: Result<(), String>,
+) -> StageOutcome {
+    match soak {
+        Err(err) => StageOutcome::Failed(err),
+        Ok(()) => match restore {
+            Ok(()) => StageOutcome::Passed,
+            Err(err) => StageOutcome::Failed(format!(
+                "soak passed but the fleet-wide signed-state restore failed: {err}"
+            )),
+        },
     }
 }
 
@@ -601,6 +675,226 @@ mod tests {
             super::soak_ssh_allow_cidrs("192.168.64.0/24").as_deref(),
             Ok("192.168.64.0/24")
         );
+    }
+
+    /// AUX-RESTORE (katana-xnet-1575) witness: a restore failure after a
+    /// PASSING soak must fail the stage — never a pass that leaves the
+    /// fleet's signed assignment state narrowed to the lan-toggle trio
+    /// while the next fleet-wide consumer names the fourth node.
+    #[test]
+    fn a_failed_restore_fails_a_passed_soak() {
+        let outcome = super::soak_outcome_after_restore(
+            Ok(()),
+            Err(
+                "signed-state restore (assignment+traversal pair): exit alias mint failed"
+                    .to_owned(),
+            ),
+        );
+        match &outcome {
+            StageOutcome::Failed(reason) => {
+                assert!(
+                    reason.contains("soak passed but the fleet-wide signed-state restore failed")
+                        && reason.contains("assignment+traversal pair"),
+                    "the failure must name both the restore and the step: {reason}"
+                );
+            }
+            other => panic!("a failed restore after a pass must fail the stage: {other:?}"),
+        }
+        assert!(outcome.is_blocking(), "the restore failure must block");
+    }
+
+    /// The restore must never mask a soak failure, and it must not run after
+    /// one: a restore against a mid-scenario fleet would mint from a snapshot
+    /// the soak's binaries may still be mutating. The soak's own error
+    /// survives verbatim.
+    #[test]
+    fn a_failed_soak_keeps_its_own_error_and_skips_the_restore() {
+        let outcome = super::soak_outcome_after_restore(
+            Err("extended soak lan toggle: live_linux_lan_toggle_test exited 1".to_owned()),
+            Err("restore must never be consulted".to_owned()),
+        );
+        match &outcome {
+            StageOutcome::Failed(reason) => assert_eq!(
+                reason, "extended soak lan toggle: live_linux_lan_toggle_test exited 1",
+                "the soak's own error must survive verbatim, restore dropped: {reason}"
+            ),
+            other => panic!("a failed soak must fail with its own error: {other:?}"),
+        }
+    }
+
+    /// Both green is the only pass.
+    #[test]
+    fn a_passed_soak_with_a_passed_restore_passes() {
+        assert_eq!(
+            super::soak_outcome_after_restore(Ok(()), Ok(())),
+            StageOutcome::Passed
+        );
+    }
+
+    /// Source witness (v2): execute() must route the whole soak chain through
+    /// `chain_then_restore` with the LIVE-ROLE restore wrapper — never the
+    /// snapshot-trusting bare restorer. Routed through
+    /// `implementation_source_slice` so this test module cannot match its own
+    /// text; the needles live in production code only. The paren needle
+    /// (`restore_fleet_signed_state(`) distinguishes the bare v1 restorer
+    /// from the `_from_live_roles` wrapper this fix wires in.
+    #[test]
+    fn the_restore_is_wired_after_the_whole_soak_chain() {
+        let source = crate::vm_lab::implementation_source_slice(include_str!(
+            "live_extended_soak_validation.rs"
+        ))
+        .expect("the soak stage's implementation source must slice");
+        let chain_call = source
+            .find("chain_then_restore(")
+            .expect("execute must route the soak chain through chain_then_restore");
+        let restore_needle = "restore_fleet_signed_state_from_live_roles";
+        let live_restore = source[chain_call..]
+            .find(restore_needle)
+            .map(|offset| chain_call + offset)
+            .expect("the live-role restore wrapper must stay wired in execute");
+        assert!(
+            live_restore > chain_call,
+            "the restore argument must be part of the chain_then_restore call"
+        );
+        // The bare snapshot-trusting restorer must be gone from this stage's
+        // production source entirely.
+        assert!(
+            !source.contains("restore_fleet_signed_state("),
+            "the soak stage must never call the bare restore_fleet_signed_state directly"
+        );
+        // The wiring window must name THIS stage's restorer argument with the
+        // stage's own name reaching the call (the dns-zone distribution
+        // evidence names the calling stage).
+        let call_window = &source[chain_call..(chain_call + 700).min(source.len())];
+        assert!(
+            call_window.contains("self.name()"),
+            "the restore must be labelled with this stage's own name: {call_window:?}"
+        );
+        assert!(
+            call_window.contains("verify_report_artifact(&ctx.report_dir))"),
+            "the whole soak chain (clear, run, write, verify) must stay inside the seam"
+        );
+    }
+
+    use crate::vm_lab::orchestrator::context::OrchestrationContext as ChainTestContext;
+    use crate::vm_lab::orchestrator::error::StageOutcome as ChainTestOutcome;
+
+    /// Behaviour pin: a passing chain restores exactly once, with THIS
+    /// stage's name, and both green is a pass.
+    #[test]
+    fn chain_then_restore_restores_once_after_a_passing_chain() {
+        let mut ctx = ChainTestContext::new(
+            std::vec::Vec::new(),
+            std::path::PathBuf::from("chain-then-restore-test"),
+            "net".to_owned(),
+        );
+        let calls = std::cell::Cell::new(0usize);
+        let stage_seen = std::cell::RefCell::new(String::new());
+        let outcome = super::chain_then_restore(
+            &mut ctx,
+            "extended_soak",
+            &|_ctx| Ok(()),
+            &|_ctx: &mut ChainTestContext, stage: &str| {
+                calls.set(calls.get() + 1);
+                *stage_seen.borrow_mut() = stage.to_owned();
+                Ok(())
+            },
+        );
+        assert_eq!(outcome, ChainTestOutcome::Passed);
+        assert_eq!(calls.get(), 1);
+        assert_eq!(&*stage_seen.borrow(), "extended_soak");
+    }
+
+    /// Reviewer extra: the stage name reaching the restore is whatever the
+    /// CALLER passes, not a literal that happens to equal another test's
+    /// value, and the chain runs exactly once before the restore.
+    #[test]
+    fn chain_then_restore_forwards_a_distinct_caller_stage_name_after_one_chain_run() {
+        let mut ctx = ChainTestContext::new(
+            std::vec::Vec::new(),
+            std::path::PathBuf::from("chain-then-restore-test"),
+            "net".to_owned(),
+        );
+        let order = std::cell::RefCell::new(Vec::<String>::new());
+        let outcome = super::chain_then_restore(
+            &mut ctx,
+            "a_distinct_stage_name_for_the_seam",
+            &|_ctx| {
+                order.borrow_mut().push("chain".to_owned());
+                Ok(())
+            },
+            &|_ctx: &mut ChainTestContext, stage: &str| {
+                order.borrow_mut().push(format!("restore:{stage}"));
+                Ok(())
+            },
+        );
+        assert_eq!(outcome, ChainTestOutcome::Passed);
+        assert_eq!(
+            *order.borrow(),
+            vec![
+                "chain".to_owned(),
+                "restore:a_distinct_stage_name_for_the_seam".to_owned()
+            ]
+        );
+    }
+
+    /// Behaviour pin: a failing chain fails with its own error VERBATIM and
+    /// the restore is never consulted (a restore against a mid-scenario
+    /// fleet would mint from a snapshot the soak's binaries may still be
+    /// mutating).
+    #[test]
+    fn chain_then_restore_never_restores_after_a_failing_chain() {
+        let mut ctx = ChainTestContext::new(
+            std::vec::Vec::new(),
+            std::path::PathBuf::from("chain-then-restore-test"),
+            "net".to_owned(),
+        );
+        let calls = std::cell::Cell::new(0usize);
+        let outcome = super::chain_then_restore(
+            &mut ctx,
+            "extended_soak",
+            &|_ctx| Err("extended soak lan toggle: exited 1".to_owned()),
+            &|_ctx: &mut ChainTestContext, _stage: &str| {
+                calls.set(calls.get() + 1);
+                Ok(())
+            },
+        );
+        match &outcome {
+            ChainTestOutcome::Failed(reason) => assert_eq!(
+                reason, "extended soak lan toggle: exited 1",
+                "the chain's own error must survive verbatim: {reason}"
+            ),
+            other => panic!("a failed chain must fail the stage: {other:?}"),
+        }
+        assert_eq!(calls.get(), 0, "a failed chain must never restore");
+    }
+
+    /// Behaviour pin: a restore that fails after a passing chain fails the
+    /// stage with the reviewed prefix plus the restore's own text.
+    #[test]
+    fn chain_then_restore_fails_a_passing_chain_when_the_restore_fails() {
+        let mut ctx = ChainTestContext::new(
+            std::vec::Vec::new(),
+            std::path::PathBuf::from("chain-then-restore-test"),
+            "net".to_owned(),
+        );
+        let outcome = super::chain_then_restore(
+            &mut ctx,
+            "extended_soak",
+            &|_ctx| Ok(()),
+            &|_ctx: &mut ChainTestContext, _stage: &str| Err("verifier key mismatch".to_owned()),
+        );
+        match &outcome {
+            ChainTestOutcome::Failed(reason) => {
+                assert!(
+                    reason.contains("soak passed but the fleet-wide signed-state restore failed")
+                        && reason.contains("verifier key mismatch"),
+                    "the failure must name the restore and its own text: {reason}"
+                );
+            }
+            other => panic!("a failed restore must fail the stage: {other:?}"),
+        }
+        assert!(outcome.is_blocking());
     }
 
     use super::*;
