@@ -1451,6 +1451,118 @@ fn wait_for_bundle_pull_fail_closed(
     Err("bundle-pull still accepted after anchor.bundle_pull revocation".to_owned())
 }
 
+/// AQ-68 opt-in value (`RUSTYNET_ALLOW_PLAINTEXT_ENROLLMENT_SECRET=1`,
+/// built from the canonical rustynetd constant) for enrollment CLI
+/// invocations that must read the enrollment secret from a staged
+/// plaintext file. `rustynetd`'s enrollment-secret custody guard
+/// refuses `--secret <path>` enrollment subcommands unless the
+/// operator opts in via that env var (see
+/// `rustynetd::enrollment_secret_custody`). The other live-lab
+/// programs already ship the opt-in this way
+/// (`live_linux_secrets_not_in_logs_test.rs`,
+/// `live_linux_enrollment_restart_test.rs`,
+/// `negative_control_enrollment_replay.rs`); this helper applies the
+/// same pattern to the anchor enrollment-endpoint validation so the
+/// stage stops failing with an empty captured error (the CLI prints
+/// its errors to stdout, so the run_argv stderr channel is empty).
+fn plaintext_enrollment_opt_in() -> &'static str {
+    static OPT_IN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    OPT_IN.get_or_init(|| {
+        format!(
+            "{}=1",
+            rustynetd::enrollment_secret_custody::ALLOW_PLAINTEXT_ENROLLMENT_SECRET_ENV
+        )
+    })
+}
+
+/// Build the argv for one `rustynet enrollment ...` invocation on the
+/// enrollee host. On Linux the AQ-68 plaintext-secret opt-in
+/// (see [`plaintext_enrollment_opt_in`]) is prefixed as
+/// `env <OPT_IN> /usr/local/bin/rustynet enrollment ...`; macOS and
+/// Windows keep the historical argv untouched so those platforms'
+/// custody flows are not silently weakened by this test binary.
+fn enrollment_cli_argv<'a>(platform: AnchorPlatform, tail: &[&'a str]) -> Vec<&'a str> {
+    let mut argv: Vec<&'a str> = match platform {
+        AnchorPlatform::Linux => vec![
+            "env",
+            plaintext_enrollment_opt_in(),
+            REMOTE_RUSTYNET_BIN,
+            "enrollment",
+        ],
+        AnchorPlatform::Macos | AnchorPlatform::Windows => vec![REMOTE_RUSTYNET_BIN, "enrollment"],
+    };
+    argv.extend_from_slice(tail);
+    argv
+}
+
+/// Stable rejection phrases the enrollment CLI prints (to STDOUT) for
+/// the substage's negative steps, pinned from the CLI verify/admit
+/// paths at the base commit:
+///   * step 6 wrong secret -> enrollment_token::Error Display
+///     "enrollment token HMAC tag mismatch" (rustynetd
+///     enrollment_token.rs TagMismatch, surfaced by the CLI Verify
+///     branch)
+///   * step 7 bogus token -> enrollment_token::Error Display
+///     "malformed enrollment token" (decode of "not-a-token" fails)
+///   * step 8 wrong-token admit -> the CLI's "enrollment token
+///     rejected" wrap around token decode / verify_and_consume
+///   * step 10 non-anchor approver admit -> membership
+///     SignerNotAuthorized Display "signer is not authorized"
+///     (reached via apply_signed_update with quorum 1)
+const WRONG_SECRET_VERIFY_REJECTION: &str = "enrollment token HMAC tag mismatch";
+const BOGUS_TOKEN_VERIFY_REJECTION: &str = "malformed enrollment token";
+const WRONG_TOKEN_ADMIT_REJECTION: &str = "enrollment token rejected";
+const NON_ANCHOR_APPROVER_ADMIT_REJECTION: &str = "signer is not authorized";
+
+/// Assert that a negative enrollment step was rejected for the RIGHT
+/// reason. Three properties, each named in the returned error when
+/// violated:
+///   1. the enrollment command exited non-zero;
+///   2. the combined output does NOT carry the AQ-68 enrollment-
+///      secret custody refusal (the env-var name or the stable words
+///      "refusing plaintext enrollment secret") — a custody refusal
+///      would mean the negative step failed because the harness
+///      never opted into plaintext-secret custody, not because the
+///      enrollee rejected the request;
+///   3. the combined output DOES carry the step's expected rejection
+///      phrase.
+///
+/// Both stdout and stderr are inspected: the rustynet CLI prints its
+/// errors to stdout (the main.rs error path uses println!), so a
+/// stderr-only check would be vacuous — the POSIX shell backend
+/// separates the streams and the CLI's stderr stays empty.
+fn assert_negative_enrollment_rejection(
+    step: &str,
+    status: &live_lab_support::RemoteExitStatus,
+    expected_rejection: &str,
+) -> Result<(), String> {
+    if status.is_success() {
+        return Err(format!(
+            "{step}: enrollment command unexpectedly succeeded (exit 0); \
+             expected rejection containing {expected_rejection:?}"
+        ));
+    }
+    let mut combined = String::from_utf8_lossy(&status.stdout).into_owned();
+    combined.push_str(&String::from_utf8_lossy(&status.stderr));
+    if combined.contains("refusing plaintext enrollment secret")
+        || combined
+            .contains(rustynetd::enrollment_secret_custody::ALLOW_PLAINTEXT_ENROLLMENT_SECRET_ENV)
+    {
+        return Err(format!(
+            "{step}: output carries the AQ-68 enrollment-secret custody refusal \
+             instead of the expected rejection {expected_rejection:?}; \
+             combined output: {combined}"
+        ));
+    }
+    if !combined.contains(expected_rejection) {
+        return Err(format!(
+            "{step}: rejection output does not contain the expected phrase \
+             {expected_rejection:?}; combined output: {combined}"
+        ));
+    }
+    Ok(())
+}
+
 /// Track B Phase 29 — drive the full enrollment-endpoint contract
 /// through the trait. The helper still needs a signing-key
 /// passphrase staged as a file (the `rustynet enrollment admit`
@@ -1530,15 +1642,16 @@ fn validate_anchor_enrollment_endpoint(
         // 5. mint a fresh enrollment token (positive).
         let token = run_argv_capture_stdout(
             shell,
-            &[
-                REMOTE_RUSTYNET_BIN,
-                "enrollment",
-                "mint",
-                "--secret",
-                config.enrollment_secret_path.as_str(),
-                "--ttl",
-                "300",
-            ],
+            &enrollment_cli_argv(
+                config.platform,
+                &[
+                    "mint",
+                    "--secret",
+                    config.enrollment_secret_path.as_str(),
+                    "--ttl",
+                    "300",
+                ],
+            ),
         )?
         .trim()
         .to_owned();
@@ -1546,46 +1659,44 @@ fn validate_anchor_enrollment_endpoint(
         // 6. negative verify: wrong secret MUST fail.
         let wrong_secret_verify = shell
             .run_argv(
-                &[
-                    REMOTE_RUSTYNET_BIN,
-                    "enrollment",
-                    "verify",
-                    "--secret",
-                    &wrong_secret_path,
-                    "--token",
-                    &token,
-                ],
+                &enrollment_cli_argv(
+                    config.platform,
+                    &["verify", "--secret", &wrong_secret_path, "--token", &token],
+                ),
                 &[],
                 &[],
             )
             .map_err(|err| format!("wrong-secret verify run failed: {err}"))?;
-        if wrong_secret_verify.is_success() {
-            return Err(
-                "wrong-secret enrollment token verification unexpectedly succeeded".to_owned(),
-            );
-        }
+        assert_negative_enrollment_rejection(
+            "step 6 (wrong-secret verify)",
+            &wrong_secret_verify,
+            WRONG_SECRET_VERIFY_REJECTION,
+        )?;
 
         // 7. negative verify: bogus token MUST fail.
         let bogus_verify = shell
             .run_argv(
-                &[
-                    REMOTE_RUSTYNET_BIN,
-                    "enrollment",
-                    "verify",
-                    "--secret",
-                    config.enrollment_secret_path.as_str(),
-                    "--ledger",
-                    config.enrollment_ledger_path.as_str(),
-                    "--token",
-                    "not-a-token",
-                ],
+                &enrollment_cli_argv(
+                    config.platform,
+                    &[
+                        "verify",
+                        "--secret",
+                        config.enrollment_secret_path.as_str(),
+                        "--ledger",
+                        config.enrollment_ledger_path.as_str(),
+                        "--token",
+                        "not-a-token",
+                    ],
+                ),
                 &[],
                 &[],
             )
             .map_err(|err| format!("bogus-token verify run failed: {err}"))?;
-        if bogus_verify.is_success() {
-            return Err("bogus enrollment token unexpectedly verified".to_owned());
-        }
+        assert_negative_enrollment_rejection(
+            "step 7 (bogus-token verify)",
+            &bogus_verify,
+            BOGUS_TOKEN_VERIFY_REJECTION,
+        )?;
 
         // 8. negative admit: wrong-secret token MUST be rejected by admit.
         // Using an explicitly bad token string rather than a missing --token,
@@ -1593,59 +1704,63 @@ fn validate_anchor_enrollment_endpoint(
         // absent (Err(_) => CliCommand::Help in parse_command).
         let wrong_token_admit = shell
             .run_argv(
-                &[
-                    REMOTE_RUSTYNET_BIN,
-                    "enrollment",
-                    "admit",
-                    "--token",
-                    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
-                    "--pubkey",
-                    &pubkey_b64,
-                    "--node-id",
-                    enrollee_node_id,
-                    "--owner",
-                    enrollee_node_id,
-                    "--roles",
-                    "client",
-                    "--secret",
-                    config.enrollment_secret_path.as_str(),
-                    "--ledger",
-                    config.enrollment_ledger_path.as_str(),
-                    "--snapshot",
-                    config.membership_snapshot_path.as_str(),
-                    "--log",
-                    config.membership_log_path.as_str(),
-                    "--signing-key",
-                    config.owner_signing_key_path.as_str(),
-                    "--signing-key-passphrase",
-                    &passphrase_path,
-                    "--approver-id",
-                    owner_approver_id,
-                    "--output",
-                    &signed_update_path,
-                    "--apply",
-                ],
+                &enrollment_cli_argv(
+                    config.platform,
+                    &[
+                        "admit",
+                        "--token",
+                        "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                        "--pubkey",
+                        &pubkey_b64,
+                        "--node-id",
+                        enrollee_node_id,
+                        "--owner",
+                        enrollee_node_id,
+                        "--roles",
+                        "client",
+                        "--secret",
+                        config.enrollment_secret_path.as_str(),
+                        "--ledger",
+                        config.enrollment_ledger_path.as_str(),
+                        "--snapshot",
+                        config.membership_snapshot_path.as_str(),
+                        "--log",
+                        config.membership_log_path.as_str(),
+                        "--signing-key",
+                        config.owner_signing_key_path.as_str(),
+                        "--signing-key-passphrase",
+                        &passphrase_path,
+                        "--approver-id",
+                        owner_approver_id,
+                        "--output",
+                        &signed_update_path,
+                        "--apply",
+                    ],
+                ),
                 &[],
                 &[],
             )
             .map_err(|err| format!("wrong-token admit run failed: {err}"))?;
-        if wrong_token_admit.is_success() {
-            return Err("wrong-token enrollment admit unexpectedly succeeded".to_owned());
-        }
+        assert_negative_enrollment_rejection(
+            "step 8 (wrong-token admit)",
+            &wrong_token_admit,
+            WRONG_TOKEN_ADMIT_REJECTION,
+        )?;
 
         // 9. mint a fresh token for the negative-approver test (the
         //    original script reused the same secret/ttl).
         let bad_approver_token = run_argv_capture_stdout(
             shell,
-            &[
-                REMOTE_RUSTYNET_BIN,
-                "enrollment",
-                "mint",
-                "--secret",
-                config.enrollment_secret_path.as_str(),
-                "--ttl",
-                "300",
-            ],
+            &enrollment_cli_argv(
+                config.platform,
+                &[
+                    "mint",
+                    "--secret",
+                    config.enrollment_secret_path.as_str(),
+                    "--ttl",
+                    "300",
+                ],
+            ),
         )?
         .trim()
         .to_owned();
@@ -1653,81 +1768,85 @@ fn validate_anchor_enrollment_endpoint(
         // 10. negative admit: non-anchor approver MUST fail.
         let bad_approver_admit = shell
             .run_argv(
-                &[
-                    REMOTE_RUSTYNET_BIN,
-                    "enrollment",
-                    "admit",
-                    "--token",
-                    &bad_approver_token,
-                    "--pubkey",
-                    &pubkey_b64,
-                    "--node-id",
-                    enrollee_node_id,
-                    "--owner",
-                    enrollee_node_id,
-                    "--roles",
-                    "client",
-                    "--secret",
-                    config.enrollment_secret_path.as_str(),
-                    "--ledger",
-                    config.enrollment_ledger_path.as_str(),
-                    "--snapshot",
-                    config.membership_snapshot_path.as_str(),
-                    "--log",
-                    config.membership_log_path.as_str(),
-                    "--signing-key",
-                    config.owner_signing_key_path.as_str(),
-                    "--signing-key-passphrase",
-                    &passphrase_path,
-                    "--approver-id",
-                    "rustynet-live-negative-approver",
-                    "--output",
-                    &bad_approver_path,
-                    "--apply",
-                ],
+                &enrollment_cli_argv(
+                    config.platform,
+                    &[
+                        "admit",
+                        "--token",
+                        &bad_approver_token,
+                        "--pubkey",
+                        &pubkey_b64,
+                        "--node-id",
+                        enrollee_node_id,
+                        "--owner",
+                        enrollee_node_id,
+                        "--roles",
+                        "client",
+                        "--secret",
+                        config.enrollment_secret_path.as_str(),
+                        "--ledger",
+                        config.enrollment_ledger_path.as_str(),
+                        "--snapshot",
+                        config.membership_snapshot_path.as_str(),
+                        "--log",
+                        config.membership_log_path.as_str(),
+                        "--signing-key",
+                        config.owner_signing_key_path.as_str(),
+                        "--signing-key-passphrase",
+                        &passphrase_path,
+                        "--approver-id",
+                        "rustynet-live-negative-approver",
+                        "--output",
+                        &bad_approver_path,
+                        "--apply",
+                    ],
+                ),
                 &[],
                 &[],
             )
             .map_err(|err| format!("bad-approver admit run failed: {err}"))?;
-        if bad_approver_admit.is_success() {
-            return Err("non-anchor approver enrollment admit unexpectedly succeeded".to_owned());
-        }
+        assert_negative_enrollment_rejection(
+            "step 10 (non-anchor approver admit)",
+            &bad_approver_admit,
+            NON_ANCHOR_APPROVER_ADMIT_REJECTION,
+        )?;
 
         // 11. positive admit: must succeed.
         let positive_admit = shell
             .run_argv(
-                &[
-                    REMOTE_RUSTYNET_BIN,
-                    "enrollment",
-                    "admit",
-                    "--token",
-                    &token,
-                    "--pubkey",
-                    &pubkey_b64,
-                    "--node-id",
-                    effective_enrollee_node_id.as_str(),
-                    "--owner",
-                    effective_enrollee_node_id.as_str(),
-                    "--roles",
-                    "client",
-                    "--secret",
-                    config.enrollment_secret_path.as_str(),
-                    "--ledger",
-                    config.enrollment_ledger_path.as_str(),
-                    "--snapshot",
-                    config.membership_snapshot_path.as_str(),
-                    "--log",
-                    config.membership_log_path.as_str(),
-                    "--signing-key",
-                    config.owner_signing_key_path.as_str(),
-                    "--signing-key-passphrase",
-                    &passphrase_path,
-                    "--approver-id",
-                    owner_approver_id,
-                    "--output",
-                    &signed_update_path,
-                    "--apply",
-                ],
+                &enrollment_cli_argv(
+                    config.platform,
+                    &[
+                        "admit",
+                        "--token",
+                        &token,
+                        "--pubkey",
+                        &pubkey_b64,
+                        "--node-id",
+                        effective_enrollee_node_id.as_str(),
+                        "--owner",
+                        effective_enrollee_node_id.as_str(),
+                        "--roles",
+                        "client",
+                        "--secret",
+                        config.enrollment_secret_path.as_str(),
+                        "--ledger",
+                        config.enrollment_ledger_path.as_str(),
+                        "--snapshot",
+                        config.membership_snapshot_path.as_str(),
+                        "--log",
+                        config.membership_log_path.as_str(),
+                        "--signing-key",
+                        config.owner_signing_key_path.as_str(),
+                        "--signing-key-passphrase",
+                        &passphrase_path,
+                        "--approver-id",
+                        owner_approver_id,
+                        "--output",
+                        &signed_update_path,
+                        "--apply",
+                    ],
+                ),
                 &[],
                 &[],
             )
@@ -5255,5 +5374,545 @@ mod tests {
             "argv must include Stop-Job: {:?}",
             log[0].argv[4]
         );
+    }
+
+    // ─── AQ-68: enrollment CLI plaintext-secret opt-in ─────────────
+
+    #[test]
+    fn enrollment_cli_argv_prefixes_linux_with_aq68_opt_in() {
+        let argv = super::enrollment_cli_argv(
+            super::AnchorPlatform::Linux,
+            &[
+                "mint",
+                "--secret",
+                "/var/lib/rustynet/keys/enrollment.secret",
+                "--ttl",
+                "300",
+            ],
+        );
+        assert_eq!(
+            argv,
+            vec![
+                "env",
+                "RUSTYNET_ALLOW_PLAINTEXT_ENROLLMENT_SECRET=1",
+                "/usr/local/bin/rustynet",
+                "enrollment",
+                "mint",
+                "--secret",
+                "/var/lib/rustynet/keys/enrollment.secret",
+                "--ttl",
+                "300",
+            ]
+        );
+    }
+
+    #[test]
+    fn enrollment_cli_argv_keeps_macos_argv_unchanged() {
+        let argv = super::enrollment_cli_argv(
+            super::AnchorPlatform::Macos,
+            &[
+                "verify",
+                "--secret",
+                "/etc/rustynet/enrollment.secret",
+                "--token",
+                "tok",
+            ],
+        );
+        assert_eq!(
+            argv,
+            vec![
+                "/usr/local/bin/rustynet",
+                "enrollment",
+                "verify",
+                "--secret",
+                "/etc/rustynet/enrollment.secret",
+                "--token",
+                "tok",
+            ]
+        );
+    }
+
+    #[test]
+    fn enrollment_cli_argv_keeps_windows_argv_unchanged() {
+        let argv = super::enrollment_cli_argv(
+            super::AnchorPlatform::Windows,
+            &["admit", "--token", "tok", "--apply"],
+        );
+        assert_eq!(
+            argv,
+            vec![
+                "/usr/local/bin/rustynet",
+                "enrollment",
+                "admit",
+                "--token",
+                "tok",
+                "--apply",
+            ]
+        );
+    }
+
+    #[test]
+    fn plaintext_enrollment_opt_in_matches_rustynetd_constant() {
+        assert_eq!(
+            super::plaintext_enrollment_opt_in(),
+            format!(
+                "{}=1",
+                rustynetd::enrollment_secret_custody::ALLOW_PLAINTEXT_ENROLLMENT_SECRET_ENV
+            )
+        );
+    }
+
+    /// Negative-step labels understood by [`EnrollmentFakeShell`]'s
+    /// canned rejection responses and its `negative_override` hook.
+    const ENROLLMENT_STEP_WRONG_SECRET_VERIFY: &str = "step-6-wrong-secret-verify";
+    const ENROLLMENT_STEP_BOGUS_TOKEN_VERIFY: &str = "step-7-bogus-token-verify";
+    const ENROLLMENT_STEP_WRONG_TOKEN_ADMIT: &str = "step-8-wrong-token-admit";
+    const ENROLLMENT_STEP_NON_ANCHOR_APPROVER_ADMIT: &str = "step-10-non-anchor-approver-admit";
+
+    /// Purpose-built recording fake for the enrollment-endpoint
+    /// substage. `MockShellHost` keys canned responses on exact argv,
+    /// but this substage mints tokens at runtime (the minted token
+    /// string is fed back into the verify/admit argv) and derives
+    /// work-dir paths from pid/timestamp, so exact-argv programming
+    /// cannot express the flow. The fake classifies each `run_argv`
+    /// by argv CONTENT and answers with well-shaped responses while
+    /// recording every invocation for order/prefix assertions. Like
+    /// the real CLI, rejection errors are printed to STDOUT with a
+    /// non-zero exit code.
+    struct EnrollmentFakeShell {
+        runs: std::sync::Mutex<Vec<Vec<String>>>,
+        files: std::sync::Mutex<std::collections::BTreeMap<String, Vec<u8>>>,
+        membership_status_calls: std::sync::Mutex<u32>,
+        mint_calls: std::sync::Mutex<u32>,
+        /// Replace the canned response of ONE negative step with
+        /// `(code, stdout, stderr)` — used to probe the substage's
+        /// rejection assertions from the tests.
+        negative_override: Option<(&'static str, i32, String, String)>,
+    }
+
+    impl EnrollmentFakeShell {
+        fn new() -> Self {
+            Self {
+                runs: std::sync::Mutex::new(Vec::new()),
+                files: std::sync::Mutex::new(std::collections::BTreeMap::new()),
+                membership_status_calls: std::sync::Mutex::new(0),
+                mint_calls: std::sync::Mutex::new(0),
+                negative_override: None,
+            }
+        }
+
+        fn with_negative_override(
+            step: &'static str,
+            code: i32,
+            stdout: &str,
+            stderr: &str,
+        ) -> Self {
+            Self {
+                negative_override: Some((step, code, stdout.to_owned(), stderr.to_owned())),
+                ..Self::new()
+            }
+        }
+
+        /// The enrollment invocations that carry the AQ-68 opt-in
+        /// prefix, in run order.
+        fn opt_in_enrollment_runs(&self) -> Vec<Vec<String>> {
+            self.runs
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|argv| {
+                    argv.len() > 4
+                        && argv[0] == "env"
+                        && argv[1] == super::plaintext_enrollment_opt_in()
+                        && argv[2] == super::REMOTE_RUSTYNET_BIN
+                        && argv[3] == "enrollment"
+                })
+                .cloned()
+                .collect()
+        }
+    }
+
+    fn enrollment_flag<'a>(argv: &[&'a str], flag: &str) -> Option<&'a str> {
+        argv.iter()
+            .position(|arg| *arg == flag)
+            .and_then(|index| argv.get(index + 1))
+            .copied()
+    }
+
+    impl super::live_lab_support::RemoteShellHost for EnrollmentFakeShell {
+        fn read_file(
+            &self,
+            remote_path: &str,
+        ) -> Result<Vec<u8>, super::live_lab_support::RemoteShellError> {
+            self.files
+                .lock()
+                .unwrap()
+                .get(remote_path)
+                .cloned()
+                .ok_or_else(|| super::live_lab_support::RemoteShellError::Transport {
+                    message: format!("fake: no such file {remote_path}"),
+                })
+        }
+
+        fn write_file(
+            &self,
+            remote_path: &str,
+            bytes: &[u8],
+            _mode_octal: u16,
+        ) -> Result<(), super::live_lab_support::RemoteShellError> {
+            self.files
+                .lock()
+                .unwrap()
+                .insert(remote_path.to_owned(), bytes.to_vec());
+            Ok(())
+        }
+
+        fn stat(
+            &self,
+            _remote_path: &str,
+        ) -> Result<super::live_lab_support::RemoteStat, super::live_lab_support::RemoteShellError>
+        {
+            Ok(super::live_lab_support::RemoteStat {
+                size: 0,
+                mode_octal: 0o600,
+                owner_uid_or_sid: "0".to_owned(),
+                group_gid_or_sid: "0".to_owned(),
+            })
+        }
+
+        fn tcp_send_recv(
+            &self,
+            _addr: &str,
+            _payload: &[u8],
+            _timeout: std::time::Duration,
+        ) -> Result<Vec<u8>, super::live_lab_support::RemoteShellError> {
+            Err(super::live_lab_support::RemoteShellError::Unsupported {
+                message: "fake: tcp_send_recv not used by the enrollment substage".to_owned(),
+            })
+        }
+
+        fn run_argv(
+            &self,
+            argv: &[&str],
+            _env: &[(&str, &str)],
+            _stdin: &[u8],
+        ) -> Result<RemoteExitStatus, super::live_lab_support::RemoteShellError> {
+            self.runs
+                .lock()
+                .unwrap()
+                .push(argv.iter().map(|arg| arg.to_string()).collect());
+            // Non-rustynet plumbing (mkdir / systemd-creds / chmod /
+            // rm) always succeeds.
+            match argv[0] {
+                "systemd-creds" | "chmod" | "mkdir" | "rm" => return Ok(ok_response(b"")),
+                _ => {}
+            }
+            // Membership status: first probe says the enrollee is NOT
+            // enrolled yet; every later probe says it is.
+            if argv.len() >= 3 && argv[0] == super::REMOTE_RUSTYNET_BIN && argv[1] == "membership" {
+                let call = {
+                    let mut counter = self.membership_status_calls.lock().unwrap();
+                    *counter += 1;
+                    *counter
+                };
+                let stdout = if call == 1 {
+                    "active_nodes=0\n".to_owned()
+                } else {
+                    "active_nodes=1\nenrollee-1 roles=client\n".to_owned()
+                };
+                return Ok(RemoteExitStatus {
+                    code: 0,
+                    stdout: stdout.into_bytes(),
+                    stderr: Vec::new(),
+                });
+            }
+            // Strip the AQ-68 `env <OPT_IN>` prefix when present so
+            // classification sees the historical argv shape.
+            let tail: &[&str] = if argv[0] == "env" { &argv[3..] } else { argv };
+            if tail.first() != Some(&"enrollment") {
+                return Ok(ok_response(b""));
+            }
+            let sub = tail.get(1).copied().unwrap_or("");
+            // Mint pops FIFO tokens; the token string flows back into
+            // the later verify/admit argv.
+            if sub == "mint" {
+                let mint = {
+                    let mut counter = self.mint_calls.lock().unwrap();
+                    *counter += 1;
+                    *counter
+                };
+                let token = if mint == 1 { "TOKEN-A" } else { "TOKEN-B" };
+                return Ok(ok_response(format!("{token}\n").as_bytes()));
+            }
+            // Negative steps: canned CLI-shaped rejections (errors on
+            // stdout, exit 1), unless the test overrode one.
+            let step = if sub == "verify" {
+                if enrollment_flag(tail, "--secret")
+                    .is_some_and(|secret| secret.ends_with("wrong.secret"))
+                {
+                    Some(ENROLLMENT_STEP_WRONG_SECRET_VERIFY)
+                } else {
+                    Some(ENROLLMENT_STEP_BOGUS_TOKEN_VERIFY)
+                }
+            } else if sub == "admit" {
+                if enrollment_flag(tail, "--token")
+                    .is_some_and(|token| token.starts_with("AAAAAAAAAAAAAAAAAAAAAAAA"))
+                {
+                    Some(ENROLLMENT_STEP_WRONG_TOKEN_ADMIT)
+                } else if enrollment_flag(tail, "--approver-id")
+                    == Some("rustynet-live-negative-approver")
+                {
+                    Some(ENROLLMENT_STEP_NON_ANCHOR_APPROVER_ADMIT)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some(step) = step {
+                if let Some((label, code, stdout, stderr)) = &self.negative_override {
+                    if *label == step {
+                        return Ok(RemoteExitStatus {
+                            code: *code,
+                            stdout: stdout.clone().into_bytes(),
+                            stderr: stderr.clone().into_bytes(),
+                        });
+                    }
+                }
+                let stdout = match step {
+                    ENROLLMENT_STEP_WRONG_SECRET_VERIFY => {
+                        "error [2]: enrollment token HMAC tag mismatch\n"
+                    }
+                    ENROLLMENT_STEP_BOGUS_TOKEN_VERIFY => {
+                        "error [2]: malformed enrollment token: base64 decode failed\n"
+                    }
+                    ENROLLMENT_STEP_WRONG_TOKEN_ADMIT => {
+                        "error [2]: enrollment token rejected: malformed enrollment token\n"
+                    }
+                    _ => {
+                        "error [2]: apply_signed_update failed: signer is not authorized: rustynet-live-negative-approver\n"
+                    }
+                };
+                return Ok(RemoteExitStatus {
+                    code: 1,
+                    stdout: stdout.as_bytes().to_vec(),
+                    stderr: Vec::new(),
+                });
+            }
+            // Positive admit (step 11).
+            Ok(ok_response(b"admitted\n"))
+        }
+    }
+
+    #[test]
+    fn validate_anchor_enrollment_endpoint_prefixes_and_orders_every_enrollment_command() {
+        let shell = EnrollmentFakeShell::new();
+        let cfg = mock_config_for_test(super::AnchorPlatform::Linux);
+        super::validate_anchor_enrollment_endpoint(&shell, &cfg).expect("scenario ok");
+        let runs = shell.runs.lock().unwrap().clone();
+        // Exactly seven enrollment invocations, in substage order:
+        // mint, verify(wrong secret), verify(bogus token), admit(wrong
+        // token), mint, admit(bad approver), admit(positive).
+        let opt_in_runs = shell.opt_in_enrollment_runs();
+        let subcommands: Vec<&str> = opt_in_runs.iter().map(|argv| argv[4].as_str()).collect();
+        assert_eq!(
+            subcommands,
+            vec![
+                "mint", "verify", "verify", "admit", "mint", "admit", "admit"
+            ],
+            "seven enrollment commands must run in substage order"
+        );
+        // The wrong-secret verify (2nd enrollment run) must carry the
+        // staged wrong.secret path from the work dir.
+        assert!(
+            opt_in_runs[1]
+                .iter()
+                .any(|arg| arg.ends_with("/wrong.secret")),
+            "step 6 must verify against the staged wrong secret: {:?}",
+            opt_in_runs[1]
+        );
+        // The non-anchor approver admit (6th enrollment run) names the
+        // negative approver.
+        assert!(
+            opt_in_runs[5]
+                .iter()
+                .any(|arg| arg == "rustynet-live-negative-approver"),
+            "step 10 must use the non-anchor approver id: {:?}",
+            opt_in_runs[5]
+        );
+        // No enrollment invocation may bypass the opt-in prefix on
+        // Linux (i.e. run the rustynet binary bare).
+        let bare = runs.iter().filter(|argv| {
+            argv.first().map(String::as_str) == Some(super::REMOTE_RUSTYNET_BIN)
+                && argv.get(1).map(String::as_str) == Some("enrollment")
+        });
+        assert_eq!(
+            bare.count(),
+            0,
+            "on Linux every enrollment command needs the AQ-68 env prefix"
+        );
+    }
+
+    #[test]
+    fn validate_anchor_enrollment_endpoint_positive_scenario_summary_unchanged() {
+        let shell = EnrollmentFakeShell::new();
+        let cfg = mock_config_for_test(super::AnchorPlatform::Linux);
+        let summary =
+            super::validate_anchor_enrollment_endpoint(&shell, &cfg).expect("scenario ok");
+        assert_eq!(
+            summary,
+            "enrollee=enrollee-1 host=debian@enrollee.invalid pre_enrolled=false \
+             admitted=true wrong_secret_rejected=true bogus_token_rejected=true \
+             wrong_token_rejected=true non_anchor_approver_rejected=true"
+        );
+    }
+
+    /// Shared four-mode probe for one negative step: (1) non-zero
+    /// exit + custody-refusal output must Err naming the custody
+    /// leak; (2) non-zero exit WITHOUT the expected words must Err
+    /// naming the missing phrase; (3) exit 0 must Err naming the
+    /// unexpected success; (4) non-zero + expected words (the canned
+    /// default response) must let the whole scenario finish Ok.
+    fn probe_negative_step(step: &'static str, step_label: &str, expected_phrase: &str) {
+        let cfg = mock_config_for_test(super::AnchorPlatform::Linux);
+
+        // (1) custody refusal text in the output.
+        let custody_output = "refusing plaintext enrollment secret at \
+             /var/lib/rustynet/keys/enrollment.secret: set \
+             RUSTYNET_ALLOW_PLAINTEXT_ENROLLMENT_SECRET=1";
+        let shell = EnrollmentFakeShell::with_negative_override(step, 1, custody_output, "");
+        let err =
+            super::validate_anchor_enrollment_endpoint(&shell, &cfg).expect_err("custody leak");
+        assert!(err.contains(step_label), "must name the step: {err}");
+        assert!(
+            err.to_ascii_lowercase().contains("custody"),
+            "must name the custody property: {err}"
+        );
+
+        // (2) non-zero without the expected rejection words.
+        let shell =
+            EnrollmentFakeShell::with_negative_override(step, 1, "some unrelated failure", "");
+        let err = super::validate_anchor_enrollment_endpoint(&shell, &cfg)
+            .expect_err("missing expected words");
+        assert!(err.contains(step_label), "must name the step: {err}");
+        assert!(
+            err.contains(expected_phrase),
+            "must name the expected phrase {expected_phrase:?}: {err}"
+        );
+
+        // (3) the negative command succeeded.
+        let shell = EnrollmentFakeShell::with_negative_override(step, 0, "", "");
+        let err =
+            super::validate_anchor_enrollment_endpoint(&shell, &cfg).expect_err("unexpected ok");
+        assert!(err.contains(step_label), "must name the step: {err}");
+        assert!(
+            err.contains("unexpectedly succeeded"),
+            "must name the unexpected-success property: {err}"
+        );
+
+        // (4) non-zero + expected words: canned default response, so
+        // the whole scenario must still finish Ok.
+        let shell = EnrollmentFakeShell::new();
+        super::validate_anchor_enrollment_endpoint(&shell, &cfg)
+            .expect("non-zero + expected words must pass the substage");
+    }
+
+    #[test]
+    fn negative_step6_wrong_secret_rejection_assertions() {
+        probe_negative_step(
+            ENROLLMENT_STEP_WRONG_SECRET_VERIFY,
+            "step 6",
+            "enrollment token HMAC tag mismatch",
+        );
+    }
+
+    #[test]
+    fn negative_step7_bogus_token_rejection_assertions() {
+        probe_negative_step(
+            ENROLLMENT_STEP_BOGUS_TOKEN_VERIFY,
+            "step 7",
+            "malformed enrollment token",
+        );
+    }
+
+    #[test]
+    fn negative_step8_wrong_token_rejection_assertions() {
+        probe_negative_step(
+            ENROLLMENT_STEP_WRONG_TOKEN_ADMIT,
+            "step 8",
+            "enrollment token rejected",
+        );
+    }
+
+    #[test]
+    fn negative_step10_non_anchor_approver_rejection_assertions() {
+        probe_negative_step(
+            ENROLLMENT_STEP_NON_ANCHOR_APPROVER_ADMIT,
+            "step 10",
+            "signer is not authorized",
+        );
+    }
+
+    fn rejection_status(code: i32, stdout: &str, stderr: &str) -> RemoteExitStatus {
+        RemoteExitStatus {
+            code,
+            stdout: stdout.as_bytes().to_vec(),
+            stderr: stderr.as_bytes().to_vec(),
+        }
+    }
+
+    #[test]
+    fn rejection_assertion_flags_custody_refusal_words_without_env_name() {
+        let status = rejection_status(
+            1,
+            "error [2]: refusing plaintext enrollment secret at /x \
+             enrollment token rejected",
+            "",
+        );
+        let err = super::assert_negative_enrollment_rejection(
+            "step 8",
+            &status,
+            "enrollment token rejected",
+        )
+        .expect_err("custody words must be flagged");
+        assert!(err.to_ascii_lowercase().contains("custody"), "{err}");
+    }
+
+    #[test]
+    fn rejection_assertion_flags_env_name_without_custody_words() {
+        let status = rejection_status(
+            1,
+            "error [2]: plaintext load failed (allowed via \
+             RUSTYNET_ALLOW_PLAINTEXT_ENROLLMENT_SECRET) enrollment token rejected",
+            "",
+        );
+        let err = super::assert_negative_enrollment_rejection(
+            "step 8",
+            &status,
+            "enrollment token rejected",
+        )
+        .expect_err("env var name must be flagged");
+        assert!(err.to_ascii_lowercase().contains("custody"), "{err}");
+    }
+
+    #[test]
+    fn rejection_assertion_reads_stderr_as_well_as_stdout() {
+        // Rejection phrase on stderr only is accepted.
+        let status = rejection_status(1, "", "signer is not authorized: x");
+        super::assert_negative_enrollment_rejection("step 10", &status, "signer is not authorized")
+            .expect("phrase on stderr must be accepted");
+        // Custody refusal on stderr only is flagged.
+        let status = rejection_status(
+            1,
+            "enrollment token rejected",
+            "refusing plaintext enrollment secret at /x",
+        );
+        let err = super::assert_negative_enrollment_rejection(
+            "step 8",
+            &status,
+            "enrollment token rejected",
+        )
+        .expect_err("custody refusal on stderr must be flagged");
+        assert!(err.to_ascii_lowercase().contains("custody"), "{err}");
     }
 }
