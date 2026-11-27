@@ -104,6 +104,10 @@ Cross-platform improvement and security ledgers (most recently updated):
   NAT traversal, relay accounting, concurrency, build/test speed, CLI startup, and Windows/service
   data paths — each with multiple candidate technique families and no chosen fix, complementary to
   `DataplanePerfBacklog` and the FIS-0001..0008 proposals
+- [CodebaseEfficiencyAndModularityReview_2026-11-27.md](./operations/active/CodebaseEfficiencyAndModularityReview_2026-11-27.md) —
+  docs-only review of codebase size, function reuse, and modularity (837k Rust lines, 34.2% tests;
+  about 95% of CLI production lines are lab tooling; 81 of 93 CLI bins build by default; verified
+  cross-crate duplicates; runtime-free wins and structural refactors with risk/verification notes)
 - [SecurityReview_2026-05-24.md](./operations/active/SecurityReview_2026-05-24.md) — firm-grade security review (RN-01..RN-38, P0/P1/P2 remediation roadmap; load-bearing findings verified first-hand)
 - [SecurityHardeningBacklog_2026-06-01.md](./operations/active/SecurityHardeningBacklog_2026-06-01.md) — actionable hardening TODO tracker (net-new smoke/harness items + the highest-priority open review P0s re-verified on `main`)
 - [SecurityAuditLedger_2026-06-18.md](./operations/active/SecurityAuditLedger_2026-06-18.md) — review-only file-by-file security audit (RSA-####, 594/594 coverage complete) — **current audit source of truth**
