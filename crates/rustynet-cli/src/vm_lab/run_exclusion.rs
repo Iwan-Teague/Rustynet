@@ -431,6 +431,7 @@ pub fn guest_refs_for_orchestrate(config: &super::VmLabOrchestrateLiveLabConfig)
         // Aliases here must already be `--node` aliases (checked at run start),
         // so they add no guest beyond `node_assignments`.
         prebuilt_node_binaries: _,
+        prebuilt_node_binaries_aarch64: _,
         prebuilt_glibc_floor: _,
     } = config;
 

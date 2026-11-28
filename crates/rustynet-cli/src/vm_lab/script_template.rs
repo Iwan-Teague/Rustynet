@@ -609,6 +609,32 @@ echo "domstate: $(virsh -c qemu:///system domstate "$DOM" 2>&1)"
 const GUEST_TOOLCHAIN_SCRIPT: ScriptTemplate = ScriptTemplate(
     r#"#!/bin/bash
 set -uo pipefail
+
+# D5 (owner answer 6): the ONE pinned-download function, byte-identical to the
+# copy in scripts/bootstrap/linux/rn_bootstrap.sh (a drift test pins that).
+# Fetch, check the PINNED sha256 passed in as the third argument, only then
+# may the caller execute. A same-origin .sha256 sidecar is not a pin.
+pinned_download() {
+  local url="$1" dest="$2" sha="$3"
+  if ! printf '%s' "${sha}" | grep -Eq '^[0-9a-f]{64}$'; then
+    return 2
+  fi
+  if [ "${#sha}" -ne 64 ]; then
+    return 2
+  fi
+  rm -f "${dest}"
+  if ! curl --proto '=https' --tlsv1.2 --fail --location --silent --show-error \
+      --connect-timeout 30 --max-time 300 "${url}" -o "${dest}"; then
+    rm -f "${dest}"
+    return 1
+  fi
+  if ! printf '%s  %s\n' "${sha}" "${dest}" | sha256sum -c - >/dev/null 2>&1; then
+    rm -f "${dest}"
+    return 1
+  fi
+  return 0
+}
+
 # Detect the distro ONCE. The pre-2026-08 script only *printed* PRETTY_NAME and
 # then unconditionally ran apt-get — on Fedora that surfaced as
 # "timeout: failed to run command 'apt-get': No such file or directory".
@@ -774,11 +800,40 @@ if [ "${VERIFY_ONLY:-0}" != "1" ]; then
   esac
 
   # rustup pinned to the repo's rust-toolchain.toml channel, so the guest builds
-  # with the same compiler as CI instead of whatever is newest.
+  # with the same compiler as CI instead of whatever is newest. D5 (owner answer
+  # 6): the installer itself is fetched through pinned_download with a literal
+  # per-architecture sha256 of rustup-init 1.29.3 from the versioned archive
+  # URL — never the floating installer script. This template runs WITHOUT -e,
+  # so the download failure branch below is explicit: an unchecked failure
+  # would continue into the install. The two digests are point-in-time values
+  # with no signature behind them; the docker-rust cross-check is the same
+  # organisation and is NOT independent evidence.
   if ! command -v rustup >/dev/null 2>&1 && [ ! -x "$HOME/.cargo/bin/rustup" ]; then
-    curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs -o /tmp/rustup-init.sh
-    sh /tmp/rustup-init.sh -y --profile minimal --default-toolchain __CHANNEL__ \
+    case "$(uname -m)" in
+      aarch64|arm64)
+        target="aarch64-unknown-linux-gnu"
+        rustup_sha256="9f608c142e0e38a78957d0661ba1dfaf0b6fb37184cfaa4b9a0aa57af6184282"
+        ;;
+      x86_64|amd64)
+        target="x86_64-unknown-linux-gnu"
+        rustup_sha256="b1c8cb14e30889e7e2999e6b69e62d9e9b9ffc0f4df8180564d306d9680e6c55"
+        ;;
+      *)
+        echo "[toolchain] FATAL: unsupported architecture for rustup-init: $(uname -m)" >&2
+        exit 1
+        ;;
+    esac
+    RUSTUP_INIT_VERSION="1.29.3"
+    rn_tmp="$(mktemp -d /tmp/rn-rustup-init.XXXXXX)" || { echo "[toolchain] FATAL: cannot create a temp directory for rustup-init" >&2; exit 1; }
+    if ! pinned_download "https://static.rust-lang.org/rustup/archive/${RUSTUP_INIT_VERSION}/${target}/rustup-init" "${rn_tmp}/rustup-init" "${rustup_sha256}"; then
+      echo "[toolchain] FATAL: pinned rustup-init download failed" >&2
+      rm -rf "${rn_tmp}"
+      exit 1
+    fi
+    chmod 0700 "${rn_tmp}/rustup-init"
+    "${rn_tmp}/rustup-init" -y --profile minimal --default-toolchain __CHANNEL__ \
       -c rustfmt -c clippy >/dev/null 2>&1
+    rm -rf "${rn_tmp}"
     echo "[toolchain] rustup installed (__CHANNEL__)"
   else
     echo "[toolchain] rustup already present"
@@ -3746,5 +3801,296 @@ echo "LAUNCHED launch_id=launch-1-2 pid=$PID log=$LOG"
         }
         out.sort();
         out
+    }
+
+    // --- D5 (owner answer 6): the guest toolchain provisioner installs rustup
+    // through the ONE pinned-download function with a literal per-architecture
+    // sha256 of rustup-init 1.29.3 (charter/decisions/decision-log.md, D5). ---
+
+    /// The real Linux bootstrap script, embedded so the drift test below can
+    /// compare the two copies of `pinned_download` byte for byte. From
+    /// `crates/rustynet-cli/src/vm_lab/` the workspace root is FOUR levels up
+    /// (linux_install.rs, two directories deeper, uses six).
+    const RN_BOOTSTRAP_SH: &str =
+        include_str!("../../../../scripts/bootstrap/linux/rn_bootstrap.sh");
+
+    /// Slice `pinned_download` out of a script: from its column-0 header to
+    /// the first line that is exactly `}` (every inner block is indented).
+    fn pinned_download_block(script: &str) -> &str {
+        let start = script
+            .find("pinned_download() {")
+            .expect("pinned_download must be defined");
+        let tail = &script[start..];
+        let mut len = 0usize;
+        for line in tail.split_inclusive('\n') {
+            len += line.len();
+            if line.trim_end_matches('\n') == "}" {
+                return &tail[..len];
+            }
+        }
+        panic!("pinned_download must close with a column-0 closing brace");
+    }
+
+    #[test]
+    fn the_guest_toolchain_installs_rustup_from_a_pinned_versioned_archive() {
+        // Mutation caught: reverting to the pre-D5 `curl https://sh.rustup.rs
+        // -o /tmp/rustup-init.sh` + `sh /tmp/rustup-init.sh` shape removes the
+        // function, both digests and the archive URL and reintroduces both
+        // forbidden strings — every assertion here goes red.
+        let script = render_guest_toolchain_script("1.88.0").expect("renders");
+        let script = script.as_str();
+        assert!(
+            script.contains("pinned_download() {"),
+            "the ONE pinned-download function must be defined in the template"
+        );
+        assert!(
+            script.contains("RUSTUP_INIT_VERSION=\"1.29.3\""),
+            "the rustup-init version must be pinned"
+        );
+        assert!(
+            script.contains(
+                "https://static.rust-lang.org/rustup/archive/${RUSTUP_INIT_VERSION}/${target}/rustup-init"
+            ),
+            "the fetch must use the versioned archive URL, not rustup/dist or sh.rustup.rs"
+        );
+        assert!(
+            script.contains("b1c8cb14e30889e7e2999e6b69e62d9e9b9ffc0f4df8180564d306d9680e6c55"),
+            "the x86_64 rustup-init 1.29.3 digest must be a literal in the template"
+        );
+        assert!(
+            script.contains("9f608c142e0e38a78957d0661ba1dfaf0b6fb37184cfaa4b9a0aa57af6184282"),
+            "the aarch64 rustup-init 1.29.3 digest must be a literal in the template"
+        );
+        assert!(
+            script.contains("aarch64|arm64)") && script.contains("x86_64|amd64)"),
+            "all four uname -m aliases must pick a target and a digest"
+        );
+        assert!(
+            !script.contains("sh.rustup.rs"),
+            "the floating rustup installer script is forbidden (D5 owner answer 6)"
+        );
+        assert!(
+            !script.contains("/tmp/rustup-init.sh"),
+            "the unchecked installer-script path is forbidden (D5 owner answer 6)"
+        );
+        assert!(
+            script.contains("[toolchain] FATAL: pinned rustup-init download failed"),
+            "the template runs WITHOUT -e: a failed pinned download needs an explicit exit-1 branch"
+        );
+        assert!(
+            script.contains("chmod 0700 \"${rn_tmp}/rustup-init\""),
+            "the verified installer must be chmod 0700 before execution"
+        );
+        assert!(
+            script.contains(
+                "\"${rn_tmp}/rustup-init\" -y --profile minimal --default-toolchain 1.88.0"
+            ),
+            "the verified installer (not a fetched shell script) must run with the rendered channel"
+        );
+    }
+
+    /// Slice one `case` arm of a rendered script: from `marker` up to its `;;`.
+    fn case_arm<'a>(script: &'a str, marker: &str) -> &'a str {
+        let at = script.find(marker).expect("case arm marker present");
+        let rest = script.get(at..).expect("marker starts on a char boundary");
+        let end = rest.find(";;").expect("case arm ends with ;;");
+        rest.get(..end).expect("arm ends on a char boundary")
+    }
+
+    #[test]
+    fn the_guest_toolchain_rustup_call_is_pinned_per_arch_and_fails_closed() {
+        // Mutation caught (review survivors A-D): (A) deleting the `exit 1`
+        // after the FATAL echo (the template runs WITHOUT -e, so the install
+        // would continue after a failed download); (B) replacing the digest
+        // argument with a computed value such as a sidecar fetch; (C) swapping
+        // the digests or the targets between the two architecture arms; a
+        // mktemp failure that no branch handles.
+        let script = render_guest_toolchain_script("1.88.0").expect("renders");
+        let script = script.as_str();
+        let fatal = script
+            .find("[toolchain] FATAL: pinned rustup-init download failed")
+            .expect("the failure message is present");
+        let after = script.get(fatal..).expect("char boundary");
+        let block_end = after
+            .find("\n    fi\n")
+            .expect("the download if-block closes");
+        let block = after.get(..block_end).expect("char boundary");
+        assert!(
+            block.contains("rm -rf \"${rn_tmp}\"") && block.contains("exit 1"),
+            "a failed pinned download must clean up and exit 1 inside its if-block: {block}"
+        );
+        assert!(
+            script.contains(
+                "if ! pinned_download \"https://static.rust-lang.org/rustup/archive/${RUSTUP_INIT_VERSION}/${target}/rustup-init\" \"${rn_tmp}/rustup-init\" \"${rustup_sha256}\"; then"
+            ),
+            "the whole call line is pinned: literal URL shape, destination and the rustup_sha256 variable"
+        );
+        let assignments: Vec<&str> = script
+            .lines()
+            .filter(|line| line.trim_start().starts_with("rustup_sha256="))
+            .collect();
+        assert_eq!(
+            assignments.len(),
+            2,
+            "one literal digest per architecture arm"
+        );
+        for line in assignments {
+            let value = line
+                .trim()
+                .strip_prefix("rustup_sha256=\"")
+                .and_then(|rest| rest.strip_suffix('"'))
+                .expect("the digest is a quoted literal");
+            assert!(
+                value.len() == 64
+                    && value
+                        .bytes()
+                        .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+                "the digest must be a literal 64-hex value, not a computed one: {line}"
+            );
+        }
+        let arm = case_arm(script, "aarch64|arm64)");
+        assert!(
+            arm.contains("target=\"aarch64-unknown-linux-gnu\"")
+                && arm.contains("9f608c142e0e38a78957d0661ba1dfaf0b6fb37184cfaa4b9a0aa57af6184282")
+                && !arm
+                    .contains("b1c8cb14e30889e7e2999e6b69e62d9e9b9ffc0f4df8180564d306d9680e6c55"),
+            "the aarch64 arm must pair the aarch64 target with the aarch64 digest: {arm}"
+        );
+        let x86 = case_arm(script, "x86_64|amd64)");
+        assert!(
+            x86.contains("target=\"x86_64-unknown-linux-gnu\"")
+                && x86.contains("b1c8cb14e30889e7e2999e6b69e62d9e9b9ffc0f4df8180564d306d9680e6c55")
+                && !x86
+                    .contains("9f608c142e0e38a78957d0661ba1dfaf0b6fb37184cfaa4b9a0aa57af6184282"),
+            "the x86_64 arm must pair the x86_64 target with the x86_64 digest: {x86}"
+        );
+        assert!(
+            script.contains(
+                "rn_tmp=\"$(mktemp -d /tmp/rn-rustup-init.XXXXXX)\" || { echo \"[toolchain] FATAL: cannot create a temp directory for rustup-init\" >&2; exit 1; }"
+            ),
+            "a failed mktemp must stop the install (no -e in this template)"
+        );
+    }
+
+    #[test]
+    fn the_guest_toolchain_pinned_download_is_byte_identical_to_the_bootstrap_copy() {
+        // Mutation caught: weakening EITHER copy of the function (dropping the
+        // hex guard, the --fail flag, the post-fetch sha256sum -c, or adding a
+        // second fetch) breaks the byte equality.
+        let script = render_guest_toolchain_script("1.88.0").expect("renders");
+        assert_eq!(
+            pinned_download_block(script.as_str()),
+            pinned_download_block(RN_BOOTSTRAP_SH),
+            "the template's pinned_download must stay byte-identical to the one in \
+             scripts/bootstrap/linux/rn_bootstrap.sh"
+        );
+    }
+
+    /// Behavioural harness for `pinned_download`, shared word-for-word with
+    /// the linux_install.rs witnesses (B5). The stub curl is a shell function
+    /// defined BEFORE the eval so it shadows the binary; it records every
+    /// argument it saw, writes fixed bytes to the word after `-o`, and returns
+    /// 0 (STUB_CURL_RC makes it fail instead). `$1` is a script file carrying
+    /// the column-0 function, `$2` the scenario.
+    #[cfg(target_os = "linux")]
+    const GUEST_PINNED_DOWNLOAD_HARNESS: &str = r#"set -euo pipefail
+curl() {
+  printf '%s\n' "$@" > "${STUB_FLAG_FILE}"
+  if [ "${STUB_CURL_RC:-0}" != "0" ]; then
+    return "${STUB_CURL_RC}"
+  fi
+  local out="" prev=""
+  for arg in "$@"; do
+    if [ "${prev}" = "-o" ]; then out="${arg}"; fi
+    prev="${arg}"
+  done
+  if [ -n "${out}" ]; then
+    printf 'pinned-download-test-payload\n' > "${out}"
+  fi
+  return 0
+}
+eval "$(awk '/^pinned_download\(\) \{/,/^\}$/ {print}' "$1")"
+scenario="$2"
+work="$(mktemp -d)"
+dest="${work}/payload"
+export STUB_FLAG_FILE="${work}/curl-flags"
+payload_sha="$(printf 'pinned-download-test-payload\n' | sha256sum | cut -d' ' -f1)"
+case "${scenario}" in
+  good)
+    rc=0
+    pinned_download "https://example.invalid/rustup-init" "${dest}" "${payload_sha}" || rc=$?
+    [ "${rc}" = "0" ] || { echo "good: rc=${rc}" >&2; exit 1; }
+    [ -f "${dest}" ] || { echo "good: destination missing" >&2; exit 1; }
+    ;;
+  wrongsha)
+    rc=0
+    pinned_download "https://example.invalid/rustup-init" "${dest}" "0000000000000000000000000000000000000000000000000000000000000000" || rc=$?
+    [ "${rc}" = "1" ] || { echo "wrongsha: rc=${rc}" >&2; exit 1; }
+    [ ! -e "${dest}" ] || { echo "wrongsha: mismatching file survived" >&2; exit 1; }
+    ;;
+  malformed)
+    for bad in "${payload_sha%?}" "$(printf '%s' "${payload_sha}" | tr 'a-f' 'A-F')" "" \
+        "${payload_sha}"$'\n'"${payload_sha}" $'\n'"${payload_sha}" "${payload_sha}"$'\n'; do
+      rm -f "${STUB_FLAG_FILE}"
+      rc=0
+      pinned_download "https://example.invalid/rustup-init" "${dest}" "${bad}" || rc=$?
+      [ "${rc}" = "2" ] || { echo "malformed: rc=${rc}" >&2; exit 1; }
+      [ ! -e "${STUB_FLAG_FILE}" ] || { echo "malformed: curl ran" >&2; exit 1; }
+      [ ! -e "${dest}" ] || { echo "malformed: destination exists" >&2; exit 1; }
+    done
+    ;;
+  curlfail)
+    export STUB_CURL_RC=22
+    rc=0
+    pinned_download "https://example.invalid/rustup-init" "${dest}" "${payload_sha}" || rc=$?
+    [ "${rc}" = "1" ] || { echo "curlfail: rc=${rc}" >&2; exit 1; }
+    [ ! -e "${dest}" ] || { echo "curlfail: destination exists" >&2; exit 1; }
+    ;;
+  flags)
+    rc=0
+    pinned_download "https://example.invalid/rustup-init" "${dest}" "${payload_sha}" || rc=$?
+    [ "${rc}" = "0" ] || { echo "flags: rc=${rc}" >&2; exit 1; }
+    for want in --proto =https --tlsv1.2 --fail --location -o; do
+      grep -qxF -- "${want}" "${STUB_FLAG_FILE}" || { echo "flags: missing ${want}" >&2; exit 1; }
+    done
+    ;;
+  *)
+    echo "unknown scenario: ${scenario}" >&2
+    exit 1
+    ;;
+esac
+rm -rf "${work}"
+echo OK
+"#;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_guest_toolchain_pinned_download_behaves_under_bash() {
+        // Mutation caught: deleting the function from the template leaves the
+        // awk slice empty and every scenario fails; dropping the digest check
+        // fails wrongsha/malformed; ignoring curl's status fails curlfail;
+        // dropping --proto '=https' / --fail fails flags.
+        use std::process::Command;
+        let script = render_guest_toolchain_script("1.88.0").expect("renders");
+        let dir = std::env::temp_dir().join(format!("rn_d5b_template_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let script_path = dir.join("guest_toolchain.sh");
+        std::fs::write(&script_path, script.as_str()).expect("write rendered script");
+        for scenario in ["good", "wrongsha", "malformed", "curlfail", "flags"] {
+            let output = Command::new("bash")
+                .arg("-c")
+                .arg(GUEST_PINNED_DOWNLOAD_HARNESS)
+                .arg("rn_d5b_template")
+                .arg(script_path.as_os_str())
+                .arg(scenario)
+                .output()
+                .expect("run the pinned_download harness under bash");
+            assert!(
+                output.status.success(),
+                "scenario {scenario} must pass: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

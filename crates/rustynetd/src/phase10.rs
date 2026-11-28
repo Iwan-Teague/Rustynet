@@ -1581,6 +1581,34 @@ struct ResolvedRoute {
     from_bypass_table: bool,
 }
 
+/// RN-27: grade of ONE live listing of the fail-closed table, decided by
+/// `LinuxCommandSystem::failclosed_posture`.
+///
+/// `Contained` — the `killswitch` base chain declares `policy drop`, its
+/// terminal drop is REACHABLE (evaluated in nft evaluation order, not assumed
+/// from the table's presence) and the daemon's own drop marker is installed.
+/// `DropMarkerMissing` — containment is proven, only the explicit drop marker
+/// rule is absent (the chain's `policy drop` still terminates egress).
+/// `Violated` — everything else, including an unparsable or truncated
+/// listing. Only `Contained` ever credits containment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FailClosedPosture {
+    Contained,
+    DropMarkerMissing,
+    Violated,
+}
+
+/// RN-27: what one chain's `type …` line declares.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DeclaredChain {
+    /// chain type (`filter`, `nat`, `route`)
+    kind: String,
+    /// netfilter hook (`output`, `forward`, …)
+    hook: String,
+    /// the declaration carries a chain flag (`dormant`, `offload`, …)
+    flagged: bool,
+}
+
 impl LinuxCommandSystem {
     pub fn new(
         interface_name: impl Into<String>,
@@ -4060,23 +4088,384 @@ impl LinuxCommandSystem {
         Ok(tables)
     }
 
-    fn has_fail_closed_drop_rule(&self, table: &str) -> Result<bool, SystemError> {
+    /// RN-27: the exact argv that appends the terminal fail-closed drop rule
+    /// to the `killswitch` base chain. Pure, so the privileged-helper witness
+    /// test validates the byte-exact shape the emitter sends.
+    fn fail_closed_drop_rule_argv(table: &str) -> Vec<&str> {
+        vec![
+            "add",
+            "rule",
+            "inet",
+            table,
+            "killswitch",
+            "counter",
+            "drop",
+            "comment",
+            "rustynet_fail_closed_drop",
+        ]
+    }
+
+    /// RN-27: does a `killswitch` chain body carry the daemon's fail-closed
+    /// drop MARKER rule? Credits only a line ending in the three tokens
+    /// `drop comment rustynet_fail_closed_drop` — the marker as `nft` lists
+    /// it (`counter packets N bytes M drop comment "rustynet_fail_closed_drop"`),
+    /// live counter statistics left of the match. Quote-agnostic for the
+    /// marker token only, and deliberately narrower than the historical
+    /// substring scan: `policy drop`, a narrow drop, or the marker on an
+    /// accept line must not read as the terminator being installed.
+    ///
+    /// This never decides containment: `failclosed_posture` evaluates the
+    /// chain's drop for REACHABILITY first, and asks this only afterwards.
+    fn fail_closed_drop_in_body(chain_body: &str) -> bool {
+        chain_body.lines().any(|line| {
+            Self::normalize_ruleset_line(line)
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .ends_with(&["drop", "comment", "rustynet_fail_closed_drop"])
+        })
+    }
+
+    /// RN-27: ONE live `nft list table inet <table>` (the allowlist-admitted
+    /// argv `assert_firewall_ruleset` already uses), lines trimmed and joined
+    /// with newlines, ORIGINAL QUOTING PRESERVED.
+    ///
+    /// Fail closed: a non-zero exit other than the missing-object case is an
+    /// error, never an empty listing, and a transport failure propagates.
+    /// Only "no such file or directory" yields an empty listing, which the
+    /// caller grades `Violated` — never contained.
+    ///
+    /// Quoting is deliberately NOT stripped here, unlike `nft_chain_lines`:
+    /// the precedence evaluator neutralises `comment "…"` payloads by their
+    /// quotes, and a dequoted `oifname "eth0" accept comment "drop"` would
+    /// read as the chain terminator.
+    fn live_failclosed_table_listing(&self, table: &str) -> Result<String, SystemError> {
         let output = self.run_capture(
             PrivilegedCommandProgram::Nft,
-            &["list", "chain", "inet", table, "killswitch"],
+            &["list", "table", "inet", table],
         )?;
         if !output.success() {
             if Self::is_nft_missing_object_error(output.stderr.as_str()) {
-                return Ok(false);
+                return Ok(String::new());
             }
             return Err(SystemError::BlockEgressFailed(format!(
-                "nft list chain exited unsuccessfully: status={} stderr={}",
+                "nft list table exited unsuccessfully: status={} stderr={}",
                 output.status, output.stderr
             )));
         }
         Ok(output
             .stdout
-            .contains("comment \"rustynet_fail_closed_drop\""))
+            .lines()
+            .map(|line| line.trim())
+            .collect::<Vec<_>>()
+            .join("\n"))
+    }
+
+    /// RN-27: split one `nft list table` listing into its `(header, body)`
+    /// blocks — the table, every chain, every set. `header` is the trimmed
+    /// opener without its `{` (`table inet rustynet_g0`, `chain killswitch`);
+    /// `body` is the block's inner lines, trimmed and joined with newlines,
+    /// quoting untouched.
+    ///
+    /// Structure is read from whole lines, the way real nft prints a table:
+    /// a block opens on a line that is its header plus `{` and closes on a
+    /// line that IS `}`; inside a chain every other line is ONE complete
+    /// rule; only a set (or a set's element list) carries bare lines. Braces
+    /// inside quoted text are not braces. Anything else is refused rather
+    /// than guessed at: a rule split over several lines (a set broken after
+    /// its `{`), a chain or a set squeezed onto one line, a brace a line
+    /// does not close, a quote left open.
+    ///
+    /// Returns `None` — the caller's signal to REFUSE the listing — unless the
+    /// text is exactly one closed `table` block: content outside a block, a
+    /// stray `}`, a first block that is not a `table`, a second `table`, a
+    /// block left open at the end (a truncated listing could be hiding
+    /// anything after the cut).
+    fn table_chain_blocks(listing: &str) -> Option<Vec<(String, String)>> {
+        let mut blocks: Vec<(String, Vec<String>)> = Vec::new();
+        // Position in `blocks` of each currently open block, root first, so
+        // the blocks come back in listing order.
+        let mut open: Vec<usize> = Vec::new();
+        for raw_line in listing.lines() {
+            let line = raw_line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            if line == "}" {
+                open.pop()?;
+                continue;
+            }
+            let (brace, gain) = Self::unquoted_brace_scan(line)?;
+            let in_chain = open
+                .last()
+                .and_then(|index| blocks.get(*index))
+                .is_some_and(|(header, _)| header.starts_with("chain "));
+            // A rule is ONE balanced line (`tcp dport != { 53, 853 } accept`
+            // balances). A line that opens or closes a brace inside a chain
+            // is a rule the listing split: refuse it, never read past it.
+            if in_chain {
+                if gain != 0 {
+                    return None;
+                }
+                let (_, body) = blocks.get_mut(*open.last()?)?;
+                body.push(line.to_owned());
+                continue;
+            }
+            if gain == 1 && line.ends_with('{') {
+                let header = line.get(..brace?)?.trim_end();
+                // A header is exactly what nft prints: `table <family>
+                // <name>` at the root, `chain <name>` directly inside the
+                // table. A word more (a flag on the header) is refused.
+                let mut words = header.split_whitespace();
+                let lead = words.next();
+                let words = words.count() + usize::from(lead.is_some());
+                let well_formed = if open.is_empty() {
+                    blocks.is_empty() && lead == Some("table") && words == 3
+                } else if lead == Some("table") {
+                    false
+                } else {
+                    lead != Some("chain") || (open.len() == 1 && words == 2)
+                };
+                if !well_formed {
+                    return None;
+                }
+                open.push(blocks.len());
+                blocks.push((header.to_owned(), Vec::new()));
+                continue;
+            }
+            // Anything else is a line that opens no block. Only a set (or a
+            // set's element list) carries such lines (`type ipv4_addr`,
+            // `10.0.0.1,`); a bare line in the table itself — a chain or a
+            // set squeezed onto one line — is refused, never skipped.
+            if gain != 0 || open.len() < 2 {
+                return None;
+            }
+            let (_, body) = blocks.get_mut(*open.last()?)?;
+            body.push(line.to_owned());
+        }
+        if !open.is_empty() {
+            return None;
+        }
+        Some(
+            blocks
+                .into_iter()
+                .map(|(header, body)| (header, body.join("\n")))
+                .collect(),
+        )
+    }
+
+    /// RN-27: one listing line with its quoted segments dropped — only the
+    /// text nft reads as syntax survives (string atoms such as interface
+    /// names and comments do not). `None` when a quote or an escape is left
+    /// open at the end of the line.
+    fn unquoted_text(line: &str) -> Option<String> {
+        Some(
+            Self::unquoted_chars(line)?
+                .into_iter()
+                .map(|(_, unit)| unit)
+                .collect(),
+        )
+    }
+
+    /// RN-27: the unquoted part of one listing line, each character with its
+    /// byte offset in the line it came from. Escape-aware: inside quotes a
+    /// backslash hides the next character, so a quoted `\"` is not the end of
+    /// the string.
+    fn unquoted_chars(line: &str) -> Option<Vec<(usize, char)>> {
+        let mut bare: Vec<(usize, char)> = Vec::new();
+        let mut quoted = false;
+        let mut escaped = false;
+        for (offset, unit) in line.char_indices() {
+            if quoted && escaped {
+                escaped = false;
+                continue;
+            }
+            match unit {
+                '\\' if quoted => escaped = true,
+                '"' => quoted = !quoted,
+                _ if !quoted => bare.push((offset, unit)),
+                _ => {}
+            }
+        }
+        if quoted || escaped {
+            return None;
+        }
+        Some(bare)
+    }
+
+    /// RN-27: structure of one listing line: the byte offset (in the line as
+    /// written) of its first `{` and the net number of braces it leaves open.
+    /// Braces inside quoted text are not braces. `None` when a `}` closes
+    /// nothing or a quote is left open.
+    fn unquoted_brace_scan(line: &str) -> Option<(Option<usize>, usize)> {
+        let mut first_open = None;
+        let mut depth = 0usize;
+        for (offset, unit) in Self::unquoted_chars(line)? {
+            match unit {
+                '{' => {
+                    first_open = first_open.or(Some(offset));
+                    depth += 1;
+                }
+                '}' => depth = depth.checked_sub(1)?,
+                _ => {}
+            }
+        }
+        Some((first_open, depth))
+    }
+
+    /// RN-27: the tokens of one listing line outside quoted text, with the
+    /// statement punctuation (`;`, `,`) trimmed off each. `None` when a quote
+    /// is left open at the end of the line.
+    fn unquoted_tokens(line: &str) -> Option<Vec<String>> {
+        Some(
+            Self::unquoted_text(line)?
+                .split_whitespace()
+                .map(|token| token.trim_matches([';', ',']).to_owned())
+                .collect(),
+        )
+    }
+
+    /// RN-27: what a chain's `type …` line declares: its chain type, its
+    /// netfilter hook (`filter` + `output`, `filter` + `forward`, `nat` +
+    /// `postrouting`) and whether it carries a chain flag; `None` for a
+    /// regular chain. Only tokens outside quoted text count, so a comment
+    /// saying `hook output` is a comment.
+    fn declared_base_chain(chain_body: &str) -> Option<DeclaredChain> {
+        let line = chain_body.lines().find(|line| line.starts_with("type "))?;
+        let tokens = Self::unquoted_tokens(line)?;
+        let hook_at = tokens.iter().position(|token| token == "hook")?;
+        Some(DeclaredChain {
+            kind: tokens.get(1)?.clone(),
+            hook: tokens.get(hook_at + 1)?.clone(),
+            flagged: tokens.iter().skip(1).any(|token| token == "flags"),
+        })
+    }
+
+    /// RN-27: is this base chain exactly the one this daemon writes — the
+    /// given chain type on the given netfilter hook, carrying no flag? Only
+    /// a base chain is wired into the packet path at all, and only the
+    /// `output` hook sees this host's own egress; a chain hooked somewhere
+    /// else filters nothing, whatever its rules read like, and a DORMANT
+    /// chain (`flags dormant`) is skipped by the kernel while reading
+    /// perfectly. Flags are read from the chain's own tokens, never from
+    /// quoted text.
+    fn chain_is_as_written(chain_body: &str, kind: &str, hook: &str) -> bool {
+        let Some(declared) = Self::declared_base_chain(chain_body) else {
+            return false;
+        };
+        if declared.kind != kind || declared.hook != hook || declared.flagged {
+            return false;
+        }
+        !chain_body
+            .lines()
+            .filter_map(Self::unquoted_tokens)
+            .any(|tokens| tokens.windows(2).any(|pair| pair == ["flags", "dormant"]))
+    }
+
+    /// RN-27: is the `killswitch` chain the `filter` chain on the `output`
+    /// hook this daemon creates?
+    fn killswitch_chain_hooks_output(chain_body: &str) -> bool {
+        Self::chain_is_as_written(chain_body, "filter", "output")
+    }
+
+    /// RN-27: the `killswitch` chain's body from a table listing, matched by
+    /// EXACT chain name (`chain killswitch2` is a different chain), or `None`
+    /// when the listing is unusable or does not hold exactly one such chain.
+    fn killswitch_chain_body_from_table_listing(listing: &str) -> Option<String> {
+        let mut matches = Self::table_chain_blocks(listing)?
+            .into_iter()
+            .filter(|(header, _)| header == "chain killswitch")
+            .map(|(_, body)| body);
+        let body = matches.next()?;
+        matches.next().is_none().then_some(body)
+    }
+
+    /// RN-27: names of the base chains in the listing that this daemon did
+    /// not write. Only two base chains belong in the fail-closed table, and
+    /// each is known by its name AND by what it declares: `killswitch` is a
+    /// `filter` chain on the `output` hook, `forward` a `filter` chain on
+    /// the `forward` hook, neither flagged. Any other base chain is tampering
+    /// — an `output` hook above ours with `policy accept`, a chain that
+    /// merely borrowed the `forward` name, a chain switched dormant — even
+    /// when `killswitch` itself reads clean. Empty for an unusable listing
+    /// (the caller refuses that separately).
+    fn unexpected_base_chains(listing: &str) -> Vec<String> {
+        let Some(blocks) = Self::table_chain_blocks(listing) else {
+            return Vec::new();
+        };
+        blocks
+            .into_iter()
+            .filter_map(|(header, body)| {
+                let name = header.strip_prefix("chain ")?;
+                Self::declared_base_chain(&body)?;
+                let ours = match name {
+                    "killswitch" => Self::killswitch_chain_hooks_output(&body),
+                    "forward" => Self::chain_is_as_written(&body, "filter", "forward"),
+                    _ => false,
+                };
+                (!ours).then(|| name.to_owned())
+            })
+            .collect()
+    }
+
+    /// RN-27: does the chain DECLARE a `policy drop` default? Read through
+    /// the same evaluation-order lens as the precedence evaluator (the policy
+    /// is the semantic last rule), so a `policy accept` base chain is never
+    /// credited, whatever drop rule sits above it.
+    fn chain_policy_is_drop(chain_body: &str) -> bool {
+        crate::killswitch_precedence::nft_chain_rules_in_evaluation_order(chain_body)
+            .last()
+            .is_some_and(|last| last.starts_with("policy drop"))
+    }
+
+    /// RN-27: grade one live listing of the fail-closed table. THE CHECK
+    /// ORDER IS THE CONTRACT — nothing is credited before everything before
+    /// it holds:
+    ///
+    /// 1. the listing parses and holds no base chain this daemon did not write;
+    /// 2. it holds a `killswitch` chain hooked at `output`, declared
+    ///    `policy drop`;
+    /// 3. that chain's terminal drop is REACHABLE — the precedence evaluator
+    ///    walks it in evaluation order, so an accept above the drop fails here;
+    /// 4. only then: is the daemon's own drop MARKER installed?
+    ///
+    /// Step 3 mirrors `assert_firewall_ruleset`: the egress underlay is
+    /// acknowledged only while NAT is active (`nat_table.is_some()`).
+    /// Any doubt — unparsable, truncated, unexpected chain, wrong hook,
+    /// missing policy, unreachable drop — is `Violated`.
+    fn failclosed_posture(&self, listing: &str) -> FailClosedPosture {
+        if Self::table_chain_blocks(listing).is_none()
+            || !Self::unexpected_base_chains(listing).is_empty()
+        {
+            return FailClosedPosture::Violated;
+        }
+        let Some(chain_body) = Self::killswitch_chain_body_from_table_listing(listing) else {
+            return FailClosedPosture::Violated;
+        };
+        if !Self::killswitch_chain_hooks_output(&chain_body) {
+            return FailClosedPosture::Violated;
+        }
+        if !Self::chain_policy_is_drop(&chain_body) {
+            return FailClosedPosture::Violated;
+        }
+        let acknowledged_wide_open: Vec<&str> = if self.nat_table.is_some() {
+            vec![self.egress_interface.as_str()]
+        } else {
+            Vec::new()
+        };
+        if crate::killswitch_precedence::evaluate_linux_killswitch_chain_precedence(
+            &chain_body,
+            self.interface_name.as_str(),
+            &acknowledged_wide_open,
+        )
+        .is_err()
+        {
+            return FailClosedPosture::Violated;
+        }
+        if Self::fail_closed_drop_in_body(&chain_body) {
+            FailClosedPosture::Contained
+        } else {
+            FailClosedPosture::DropMarkerMissing
+        }
     }
 
     fn killswitch_chain_exists(&self, table: &str) -> Result<bool, SystemError> {
@@ -4107,7 +4496,7 @@ impl LinuxCommandSystem {
     /// directory" the same way `killswitch_chain_exists` interprets).
     ///
     /// Deliberately uses the SAME `list chain` argv shape the allowlist already
-    /// admits (`has_fail_closed_drop_rule`, `killswitch_chain_exists`) — the
+    /// admits (`killswitch_chain_exists`) — the
     /// idempotence probe introduces no new privileged surface. Takes the
     /// family so the ip-family NAT chains (postrouting) probe through the
     /// same path (`is_nft_family_token` already admits `ip`).
@@ -4316,8 +4705,8 @@ impl LinuxCommandSystem {
     /// Fail-closed posture is untouched: this only ever SKIPS an add that is
     /// byte-identical to an installed rule; the base-chain `policy drop`
     /// holds throughout, and the fail-closed drop rule written by
-    /// `block_all_egress` is guarded by its own `has_fail_closed_drop_rule`
-    /// check.
+    /// `block_all_egress` is graded against the LIVE table by
+    /// `failclosed_posture` (RN-27), never by rule presence.
     fn add_nft_rule_if_absent(
         &self,
         family: &str,
@@ -5116,26 +5505,41 @@ impl DataplaneSystem for LinuxCommandSystem {
         self.assert_nat_forwarding()
     }
 
+    /// RN-27: enforce fail-closed egress from the LIVE table, never from the
+    /// cache. The historical body credited the table's PRESENCE — a cached
+    /// name plus a `list chain` marker substring — and returned `Ok(())` for
+    /// a chain whose terminal drop was unreachable: an accept above the drop,
+    /// a `policy accept` base chain, the drop deleted under a wide accept.
+    ///
+    /// Now one `nft list table` is graded by `failclosed_posture`: contained
+    /// is done; only the marker missing appends the drop rule; violated drops
+    /// the cache, REBUILDS the table (`policy drop` base chain plus the
+    /// reviewed allows) and appends the drop. The live table is then listed
+    /// AGAIN and must grade contained, or the call fails — the caller
+    /// (`force_fail_closed`) does not enter FailClosed on `Err`.
     fn block_all_egress(&mut self) -> Result<(), SystemError> {
-        let table = self.ensure_failclosed_table()?;
-        if self.has_fail_closed_drop_rule(table.as_str())? {
-            return Ok(());
+        let mut table = self.ensure_failclosed_table()?;
+        let listing = self.live_failclosed_table_listing(table.as_str())?;
+        match self.failclosed_posture(&listing) {
+            FailClosedPosture::Contained => return Ok(()),
+            FailClosedPosture::DropMarkerMissing => {}
+            FailClosedPosture::Violated => {
+                self.firewall_table = None;
+                table = self.ensure_failclosed_table()?;
+            }
         }
         self.run(
             PrivilegedCommandProgram::Nft,
-            &[
-                "add",
-                "rule",
-                "inet",
-                table.as_str(),
-                "killswitch",
-                "counter",
-                "drop",
-                "comment",
-                "rustynet_fail_closed_drop",
-            ],
+            &Self::fail_closed_drop_rule_argv(table.as_str()),
         )
-        .map_err(|err| SystemError::BlockEgressFailed(err.to_string()))
+        .map_err(|err| SystemError::BlockEgressFailed(err.to_string()))?;
+        let listing = self.live_failclosed_table_listing(table.as_str())?;
+        match self.failclosed_posture(&listing) {
+            FailClosedPosture::Contained => Ok(()),
+            _ => Err(SystemError::BlockEgressFailed(
+                "fail-closed egress posture still violated after repair".to_owned(),
+            )),
+        }
     }
 }
 
@@ -22443,6 +22847,1703 @@ Persistent Routes:
         );
     }
 
+    /// RN-27 fake: one `killswitch` base chain exactly as a scripted
+    /// `nft list table` answer carries it.
+    #[cfg(target_os = "linux")]
+    #[derive(Clone)]
+    struct Rn27Chain {
+        /// The netfilter hook the chain declares (`output` for the real one).
+        hook: &'static str,
+        policy: &'static str,
+        rules: Vec<Vec<String>>,
+    }
+
+    #[cfg(target_os = "linux")]
+    #[derive(Clone)]
+    struct Rn27Table {
+        killswitch: Option<Rn27Chain>,
+        /// Listing text between the killswitch chain and the table's closing
+        /// brace (other chains).
+        extra: &'static str,
+    }
+
+    /// RN-27 fake: what the scripted helper answers a `nft list table`
+    /// request with. `Absent` is nft's missing-object failure, `Failure` any
+    /// other non-zero exit, `Garbage` a zero-exit stdout that is not a
+    /// listing, `DropConnection` a helper that closes the socket without
+    /// answering.
+    #[cfg(target_os = "linux")]
+    #[derive(Clone)]
+    enum Rn27Answer {
+        Table(Rn27Table),
+        Absent,
+        Failure { status: i32, stderr: &'static str },
+        Garbage(&'static str),
+        DropConnection,
+    }
+
+    /// RN-27 fake: what the helper answers the cached-table chain probe
+    /// (`nft list chain inet <table> killswitch`) with.
+    #[cfg(target_os = "linux")]
+    #[derive(Clone, Copy)]
+    enum Rn27ChainProbe {
+        Exists,
+        /// Present on the first probe only: the chain vanishes between the
+        /// probe and the live-table verification.
+        VanishAfterProbe,
+        Missing,
+    }
+
+    #[cfg(target_os = "linux")]
+    #[derive(Clone, Copy)]
+    enum Rn27AddTable {
+        Success,
+        Fail,
+    }
+
+    /// What nft answers to the terminal drop rule write.
+    #[cfg(target_os = "linux")]
+    #[derive(Clone, Copy)]
+    enum Rn27DropRule {
+        Success,
+        Fail,
+    }
+
+    #[cfg(target_os = "linux")]
+    #[derive(Clone)]
+    struct Rn27Scenario {
+        /// Listing while the daemon's cached table is intact.
+        before: Rn27Answer,
+        /// Listing after a rebuild recreated the table.
+        after: Rn27Answer,
+        chain_probe: Rn27ChainProbe,
+        add_table: Rn27AddTable,
+        drop_rule: Rn27DropRule,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl Rn27Scenario {
+        fn new(before: Rn27Answer, after: Rn27Answer) -> Self {
+            Self {
+                before,
+                after,
+                chain_probe: Rn27ChainProbe::Exists,
+                add_table: Rn27AddTable::Success,
+                drop_rule: Rn27DropRule::Success,
+            }
+        }
+
+        fn both(answer: Rn27Answer) -> Self {
+            Self::new(answer.clone(), answer)
+        }
+
+        fn chain_probe(mut self, chain_probe: Rn27ChainProbe) -> Self {
+            self.chain_probe = chain_probe;
+            self
+        }
+
+        fn failing_add_table(mut self) -> Self {
+            self.add_table = Rn27AddTable::Fail;
+            self
+        }
+
+        fn failing_drop_rule(mut self) -> Self {
+            self.drop_rule = Rn27DropRule::Fail;
+            self
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    const RN27_DELETE_TABLE: &str = "delete table inet rustynet_g0";
+    #[cfg(target_os = "linux")]
+    const RN27_ADD_TABLE: &str = "add table inet rustynet_g0";
+    #[cfg(target_os = "linux")]
+    const RN27_ADD_KILLSWITCH_CHAIN: &str = "add chain inet rustynet_g0 killswitch";
+    #[cfg(target_os = "linux")]
+    const RN27_ANY_RULE: &str = "add rule inet rustynet_g0";
+    #[cfg(target_os = "linux")]
+    const RN27_DROP_RULE: &str =
+        "add rule inet rustynet_g0 killswitch counter drop comment rustynet_fail_closed_drop";
+
+    /// The daemon's own `forward` base chain (`apply_firewall_killswitch`).
+    #[cfg(target_os = "linux")]
+    const RN27_FORWARD_CHAIN: &str = "\n\tchain forward {\n\t\ttype filter hook forward priority filter; policy drop;\n\t\tct state established,related accept\n\t}\n";
+
+    /// A base chain nobody in this daemon writes: an `output` hook ABOVE the
+    /// killswitch's hook, with `policy accept`.
+    #[cfg(target_os = "linux")]
+    const RN27_EVIL_CHAIN: &str = "\n\tchain evil {\n\t\ttype filter hook output priority filter - 100; policy accept;\n\t}\n";
+
+    /// The same hook with the `forward` NAME borrowed: the name this daemon
+    /// uses for its own forward-path chain, on an `output` hook above the
+    /// killswitch's, with `policy accept`.
+    #[cfg(target_os = "linux")]
+    const RN27_FORWARD_IMPOSTOR: &str = "\n\tchain forward {\n\t\ttype filter hook output priority filter - 100; policy accept;\n\t}\n";
+
+    #[cfg(target_os = "linux")]
+    fn rn27_strings(tokens: &[&str]) -> Vec<String> {
+        tokens.iter().map(|token| (*token).to_owned()).collect()
+    }
+
+    /// The rule tokens of the daemon's fail-closed drop rule.
+    #[cfg(target_os = "linux")]
+    fn rn27_marker_tokens() -> Vec<String> {
+        rn27_strings(&["counter", "drop", "comment", "rustynet_fail_closed_drop"])
+    }
+
+    /// The chain `block_all_egress` must grade Contained: `policy drop`, the
+    /// daemon's own scoped accepts built by the REAL token builders, and the
+    /// terminal drop marker LAST.
+    #[cfg(target_os = "linux")]
+    fn rn27_chain_for(tunnel: &str) -> Rn27Chain {
+        let mut rules: Vec<Vec<String>> = vec![LinuxCommandSystem::loopback_accept_tokens()];
+        rules.extend(LinuxCommandSystem::established_related_accept_tokens());
+        rules.push(LinuxCommandSystem::tunnel_interface_accept_tokens(tunnel));
+        rules.push(rn27_marker_tokens());
+        Rn27Chain {
+            hook: "output",
+            policy: "drop",
+            rules,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn rn27_table(killswitch: Option<Rn27Chain>, extra: &'static str) -> Rn27Answer {
+        Rn27Answer::Table(Rn27Table { killswitch, extra })
+    }
+
+    #[cfg(target_os = "linux")]
+    fn rn27_healthy() -> Rn27Answer {
+        rn27_table(Some(rn27_chain_for("rustynet0")), "")
+    }
+
+    /// TAMPERED as RN-27 describes it: the marker drop is still present and
+    /// LAST, but an unconditional `accept` sits above it.
+    #[cfg(target_os = "linux")]
+    fn rn27_tampered() -> Rn27Answer {
+        let mut chain = rn27_chain_for("rustynet0");
+        chain.rules.insert(0, rn27_strings(&["accept"]));
+        rn27_table(Some(chain), "")
+    }
+
+    /// Render like `nft list table` does: tab-indented, string atoms quoted,
+    /// counters with live statistics (the stateful fake's renderer).
+    #[cfg(target_os = "linux")]
+    fn rn27_render_table(table: &Rn27Table) -> String {
+        let mut text = String::from("table inet rustynet_g0 {\n");
+        if let Some(chain) = table.killswitch.as_ref() {
+            text.push_str("\tchain killswitch {\n");
+            text.push_str("\t\ttype filter hook ");
+            text.push_str(chain.hook);
+            text.push_str(" priority filter; policy ");
+            text.push_str(chain.policy);
+            text.push_str(";\n");
+            for (position, rule) in chain.rules.iter().enumerate() {
+                text.push_str("\t\t");
+                text.push_str(&stateful_fake_render_rule(rule, position));
+                text.push('\n');
+            }
+            text.push_str("\t}\n");
+        }
+        text.push_str(table.extra);
+        text.push_str("}\n");
+        text
+    }
+
+    #[cfg(target_os = "linux")]
+    fn rn27_marker_is_installed(chain: &Rn27Chain) -> bool {
+        let marker = rn27_marker_tokens();
+        chain.rules.contains(&marker)
+    }
+
+    /// The `nft list table` answer for the helper's current state. A rebuild
+    /// recreates the base chain WITHOUT the drop rule — only the observed
+    /// drop `add rule` argv puts the marker back — so the scripted
+    /// post-rebuild listing is credited with a marker only when the daemon
+    /// really appended one.
+    #[cfg(target_os = "linux")]
+    fn rn27_listing(
+        scenario: &Rn27Scenario,
+        table_present: bool,
+        rebuilt: bool,
+        marker_appended: bool,
+    ) -> Rn27Answer {
+        if !table_present {
+            return Rn27Answer::Absent;
+        }
+        let scripted = if rebuilt {
+            &scenario.after
+        } else {
+            &scenario.before
+        };
+        let Rn27Answer::Table(table) = scripted else {
+            return scripted.clone();
+        };
+        let mut table = table.clone();
+        if let Some(chain) = table.killswitch.as_mut() {
+            let marker = rn27_marker_tokens();
+            if rebuilt {
+                chain.rules.retain(|rule| *rule != marker);
+            }
+            if marker_appended && !rn27_marker_is_installed(chain) {
+                chain.rules.push(marker);
+            }
+        }
+        Rn27Answer::Table(table)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn rn27_output(answer: Rn27Answer) -> Option<PrivilegedCommandOutput> {
+        let (status, stdout, stderr) = match answer {
+            Rn27Answer::Absent => (
+                1,
+                String::new(),
+                "Error: Could not process rule: No such file or directory".to_owned(),
+            ),
+            Rn27Answer::Failure { status, stderr } => (status, String::new(), stderr.to_owned()),
+            Rn27Answer::Garbage(text) => (0, text.to_owned(), String::new()),
+            Rn27Answer::Table(table) => (0, rn27_render_table(&table), String::new()),
+            Rn27Answer::DropConnection => return None,
+        };
+        Some(PrivilegedCommandOutput {
+            status,
+            stdout,
+            stderr,
+        })
+    }
+
+    /// Handle of the RN-27 scripted helper.
+    #[cfg(target_os = "linux")]
+    struct Rn27Helper {
+        commands: Arc<Mutex<Vec<String>>>,
+        stop: Arc<AtomicBool>,
+        helper_thread: std::thread::JoinHandle<()>,
+        listing_count: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    /// RN-27 scripted privileged helper. STATEFUL where the scenarios need
+    /// it — the answer to `nft list table` depends on whether a rebuild was
+    /// observed — and otherwise an unconditional success, so the rebuild's
+    /// own rule writes and the chain probe see a healthy helper.
+    #[cfg(target_os = "linux")]
+    fn spawn_rn27_failclosed_helper(socket_path: &Path, scenario: Rn27Scenario) -> Rn27Helper {
+        if socket_path.exists() {
+            let _ = std::fs::remove_file(socket_path);
+        }
+        let listener = UnixListener::bind(socket_path).unwrap_or_else(|err| {
+            panic!(
+                "test helper socket should bind at {}: {err}",
+                socket_path.display()
+            )
+        });
+        std::fs::set_permissions(socket_path, std::fs::Permissions::from_mode(0o600))
+            .unwrap_or_else(|err| {
+                panic!(
+                    "test helper socket permissions should be settable at {}: {err}",
+                    socket_path.display()
+                )
+            });
+        listener
+            .set_nonblocking(true)
+            .expect("test helper socket should be non-blocking");
+
+        let commands = Arc::new(Mutex::new(Vec::<String>::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let listing_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let commands_clone = Arc::clone(&commands);
+        let stop_clone = Arc::clone(&stop);
+        let listing_count_clone = Arc::clone(&listing_count);
+
+        let helper_thread = thread::spawn(move || {
+            let mut table_present = true;
+            let mut rebuilt = false;
+            let mut marker_appended = false;
+            let mut chain_probes = 0usize;
+            while !stop_clone.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _addr)) => {
+                        if stream.set_nonblocking(false).is_err() {
+                            continue;
+                        }
+                        let request = match crate::privileged_helper::read_request(&mut stream) {
+                            Ok(request) => request,
+                            Err(err) => {
+                                let _ = crate::privileged_helper::write_response(
+                                    &mut stream,
+                                    crate::privileged_helper::HelperResponse::error(err),
+                                );
+                                continue;
+                            }
+                        };
+                        commands_clone
+                            .lock()
+                            .expect("test helper command log should lock")
+                            .push(format!("{} {}", request.program, request.args.join(" ")));
+                        let args: Vec<&str> = request.args.iter().map(String::as_str).collect();
+                        let output = match args.as_slice() {
+                            ["list", "table", "inet", _] => {
+                                listing_count_clone.fetch_add(1, Ordering::Relaxed);
+                                rn27_output(rn27_listing(
+                                    &scenario,
+                                    table_present,
+                                    rebuilt,
+                                    marker_appended,
+                                ))
+                            }
+                            ["list", "chain", "inet", _, "killswitch"] => {
+                                chain_probes += 1;
+                                let exists = match scenario.chain_probe {
+                                    Rn27ChainProbe::Exists => true,
+                                    Rn27ChainProbe::VanishAfterProbe => {
+                                        rebuilt || chain_probes == 1
+                                    }
+                                    Rn27ChainProbe::Missing => rebuilt,
+                                };
+                                if !exists {
+                                    rn27_output(Rn27Answer::Absent)
+                                } else {
+                                    let stdout = match rn27_listing(
+                                        &scenario,
+                                        table_present,
+                                        rebuilt,
+                                        marker_appended,
+                                    ) {
+                                        Rn27Answer::Table(table) => rn27_render_table(&table),
+                                        _ => String::new(),
+                                    };
+                                    Some(PrivilegedCommandOutput {
+                                        status: 0,
+                                        stdout,
+                                        stderr: String::new(),
+                                    })
+                                }
+                            }
+                            ["delete", "table", "inet", _] => {
+                                table_present = false;
+                                rn27_output_success()
+                            }
+                            ["add", "table", "inet", _] => match scenario.add_table {
+                                Rn27AddTable::Success => {
+                                    table_present = true;
+                                    rebuilt = true;
+                                    marker_appended = false;
+                                    rn27_output_success()
+                                }
+                                Rn27AddTable::Fail => rn27_output(Rn27Answer::Failure {
+                                    status: 1,
+                                    stderr: "Operation not permitted",
+                                }),
+                            },
+                            [
+                                "add",
+                                "rule",
+                                "inet",
+                                _,
+                                "killswitch",
+                                "counter",
+                                "drop",
+                                "comment",
+                                "rustynet_fail_closed_drop",
+                            ] => match scenario.drop_rule {
+                                Rn27DropRule::Success => {
+                                    marker_appended = true;
+                                    rn27_output_success()
+                                }
+                                Rn27DropRule::Fail => rn27_output(Rn27Answer::Failure {
+                                    status: 1,
+                                    stderr: "Operation not permitted",
+                                }),
+                            },
+                            _ => rn27_output_success(),
+                        };
+                        let Some(output) = output else {
+                            // Dropped connection: no response is written.
+                            continue;
+                        };
+                        let _ = crate::privileged_helper::write_response(
+                            &mut stream,
+                            crate::privileged_helper::HelperResponse::success(
+                                output.status,
+                                output.stdout,
+                                output.stderr,
+                            ),
+                        );
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        Rn27Helper {
+            commands,
+            stop,
+            helper_thread,
+            listing_count,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn rn27_output_success() -> Option<PrivilegedCommandOutput> {
+        Some(PrivilegedCommandOutput {
+            status: 0,
+            stdout: String::new(),
+            stderr: String::new(),
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    struct Rn27Run {
+        result: Result<(), SystemError>,
+        log: Vec<String>,
+        listing_count: usize,
+        cached_table: Option<String>,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl Rn27Run {
+        fn count(&self, needle: &str) -> usize {
+            self.log
+                .iter()
+                .filter(|command| command.contains(needle))
+                .count()
+        }
+    }
+
+    /// Drive `DataplaneSystem::block_all_egress` on a REAL
+    /// `LinuxCommandSystem` against the RN-27 scripted helper.
+    #[cfg(target_os = "linux")]
+    fn rn27_block_all_egress(
+        prefix: &str,
+        interface_name: &str,
+        nat_table: Option<&str>,
+        cached_table: Option<&str>,
+        scenario: Rn27Scenario,
+    ) -> Rn27Run {
+        let socket_path = phase10_test_socket_path(prefix);
+        let helper = spawn_rn27_failclosed_helper(&socket_path, scenario);
+        let client = PrivilegedCommandClient::new(socket_path.clone(), Duration::from_secs(2))
+            .expect("privileged client should initialize");
+        let mut system = LinuxCommandSystem::new(
+            interface_name,
+            "enp0s9",
+            LinuxDataplaneMode::HybridNative,
+            Some(client),
+            false,
+            Vec::new(),
+        )
+        .expect("linux command system should initialize");
+        system.firewall_table = cached_table.map(str::to_owned);
+        system.nat_table = nat_table.map(str::to_owned);
+
+        let result = DataplaneSystem::block_all_egress(&mut system);
+        let cached_after = system.firewall_table.clone();
+
+        helper.stop.store(true, Ordering::Relaxed);
+        helper
+            .helper_thread
+            .join()
+            .expect("helper thread should join cleanly");
+        let _ = std::fs::remove_file(&socket_path);
+        let log = helper
+            .commands
+            .lock()
+            .expect("command log should lock")
+            .clone();
+        Rn27Run {
+            result,
+            log,
+            listing_count: helper.listing_count.load(Ordering::Relaxed),
+            cached_table: cached_after,
+        }
+    }
+
+    /// RN-27 WITNESS (must FAIL on the pre-patch code): the marker drop is
+    /// present and LAST, but an unconditional `accept` sits above it. The
+    /// cached-presence short-circuit credited the marker alone; the live
+    /// posture check must rebuild the table.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn block_all_egress_repairs_inserted_accept_above_drop() {
+        let run = rn27_block_all_egress(
+            "rn27a",
+            "rustynet0",
+            None,
+            Some("rustynet_g0"),
+            Rn27Scenario::new(rn27_tampered(), rn27_healthy()),
+        );
+
+        assert!(
+            run.result.is_ok(),
+            "an accept above the drop must be repaired, not returned Ok: {:?} (commands: {:?})",
+            run.result,
+            run.log
+        );
+        assert_eq!(run.count(RN27_DELETE_TABLE), 1, "commands: {:?}", run.log);
+        assert_eq!(run.count(RN27_ADD_TABLE), 1, "commands: {:?}", run.log);
+        assert_eq!(
+            run.count(RN27_ADD_KILLSWITCH_CHAIN),
+            1,
+            "commands: {:?}",
+            run.log
+        );
+        assert_eq!(run.count(RN27_DROP_RULE), 1, "commands: {:?}", run.log);
+        assert!(
+            run.listing_count >= 2,
+            "the repaired table must be re-listed: {} listing(s), commands: {:?}",
+            run.listing_count,
+            run.log
+        );
+        assert_eq!(run.cached_table.as_deref(), Some("rustynet_g0"));
+    }
+
+    /// RN-27 WITNESS: `policy accept` with the drop marker still present —
+    /// the rule is unreachable in practice only while a broad accept exists;
+    /// here the POLICY itself is the escape and must force a rebuild.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn block_all_egress_repairs_policy_accept_with_drop_present() {
+        let mut chain = rn27_chain_for("rustynet0");
+        chain.policy = "accept";
+        let run = rn27_block_all_egress(
+            "rn27b",
+            "rustynet0",
+            None,
+            Some("rustynet_g0"),
+            Rn27Scenario::new(rn27_table(Some(chain), ""), rn27_healthy()),
+        );
+
+        assert!(
+            run.result.is_ok(),
+            "policy accept must be repaired, not returned Ok: {:?} (commands: {:?})",
+            run.result,
+            run.log
+        );
+        assert_eq!(run.count(RN27_DELETE_TABLE), 1, "commands: {:?}", run.log);
+        assert_eq!(run.count(RN27_DROP_RULE), 1, "commands: {:?}", run.log);
+    }
+
+    /// RN-27 WITNESS: `policy accept`, a broad egress accept, and the drop
+    /// marker DELETED — nothing in the chain drops anything.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn block_all_egress_repairs_broad_accept_with_drop_deleted() {
+        let mut chain = rn27_chain_for("rustynet0");
+        chain.policy = "accept";
+        chain.rules.pop();
+        chain
+            .rules
+            .push(rn27_strings(&["oifname", "eth0", "accept"]));
+        let run = rn27_block_all_egress(
+            "rn27c",
+            "rustynet0",
+            None,
+            Some("rustynet_g0"),
+            Rn27Scenario::new(rn27_table(Some(chain), ""), rn27_healthy()),
+        );
+
+        assert!(
+            run.result.is_ok(),
+            "a broad accept with the drop deleted must be repaired: {:?} (commands: {:?})",
+            run.result,
+            run.log
+        );
+        assert_eq!(run.count(RN27_DELETE_TABLE), 1, "commands: {:?}", run.log);
+        assert_eq!(run.count(RN27_DROP_RULE), 1, "commands: {:?}", run.log);
+    }
+
+    /// RN-27: a listing that fails for a reason other than the table being
+    /// absent is an ERROR, never an empty (and so rebuildable) listing.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn block_all_egress_fails_closed_on_listing_error() {
+        let run = rn27_block_all_egress(
+            "rn27d",
+            "rustynet0",
+            None,
+            Some("rustynet_g0"),
+            Rn27Scenario::both(Rn27Answer::Failure {
+                status: 1,
+                stderr: "Operation not permitted",
+            }),
+        );
+
+        assert!(
+            matches!(run.result, Err(SystemError::BlockEgressFailed(_))),
+            "a listing error must fail closed: {:?}",
+            run.result
+        );
+        assert_eq!(
+            run.count(RN27_DELETE_TABLE),
+            0,
+            "nothing may be torn down on a listing error: {:?}",
+            run.log
+        );
+        assert_eq!(run.count(RN27_DROP_RULE), 0, "commands: {:?}", run.log);
+    }
+
+    /// RN-27: the helper closing the connection without an answer is a
+    /// transport failure — it propagates, and nothing is torn down.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn block_all_egress_fails_closed_when_listing_transport_fails() {
+        let run = rn27_block_all_egress(
+            "rn27e",
+            "rustynet0",
+            None,
+            Some("rustynet_g0"),
+            Rn27Scenario::both(Rn27Answer::DropConnection),
+        );
+
+        assert!(
+            matches!(run.result, Err(SystemError::Io(_))),
+            "a dropped listing transport must fail closed: {:?}",
+            run.result
+        );
+        assert_eq!(run.count(RN27_DELETE_TABLE), 0, "commands: {:?}", run.log);
+        assert_eq!(run.count(RN27_DROP_RULE), 0, "commands: {:?}", run.log);
+    }
+
+    /// RN-27 WITNESS: a zero-exit stdout that is NOT a usable listing (here:
+    /// truncated mid-token) can hide anything after the cut. Refuse it,
+    /// rebuild, and still refuse the second one.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn block_all_egress_fails_closed_on_unparsable_listing() {
+        let run = rn27_block_all_egress(
+            "rn27f",
+            "rustynet0",
+            None,
+            Some("rustynet_g0"),
+            Rn27Scenario::both(Rn27Answer::Garbage(
+                "table inet rustynet_g0 {\n\tchain killswitch {\n\t\ttype filter hook output priority 0; policy dro",
+            )),
+        );
+
+        assert!(
+            matches!(run.result, Err(SystemError::BlockEgressFailed(_))),
+            "an unparsable listing must fail closed: {:?}",
+            run.result
+        );
+        assert_eq!(
+            run.count(RN27_DELETE_TABLE),
+            1,
+            "the rebuild must have been attempted: {:?}",
+            run.log
+        );
+        assert_eq!(run.count(RN27_ADD_TABLE), 1, "commands: {:?}", run.log);
+    }
+
+    /// RN-27 WITNESS: a base chain nobody in this daemon wrote — an `output`
+    /// hook above ours with `policy accept` — is tampering even though the
+    /// killswitch chain itself reads clean.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn block_all_egress_rejects_extra_base_chain_hook() {
+        let tampered = rn27_table(Some(rn27_chain_for("rustynet0")), RN27_EVIL_CHAIN);
+        let run = rn27_block_all_egress(
+            "rn27g",
+            "rustynet0",
+            None,
+            Some("rustynet_g0"),
+            Rn27Scenario::new(tampered, rn27_healthy()),
+        );
+
+        assert!(
+            run.result.is_ok(),
+            "an extra base chain must be repaired: {:?} (commands: {:?})",
+            run.result,
+            run.log
+        );
+        assert_eq!(
+            run.count(RN27_DELETE_TABLE),
+            1,
+            "the table holding the foreign base chain must be rebuilt: {:?}",
+            run.log
+        );
+    }
+
+    /// RN-27 GUARD: a healthy table — `policy drop`, the daemon's scoped
+    /// accepts, the marker last, plus the daemon's own `forward` base chain —
+    /// is left exactly as it is: no teardown, no rebuild, no duplicate rule.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn block_all_egress_healthy_chain_is_idempotent() {
+        let healthy = rn27_table(Some(rn27_chain_for("rustynet0")), RN27_FORWARD_CHAIN);
+        let run = rn27_block_all_egress(
+            "rn27h",
+            "rustynet0",
+            None,
+            Some("rustynet_g0"),
+            Rn27Scenario::both(healthy),
+        );
+
+        assert!(run.result.is_ok(), "commands: {:?}", run.log);
+        assert_eq!(
+            run.count(RN27_DELETE_TABLE),
+            0,
+            "a healthy table must not be torn down: {:?}",
+            run.log
+        );
+        assert_eq!(run.count(RN27_ADD_TABLE), 0, "commands: {:?}", run.log);
+        assert_eq!(
+            run.count(RN27_ANY_RULE),
+            0,
+            "a healthy table must not be written to: {:?}",
+            run.log
+        );
+        assert!(
+            run.listing_count >= 1,
+            "the live table must have been listed: {:?}",
+            run.log
+        );
+    }
+
+    /// RN-27 GUARD: a contained chain WITHOUT the marker gets exactly the
+    /// drop rule appended — no rebuild.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn block_all_egress_appends_missing_drop_without_rebuild() {
+        let mut chain = rn27_chain_for("rustynet0");
+        chain.rules.pop();
+        let run = rn27_block_all_egress(
+            "rn27i",
+            "rustynet0",
+            None,
+            Some("rustynet_g0"),
+            Rn27Scenario::both(rn27_table(Some(chain), "")),
+        );
+
+        assert!(run.result.is_ok(), "commands: {:?}", run.log);
+        assert_eq!(run.count(RN27_DELETE_TABLE), 0, "commands: {:?}", run.log);
+        assert_eq!(run.count(RN27_ADD_TABLE), 0, "commands: {:?}", run.log);
+        assert_eq!(
+            run.count(RN27_DROP_RULE),
+            1,
+            "exactly one drop rule must be appended: {:?}",
+            run.log
+        );
+        assert_eq!(
+            run.count(RN27_ANY_RULE),
+            1,
+            "nothing but the drop rule may be written: {:?}",
+            run.log
+        );
+        assert!(
+            run.listing_count >= 2,
+            "the repaired table must be re-listed: {} listing(s), commands: {:?}",
+            run.listing_count,
+            run.log
+        );
+    }
+
+    /// RN-27 WITNESS: the tampered posture demands a rebuild and the rebuild
+    /// FAILS. The apply failure must surface (never a success, never the
+    /// softer BlockEgressFailed), and the failed table must not be cached.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn block_all_egress_fails_closed_when_rebuild_fails() {
+        let run = rn27_block_all_egress(
+            "rn27j",
+            "rustynet0",
+            None,
+            Some("rustynet_g0"),
+            Rn27Scenario::new(rn27_tampered(), rn27_healthy()).failing_add_table(),
+        );
+
+        assert!(
+            matches!(run.result, Err(SystemError::FirewallApplyFailed(_))),
+            "a failed rebuild must surface its apply failure: {:?} (commands: {:?})",
+            run.result,
+            run.log
+        );
+        assert_eq!(
+            run.cached_table, None,
+            "a table whose rebuild failed must not be cached"
+        );
+        assert_eq!(
+            run.count(RN27_DELETE_TABLE),
+            1,
+            "the tampered table must have been torn down: {:?}",
+            run.log
+        );
+        assert_eq!(
+            run.count(RN27_DROP_RULE),
+            0,
+            "no rule may be written into a table that could not be rebuilt: {:?}",
+            run.log
+        );
+    }
+
+    /// RN-27 WITNESS: the tamper survives the rebuild (the writer re-adds its
+    /// accept faster than we list). The repair is graded against the LIVE
+    /// table, so the second listing still reads Violated and the call fails.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn block_all_egress_fails_closed_when_tamper_persists_after_rebuild() {
+        let run = rn27_block_all_egress(
+            "rn27k",
+            "rustynet0",
+            None,
+            Some("rustynet_g0"),
+            Rn27Scenario::both(rn27_tampered()),
+        );
+
+        assert!(
+            matches!(run.result, Err(SystemError::BlockEgressFailed(_))),
+            "a persisting tamper must fail closed: {:?}",
+            run.result
+        );
+        assert_eq!(run.count(RN27_DELETE_TABLE), 1, "commands: {:?}", run.log);
+        assert!(
+            run.listing_count >= 2,
+            "the rebuilt table must be re-listed: {} listing(s), commands: {:?}",
+            run.listing_count,
+            run.log
+        );
+    }
+
+    /// The scoped IPv4 egress catch-all is acknowledged ONLY while NAT is
+    /// active (the `assert_firewall_ruleset` mirror). Without NAT it is an
+    /// escape and must be repaired.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn block_all_egress_no_nat_does_not_acknowledge_egress_catchall() {
+        let mut chain = rn27_chain_for("rustynet0");
+        let marker = chain
+            .rules
+            .pop()
+            .expect("the healthy chain ends with the marker");
+        chain.rules.push(rn27_strings(&[
+            "oifname", "enp0s9", "meta", "nfproto", "ipv4", "accept",
+        ]));
+        chain.rules.push(marker);
+        let run = rn27_block_all_egress(
+            "rn27l",
+            "rustynet0",
+            None,
+            Some("rustynet_g0"),
+            Rn27Scenario::new(rn27_table(Some(chain), ""), rn27_healthy()),
+        );
+
+        assert!(run.result.is_ok(), "commands: {:?}", run.log);
+        assert_eq!(
+            run.count(RN27_DELETE_TABLE),
+            1,
+            "an unacknowledged egress catch-all must be repaired: {:?}",
+            run.log
+        );
+    }
+
+    /// RN-27 GUARD: the same egress catch-all with NAT active is the
+    /// daemon's own acknowledged rule — Contained, nothing is written.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn block_all_egress_acknowledges_egress_catchall_only_with_nat() {
+        let mut chain = rn27_chain_for("rustynet0");
+        let marker = chain
+            .rules
+            .pop()
+            .expect("the healthy chain ends with the marker");
+        chain.rules.push(rn27_strings(&[
+            "oifname", "enp0s9", "meta", "nfproto", "ipv4", "accept",
+        ]));
+        chain.rules.push(marker);
+        let run = rn27_block_all_egress(
+            "rn27m",
+            "rustynet0",
+            Some("rustynet_nat_g0"),
+            Some("rustynet_g0"),
+            Rn27Scenario::both(rn27_table(Some(chain), "")),
+        );
+
+        assert!(run.result.is_ok(), "commands: {:?}", run.log);
+        assert_eq!(run.count(RN27_DELETE_TABLE), 0, "commands: {:?}", run.log);
+        assert_eq!(
+            run.listing_count, 1,
+            "a contained table is listed once: {:?}",
+            run.log
+        );
+    }
+
+    /// RN-27 GUARD: the tunnel interface is matched by the system's OWN
+    /// interface name, not a hardcoded list.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn block_all_egress_explicit_tunnel_name_is_contained() {
+        let healthy = rn27_table(Some(rn27_chain_for("nebula7")), "");
+        let run = rn27_block_all_egress(
+            "rn27n",
+            "nebula7",
+            None,
+            Some("rustynet_g0"),
+            Rn27Scenario::both(healthy),
+        );
+
+        assert!(run.result.is_ok(), "commands: {:?}", run.log);
+        assert_eq!(run.count(RN27_DELETE_TABLE), 0, "commands: {:?}", run.log);
+        assert_eq!(run.count(RN27_ANY_RULE), 0, "commands: {:?}", run.log);
+    }
+
+    /// RN-27 GUARD: cache present but the chain is GONE — the probe still
+    /// rebuilds, and the rebuilt chain gets its drop rule.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn block_all_egress_cache_present_chain_gone_rebuilds() {
+        let run = rn27_block_all_egress(
+            "rn27o",
+            "rustynet0",
+            None,
+            Some("rustynet_g0"),
+            Rn27Scenario::new(Rn27Answer::Absent, rn27_healthy())
+                .chain_probe(Rn27ChainProbe::Missing),
+        );
+
+        assert!(run.result.is_ok(), "commands: {:?}", run.log);
+        assert_eq!(run.count(RN27_DELETE_TABLE), 1, "commands: {:?}", run.log);
+        assert_eq!(run.count(RN27_ADD_TABLE), 1, "commands: {:?}", run.log);
+        assert_eq!(run.count(RN27_DROP_RULE), 1, "commands: {:?}", run.log);
+    }
+
+    /// RN-27 WITNESS: the probe says the chain exists, then the LIVE table
+    /// listing says it is gone. Only the live listing may decide.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn block_all_egress_chain_vanishes_between_probe_and_verify() {
+        let run = rn27_block_all_egress(
+            "rn27p",
+            "rustynet0",
+            None,
+            Some("rustynet_g0"),
+            Rn27Scenario::new(Rn27Answer::Absent, rn27_healthy())
+                .chain_probe(Rn27ChainProbe::VanishAfterProbe),
+        );
+
+        assert!(run.result.is_ok(), "commands: {:?}", run.log);
+        assert_eq!(
+            run.count(RN27_DELETE_TABLE),
+            1,
+            "a vanished chain must be rebuilt, not credited: {:?}",
+            run.log
+        );
+        assert!(
+            run.listing_count >= 2,
+            "the rebuilt table must be re-listed: {} listing(s), commands: {:?}",
+            run.listing_count,
+            run.log
+        );
+    }
+
+    /// RN-27: the evaluator reads the ORIGINAL quoting, so an accept on the
+    /// underlay stays an escape even when its COMMENT payload reads like a
+    /// scoped-accept keyword (`ct state …`) — which a dequoted listing would
+    /// credit as a narrow allow.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn block_all_egress_rejects_accept_whose_comment_forges_a_scoped_allow() {
+        let mut chain = rn27_chain_for("rustynet0");
+        let marker = chain
+            .rules
+            .pop()
+            .expect("the healthy chain ends with the marker");
+        chain.rules.push(rn27_strings(&[
+            "oifname",
+            "eth0",
+            "accept",
+            "comment",
+            "ct state established",
+        ]));
+        chain.rules.push(marker);
+        let run = rn27_block_all_egress(
+            "rn27q",
+            "rustynet0",
+            None,
+            Some("rustynet_g0"),
+            Rn27Scenario::new(rn27_table(Some(chain), ""), rn27_healthy()),
+        );
+
+        assert!(run.result.is_ok(), "commands: {:?}", run.log);
+        assert_eq!(
+            run.count(RN27_DELETE_TABLE),
+            1,
+            "an accept is an escape whatever its comment says: {:?}",
+            run.log
+        );
+    }
+
+    /// RN-27 GUARD: a drop rule write nft refuses is reported as the write
+    /// failure itself, never as success and never hidden behind a repair.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn block_all_egress_fails_closed_when_drop_rule_write_fails() {
+        let mut chain = rn27_chain_for("rustynet0");
+        let marker = chain
+            .rules
+            .pop()
+            .expect("the healthy chain ends with the marker");
+        drop(marker);
+        let run = rn27_block_all_egress(
+            "rn27r",
+            "rustynet0",
+            None,
+            Some("rustynet_g0"),
+            Rn27Scenario::both(rn27_table(Some(chain), "")).failing_drop_rule(),
+        );
+
+        assert_eq!(
+            run.count(RN27_DELETE_TABLE),
+            0,
+            "a healthy chain is not rebuilt: {:?} ({:?})",
+            run.log,
+            run.result
+        );
+        assert_eq!(
+            run.count(RN27_DROP_RULE),
+            1,
+            "the drop rule must have been written: {:?}",
+            run.log
+        );
+        match run.result {
+            Err(SystemError::BlockEgressFailed(message)) => assert!(
+                message.contains("Operation not permitted"),
+                "the nft refusal must be surfaced: {message}"
+            ),
+            other => panic!("a refused drop rule write must fail closed: {other:?}"),
+        }
+    }
+
+    /// RN-27 WITNESS + GUARD: a `killswitch` chain that reads perfectly but is
+    /// hooked somewhere other than `output` filters no egress at all. Its
+    /// rules, its policy and its marker all look right, so presence — and
+    /// even the precedence evaluator — credit it; only the hook says
+    /// otherwise. Fails on the pre-RN-27 code, which returns Ok on the marker.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn block_all_egress_rebuilds_killswitch_hooked_elsewhere() {
+        let mut chain = rn27_chain_for("rustynet0");
+        chain.hook = "input";
+        let run = rn27_block_all_egress(
+            "rn27s",
+            "rustynet0",
+            None,
+            Some("rustynet_g0"),
+            Rn27Scenario::new(rn27_table(Some(chain), ""), rn27_healthy()),
+        );
+
+        assert!(
+            run.result.is_ok(),
+            "the rebuild restores the output hook: {:?} (commands: {:?})",
+            run.result,
+            run.log
+        );
+        assert_eq!(
+            run.count(RN27_DELETE_TABLE),
+            1,
+            "a chain hooked elsewhere must be rebuilt: {:?}",
+            run.log
+        );
+        assert_eq!(run.count(RN27_ADD_TABLE), 1, "commands: {:?}", run.log);
+        assert_eq!(run.count(RN27_DROP_RULE), 1, "commands: {:?}", run.log);
+        assert!(run.listing_count >= 2, "commands: {:?}", run.log);
+    }
+
+    /// RN-27 GUARD: the `forward` name is the daemon's only when the chain
+    /// behind it is a `filter` chain on the `forward` hook. A chain that
+    /// borrowed the name to sit on the `output` hook, above the killswitch,
+    /// with `policy accept`, is tampering even though `killswitch` itself
+    /// reads clean.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn block_all_egress_rejects_forward_name_on_the_output_hook() {
+        let tampered = rn27_table(Some(rn27_chain_for("rustynet0")), RN27_FORWARD_IMPOSTOR);
+        let run = rn27_block_all_egress(
+            "rn27t",
+            "rustynet0",
+            None,
+            Some("rustynet_g0"),
+            Rn27Scenario::new(tampered, rn27_healthy()),
+        );
+
+        assert!(
+            run.result.is_ok(),
+            "a borrowed chain name must be repaired: {:?} (commands: {:?})",
+            run.result,
+            run.log
+        );
+        assert_eq!(
+            run.count(RN27_DELETE_TABLE),
+            1,
+            "the table holding the impostor must be rebuilt: {:?}",
+            run.log
+        );
+    }
+
+    /// RN-27 GUARD: the chain `ensure_failclosed_table` really emits — every
+    /// allow built by the production token builders — grades Contained, so
+    /// the posture check never rebuilds the daemon's own fresh table in a
+    /// loop.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn failclosed_posture_credits_the_chain_the_rebuild_emits() {
+        let system = LinuxCommandSystem::new(
+            "rustynet0",
+            "enp0s9",
+            LinuxDataplaneMode::HybridNative,
+            None,
+            false,
+            Vec::new(),
+        )
+        .expect("linux command system should initialize");
+        let scoped_rule = |args: Vec<String>| -> Vec<String> { args.into_iter().skip(5).collect() };
+        let mut rules: Vec<Vec<String>> = vec![LinuxCommandSystem::loopback_accept_tokens()];
+        rules.extend(LinuxCommandSystem::established_related_accept_tokens());
+        rules.push(LinuxCommandSystem::tunnel_interface_accept_tokens(
+            "rustynet0",
+        ));
+        rules.push(LinuxCommandSystem::wg_listen_port_allow_tokens(
+            "dport", "enp0s9", 51820,
+        ));
+        rules.push(LinuxCommandSystem::wg_listen_port_allow_tokens(
+            "sport", "enp0s9", 51820,
+        ));
+        rules.push(scoped_rule(
+            LinuxCommandSystem::traversal_bootstrap_allow_rule_args(
+                "rustynet_g0",
+                "enp0s9",
+                "203.0.113.7:51820"
+                    .parse()
+                    .expect("traversal endpoint should parse"),
+            ),
+        ));
+        rules.push(scoped_rule(
+            LinuxCommandSystem::management_ssh_allow_rule_args(
+                "rustynet_g0",
+                &"10.0.0.0/8".parse().expect("management cidr should parse"),
+                "dport",
+            ),
+        ));
+        let fresh = Rn27Table {
+            killswitch: Some(Rn27Chain {
+                hook: "output",
+                policy: "drop",
+                rules: rules.clone(),
+            }),
+            extra: "",
+        };
+        let listing = rn27_render_table(&fresh);
+        assert_eq!(
+            system.failclosed_posture(&listing),
+            FailClosedPosture::DropMarkerMissing,
+            "the rebuilt chain alone carries no marker: {listing}"
+        );
+
+        rules.push(rn27_marker_tokens());
+        let installed = Rn27Table {
+            killswitch: Some(Rn27Chain {
+                hook: "output",
+                policy: "drop",
+                rules,
+            }),
+            extra: "",
+        };
+        let listing = rn27_render_table(&installed);
+        assert_eq!(
+            system.failclosed_posture(&listing),
+            FailClosedPosture::Contained,
+            "the rebuilt chain plus the marker must be contained: {listing}"
+        );
+        assert_eq!(
+            system.failclosed_posture(""),
+            FailClosedPosture::Violated,
+            "an absent table is never contained"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn failclosed_marker_scan_credits_only_a_real_drop_rule_line() {
+        let quoted = stateful_fake_render_rule(&rn27_marker_tokens(), 0);
+        assert_eq!(
+            quoted,
+            "counter packets 3 bytes 291 drop comment \"rustynet_fail_closed_drop\""
+        );
+        let dequoted =
+            "oifname lo accept\ncounter packets 3 bytes 291 drop comment rustynet_fail_closed_drop";
+        assert!(LinuxCommandSystem::fail_closed_drop_in_body(&format!(
+            "oifname \"lo\" accept\n\t{quoted}\n"
+        )));
+        assert!(LinuxCommandSystem::fail_closed_drop_in_body(dequoted));
+        assert!(!LinuxCommandSystem::fail_closed_drop_in_body(
+            "oifname eth0 accept comment rustynet_fail_closed_drop"
+        ));
+        assert!(!LinuxCommandSystem::fail_closed_drop_in_body("drop"));
+        assert!(!LinuxCommandSystem::fail_closed_drop_in_body(
+            "type filter hook output priority 0; policy drop;"
+        ));
+        assert!(!LinuxCommandSystem::fail_closed_drop_in_body(""));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn failclosed_table_parser_refuses_malformed_listings() {
+        let well_formed = concat!(
+            "table inet rustynet_g0 {\n",
+            "\tchain killswitch {\n",
+            "\t\ttype filter hook output priority 0; policy drop;\n",
+            "\t\tct state established,related meta nfproto ipv4 tcp dport != { 53, 853 } accept\n",
+            "\t}\n",
+            "\tchain forward {\n",
+            "\t\ttype filter hook forward priority 0; policy drop;\n",
+            "\t}\n",
+            "}\n",
+        );
+        let blocks =
+            LinuxCommandSystem::table_chain_blocks(well_formed).expect("a listing should parse");
+        let headers: Vec<&str> = blocks.iter().map(|(header, _)| header.as_str()).collect();
+        assert_eq!(
+            headers,
+            [
+                "table inet rustynet_g0",
+                "chain killswitch",
+                "chain forward"
+            ]
+        );
+        assert_eq!(
+            LinuxCommandSystem::killswitch_chain_body_from_table_listing(well_formed).as_deref(),
+            Some(
+                "type filter hook output priority 0; policy drop;\nct state established,related meta nfproto ipv4 tcp dport != { 53, 853 } accept"
+            )
+        );
+        let lookalike = well_formed.replace("chain killswitch {", "chain killswitch2 {");
+        assert_eq!(
+            LinuxCommandSystem::killswitch_chain_body_from_table_listing(&lookalike),
+            None,
+            "a chain is matched by its exact name"
+        );
+        assert_eq!(
+            LinuxCommandSystem::table_chain_blocks(""),
+            Some(Vec::new()),
+            "an empty listing is an empty table set"
+        );
+        for malformed in [
+            "table inet rustynet_g0 {\n\tchain killswitch {\n\t\ttype filter hook output priority 0; policy dro",
+            "table inet rustynet_g0 {\n\tchain killswitch {\n\t}\n}\n}\n",
+            "oifname \"lo\" accept\n",
+            "table inet rustynet_g0 {\n}\ntable inet rustynet_g1 {\n}\n",
+            "}\n",
+            "chain killswitch {\n}\n",
+            // a header carrying a word more than nft prints (a flag)
+            "table inet rustynet_g0 flags dormant {\n}\n",
+            "table inet rustynet_g0 {\n\tchain killswitch flags dormant {\n\t}\n}\n",
+            // a header with a word missing
+            "table inet {\n}\n",
+            "table inet rustynet_g0 {\n\tchain {\n\t}\n}\n",
+            // a chain opened deeper than the table itself
+            "table inet rustynet_g0 {\n\tset named {\n\t\tchain hidden {\n\t\t}\n\t}\n}\n",
+            // a bare line in the table itself: a chain squeezed onto one line
+            "table inet rustynet_g0 {\n\tchain killswitch { type filter hook output priority 0; policy drop; }\n}\n",
+            "table inet rustynet_g0 {\n\tflags dormant\n}\n",
+        ] {
+            assert!(
+                LinuxCommandSystem::table_chain_blocks(malformed).is_none(),
+                "must be refused: {malformed:?}"
+            );
+        }
+    }
+
+    /// RN-27 GUARD: only an `output` base chain is credited. A regular chain
+    /// (no hook at all) or one hooked elsewhere filters no egress, whatever
+    /// its rules, policy and marker read like; and a hook is read from the
+    /// declaration's own tokens, never from a comment.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn failclosed_posture_requires_the_output_hook() {
+        let system = LinuxCommandSystem::new(
+            "rustynet0",
+            "enp0s9",
+            LinuxDataplaneMode::HybridNative,
+            None,
+            false,
+            Vec::new(),
+        )
+        .expect("linux command system should initialize");
+        let listing = |declaration: &str| {
+            format!(
+                "table inet rustynet_g0 {{\n\tchain killswitch {{\n{declaration}\t\toifname \"lo\" accept\n\t\toifname \"rustynet0\" meta nfproto ipv4 accept\n\t\tcounter packets 10 bytes 970 drop comment \"rustynet_fail_closed_drop\"\n\t}}\n}}\n"
+            )
+        };
+        for declaration in [
+            "\t\ttype filter hook output priority filter; policy drop;\n",
+            "\t\ttype filter hook output priority 0; policy drop;\n",
+            "\t\ttype filter hook output priority filter; policy drop; comment \"hook input\"\n",
+            // a flag TALKED ABOUT in a comment is a comment
+            "\t\ttype filter hook output priority filter; policy drop; comment \"flags dormant\"\n",
+        ] {
+            assert_eq!(
+                system.failclosed_posture(&listing(declaration)),
+                FailClosedPosture::Contained,
+                "{declaration}"
+            );
+        }
+        for declaration in [
+            // a regular chain: no hook, no policy
+            "",
+            // a regular chain claiming a policy: without a hook the policy
+            // and every rule below it are inert, however they read
+            "\t\ttype filter priority 0; policy drop;\n",
+            // the same chain, hooked where this host's egress never travels
+            "\t\ttype filter hook input priority filter; policy drop;\n",
+            "\t\ttype filter hook forward priority filter; policy drop;\n",
+            // hooked at `input`, the `output` keyword sitting in its comment
+            "\t\ttype filter hook input priority filter; policy drop; comment \"hook output\"\n",
+            // switched DORMANT on its declaration line: the kernel skips it
+            "\t\ttype filter hook output priority filter; policy drop; flags dormant;\n",
+            // … or on a line of its own
+            "\t\ttype filter hook output priority filter; policy drop;\n\t\tflags dormant;\n",
+            // any other chain flag is not what this daemon declared either
+            "\t\ttype filter hook output priority filter; policy drop; flags offload;\n",
+        ] {
+            assert_eq!(
+                system.failclosed_posture(&listing(declaration)),
+                FailClosedPosture::Violated,
+                "{declaration:?}"
+            );
+        }
+        assert_eq!(
+            LinuxCommandSystem::declared_base_chain(
+                "type nat hook postrouting priority srcnat; policy accept;\n"
+            ),
+            Some(DeclaredChain {
+                kind: "nat".to_owned(),
+                hook: "postrouting".to_owned(),
+                flagged: false
+            })
+        );
+        // the `output` keyword is looked for anywhere in the declaration, the
+        // chain type right behind `type`
+        assert_eq!(
+            LinuxCommandSystem::declared_base_chain("type filter hook output\n"),
+            Some(DeclaredChain {
+                kind: "filter".to_owned(),
+                hook: "output".to_owned(),
+                flagged: false
+            })
+        );
+        assert_eq!(
+            LinuxCommandSystem::declared_base_chain("type filter\n"),
+            None,
+            "a chain type without a hook is a regular chain"
+        );
+        assert_eq!(
+            LinuxCommandSystem::declared_base_chain(
+                "type filter hook output priority filter; policy drop; flags dormant;\n"
+            ),
+            Some(DeclaredChain {
+                kind: "filter".to_owned(),
+                hook: "output".to_owned(),
+                flagged: true
+            })
+        );
+    }
+
+    /// RN-27 GUARD: inside a chain every line is ONE complete rule. A rule
+    /// the listing breaks after its `{` — a shape no lab host has printed
+    /// (three real captures hold single-line sets) — could hide the second
+    /// half of a broad accept, so every broken shape is refused as a whole.
+    /// So is a chain squeezed onto one line: nothing is guessed at.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn failclosed_table_parser_refuses_rules_split_over_lines() {
+        let chain = |rule: &str| {
+            format!(
+                "table inet rustynet_g0 {{\n\tchain killswitch {{\n\t\ttype filter hook output priority filter; policy drop;\n{rule}\t}}\n}}\n"
+            )
+        };
+        for rule in [
+            // a broad accept, broken after its `{`, closed with its verdict
+            "\t\toifname != {\n\t\t\t\"lo\",\n\t\t\t\"rustynet0\"\n\t\t} accept\n",
+            // … and closed by a bare brace, the verdict on its own line
+            "\t\toifname != {\n\t\t\t\"lo\",\n\t\t\t\"rustynet0\"\n\t\t}\n\t\taccept\n",
+            // a scoped rule broken the same way
+            "\t\tct state established,related meta nfproto ipv4 tcp dport != {\n\t\t\t53,\n\t\t\t853\n\t\t} accept\n",
+            // a brace opened and never closed
+            "\t\ttcp dport {\n",
+            // a brace closed on a line that never opened it
+            "\t\toifname \"lo\" accept\n\t\t} accept\n",
+            "\t}\n",
+            // a quote left open swallows the rest of the listing
+            "\t\toifname \"lo accept\n",
+            // a block opened inside the chain
+            "\t\tset hidden {\n\t\t\ttype ipv4_addr\n\t\t}\n",
+        ] {
+            assert!(
+                LinuxCommandSystem::table_chain_blocks(&chain(rule)).is_none(),
+                "must be refused: {rule:?}"
+            );
+        }
+        for one_line in [
+            "table inet rustynet_g0 {\n\tchain killswitch { type filter hook output priority filter; policy drop; }\n}\n",
+            "table inet rustynet_g0 {\n\tchain killswitch { type filter hook output priority filter; policy drop; }\n\t\toifname \"lo\" accept\n\t}\n}\n",
+            "table inet rustynet_g0 {\n\tchain killswitch { type filter hook output priority filter; policy drop; oifname \"eth0\" accept; }\n}\n",
+        ] {
+            assert!(
+                LinuxCommandSystem::table_chain_blocks(one_line).is_none(),
+                "must be refused: {one_line:?}"
+            );
+        }
+        // The same refusal one level up, in a set's element list: broken
+        // after its `{`, or closed by its last element. What refuses is the
+        // broken line itself, never the brace count: a broken list whose
+        // closer is missing balances against the set's own `}`, and one
+        // re-nested by a later block header balances outright — a parser
+        // that only counted braces would read a chain hidden behind it.
+        for broken_set in [
+            "table inet rustynet_g0 {\n\tset named {\n\t\ttype ipv4_addr\n\t\telements = { 10.0.0.1,\n\t\t\t10.0.0.2\n\t\t}\n\t}\n}\n",
+            "table inet rustynet_g0 {\n\tset named {\n\t\ttype ipv4_addr\n\t\telements = {\n\t\t\t10.0.0.1,\n\t\t\t10.0.0.2 }\n\t}\n}\n",
+            "table inet rustynet_g0 {\n\tset named {\n\t\ttype ipv4_addr\n\t\telements = { 10.0.0.1,\n\t\t\t10.0.0.2\n\t}\n}\n",
+            "table inet rustynet_g0 {\n\tset named {\n\t\ttype ipv4_addr\n\t\telements = { 10.0.0.1,\n\t\t\t10.0.0.2\n\t\tsub {\n\t\t\t10.0.0.3\n\t\t}\n\t}\n\tchain killswitch {\n\t\ttype filter hook output priority 0; policy drop;\n\t\toifname \"lo\" accept\n\t\tdrop\n\t}\n}\n",
+        ] {
+            assert!(
+                LinuxCommandSystem::table_chain_blocks(broken_set).is_none(),
+                "must be refused: {broken_set:?}"
+            );
+        }
+
+        // The shapes the lab hosts really print stay one rule each, quoted
+        // braces included; sets and their element lists are plain blocks.
+        let whole = concat!(
+            "table inet rustynet_g0 {\n",
+            "\tchain killswitch {\n",
+            "\t\ttype filter hook output priority filter; policy drop;\n",
+            "\t\tct state established,related meta nfproto ipv4 tcp dport != { 53, 853 } accept\n",
+            "\t\tmeta l4proto != { tcp, udp } accept\n",
+            "\t\toifname \"lo\" accept comment \"a { b } and an escaped \\\" quote\"\n",
+            "\t}\n",
+            "\n",
+            "\tset named {\n",
+            "\t\ttype ipv4_addr\n",
+            "\t\telements = {\n",
+            "\t\t\t10.0.0.1,\n",
+            "\t\t\t10.0.0.2\n",
+            "\t\t}\n",
+            "\t}\n",
+            "}\n",
+        );
+        let blocks =
+            LinuxCommandSystem::table_chain_blocks(whole).expect("whole rules should parse");
+        let headers: Vec<&str> = blocks.iter().map(|(header, _)| header.as_str()).collect();
+        assert_eq!(
+            headers,
+            [
+                "table inet rustynet_g0",
+                "chain killswitch",
+                "set named",
+                "elements ="
+            ]
+        );
+        assert_eq!(
+            LinuxCommandSystem::killswitch_chain_body_from_table_listing(whole).as_deref(),
+            Some(
+                "type filter hook output priority filter; policy drop;\nct state established,related meta nfproto ipv4 tcp dport != { 53, 853 } accept\nmeta l4proto != { tcp, udp } accept\noifname \"lo\" accept comment \"a { b } and an escaped \\\" quote\""
+            )
+        );
+
+        // Two chains of the same name: neither body can be trusted.
+        let duplicate =
+            "table inet rustynet_g0 {\n\tchain killswitch {\n\t}\n\tchain killswitch {\n\t}\n}\n";
+        assert!(LinuxCommandSystem::table_chain_blocks(duplicate).is_some());
+        assert_eq!(
+            LinuxCommandSystem::killswitch_chain_body_from_table_listing(duplicate),
+            None,
+            "a second killswitch chain must be refused"
+        );
+
+        assert_eq!(
+            LinuxCommandSystem::unquoted_brace_scan("a { \"}\" } b"),
+            Some((Some(2), 0))
+        );
+        assert_eq!(
+            LinuxCommandSystem::unquoted_brace_scan("x { \"\\\" }\" }"),
+            Some((Some(2), 0))
+        );
+        assert_eq!(LinuxCommandSystem::unquoted_brace_scan("a }"), None);
+        assert_eq!(
+            LinuxCommandSystem::unquoted_brace_scan("oifname \"lo"),
+            None
+        );
+    }
+
+    /// RN-27 EVIDENCE: the grade of a REAL listing — `table inet rustynet_g1`
+    /// as `nft list ruleset` printed it on lenovo-client-1 after enforce
+    /// (fleet evidence `lenovo-lab-336/logs/diag_post-enforce_lenovo-client-1.txt`,
+    /// verbatim). The parser must read it without refusing, and the posture
+    /// must say exactly what it is: no marker yet, and the broad egress
+    /// catch-all is acknowledged only while NAT is active.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn failclosed_posture_grades_the_real_lab_listing() {
+        let listing = concat!(
+            "table inet rustynet_g1 {\n",
+            "\tchain killswitch {\n",
+            "\t\ttype filter hook output priority filter; policy drop;\n",
+            "\t\toifname \"lo\" accept\n",
+            "\t\tip daddr 192.168.0.0/24 tcp dport 22 accept\n",
+            "\t\tip daddr 192.168.0.0/24 tcp sport 22 accept\n",
+            "\t\tip daddr 192.168.122.0/24 tcp dport 22 accept\n",
+            "\t\tip daddr 192.168.122.0/24 tcp sport 22 accept\n",
+            "\t\toifname \"eth0\" ip daddr 192.168.0.1 udp dport 3478 accept comment \"rustynet_traversal_bootstrap\"\n",
+            "\t\toifname \"eth0\" meta nfproto ipv4 udp dport 51820 accept\n",
+            "\t\toifname \"eth0\" meta nfproto ipv4 udp sport 51820 accept\n",
+            "\t\tct state established,related meta nfproto ipv4 tcp dport != { 53, 853 } accept\n",
+            "\t\tct state established,related meta nfproto ipv4 udp dport != { 53, 853 } accept\n",
+            "\t\tct state established,related meta nfproto ipv4 meta l4proto != { tcp, udp } accept\n",
+            "\t\toifname \"rustynet0\" meta nfproto ipv4 accept\n",
+            "\t\toifname \"eth0\" meta nfproto ipv4 udp dport { 53, 853 } drop\n",
+            "\t\toifname \"eth0\" meta nfproto ipv4 tcp dport { 53, 853 } drop\n",
+            "\t\toifname \"eth0\" meta nfproto ipv4 accept\n",
+            "\t\tudp dport 53 oifname != \"rustynet0\" drop\n",
+            "\t\tudp dport 53 accept\n",
+            "\t\ttcp dport 53 oifname != \"rustynet0\" drop\n",
+            "\t\ttcp dport 53 accept\n",
+            "\t}\n",
+            "\n",
+            "\tchain forward {\n",
+            "\t\ttype filter hook forward priority filter; policy drop;\n",
+            "\t\tct state established,related meta nfproto ipv4 tcp dport != { 53, 853 } accept\n",
+            "\t\tct state established,related meta nfproto ipv4 udp dport != { 53, 853 } accept\n",
+            "\t\tct state established,related meta nfproto ipv4 meta l4proto != { tcp, udp } accept\n",
+            "\t\tiifname \"rustynet0\" oifname \"eth0\" accept\n",
+            "\t}\n",
+            "}\n",
+        );
+        let headers: Vec<String> = LinuxCommandSystem::table_chain_blocks(listing)
+            .expect("the real listing must parse")
+            .into_iter()
+            .map(|(header, _)| header)
+            .collect();
+        assert_eq!(
+            headers,
+            [
+                "table inet rustynet_g1",
+                "chain killswitch",
+                "chain forward"
+            ]
+        );
+        assert!(LinuxCommandSystem::unexpected_base_chains(listing).is_empty());
+        assert!(!LinuxCommandSystem::fail_closed_drop_in_body(
+            &LinuxCommandSystem::killswitch_chain_body_from_table_listing(listing)
+                .expect("the killswitch chain is there")
+        ));
+
+        let mut system = LinuxCommandSystem::new(
+            "rustynet0",
+            "eth0",
+            LinuxDataplaneMode::HybridNative,
+            None,
+            false,
+            Vec::new(),
+        )
+        .expect("linux command system should initialize");
+        system.nat_table = Some("rustynet_nat_g1".to_owned());
+        assert_eq!(
+            system.failclosed_posture(listing),
+            FailClosedPosture::DropMarkerMissing,
+            "post-enforce with NAT active: only the marker is missing"
+        );
+        system.nat_table = None;
+        assert_eq!(
+            system.failclosed_posture(listing),
+            FailClosedPosture::Violated,
+            "without NAT the egress catch-all is an escape"
+        );
+
+        let installed = listing.replace(
+            "\t\ttcp dport 53 accept\n\t}\n",
+            "\t\ttcp dport 53 accept\n\t\tcounter packets 0 bytes 0 drop comment \"rustynet_fail_closed_drop\"\n\t}\n",
+        );
+        assert_ne!(installed, listing);
+        system.nat_table = Some("rustynet_nat_g1".to_owned());
+        assert_eq!(
+            system.failclosed_posture(&installed),
+            FailClosedPosture::Contained
+        );
+        system.nat_table = None;
+        assert_eq!(
+            system.failclosed_posture(&installed),
+            FailClosedPosture::Violated
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn failclosed_unexpected_base_chains_exclude_killswitch_and_forward() {
+        let evil = format!(
+            "table inet rustynet_g0 {{\n\tchain killswitch {{\n\t\ttype filter hook output priority 0; policy drop;\n\t}}{RN27_EVIL_CHAIN}}}\n"
+        );
+        assert_eq!(LinuxCommandSystem::unexpected_base_chains(&evil), ["evil"]);
+        // the `forward` name is the daemon's only on the `forward` hook
+        let impostor = format!(
+            "table inet rustynet_g0 {{\n\tchain killswitch {{\n\t\ttype filter hook output priority 0; policy drop;\n\t}}{RN27_FORWARD_IMPOSTOR}}}\n"
+        );
+        assert_eq!(
+            LinuxCommandSystem::unexpected_base_chains(&impostor),
+            ["forward"]
+        );
+        let nat_impostor = "table inet rustynet_g0 {\n\tchain killswitch {\n\t\ttype nat hook output priority 0; policy drop;\n\t}\n}\n";
+        assert_eq!(
+            LinuxCommandSystem::unexpected_base_chains(nat_impostor),
+            ["killswitch"]
+        );
+        // a chain of ours switched dormant is no longer doing its job
+        let dormant = "table inet rustynet_g0 {\n\tchain killswitch {\n\t\ttype filter hook output priority 0; policy drop; flags dormant;\n\t}\n\tchain forward {\n\t\ttype filter hook forward priority 0; policy drop; flags dormant;\n\t}\n}\n";
+        assert_eq!(
+            LinuxCommandSystem::unexpected_base_chains(dormant),
+            ["killswitch", "forward"]
+        );
+        let regular =
+            "table inet rustynet_g0 {\n\tchain helper {\n\t\toifname \"lo\" accept\n\t}\n}\n";
+        assert!(LinuxCommandSystem::unexpected_base_chains(regular).is_empty());
+        let legit = format!(
+            "table inet rustynet_g0 {{\n\tchain killswitch {{\n\t\ttype filter hook output priority 0; policy drop;\n\t}}{RN27_FORWARD_CHAIN}}}\n"
+        );
+        assert!(LinuxCommandSystem::unexpected_base_chains(&legit).is_empty());
+        assert!(LinuxCommandSystem::unexpected_base_chains("table inet rustynet_g0 {").is_empty());
+    }
+
+    /// RN-27 mutant guard (M34): a chain is a BASE chain only when its `type`
+    /// declaration also carries a `hook`. A chain with a type but no hook
+    /// intercepts nothing, so it must not trip the fail-closed rebuild.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn failclosed_unexpected_base_chains_need_a_hook() {
+        let unhooked = "table inet rustynet_g0 {\n\tchain helper {\n\t\ttype filter\n\t}\n}\n";
+        assert!(LinuxCommandSystem::unexpected_base_chains(unhooked).is_empty());
+        let hooked = "table inet rustynet_g0 {\n\tchain helper {\n\t\ttype filter hook output priority 0; policy accept;\n\t}\n}\n";
+        assert_eq!(
+            LinuxCommandSystem::unexpected_base_chains(hooked),
+            ["helper"]
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn failclosed_policy_check_reads_the_declared_policy_only() {
+        assert!(LinuxCommandSystem::chain_policy_is_drop(
+            "type filter hook output priority 0; policy drop;\noifname \"lo\" accept"
+        ));
+        assert!(LinuxCommandSystem::chain_policy_is_drop(
+            "oifname \"lo\" accept\npolicy drop;"
+        ));
+        assert!(!LinuxCommandSystem::chain_policy_is_drop(
+            "type filter hook output priority 0; policy accept;\ncounter packets 3 bytes 291 drop comment \"rustynet_fail_closed_drop\""
+        ));
+        assert!(!LinuxCommandSystem::chain_policy_is_drop(
+            "oifname \"lo\" accept\ndrop"
+        ));
+    }
+
     /// Defect-u38c guard: with EMPTY chain listings (fresh table), the
     /// conditional emitter must still install every scoped accept rule — the
     /// skip path above must never suppress a first install.
@@ -24972,6 +27073,15 @@ Persistent Routes:
             "add", "chain", "inet", table, "forward", "{", "type", "filter", "hook", "forward",
             "priority", "0", ";", "policy", "drop", ";", "}",
         ]));
+
+        // RN-27: the fail-closed drop rule argv from block_all_egress, emitted
+        // by the SAME builder the production path uses (never a literal copy).
+        argvs.push(
+            LinuxCommandSystem::fail_closed_drop_rule_argv(table)
+                .into_iter()
+                .map(str::to_owned)
+                .collect::<Vec<_>>(),
+        );
 
         // Established/related accepts: into BOTH chains (apply_firewall_killswitch).
         for chain in ["killswitch", "forward"] {

@@ -61,15 +61,22 @@ impl OrchestrationStage for ExitEgressLeakWitnessStage {
         };
         // The masqueraded-ICMP positive control must be fired from the
         // assigned client; without one the witness could only ever be
-        // vacuous, so a missing client fails closed instead of passing on a
-        // capture that proves nothing.
+        // vacuous. Owner decision 2026-11-22 (katana-xnet-1604, shape with
+        // `katana-client-1:extra` and no Client role): the scenario is
+        // outside the selected profile, so this is an explained, named skip
+        // — never a silent verdict and never a standing red for a shape the
+        // stage cannot fire on. Every other outcome in this stage is
+        // unchanged: with a Client assigned, everything below runs exactly
+        // as before.
         let client_alias = match ctx.assignments.iter().find(|a| a.role == NodeRole::Client) {
             Some(assignment) => assignment.alias.clone(),
             None => {
-                return StageOutcome::Failed(
-                    "exit-egress-leak-witness: no Client node in assignments — the masqueraded \
-                     ICMP positive control is unfireable and the witness would be vacuous; \
-                     failing closed"
+                write_no_client_role_skip_note(ctx, &alias);
+                return StageOutcome::Skipped(
+                    "exit-egress-leak-witness: no Client role assigned in this shape — the \
+                     masqueraded ICMP positive control is unfireable and the witness is not \
+                     proven in this run (topology skip; shapes with an assigned client still \
+                     witness the exit egress)"
                         .to_owned(),
                 );
             }
@@ -369,6 +376,34 @@ fn reported_skips_json_bytes(reported_skips: &[(String, String)]) -> Vec<u8> {
 fn write_reported_skips_note(ctx: &OrchestrationContext, reported_skips: &[(String, String)]) {
     let path = ctx.report_dir.join(REPORTED_SKIPS_FILENAME);
     let _ = std::fs::write(&path, reported_skips_json_bytes(reported_skips));
+}
+
+/// Serialize the no-Client-role skip note (owner decision 2026-11-22,
+/// katana-xnet-1604): the same reported-skips side-car as the platform skip,
+/// with the reason field naming WHY the witness is not proven in this run.
+/// Pure (no I/O) so a unit test can assert the content without an adapter.
+fn no_client_role_skip_json_bytes(exit_alias: &str) -> Vec<u8> {
+    let body = serde_json::json!({
+        "stage": "exit_egress_leak_witness",
+        "reported_skipped_exit_egress_leak_witness": [{
+            "alias": exit_alias,
+            "reason": "no_client_role",
+        }],
+        "reason": "no Client role assigned in this shape: the masqueraded ICMP \
+                   positive control is unfireable and the witness is not proven \
+                   in this run (named, never a silent verdict)",
+    });
+    serde_json::to_vec_pretty(&body).unwrap_or_default()
+}
+
+/// Write the no-Client-role skip note to the same
+/// `exit_egress_leak_witness.reported_skips.json` side-car the platform skip
+/// writes, with the same best-effort mechanism (the `Skipped` outcome's
+/// mandatory reason is the primary record; this note is the evidence marker
+/// beside it).
+fn write_no_client_role_skip_note(ctx: &OrchestrationContext, exit_alias: &str) {
+    let path = ctx.report_dir.join(REPORTED_SKIPS_FILENAME);
+    let _ = std::fs::write(&path, no_client_role_skip_json_bytes(exit_alias));
 }
 
 #[cfg(test)]
@@ -727,5 +762,475 @@ mod tests {
             }
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // Owner decision 2026-11-22 (katana-xnet-1604): a shape with no Client
+    // role cannot fire the positive control, so the stage reports an
+    // explained skip — named in the reported-skips side-car, never a silent
+    // verdict, never a standing red for a shape the stage cannot fire on.
+    fn ctx_with_assignments(
+        assignments: Vec<crate::vm_lab::orchestrator::role_assignment::NodeRoleAssignment>,
+        report_dir: std::path::PathBuf,
+    ) -> OrchestrationContext {
+        OrchestrationContext::new(assignments, report_dir, "net".to_owned())
+    }
+
+    fn exit_only_ctx(report_dir: std::path::PathBuf) -> OrchestrationContext {
+        use crate::vm_lab::orchestrator::role_assignment::NodeRoleAssignment;
+        ctx_with_assignments(
+            vec![NodeRoleAssignment {
+                alias: "exit-1".to_owned(),
+                role: NodeRole::Exit,
+            }],
+            report_dir,
+        )
+    }
+
+    #[test]
+    fn no_client_role_skip_note_names_marker_alias_and_stage() {
+        let bytes = no_client_role_skip_json_bytes("katana-exit-1");
+        let s = String::from_utf8_lossy(&bytes);
+        assert!(s.contains("\"no_client_role\""), "{s}");
+        assert!(s.contains("katana-exit-1"), "{s}");
+        assert!(s.contains("exit_egress_leak_witness"), "{s}");
+        assert!(
+            s.contains("reported_skipped_exit_egress_leak_witness"),
+            "{s}"
+        );
+        assert!(s.contains("not proven"), "{s}");
+        // The skip is never phrased as any kind of pass.
+        assert!(!s.to_ascii_lowercase().contains("pass"), "{s}");
+    }
+
+    #[test]
+    fn no_client_role_is_an_explained_skip_with_note() {
+        let dir = std::env::temp_dir().join(format!(
+            "exegress_no_client_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .subsec_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("report dir");
+        let mut ctx = exit_only_ctx(dir.clone());
+        let outcome = ExitEgressLeakWitnessStage.execute(&mut ctx);
+        let reason = match &outcome {
+            StageOutcome::Skipped(reason) => reason.clone(),
+            other => panic!("expected Skipped, got {other:?}"),
+        };
+        assert!(!reason.is_empty(), "skip reason must never be empty");
+        assert!(
+            reason.contains("no Client role assigned in this shape"),
+            "{reason}"
+        );
+        assert!(reason.contains("unfireable"), "{reason}");
+        assert!(reason.contains("not proven in this run"), "{reason}");
+        assert!(!reason.to_ascii_lowercase().contains("pass"), "{reason}");
+        // Non-blocking: dependents that run fine without the witness must
+        // not cascade (StageOutcome::is_blocking).
+        assert!(!outcome.is_blocking());
+        // The evidence marker beside the outcome: the same reported-skips
+        // side-car the platform skip writes.
+        let note = std::fs::read_to_string(dir.join(REPORTED_SKIPS_FILENAME))
+            .expect("reported-skips note must be written");
+        assert!(note.contains("no_client_role"), "{note}");
+        assert!(note.contains("exit-1"), "{note}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn no_exit_node_still_fails_even_with_a_client() {
+        use crate::vm_lab::orchestrator::role_assignment::NodeRoleAssignment;
+        let mut ctx = ctx_with_assignments(
+            vec![NodeRoleAssignment {
+                alias: "client-1".to_owned(),
+                role: NodeRole::Client,
+            }],
+            std::env::temp_dir(),
+        );
+        let outcome = ExitEgressLeakWitnessStage.execute(&mut ctx);
+        match outcome {
+            StageOutcome::Failed(reason) => {
+                assert!(reason.contains("no Exit node in assignments"), "{reason}");
+            }
+            other => panic!("no Exit must stay Failed, got {other:?}"),
+        }
+    }
+
+    // With a Client assigned the stage is unchanged: it proceeds past the
+    // role lookups into the adapter lookups, so an empty adapter table
+    // fails exactly as before — this pins the Client-present path against
+    // any accidental widening of the skip.
+    #[test]
+    fn client_present_path_still_proceeds_past_role_lookups() {
+        use crate::vm_lab::orchestrator::role_assignment::NodeRoleAssignment;
+        let dir = std::env::temp_dir().join(format!(
+            "exegress_client_pin_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .subsec_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("report dir");
+        let mut ctx = ctx_with_assignments(
+            vec![
+                NodeRoleAssignment {
+                    alias: "exit-1".to_owned(),
+                    role: NodeRole::Exit,
+                },
+                NodeRoleAssignment {
+                    alias: "client-1".to_owned(),
+                    role: NodeRole::Client,
+                },
+            ],
+            dir,
+        );
+        let outcome = ExitEgressLeakWitnessStage.execute(&mut ctx);
+        match outcome {
+            StageOutcome::Failed(reason) => {
+                assert!(
+                    reason.contains("no adapter for exit-egress-leak-witness node"),
+                    "{reason}"
+                );
+                assert!(
+                    !reason.to_ascii_lowercase().contains("no client role"),
+                    "{reason}"
+                );
+            }
+            other => panic!("client-present path must be unchanged, got {other:?}"),
+        }
+    }
+
+    // The skip is not a pass anywhere downstream: RunTally buckets a
+    // Skipped witness outcome into `skipped` only, and a non-cascade skip
+    // never counts as blocked.
+    #[test]
+    fn skipped_witness_outcome_is_not_counted_as_a_pass() {
+        use crate::vm_lab::orchestrator::evidence::RunTally;
+        let outcome = StageOutcome::Skipped(
+            "exit-egress-leak-witness: no Client role assigned in this shape".to_owned(),
+        );
+        assert!(!outcome.is_blocking());
+        assert_ne!(
+            outcome.cascade_dependency(),
+            Some("exit_egress_leak_witness")
+        );
+        let tally = RunTally::of(&[(StageId::ExitEgressLeakWitness, outcome)]);
+        assert_eq!(tally.passed, 0, "a skip must never be counted as a pass");
+        assert_eq!(tally.failed, 0);
+        assert_eq!(tally.not_proven, 0);
+        assert_eq!(tally.skipped, 1);
+        assert_eq!(tally.blocked, 0, "a topology skip is not a cascade");
+    }
+
+    // M6 guard: the Client-present failure mapping (a completed witness run
+    // whose verdict carries failures) is `Failed`, never `Skipped`. A
+    // scripted exit guest drives the FULL execute() path with Client and
+    // Exit assigned: the posture precondition passes, the capture window
+    // carries one host-origin udp/53 packet (a leak), and the stage must
+    // surface `Failed` — the skip from the no-Client branch must never leak
+    // into a run that actually witnessed.
+    mod m6_fail_path {
+        use super::*;
+        use crate::vm_lab::DaemonProbeOp;
+        use crate::vm_lab::orchestrator::adapter::node_adapter::NodeAdapter;
+        use crate::vm_lab::orchestrator::error::AdapterError;
+        use crate::vm_lab::orchestrator::error::{
+            BundleKind, GossipIdentity, InstallReport, MembershipOwnerKey, MembershipSnapshot,
+            NodeId, NodeMembershipPeer, TrafficTestResult, TunnelsList, ValidatorReport,
+            WireguardPublicKey,
+        };
+        use crate::vm_lab::orchestrator::remote_shell::{
+            RemoteExitStatus, RemoteShellError, RemoteShellHost, RemoteStat,
+        };
+        use crate::vm_lab::orchestrator::role_assignment::NodeRoleAssignment;
+        use crate::vm_lab::orchestrator::role_validation::identity_challenge::IdentityEvidence;
+        use crate::vm_lab::orchestrator::source_archive::SourceArchive;
+        use std::path::Path;
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        fn ok(code: i32, stdout: &str) -> RemoteExitStatus {
+            RemoteExitStatus {
+                code,
+                stdout: stdout.as_bytes().to_vec(),
+                stderr: Vec::new(),
+            }
+        }
+
+        const KILLSWITCH_TABLE_LISTING: &str = "table inet rustynet_g7 {\n\tchain egress {\n\t\toifname \"enp0s9\" meta nfproto ipv4 udp dport { 53, 853 } drop\n\t\toifname \"enp0s9\" meta nfproto ipv4 tcp dport { 53, 853 } drop\n\t\toifname \"enp0s9\" meta nfproto ipv4 udp dport 51820 accept\n\t\toifname \"enp0s9\" meta nfproto ipv4 udp sport 51820 accept\n\t}\n}\n";
+
+        const LEAK_CAPTURE: &str = "10:00:00.000000 IP 192.0.2.240.40000 > 1.1.1.1.53: UDP, length 60\n10:00:01.000000 IP 192.0.2.240.51820 > 100.64.0.7.51820: UDP, length 92\n10:00:02.000000 IP 192.0.2.240.40001 > 192.0.2.1: ICMP echo request\n";
+
+        #[derive(Debug)]
+        struct FakeWitnessShell {
+            client: bool,
+        }
+
+        impl FakeWitnessShell {
+            fn dispatch(&self, argv: &[&str]) -> RemoteExitStatus {
+                if self.client {
+                    if argv.first() == Some(&"ping") {
+                        return ok(0, "");
+                    }
+                    return ok(1, "");
+                }
+                match argv {
+                    ["ip", "route", "show", "default"] => {
+                        return ok(0, "default via 192.0.2.1 dev enp0s9\n");
+                    }
+                    ["sudo", "-n", "nft", "list", "tables"] => {
+                        return ok(0, "table inet rustynet_g7\n");
+                    }
+                    ["sudo", "-n", "nft", "list", "table", "inet", "rustynet_g7"] => {
+                        return ok(0, KILLSWITCH_TABLE_LISTING);
+                    }
+                    ["ip", "-4", "addr", "show", "dev", "enp0s9"] => {
+                        return ok(
+                            0,
+                            "2: enp0s9    inet 192.0.2.240/24 brd 192.0.2.255 scope global enp0s9\\\n",
+                        );
+                    }
+                    ["ip", "-brief", "link", "show", "dev", "enp0s9"] => {
+                        return ok(0, "enp0s9             UP             02:ce:af:01:02:03\n");
+                    }
+                    // No vxlan overlay link on this guest (exit 1 = absent,
+                    // never a transport error — that would fail the run).
+                    ["ip", "-4", "addr", "show", "dev", "rustynet-vx0"] => {
+                        return ok(1, "");
+                    }
+                    _ => {}
+                }
+                if argv.len() > 7 && argv[5] == "tcpdump" && argv[7] == "enp0s9" {
+                    return RemoteExitStatus {
+                        code: 0,
+                        stdout: LEAK_CAPTURE.as_bytes().to_vec(),
+                        stderr: b"tcpdump: listening on 'enp0s9'\n3 packets captured\n3 packets received by filter\n0 packets dropped by kernel\n".to_vec(),
+                    };
+                }
+                // Every unmodelled command answers exit 1: tolerated as
+                // evidence text everywhere it is queried (conntrack, ss,
+                // dig, boot table, /proc).
+                ok(1, "")
+            }
+        }
+
+        impl RemoteShellHost for FakeWitnessShell {
+            fn read_file(&self, _remote_path: &str) -> Result<Vec<u8>, RemoteShellError> {
+                Err(RemoteShellError::Transport {
+                    message: "m6 fake: no file model".to_owned(),
+                })
+            }
+            fn write_file(
+                &self,
+                _remote_path: &str,
+                _bytes: &[u8],
+                _mode_octal: u16,
+            ) -> Result<(), RemoteShellError> {
+                Err(RemoteShellError::Transport {
+                    message: "m6 fake: no write model".to_owned(),
+                })
+            }
+            fn stat(&self, _remote_path: &str) -> Result<RemoteStat, RemoteShellError> {
+                Err(RemoteShellError::Transport {
+                    message: "m6 fake: no stat model".to_owned(),
+                })
+            }
+            fn run_argv(
+                &self,
+                argv: &[&str],
+                _env: &[(&str, &str)],
+                _stdin: &[u8],
+            ) -> Result<RemoteExitStatus, RemoteShellError> {
+                Ok(self.dispatch(argv))
+            }
+            fn tcp_send_recv(
+                &self,
+                _addr: &str,
+                _payload: &[u8],
+                _timeout: Duration,
+            ) -> Result<Vec<u8>, RemoteShellError> {
+                Err(RemoteShellError::Network {
+                    message: "m6 fake: no tcp model".to_owned(),
+                })
+            }
+        }
+
+        #[derive(Debug)]
+        struct FakeWitnessAdapter {
+            alias: &'static str,
+            shell: Arc<FakeWitnessShell>,
+        }
+
+        impl NodeAdapter for FakeWitnessAdapter {
+            fn platform(&self) -> VmGuestPlatform {
+                VmGuestPlatform::Linux
+            }
+            fn alias(&self) -> &str {
+                self.alias
+            }
+            fn install_daemon(
+                &self,
+                _source: &SourceArchive,
+                _ctx: &OrchestrationContext,
+            ) -> Result<InstallReport, AdapterError> {
+                unimplemented!("not reached by the m6 fail-path test")
+            }
+            fn start_daemon(&self) -> Result<(), AdapterError> {
+                unimplemented!("not reached by the m6 fail-path test")
+            }
+            fn stop_daemon(&self) -> Result<(), AdapterError> {
+                unimplemented!("not reached by the m6 fail-path test")
+            }
+            fn restart_daemon(&self) -> Result<(), AdapterError> {
+                unimplemented!("not reached by the m6 fail-path test")
+            }
+            fn uninstall_daemon(&self) -> Result<(), AdapterError> {
+                unimplemented!("not reached by the m6 fail-path test")
+            }
+            fn issue_membership_owner_key(&self) -> Result<MembershipOwnerKey, AdapterError> {
+                unimplemented!("not reached by the m6 fail-path test")
+            }
+            fn init_membership_snapshot(
+                &self,
+                _owner_key: &MembershipOwnerKey,
+                _peers: &[NodeMembershipPeer],
+            ) -> Result<MembershipSnapshot, AdapterError> {
+                unimplemented!("not reached by the m6 fail-path test")
+            }
+            fn collect_wireguard_public_key(&self) -> Result<WireguardPublicKey, AdapterError> {
+                unimplemented!("not reached by the m6 fail-path test")
+            }
+            fn collect_node_id(&self) -> Result<NodeId, AdapterError> {
+                unimplemented!("not reached by the m6 fail-path test")
+            }
+            fn collect_gossip_identity(&self) -> Result<GossipIdentity, AdapterError> {
+                unimplemented!("not reached by the m6 fail-path test")
+            }
+            fn collect_live_identity(&self) -> Result<IdentityEvidence, AdapterError> {
+                unimplemented!("not reached by the m6 fail-path test")
+            }
+            fn distribute_signed_bundle(
+                &self,
+                _kind: BundleKind,
+                _bundle_path: &Path,
+            ) -> Result<(), AdapterError> {
+                unimplemented!("not reached by the m6 fail-path test")
+            }
+            fn distribute_verifier_key(
+                &self,
+                _kind: BundleKind,
+                _pub_key_path: &Path,
+            ) -> Result<(), AdapterError> {
+                unimplemented!("not reached by the m6 fail-path test")
+            }
+            fn run_validator(
+                &self,
+                _op: DaemonProbeOp,
+                _extra_args: &[String],
+            ) -> Result<ValidatorReport, AdapterError> {
+                unimplemented!("not reached by the m6 fail-path test")
+            }
+            fn ping_mesh_peer(
+                &self,
+                _peer_mesh_ip: &str,
+            ) -> Result<TrafficTestResult, AdapterError> {
+                unimplemented!("not reached by the m6 fail-path test")
+            }
+            fn probe_denied_peer(
+                &self,
+                _denied_ip: &str,
+            ) -> Result<TrafficTestResult, AdapterError> {
+                unimplemented!("not reached by the m6 fail-path test")
+            }
+            fn collect_active_tunnels(&self) -> Result<TunnelsList, AdapterError> {
+                unimplemented!("not reached by the m6 fail-path test")
+            }
+            fn shell_host(&self) -> Result<Arc<dyn RemoteShellHost>, AdapterError> {
+                let concrete = Arc::clone(&self.shell);
+                let shell: Arc<dyn RemoteShellHost> = concrete;
+                Ok(shell)
+            }
+            fn collect_artifacts(&self, _dst: &Path) -> Result<(), AdapterError> {
+                unimplemented!("not reached by the m6 fail-path test")
+            }
+            fn cleanup_runtime_state(&self) -> Result<(), AdapterError> {
+                unimplemented!("not reached by the m6 fail-path test")
+            }
+            fn check_ssh_reachable(&self) -> Result<(), AdapterError> {
+                unimplemented!("not reached by the m6 fail-path test")
+            }
+            fn endpoint(&self) -> String {
+                "127.0.0.1:22".to_owned()
+            }
+            fn collect_mesh_ip(&self) -> Result<String, AdapterError> {
+                unimplemented!("not reached by the m6 fail-path test")
+            }
+            fn issue_bundles_to_dir(
+                &self,
+                _kind: BundleKind,
+                _env_content: &str,
+                _local_out_dir: &Path,
+            ) -> Result<(), AdapterError> {
+                unimplemented!("not reached by the m6 fail-path test")
+            }
+        }
+
+        #[test]
+        fn client_present_witness_failure_is_failed_never_skipped() {
+            let dir = std::env::temp_dir().join(format!(
+                "exegress_m6_{}_{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .expect("clock")
+                    .subsec_nanos()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("report dir");
+            let mut ctx = OrchestrationContext::new(
+                vec![
+                    NodeRoleAssignment {
+                        alias: "exit-1".to_owned(),
+                        role: NodeRole::Exit,
+                    },
+                    NodeRoleAssignment {
+                        alias: "client-1".to_owned(),
+                        role: NodeRole::Client,
+                    },
+                ],
+                dir,
+                "net".to_owned(),
+            );
+            ctx.adapters.insert(
+                "exit-1".to_owned(),
+                Box::new(FakeWitnessAdapter {
+                    alias: "exit-1",
+                    shell: Arc::new(FakeWitnessShell { client: false }),
+                }),
+            );
+            ctx.adapters.insert(
+                "client-1".to_owned(),
+                Box::new(FakeWitnessAdapter {
+                    alias: "client-1",
+                    shell: Arc::new(FakeWitnessShell { client: true }),
+                }),
+            );
+            let outcome = ExitEgressLeakWitnessStage.execute(&mut ctx);
+            match outcome {
+                StageOutcome::Failed(reason) => {
+                    assert!(reason.contains("egress leak"), "{reason}");
+                    assert!(reason.contains("host-origin udp/53"), "{reason}");
+                }
+                StageOutcome::Skipped(reason) => panic!(
+                    "a witnessed Client-present failure must NEVER be Skipped, got Skipped({reason:?})"
+                ),
+                other => panic!("expected Failed on the leak capture, got {other:?}"),
+            }
+        }
     }
 }

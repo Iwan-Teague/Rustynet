@@ -143,6 +143,17 @@ pub fn collect_linux_service_hardening_report() -> LinuxServiceHardeningReport {
     run_systemctl_show_probe()
 }
 
+/// RN-20: resolve `systemctl` to a validated absolute binary instead of a
+/// bare `PATH` lookup. Both candidates are root-owned system install
+/// locations and pass the shared binary-validation gauntlet first.
+#[cfg(target_os = "linux")]
+fn resolve_systemctl_binary() -> Result<std::path::PathBuf, String> {
+    crate::binary_validation::resolve_first_valid_candidate(
+        "systemctl",
+        &["/usr/bin/systemctl", "/bin/systemctl"],
+    )
+}
+
 #[cfg(target_os = "linux")]
 fn run_systemctl_show_probe() -> LinuxServiceHardeningReport {
     use std::process::Command;
@@ -151,12 +162,14 @@ fn run_systemctl_show_probe() -> LinuxServiceHardeningReport {
     // `AmbientCapabilities=` (empty in the hardened unit) are absent from the
     // dump and the evaluator falsely reports them "missing from systemctl show
     // output". `--all` forces empty-valued properties to be emitted.
-    let output = match Command::new("systemctl")
-        .arg("show")
-        .arg("--all")
-        .arg(REVIEWED_SERVICE_NAME)
-        .output()
-    {
+    let resolved = resolve_systemctl_binary().map_err(std::io::Error::other);
+    let output = match resolved.and_then(|systemctl| {
+        Command::new(&systemctl)
+            .arg("show")
+            .arg("--all")
+            .arg(REVIEWED_SERVICE_NAME)
+            .output()
+    }) {
         Ok(o) => o,
         Err(err) => {
             return build_linux_service_hardening_report(
@@ -203,6 +216,70 @@ fn run_systemctl_show_probe() -> LinuxServiceHardeningReport {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // RN-20 source audit: the production half must never spawn a bare
+    // `systemctl` program name (a PATH lookup an unprivileged user can
+    // shadow); the probe resolves through the shared validation gauntlet
+    // first, with absolute hardcoded candidates.
+    #[test]
+    fn service_hardening_probe_spawns_only_resolved_absolute_systemctl() {
+        let source = include_str!("linux_service_hardening.rs");
+        let production = source
+            .split("#[cfg(test)]\nmod tests {")
+            .next()
+            .unwrap_or_default();
+        let bare_systemctl = ["Command::new(", "\"systemctl\")"].concat();
+        assert!(
+            !production.contains(&bare_systemctl),
+            "the systemctl probe must never spawn a PATH-resolved systemctl (RN-20)"
+        );
+        assert!(
+            production.matches("resolve_systemctl_binary()").count() == 2,
+            "the probe must resolve through the validated candidate list (definition + call)"
+        );
+        for candidate in ["/usr/bin/systemctl", "/bin/systemctl"] {
+            assert!(
+                production.contains(&format!("\"{candidate}\"")),
+                "resolver candidate table must keep the pinned absolute path {candidate}"
+            );
+        }
+        // The resolver label feeds the fail-closed error text; pin the exact
+        // label argument so a renamed label ("systemd") cannot drift the
+        // error contract even on hosts where systemctl resolves successfully.
+        assert!(
+            production.contains("\"systemctl\",\n        &[\"/usr/bin/systemctl\""),
+            "resolver must pass the exact label \"systemctl\" next to the pinned candidate list"
+        );
+    }
+
+    // RN-20 behaviour: on a host where `systemctl` is not installed, the
+    // resolver must fail closed naming the label and every attempted
+    // candidate; where it IS installed, it must resolve to the validated
+    // canonical absolute path. Either way the review shape is pinned.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn systemctl_resolver_is_label_correct_and_absolute_or_fails_closed() {
+        match super::resolve_systemctl_binary() {
+            Ok(path) => {
+                assert!(path.is_absolute(), "resolved systemctl must be absolute");
+                assert!(
+                    path.file_name().is_some_and(|name| name == "systemctl"),
+                    "resolved file name must stay systemctl, got: {}",
+                    path.display()
+                );
+            }
+            Err(err) => {
+                assert!(
+                    err.contains("systemctl binary not found among candidates"),
+                    "failure must name the label, got: {err}"
+                );
+                assert!(
+                    err.contains("/usr/bin/systemctl") && err.contains("/bin/systemctl"),
+                    "failure must list every candidate, got: {err}"
+                );
+            }
+        }
+    }
 
     fn reviewed_property_map() -> BTreeMap<String, String> {
         let mut map: BTreeMap<String, String> = BTreeMap::new();

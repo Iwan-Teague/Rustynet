@@ -16,6 +16,7 @@ pub mod atrest;
 pub mod atrest_key;
 pub mod blind_relay;
 pub mod credential_unwrap;
+pub mod durable_rewrite;
 pub mod enrollment;
 pub mod ga;
 pub mod key_rotation;

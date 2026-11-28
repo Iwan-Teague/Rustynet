@@ -1627,6 +1627,12 @@ fn validate_anchor_enrollment_endpoint(
         // node ID ("<enrollee_node_id>-live-test") when the enrollee is pre-enrolled
         // so the positive admit has a fresh ID to work with. The enrollment MECHANISM
         // (token minting, rejection paths, signed log append) is identical either way.
+        // EVERY admit of this substage (steps 8, 10 and 11) must carry the effective
+        // ID, the negative ones included: `enrollment admit` refuses a node_id that is
+        // already in the snapshot BEFORE it reads the token or checks the approver, so
+        // a negative admit that carried the pre-enrolled ID would be rejected for the
+        // wrong reason (katana-xnet-1600: step 8 got "membership snapshot already
+        // contains node_id ...; refusing to admit" and never reached the token check).
         let pre_enrolled =
             pre_status.contains("active_nodes=") && pre_status.contains(enrollee_node_id);
         let effective_enrollee_node_id: String = if pre_enrolled {
@@ -1713,9 +1719,9 @@ fn validate_anchor_enrollment_endpoint(
                         "--pubkey",
                         &pubkey_b64,
                         "--node-id",
-                        enrollee_node_id,
+                        effective_enrollee_node_id.as_str(),
                         "--owner",
-                        enrollee_node_id,
+                        effective_enrollee_node_id.as_str(),
                         "--roles",
                         "client",
                         "--secret",
@@ -1777,9 +1783,9 @@ fn validate_anchor_enrollment_endpoint(
                         "--pubkey",
                         &pubkey_b64,
                         "--node-id",
-                        enrollee_node_id,
+                        effective_enrollee_node_id.as_str(),
                         "--owner",
-                        enrollee_node_id,
+                        effective_enrollee_node_id.as_str(),
                         "--roles",
                         "client",
                         "--secret",
@@ -1885,10 +1891,91 @@ fn validate_anchor_enrollment_endpoint(
         ))
     })();
 
+    // The enrollment CLI steps above ran as ROOT (the Linux ssh backend
+    // sudo-wraps every argv) against the DAEMON's stores: every admit
+    // opens/creates the daemon ledger lock before the token is decoded,
+    // and the consuming admits atomically replace the ledger, journal,
+    // revocation and membership snapshot/log files (a temp file + rename
+    // carries the creator's ownership). The lab daemon runs as the
+    // unprivileged `rustynetd` user (systemd StateDirectory
+    // /var/lib/rustynet 0700), so a root-owned store is unreadable and
+    // un-lockable for it: its IPC `enrollment consume` then fails with
+    // "enrollment ledger lock failed" (katana-xnet-1602
+    // live_enrollment_restart_validation) and the anchor-enrollment
+    // startup journal sweep refuses the listener, so a drop-in-restarted
+    // daemon never binds 127.0.0.1:51831 (katana-xnet-1602
+    // negative_control_enrollment_token_replay). Hand the stores back
+    // to the daemon before leaving the node.
+    let restored = restore_daemon_store_ownership(shell, config);
+
     // Always clean up the scratch dir so plaintext passphrase /
-    // negative-test signed records do not linger on the remote.
+    // negative-test signed records do not linger on the remote, also when
+    // the ownership restore above failed.
     cleanup_remote_dir(shell, config, &work_dir);
-    result
+    // The substage's own failure wins; a failed restore fails a passing one.
+    result.and_then(|summary| restored.map(|()| summary))
+}
+
+/// Restore `rustynetd:rustynetd` ownership on the daemon-owned
+/// enrollment/membership store files that this substage's ROOT-run CLI
+/// steps create or atomically replace. Explicit paths only — never a
+/// recursive sweep of `/var/lib/rustynet` (the installed keys under
+/// `keys/` keep their bootstrap ownership). Absent sibling stores (no
+/// revocation events yet) are skipped. A chown failure fails the
+/// substage: leaving a root-owned store behind silently breaks every
+/// later daemon-side ledger-lock acquisition.
+fn restore_daemon_store_ownership(
+    shell: &dyn RemoteShellHost,
+    config: &Config,
+) -> Result<(), String> {
+    if config.platform != AnchorPlatform::Linux {
+        return Ok(());
+    }
+    let ledger = config.enrollment_ledger_path.as_str();
+    let store_paths = [
+        ledger.to_owned(),
+        format!("{ledger}.lock"),
+        sibling_enrollment_store_path(ledger, "journal"),
+        sibling_enrollment_store_path(ledger, "revoked"),
+        config.membership_snapshot_path.as_str().to_owned(),
+        config.membership_log_path.as_str().to_owned(),
+    ];
+    let script = "for p do\n\
+                  \x20 if [ -e \"$p\" ]; then chown rustynetd:rustynetd -- \"$p\" || exit 1; fi\n\
+                  done";
+    let mut argv: Vec<&str> = Vec::with_capacity(store_paths.len() + 4);
+    argv.extend(["sh", "-c", script, "restore-daemon-store-ownership"]);
+    argv.extend(store_paths.iter().map(String::as_str));
+    let status = shell
+        .run_argv(&argv, &[], &[])
+        .map_err(|err| format!("daemon store ownership restore failed: {err}"))?;
+    if !status.is_success() {
+        return Err(format!(
+            "daemon store ownership restore exited {}: {}",
+            status.code,
+            String::from_utf8_lossy(&status.stderr).trim()
+        ));
+    }
+    Ok(())
+}
+
+/// Mirror of rustynetd's `sibling_store_path`: the journal / revocation
+/// stores live beside the ledger as `<stem>-<suffix>.<ext>`.
+fn sibling_enrollment_store_path(ledger_path: &str, suffix: &str) -> String {
+    let path = std::path::Path::new(ledger_path);
+    let stem = path
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or("enrollment");
+    let base = format!("{stem}-{suffix}");
+    let file_name = match path.extension().and_then(|ext| ext.to_str()) {
+        Some(ext) => format!("{base}.{ext}"),
+        None => base,
+    };
+    match path.parent() {
+        Some(parent) => parent.join(file_name).display().to_string(),
+        None => file_name,
+    }
 }
 
 fn validate_anchor_downgrade_revocation(
@@ -4663,6 +4750,80 @@ mod tests {
     }
 
     #[test]
+    fn restore_daemon_store_ownership_repairs_expected_linux_paths() {
+        let shell = MockShellHost::new();
+        let cfg = mock_config_for_test(super::AnchorPlatform::Linux);
+        shell.program_default_run_response(ok_response(b""));
+        super::restore_daemon_store_ownership(&shell, &cfg).expect("restore ok");
+        let log = shell.run_log();
+        assert_eq!(log.len(), 1, "exactly one restore run_argv");
+        let argv = &log[0].argv;
+        assert_eq!(argv[0], "sh");
+        assert_eq!(argv[1], "-c");
+        assert!(
+            argv[2].contains("chown rustynetd:rustynetd"),
+            "got: {}",
+            argv[2]
+        );
+        assert_eq!(argv[3], "restore-daemon-store-ownership");
+        assert_eq!(
+            &argv[4..],
+            &[
+                "/var/lib/rustynet/rustynetd.enrollment.ledger",
+                "/var/lib/rustynet/rustynetd.enrollment.ledger.lock",
+                "/var/lib/rustynet/rustynetd.enrollment-journal.ledger",
+                "/var/lib/rustynet/rustynetd.enrollment-revoked.ledger",
+                "/var/lib/rustynet/membership.snapshot",
+                "/var/lib/rustynet/membership.log",
+            ]
+        );
+    }
+
+    #[test]
+    fn restore_daemon_store_ownership_is_noop_off_linux() {
+        let shell = MockShellHost::new();
+        let cfg = mock_config_for_test(super::AnchorPlatform::Macos);
+        super::restore_daemon_store_ownership(&shell, &cfg).expect("noop ok");
+        assert!(shell.run_log().is_empty(), "no remote command off Linux");
+    }
+
+    #[test]
+    fn restore_daemon_store_ownership_fails_closed_on_chown_error() {
+        let shell = MockShellHost::new();
+        let cfg = mock_config_for_test(super::AnchorPlatform::Linux);
+        shell.program_default_run_response(fail_response(
+            1,
+            b"chown: changing ownership: Operation not permitted",
+        ));
+        let err = super::restore_daemon_store_ownership(&shell, &cfg)
+            .expect_err("chown failure surfaced");
+        assert!(err.contains("exited 1"), "got: {err}");
+        assert!(err.contains("Operation not permitted"), "got: {err}");
+    }
+
+    #[test]
+    fn sibling_enrollment_store_path_matches_daemon_naming() {
+        assert_eq!(
+            super::sibling_enrollment_store_path(
+                "/var/lib/rustynet/rustynetd.enrollment.ledger",
+                "journal"
+            ),
+            "/var/lib/rustynet/rustynetd.enrollment-journal.ledger"
+        );
+        assert_eq!(
+            super::sibling_enrollment_store_path(
+                "/var/lib/rustynet/rustynetd.enrollment.ledger",
+                "revoked"
+            ),
+            "/var/lib/rustynet/rustynetd.enrollment-revoked.ledger"
+        );
+        assert_eq!(
+            super::sibling_enrollment_store_path("/tmp/x/ledger", "journal"),
+            "/tmp/x/ledger-journal"
+        );
+    }
+
+    #[test]
     fn read_anchor_token_rejects_non_printable_payload() {
         let shell = MockShellHost::new();
         let cfg = mock_config_for_test(super::AnchorPlatform::Linux);
@@ -5482,7 +5643,11 @@ mod tests {
     struct EnrollmentFakeShell {
         runs: std::sync::Mutex<Vec<Vec<String>>>,
         files: std::sync::Mutex<std::collections::BTreeMap<String, Vec<u8>>>,
-        membership_status_calls: std::sync::Mutex<u32>,
+        /// Node ids the fake membership snapshot holds. Like the real CLI,
+        /// `enrollment admit` refuses an id that is in this set, a successful
+        /// positive admit adds its `--node-id`, and `membership status`
+        /// lists the set.
+        enrolled_ids: std::sync::Mutex<Vec<String>>,
         mint_calls: std::sync::Mutex<u32>,
         /// Replace the canned response of ONE negative step with
         /// `(code, stdout, stderr)` — used to probe the substage's
@@ -5495,9 +5660,18 @@ mod tests {
             Self {
                 runs: std::sync::Mutex::new(Vec::new()),
                 files: std::sync::Mutex::new(std::collections::BTreeMap::new()),
-                membership_status_calls: std::sync::Mutex::new(0),
+                enrolled_ids: std::sync::Mutex::new(Vec::new()),
                 mint_calls: std::sync::Mutex::new(0),
                 negative_override: None,
+            }
+        }
+
+        /// The enrollee is already a member when the substage starts: the
+        /// live lab's bootstrap pre-enrolls every node.
+        fn with_pre_enrolled(node_id: &str) -> Self {
+            Self {
+                enrolled_ids: std::sync::Mutex::new(vec![node_id.to_owned()]),
+                ..Self::new()
             }
         }
 
@@ -5607,19 +5781,14 @@ mod tests {
                 "systemd-creds" | "chmod" | "mkdir" | "rm" => return Ok(ok_response(b"")),
                 _ => {}
             }
-            // Membership status: first probe says the enrollee is NOT
-            // enrolled yet; every later probe says it is.
+            // Membership status, in the real CLI's one-line shape: the
+            // active node ids are listed comma-joined after `active_nodes=`.
             if argv.len() >= 3 && argv[0] == super::REMOTE_RUSTYNET_BIN && argv[1] == "membership" {
-                let call = {
-                    let mut counter = self.membership_status_calls.lock().unwrap();
-                    *counter += 1;
-                    *counter
-                };
-                let stdout = if call == 1 {
-                    "active_nodes=0\n".to_owned()
-                } else {
-                    "active_nodes=1\nenrollee-1 roles=client\n".to_owned()
-                };
+                let active = self.enrolled_ids.lock().unwrap().join(",");
+                let stdout = format!(
+                    "membership status: network_id=lab epoch=1 quorum_threshold=1 \
+                     active_nodes={active} state_root=00\n"
+                );
                 return Ok(RemoteExitStatus {
                     code: 0,
                     stdout: stdout.into_bytes(),
@@ -5643,6 +5812,30 @@ mod tests {
                 };
                 let token = if mint == 1 { "TOKEN-A" } else { "TOKEN-B" };
                 return Ok(ok_response(format!("{token}\n").as_bytes()));
+            }
+            // Like the real CLI, `admit` refuses a node id the snapshot
+            // already holds BEFORE it looks at the token or the approver
+            // (katana-xnet-1600 printed exactly this for step 8).
+            if sub == "admit" {
+                if let Some(node_id) = enrollment_flag(tail, "--node-id") {
+                    if self
+                        .enrolled_ids
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .any(|enrolled| enrolled == node_id)
+                    {
+                        return Ok(RemoteExitStatus {
+                            code: 1,
+                            stdout: format!(
+                                "error [generic_failure (1)]: membership snapshot already \
+                                 contains node_id {node_id}; refusing to admit\n"
+                            )
+                            .into_bytes(),
+                            stderr: Vec::new(),
+                        });
+                    }
+                }
             }
             // Negative steps: canned CLI-shaped rejections (errors on
             // stdout, exit 1), unless the test overrode one.
@@ -5699,7 +5892,10 @@ mod tests {
                     stderr: Vec::new(),
                 });
             }
-            // Positive admit (step 11).
+            // Positive admit (step 11): the node joins the fake snapshot.
+            if let Some(node_id) = enrollment_flag(tail, "--node-id") {
+                self.enrolled_ids.lock().unwrap().push(node_id.to_owned());
+            }
             Ok(ok_response(b"admitted\n"))
         }
     }
@@ -5765,6 +5961,115 @@ mod tests {
              admitted=true wrong_secret_rejected=true bogus_token_rejected=true \
              wrong_token_rejected=true non_anchor_approver_rejected=true"
         );
+    }
+
+    /// The `--node-id` and `--owner` values of every `admit` run, in run
+    /// order (steps 8, 10 and 11 of the enrollment substage).
+    fn admit_identities(shell: &EnrollmentFakeShell) -> Vec<(Option<String>, Option<String>)> {
+        shell
+            .opt_in_enrollment_runs()
+            .iter()
+            .filter(|argv| argv[4] == "admit")
+            .map(|argv| {
+                let argv: Vec<&str> = argv.iter().map(String::as_str).collect();
+                (
+                    enrollment_flag(&argv, "--node-id").map(str::to_owned),
+                    enrollment_flag(&argv, "--owner").map(str::to_owned),
+                )
+            })
+            .collect()
+    }
+
+    /// Regression for katana-xnet-1600 (step 8). The live lab's bootstrap
+    /// pre-enrolls the enrollee, and `enrollment admit` refuses a node id
+    /// the snapshot already holds BEFORE it looks at the token or at the
+    /// approver, so the two negative admits (steps 8 and 10) must carry
+    /// the same synthetic `<id>-live-test` identity as the positive admit
+    /// (step 11). With the pre-enrolled id they were rejected for the
+    /// wrong reason: step 8 printed "membership snapshot already contains
+    /// node_id ...; refusing to admit" and never reached the token check.
+    #[test]
+    fn validate_anchor_enrollment_endpoint_uses_the_live_test_id_for_every_admit_when_pre_enrolled()
+    {
+        let shell = EnrollmentFakeShell::with_pre_enrolled("enrollee-1");
+        let cfg = mock_config_for_test(super::AnchorPlatform::Linux);
+        let summary = super::validate_anchor_enrollment_endpoint(&shell, &cfg)
+            .expect("a pre-enrolled enrollee must still reach every rejection");
+        assert!(summary.contains("pre_enrolled=true"), "{summary}");
+        let admits = admit_identities(&shell);
+        assert_eq!(
+            admits.len(),
+            3,
+            "steps 8, 10 and 11 are the three admits: {admits:?}"
+        );
+        for (index, (node_id, owner)) in admits.iter().enumerate() {
+            assert_eq!(
+                node_id.as_deref(),
+                Some("enrollee-1-live-test"),
+                "admit #{index} must use the synthetic node id: {admits:?}"
+            );
+            assert_eq!(
+                owner.as_deref(),
+                Some("enrollee-1-live-test"),
+                "admit #{index} must name the synthetic id as owner: {admits:?}"
+            );
+        }
+    }
+
+    /// The other branch: an enrollee that is not a member yet is admitted
+    /// under its own id by all three admits (nothing is renamed).
+    #[test]
+    fn validate_anchor_enrollment_endpoint_keeps_the_plain_id_for_every_admit_when_not_enrolled() {
+        let shell = EnrollmentFakeShell::new();
+        let cfg = mock_config_for_test(super::AnchorPlatform::Linux);
+        let summary = super::validate_anchor_enrollment_endpoint(&shell, &cfg)
+            .expect("a fresh enrollee scenario ok");
+        assert!(summary.contains("pre_enrolled=false"), "{summary}");
+        let admits = admit_identities(&shell);
+        assert_eq!(admits.len(), 3, "{admits:?}");
+        for (index, (node_id, owner)) in admits.iter().enumerate() {
+            assert_eq!(
+                node_id.as_deref(),
+                Some("enrollee-1"),
+                "admit #{index}: {admits:?}"
+            );
+            assert_eq!(
+                owner.as_deref(),
+                Some("enrollee-1"),
+                "admit #{index}: {admits:?}"
+            );
+        }
+    }
+
+    /// The fake's duplicate refusal is what makes the regression test above
+    /// bite: an admit that names a pre-enrolled id gets the real CLI's
+    /// refusal, which carries no rejection phrase of the negative steps.
+    #[test]
+    fn enrollment_fake_refuses_an_admit_of_a_pre_enrolled_node_id() {
+        use super::live_lab_support::RemoteShellHost;
+        let shell = EnrollmentFakeShell::with_pre_enrolled("enrollee-1");
+        let status = shell
+            .run_argv(
+                &super::enrollment_cli_argv(
+                    super::AnchorPlatform::Linux,
+                    &["admit", "--token", "T", "--node-id", "enrollee-1"],
+                ),
+                &[],
+                &[],
+            )
+            .expect("fake run");
+        assert_ne!(status.code, 0);
+        let out = String::from_utf8_lossy(&status.stdout).into_owned();
+        assert!(
+            out.contains("membership snapshot already contains node_id enrollee-1"),
+            "{out}"
+        );
+        for phrase in [
+            super::WRONG_TOKEN_ADMIT_REJECTION,
+            super::NON_ANCHOR_APPROVER_ADMIT_REJECTION,
+        ] {
+            assert!(!out.contains(phrase), "{phrase:?} must not appear: {out}");
+        }
     }
 
     /// Shared four-mode probe for one negative step: (1) non-zero

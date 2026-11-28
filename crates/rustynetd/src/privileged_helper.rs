@@ -40,9 +40,16 @@ use std::thread::sleep;
 use std::time::Instant;
 
 #[cfg(not(windows))]
-use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 #[cfg(not(windows))]
 use std::os::unix::net::{UnixListener, UnixStream};
+
+// RN-20 follow-up: the shared validator is `#[cfg(not(windows))]` in
+// `binary_validation` (no Windows definition exists), and every non-test
+// use below sits in a `#[cfg(not(windows))]` item, so the import must be
+// gated the same way or a Windows build breaks on an unresolved import.
+#[cfg(not(windows))]
+use crate::binary_validation::validate_privileged_program_binary;
 
 #[cfg(windows)]
 use crate::windows_ipc::{
@@ -2239,134 +2246,10 @@ pub(crate) fn try_execute_builtin_program(
     ))
 }
 
-#[cfg(not(windows))]
-pub(crate) fn validate_privileged_program_binary(
-    path: &Path,
-    label: &str,
-) -> Result<PathBuf, String> {
-    if !path.is_absolute() {
-        return Err(format!(
-            "{label} binary path must be absolute: {}",
-            path.display()
-        ));
-    }
-    let canonical = fs::canonicalize(path)
-        .map_err(|err| format!("{label} binary canonicalization failed: {err}"))?;
-    let metadata =
-        fs::metadata(&canonical).map_err(|err| format!("{label} binary metadata failed: {err}"))?;
-    if !metadata.file_type().is_file() {
-        return Err(format!(
-            "{label} binary path must be a regular file: {}",
-            canonical.display()
-        ));
-    }
-    let mode = metadata.mode() & 0o777;
-    if mode & 0o111 == 0 {
-        return Err(format!(
-            "{label} binary is not executable: {} ({mode:03o})",
-            canonical.display()
-        ));
-    }
-    if mode & 0o022 != 0 {
-        return Err(format!(
-            "{label} binary must not be group/other writable: {} ({mode:03o})",
-            canonical.display()
-        ));
-    }
-    let owner_uid = metadata.uid();
-    if owner_uid != 0 {
-        return Err(format!(
-            "{label} binary must be root-owned: {} (uid={owner_uid})",
-            canonical.display()
-        ));
-    }
-    // Linux: system install dirs are root-owned, so the full ancestor chain
-    // is enforced (sweep-b01-09 F1). macOS: deliberately NOT enforced — the
-    // Homebrew prefix is owned by the installing user, so enforcing here
-    // would refuse the standard Homebrew wireguard-go/wg. Enforcement waits
-    // for an installer that provides root-owned copies of the binaries
-    // (owner decision recorded in the sweep triage CORRECTION for
-    // sweep-b01-09). This is an added check on one platform; nothing
-    // existing is weakened.
-    #[cfg(target_os = "linux")]
-    validate_binary_ancestor_directories(&canonical, 0, label)?;
-    Ok(canonical)
-}
-
-/// Ancestor-directory hardening for exec'd binaries (sweep-b01-09 F1). Walks
-/// every ancestor directory of `canonical`, nearest first, up to `/`, and
-/// requires each one to be a directory owned by `trusted_uid` with no
-/// group/other write bit (`mode & 0o022 == 0`; a sticky bit is NOT an
-/// exception here). Without this, an unprivileged user who controls any
-/// ancestor directory can `rename()` a swapped binary over the validated one
-/// between validation and spawn. Pure function: the platform gate lives at
-/// the call site.
-#[cfg(unix)]
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn validate_binary_ancestor_directories(
-    canonical: &Path,
-    trusted_uid: u32,
-    label: &str,
-) -> Result<(), String> {
-    // The walk is only meaningful on a canonical path (no symlink, `.` or
-    // `..` components): `fs::metadata` follows symlinks, so a symlinked
-    // ancestor would have its TARGET checked rather than the link's parent.
-    // Reject anything lexically non-canonical instead of relying on the
-    // caller; a relative path used to fail only by accident at the empty
-    // path.
-    // `Path::components` silently drops an interior `.` (`/usr/./bin/tool`), so
-    // the raw byte segments are checked as well.
-    let has_dot_segment = canonical
-        .as_os_str()
-        .as_encoded_bytes()
-        .split(|byte| *byte == b'/')
-        .any(|segment| segment == b"." || segment == b"..");
-    if !canonical.is_absolute()
-        || has_dot_segment
-        || canonical.components().any(|component| {
-            matches!(
-                component,
-                std::path::Component::ParentDir | std::path::Component::CurDir
-            )
-        })
-    {
-        return Err(format!(
-            "{label} binary ancestor walk requires an absolute canonical path: {}",
-            canonical.display()
-        ));
-    }
-    let mut current = canonical;
-    while let Some(dir) = current.parent() {
-        let metadata = fs::metadata(dir).map_err(|err| {
-            format!(
-                "{label} binary ancestor directory metadata failed: {} ({err})",
-                dir.display()
-            )
-        })?;
-        if !metadata.is_dir() {
-            return Err(format!(
-                "{label} binary ancestor is not a directory: {}",
-                dir.display()
-            ));
-        }
-        let owner_uid = metadata.uid();
-        if owner_uid != trusted_uid {
-            return Err(format!(
-                "{label} binary ancestor directory must be owned by uid {trusted_uid}: {} (uid={owner_uid})",
-                dir.display()
-            ));
-        }
-        let mode = metadata.mode() & 0o777;
-        if mode & 0o022 != 0 {
-            return Err(format!(
-                "{label} binary ancestor directory must not be group/other writable (a sticky bit is not an exception): {} ({mode:03o})",
-                dir.display()
-            ));
-        }
-        current = dir;
-    }
-    Ok(())
-}
+// RN-20: `validate_privileged_program_binary` and
+// `validate_binary_ancestor_directories` moved to the shared
+// `crate::binary_validation` module so the WireGuard backend crates enforce
+// the identical policy via `#[path]` inclusion.
 
 // NOTE: a `#[cfg(windows)]` `validate_privileged_program_binary` stub previously
 // lived here to satisfy the (now `#[cfg(not(windows))]`-gated) `resolve_binary`
@@ -4376,10 +4259,12 @@ mod tests {
         MAX_MESSAGE_BYTES, MAX_PROGRAM_BYTES, PrivilegedCommandOutput, PrivilegedCommandProgram,
         decode_helper_request, encode_helper_request, handle_request, is_anchor_name_token,
         is_nft_token, is_path_token, is_safe_token, peer_uid, read_request, read_response_frame,
-        run_privileged_subprocess, validate_binary_ancestor_directories,
-        validate_networksetup_args, validate_pfctl_args,
-        validate_privileged_helper_socket_security, validate_privileged_program_binary,
-        validate_request, validate_sysctl_args, write_request_frame, write_response,
+        run_privileged_subprocess, validate_networksetup_args, validate_pfctl_args,
+        validate_privileged_helper_socket_security, validate_request, validate_sysctl_args,
+        write_request_frame, write_response,
+    };
+    use crate::binary_validation::{
+        validate_binary_ancestor_directories, validate_privileged_program_binary,
     };
 
     #[test]
@@ -8386,38 +8271,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn validate_privileged_program_binary_calls_ancestor_walk_on_linux_with_root_uid() {
-        // Source pin (same style as the clamp-seam census above): the Linux
-        // call site is not reachable from an unprivileged unit test, so pin
-        // its exact gated shape. Needles are assembled from fragments so this
-        // test's own source never contains them verbatim.
-        let source = include_str!("privileged_helper.rs");
-        let call = [
-            "validate_binary_ancestor",
-            "_directories(&canonical, 0, label)?;",
-        ]
-        .concat();
-        // The `Ok(canonical)` tail pins the call INSIDE
-        // `validate_privileged_program_binary`, immediately before the
-        // success return: a call moved after `Ok(canonical)` (unreachable,
-        // silently dead validator) must fail this pin too.
-        let gated = [
-            "#[cfg(target_os = \"linux\")]\n    ",
-            call.as_str(),
-            "\n    Ok(canonical)",
-        ]
-        .concat();
-        assert_eq!(
-            source.matches(call.as_str()).count(),
-            1,
-            "exactly one production call site must walk the ancestors with trusted uid 0"
-        );
-        assert!(
-            source.contains(gated.as_str()),
-            "the ancestor walk must stay cfg(target_os = \"linux\")-gated and root-trusting"
-        );
-    }
+    // RN-20: the ancestor-walk source pin moved with the validator to
+    // `crate::binary_validation::tests` (the call site now lives there).
 
     /// Creates `<tmp>/rnh-anc-<tag>-<nanos>/base(mode)/bin/tool`; the walk
     /// order is bin, base, root, then the ambient system ancestors.
@@ -9866,6 +9721,71 @@ mod tests {
             assert!(
                 err.contains("consecutive failed accepts"),
                 "cap error must name the cap: {err}"
+            );
+        }
+    }
+
+    // RN-20 follow-up (item 3): the ip/nft/wg candidate tables are
+    // deliberately duplicated across files and crates (not centralised).
+    // This pins that every copy still lists the same paths in the same order,
+    // so a fix applied to one copy cannot silently diverge from the others.
+    #[test]
+    fn duplicated_candidate_tables_agree_with_the_enum_in_order() {
+        fn compact(source: &str) -> String {
+            source
+                .lines()
+                .filter(|line| !line.trim_start().starts_with("//"))
+                .flat_map(str::split_whitespace)
+                .collect()
+        }
+        fn rendered(table: &[&str]) -> String {
+            format!("{table:?}").replace(' ', "")
+        }
+        let nft = PrivilegedCommandProgram::Nft.binary_candidates();
+        let ip = PrivilegedCommandProgram::Ip.binary_candidates();
+        let wg = PrivilegedCommandProgram::Wg.binary_candidates();
+        for table in [nft, ip, wg] {
+            assert!(
+                table.iter().all(|candidate| candidate.starts_with('/')),
+                "every candidate must be an absolute path: {table:?}"
+            );
+        }
+        assert!(
+            compact(include_str!("linux_killswitch_boot.rs")).contains(&rendered(nft)),
+            "linux_killswitch_boot.rs must list the enum's nft candidates in order: {nft:?}"
+        );
+        let backend_commands = compact(include_str!(
+            "../../rustynet-backend-wireguard/src/linux_command.rs"
+        ));
+        for (program, table) in [
+            ("ip", ip),
+            ("wg", wg),
+            (
+                "ifconfig",
+                PrivilegedCommandProgram::Ifconfig.binary_candidates(),
+            ),
+            ("route", PrivilegedCommandProgram::Route.binary_candidates()),
+        ] {
+            assert!(
+                backend_commands.contains(&rendered(table)),
+                "the backend's {program} candidates must match the enum in order: {table:?}"
+            );
+        }
+        assert!(
+            compact(include_str!(
+                "../../rustynet-backend-wireguard/src/in_memory.rs"
+            ))
+            .contains(&rendered(wg)),
+            "the backend's wg candidates must match the enum in order: {wg:?}"
+        );
+        let tcpdump = ["/usr/bin/tcpdump", "/usr/sbin/tcpdump"];
+        for source in [
+            include_str!("linux_ipv6_leak.rs"),
+            include_str!("linux_exit_dns_failclosed.rs"),
+        ] {
+            assert!(
+                compact(source).contains(&rendered(&tcpdump)),
+                "the tcpdump candidate copies must agree in order: {tcpdump:?}"
             );
         }
     }

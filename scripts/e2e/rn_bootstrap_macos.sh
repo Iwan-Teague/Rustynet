@@ -541,11 +541,17 @@ verify_source_archive() {
   # Kept on ONE line carrying the probe-name token so the hardening gate can
   # exclude it from its exactly-one-runtime-verify count without weakening.
   local probe_output
-  probe_output="$(sudo -n "$verify_cli" ops verify-release-manifest --manifest "$RELEASE_MANIFEST_PATH" --artifacts-dir "$RN_VERIFY_STAGE" "${key_args[@]}" --require-artifact "__rustynet_require_artifact_probe__" 2>&1 || true)"
+  local probe_rc=0
+  # D5 (owner answer 7): no `|| true` after a verifier. The probe's exit status is
+  # captured in probe_rc (`|| probe_rc=$?` keeps errexit from firing on the
+  # assignment and keeps the status for the diagnostic); the case below
+  # judges the captured text. Still ONE physical line carrying the probe-name
+  # token so the hardening gate's exclusion still applies.
+  probe_output="$(sudo -n "$verify_cli" ops verify-release-manifest --manifest "$RELEASE_MANIFEST_PATH" --artifacts-dir "$RN_VERIFY_STAGE" "${key_args[@]}" --require-artifact "__rustynet_require_artifact_probe__" 2>&1)" || probe_rc=$?
   case "${probe_output}" in
     *"required artifact '__rustynet_require_artifact_probe__' is not listed in the signed manifest"*) ;;
     *)
-      printf 'rn_bootstrap_macos.sh: capability-probe output: %s\n' "${probe_output}" >&2
+      printf 'rn_bootstrap_macos.sh: capability-probe output (rc=%s): %s\n' "${probe_rc}" "${probe_output}" >&2
       printf 'rn_bootstrap_macos.sh: FATAL: verifier CLI does not enforce --require-artifact (behavioural probe expected the unlisted-artifact refusal); it cannot bind the payload by name (AQ-11 F3/N-B)\n' >&2
       printf 'rn_bootstrap_macos.sh: upgrade the out-of-band verifier (%s) to a build that enforces --require-artifact, then re-run\n' "$verify_cli" >&2
       exit 1

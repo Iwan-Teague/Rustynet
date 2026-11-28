@@ -364,14 +364,49 @@ build_bootstrap_prereqs_present() {
   [[ "${missing}" -eq 0 ]]
 }
 
+pinned_download() {
+  local url="$1" dest="$2" sha="$3"
+  if ! printf '%s' "${sha}" | grep -Eq '^[0-9a-f]{64}$'; then
+    return 2
+  fi
+  if [ "${#sha}" -ne 64 ]; then
+    return 2
+  fi
+  rm -f "${dest}"
+  if ! curl --proto '=https' --tlsv1.2 --fail --location --silent --show-error \
+      --connect-timeout 30 --max-time 300 "${url}" -o "${dest}"; then
+    rm -f "${dest}"
+    return 1
+  fi
+  if ! printf '%s  %s\n' "${sha}" "${dest}" | sha256sum -c - >/dev/null 2>&1; then
+    rm -f "${dest}"
+    return 1
+  fi
+  return 0
+}
+
 install_rustup_hardened() {
   export PATH="${HOME}/.cargo/bin:${PATH}"
   command -v rustup >/dev/null 2>&1 && return 0
 
+  # D5 pins. The two digests below are point-in-time sha256 values of the
+  # rustup-init 1.29.3 binaries in the versioned rustup archive. No signature
+  # exists for them. The cross-check that was made against the rust-lang
+  # docker-rust repository is the SAME organisation: it is NOT independent
+  # evidence. A checksum file served next to the binary is not a pin either.
+  # Re-pin only by downloading both binaries again and recording the new
+  # digests with the same caveats.
   local target
+  local rustup_sha256
   case "$(uname -m)" in
-    aarch64|arm64) target="aarch64-unknown-linux-gnu" ;;
-    x86_64|amd64) target="x86_64-unknown-linux-gnu" ;;
+    aarch64|arm64)
+      target="aarch64-unknown-linux-gnu"
+      rustup_sha256="9f608c142e0e38a78957d0661ba1dfaf0b6fb37184cfaa4b9a0aa57af6184282"
+      ;;
+    x86_64|amd64)
+      target="x86_64-unknown-linux-gnu"
+      rustup_sha256="b1c8cb14e30889e7e2999e6b69e62d9e9b9ffc0f4df8180564d306d9680e6c55"
+      ;;
     *)
       echo "unsupported architecture for rustup bootstrap: $(uname -m)" >&2
       return 1
@@ -379,15 +414,12 @@ install_rustup_hardened() {
   esac
 
   local tmp_dir
-  local base_url="https://static.rust-lang.org/rustup/dist/${target}"
+  local RUSTUP_INIT_VERSION="1.29.3"
+  local base_url="https://static.rust-lang.org/rustup/archive/${RUSTUP_INIT_VERSION}/${target}"
   local attempt
   tmp_dir="$(mktemp -d /tmp/rn-rustup-init.XXXXXX)"
   for attempt in $(seq 1 3); do
-    if run_local_timed 300 curl --proto '=https' --tlsv1.2 --fail --location \
-      --silent --show-error "${base_url}/rustup-init" -o "${tmp_dir}/rustup-init" \
-      && run_local_timed 300 curl --proto '=https' --tlsv1.2 --fail --location \
-        --silent --show-error "${base_url}/rustup-init.sha256" -o "${tmp_dir}/rustup-init.sha256" \
-      && (cd "${tmp_dir}" && sha256sum -c rustup-init.sha256); then
+    if pinned_download "${base_url}/rustup-init" "${tmp_dir}/rustup-init" "${rustup_sha256}"; then
       chmod 0700 "${tmp_dir}/rustup-init"
       "${tmp_dir}/rustup-init" -y --profile minimal --no-modify-path --default-toolchain none
       rm -rf "${tmp_dir}"

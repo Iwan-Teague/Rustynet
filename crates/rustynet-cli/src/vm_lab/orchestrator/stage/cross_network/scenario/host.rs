@@ -74,6 +74,24 @@ pub trait ScenarioHost {
     /// before emitting evidence" (fail closed, nothing to assert on).
     fn report_exists(&self, report_path: &Path) -> bool;
 
+    /// Remove the report at `report_path`, so that a later
+    /// [`Self::report_exists`] can only answer true for a report written by
+    /// THIS invocation's validator.
+    ///
+    /// `report_exists` proves existence, not freshness: a report an earlier
+    /// run left in the same directory reads exactly like one just written, so
+    /// a scenario that judges it judges a run that is already over. `Ok`
+    /// means the path is gone — including when nothing was there to begin
+    /// with. `Err` means the host cannot make that true, and the caller must
+    /// then fail closed rather than read whatever is still there; the default
+    /// says so for every host that cannot remove reports at all.
+    fn remove_report(&self, report_path: &Path) -> Result<(), String> {
+        Err(format!(
+            "this scenario host cannot remove the stale report {}",
+            report_path.display()
+        ))
+    }
+
     /// Read the `status` field of the report at `report_path`.
     ///
     /// The shell got this from the same reader call as the checks, by passing
@@ -534,6 +552,21 @@ impl ScenarioHost for LocalScenarioHost {
         report_path.is_file()
     }
 
+    fn remove_report(&self, report_path: &Path) -> Result<(), String> {
+        match std::fs::remove_file(report_path) {
+            Ok(()) => Ok(()),
+            // Already gone is the state being asked for, not a failure.
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            // Anything else at that path — a directory, a permission problem —
+            // stays in place and is reported: a report the host cannot clear
+            // must not later read as evidence.
+            Err(err) => Err(format!(
+                "failed to remove stale report {}: {err}",
+                report_path.display()
+            )),
+        }
+    }
+
     fn write_artifact(&self, path: &Path, contents: &str) -> Result<(), String> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(|err| {
@@ -692,6 +725,11 @@ pub(crate) mod recording {
             path: PathBuf,
             contents: String,
         },
+        /// A report the scenario removed BEFORE it ran or judged anything,
+        /// so that whatever it reads later was written by this run.
+        RemoveReport {
+            report_path: PathBuf,
+        },
     }
 
     /// Scriptable in-memory [`ScenarioHost`] for scenario unit tests.
@@ -708,8 +746,21 @@ pub(crate) mod recording {
         pub validator_errors: Vec<String>,
         /// Validator bins that cannot be BUILT (see `build_validator_bin`).
         pub build_errors: Vec<String>,
-        /// Report paths that exist; anything else does not.
+        /// Report paths on disk: left there before the scenario ran, or
+        /// written by a validator it ran. Anything else does not exist.
         pub existing_reports: Vec<PathBuf>,
+        /// Report paths the scenario removed since; only a validator run puts
+        /// one back (see `validator_written_reports`).
+        pub removed_reports: Mutex<Vec<PathBuf>>,
+        /// Report paths whose removal fails outright.
+        pub report_remove_errors: Vec<PathBuf>,
+        /// For one validator bin, exactly the reports a run of it (re)creates:
+        /// an empty list means it wrote nothing (it died first, or an old
+        /// binary ignored its flags). Absent means it writes the report named
+        /// by its `--report-path` argument and, behind
+        /// `--expected-listener-set`, that report's `expected_set.json`
+        /// sibling — the contract the real siblings keep.
+        pub validator_written_reports: BTreeMap<String, Vec<PathBuf>>,
         /// Check values by report path, in the order the scenario asks.
         pub report_checks: BTreeMap<PathBuf, Vec<String>>,
         /// Report `status` by path; absent = `"pass"`.
@@ -733,6 +784,33 @@ pub(crate) mod recording {
 
         fn record(&self, call: HostCall) {
             self.calls.lock().expect("recording host lock").push(call);
+        }
+
+        /// Put back the reports `bin` (re)creates by running with `args`. A
+        /// report the scenario never removed is untouched either way.
+        fn mark_written(&self, bin: &str, args: &[&str]) {
+            let written = match self.validator_written_reports.get(bin) {
+                Some(scripted) => scripted.clone(),
+                None => match args
+                    .iter()
+                    .position(|arg| *arg == "--report-path")
+                    .and_then(|at| args.get(at + 1))
+                {
+                    Some(report) => {
+                        let mut written = vec![PathBuf::from(*report)];
+                        if args.contains(&"--expected-listener-set") {
+                            written
+                                .push(PathBuf::from(*report).with_extension("expected_set.json"));
+                        }
+                        written
+                    }
+                    None => Vec::new(),
+                },
+            };
+            self.removed_reports
+                .lock()
+                .expect("recording host lock")
+                .retain(|path| !written.contains(path));
         }
     }
 
@@ -766,6 +844,7 @@ pub(crate) mod recording {
             if self.validator_errors.iter().any(|name| name == bin) {
                 return Err(format!("mock: cannot run validator {bin}"));
             }
+            self.mark_written(bin, args);
             Ok(*self.validator_results.get(bin).unwrap_or(&true))
         }
 
@@ -781,6 +860,26 @@ pub(crate) mod recording {
 
         fn report_exists(&self, report_path: &Path) -> bool {
             self.existing_reports.iter().any(|path| path == report_path)
+                && !self
+                    .removed_reports
+                    .lock()
+                    .expect("recording host lock")
+                    .iter()
+                    .any(|path| path == report_path)
+        }
+
+        fn remove_report(&self, report_path: &Path) -> Result<(), String> {
+            self.record(HostCall::RemoveReport {
+                report_path: report_path.to_path_buf(),
+            });
+            if self.report_remove_errors.iter().any(|p| p == report_path) {
+                return Err(format!("mock: cannot remove {}", report_path.display()));
+            }
+            self.removed_reports
+                .lock()
+                .expect("recording host lock")
+                .push(report_path.to_path_buf());
+            Ok(())
         }
 
         fn read_report_status(&self, report_path: &Path) -> Result<String, String> {
@@ -1036,5 +1135,276 @@ mod node_status_capture_tests {
         let captured = "error [generic_failure (1)]: daemon unreachable: inspect daemon socket failed (/run/rustynet/rustynetd.sock): Permission denied (os error 13)";
         assert!(baseline_status_is_fail_closed(captured));
         assert!(baseline_status_is_fail_closed(""));
+    }
+}
+
+#[cfg(test)]
+mod stale_report_removal_tests {
+    use super::{
+        GenerateCrossNetworkRemoteExitReportConfig, LocalScenarioHost, ScenarioHost,
+        WriteCrossNetworkSoakMonitorSummaryConfig,
+    };
+    use std::path::{Path, PathBuf};
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "rustynet-stale-report-{tag}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        dir
+    }
+
+    fn local() -> LocalScenarioHost {
+        LocalScenarioHost::new(std::env::temp_dir())
+    }
+
+    /// The point of the method: a leftover report is gone afterwards, and
+    /// ONLY that report — the directory's other evidence is not the host's
+    /// to touch.
+    #[test]
+    fn a_leftover_report_is_removed_and_nothing_else_is() {
+        let dir = temp_dir("leftover");
+        let stale = dir.join("report.json");
+        let neighbour = dir.join("trust_summary.txt");
+        std::fs::write(&stale, "{\"status\":\"pass\"}").expect("seed stale");
+        std::fs::write(&neighbour, "pinned").expect("seed neighbour");
+
+        ScenarioHost::remove_report(&local(), &stale).expect("stale report removed");
+
+        assert!(!stale.exists(), "the stale report must be gone");
+        assert_eq!(
+            std::fs::read_to_string(&neighbour).expect("neighbour"),
+            "pinned"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Nothing to remove is the state being asked for: an artifact directory
+    /// without the report (the ordinary first profile) must not fail a stage.
+    #[test]
+    fn a_report_that_is_already_gone_is_not_a_failure() {
+        let dir = temp_dir("absent");
+        let absent = dir.join("report.json");
+
+        ScenarioHost::remove_report(&local(), &absent).expect("absent is the goal, not an error");
+
+        assert!(!absent.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A directory where the report should be is not a report, and removing
+    /// a directory is not what was asked: the call refuses, the stage fails
+    /// closed on it, and the tree stays as it was.
+    #[test]
+    fn a_directory_in_the_way_is_refused_and_left_alone() {
+        let dir = temp_dir("directory");
+        let in_the_way = dir.join("report.json");
+        std::fs::create_dir(&in_the_way).expect("seed directory");
+        std::fs::write(in_the_way.join("keep"), "x").expect("seed content");
+
+        let err = ScenarioHost::remove_report(&local(), &in_the_way)
+            .expect_err("a directory is not a removable report");
+
+        assert!(err.contains(&in_the_way.display().to_string()), "{err}");
+        assert!(in_the_way.is_dir(), "the directory must still be there");
+        assert!(in_the_way.join("keep").is_file());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A parent that is a regular file can never hold the report, so the
+    /// path cannot be cleared: the host reports that instead of calling the
+    /// unremovable "already gone".
+    #[cfg(unix)]
+    #[test]
+    fn a_path_that_cannot_be_cleared_is_refused() {
+        let dir = temp_dir("notdir");
+        let file = dir.join("file");
+        std::fs::write(&file, "x").expect("seed file");
+        let under_it = file.join("report.json");
+
+        let err =
+            ScenarioHost::remove_report(&local(), &under_it).expect_err("ENOTDIR is not NotFound");
+
+        assert!(err.contains(&under_it.display().to_string()), "{err}");
+        assert_eq!(std::fs::read_to_string(&file).expect("file"), "x");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `report_exists` follows links, so a leftover symlink to a passing
+    /// report elsewhere reads as that report. The link goes; its target is
+    /// not the stage's to delete.
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_is_removed_as_a_link_and_its_target_is_kept() {
+        let dir = temp_dir("symlink");
+        let target = dir.join("elsewhere.json");
+        std::fs::write(&target, "{\"status\":\"pass\"}").expect("seed target");
+        let link = dir.join("report.json");
+        std::os::unix::fs::symlink(&target, &link).expect("seed symlink");
+        assert!(link.is_file(), "sanity: the link reads as the report");
+
+        ScenarioHost::remove_report(&local(), &link).expect("link removed");
+
+        assert!(
+            std::fs::symlink_metadata(&link).is_err(),
+            "the link must be gone"
+        );
+        assert!(target.is_file(), "the target is not ours to delete");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A host that cannot remove reports gets no default that pretends
+    /// otherwise: it refuses, so a scenario on such a host fails closed
+    /// instead of judging whatever report it finds.
+    #[test]
+    fn a_host_that_cannot_remove_reports_refuses_instead_of_leaving_them() {
+        struct NoRemoval;
+        impl ScenarioHost for NoRemoval {
+            fn run_required_test(&self, _: &str, _: &str, _: &Path) -> Result<bool, String> {
+                unreachable!()
+            }
+            fn run_validator_bin(&self, _: &str, _: &[&str]) -> Result<bool, String> {
+                unreachable!()
+            }
+            fn build_validator_bin(&self, _: &str) -> Result<(), String> {
+                unreachable!()
+            }
+            fn report_exists(&self, _: &Path) -> bool {
+                unreachable!()
+            }
+            fn read_report_status(&self, _: &Path) -> Result<String, String> {
+                unreachable!()
+            }
+            fn read_report_checks(&self, _: &Path, _: &[&str]) -> Result<Vec<String>, String> {
+                unreachable!()
+            }
+            fn write_artifact(&self, _: &Path, _: &str) -> Result<(), String> {
+                unreachable!()
+            }
+            fn write_report(
+                &self,
+                _: GenerateCrossNetworkRemoteExitReportConfig,
+            ) -> Result<(), String> {
+                unreachable!()
+            }
+            fn write_soak_monitor_summary(
+                &self,
+                _: WriteCrossNetworkSoakMonitorSummaryConfig,
+            ) -> Result<(), String> {
+                unreachable!()
+            }
+        }
+
+        let err = ScenarioHost::remove_report(&NoRemoval, Path::new("/reports/stale.json"))
+            .expect_err("the default cannot remove anything");
+
+        assert!(err.contains("cannot remove"), "{err}");
+        assert!(err.contains("/reports/stale.json"), "{err}");
+    }
+}
+
+#[cfg(test)]
+mod recording_host_report_lifecycle_tests {
+    use super::ScenarioHost;
+    use super::recording::RecordingHost;
+    use std::collections::BTreeMap;
+    use std::path::PathBuf;
+
+    fn primary_report() -> PathBuf {
+        PathBuf::from(
+            "/reports/stage/cross_network_traversal_adversarial_control_surface_report.json",
+        )
+    }
+
+    /// The mock must model what the stage relies on: a removed report is gone
+    /// until a validator run writes it; a run writes exactly its
+    /// `--report-path` report plus — only behind `--expected-listener-set` —
+    /// the expected-set sibling; a scripted empty list writes nothing.
+    #[test]
+    fn a_removed_report_exists_again_only_after_a_validator_run_that_writes_it() {
+        let primary = primary_report();
+        let expected = primary.with_extension("expected_set.json");
+        let host = RecordingHost {
+            existing_reports: vec![primary.clone(), expected.clone()],
+            ..RecordingHost::default()
+        };
+        assert!(host.report_exists(&primary) && host.report_exists(&expected));
+
+        ScenarioHost::remove_report(&host, &primary).expect("remove");
+        ScenarioHost::remove_report(&host, &expected).expect("remove");
+        assert!(!host.report_exists(&primary));
+        assert!(!host.report_exists(&expected));
+
+        // An old binary: honours --report-path, not the flag.
+        ScenarioHost::run_validator_bin(
+            &host,
+            "bin",
+            &["--report-path", primary.to_str().expect("utf-8 path")],
+        )
+        .expect("run");
+        assert!(host.report_exists(&primary), "the primary is written again");
+        assert!(
+            !host.report_exists(&expected),
+            "the expected-set report is not: the flag was not given"
+        );
+
+        // The same run WITH the flag writes the sibling as well.
+        ScenarioHost::remove_report(&host, &primary).expect("remove again");
+        ScenarioHost::run_validator_bin(
+            &host,
+            "bin",
+            &[
+                "--expected-listener-set",
+                "--report-path",
+                primary.to_str().expect("utf-8 path"),
+            ],
+        )
+        .expect("run");
+        assert!(host.report_exists(&primary) && host.report_exists(&expected));
+
+        // A validator scripted to have written nothing puts nothing back.
+        let silent = RecordingHost {
+            existing_reports: vec![primary.clone(), expected.clone()],
+            validator_written_reports: [("bin".to_owned(), Vec::new())]
+                .into_iter()
+                .collect::<BTreeMap<_, _>>(),
+            ..RecordingHost::default()
+        };
+        ScenarioHost::remove_report(&silent, &primary).expect("remove");
+        ScenarioHost::remove_report(&silent, &expected).expect("remove");
+        ScenarioHost::run_validator_bin(
+            &silent,
+            "bin",
+            &[
+                "--expected-listener-set",
+                "--report-path",
+                primary.to_str().expect("utf-8 path"),
+            ],
+        )
+        .expect("run");
+        assert!(!silent.report_exists(&primary));
+        assert!(!silent.report_exists(&expected));
+    }
+
+    /// A removal that fails changes nothing and says so, so the stage's
+    /// refusal on it is a refusal about a report that is still there.
+    #[test]
+    fn a_failed_removal_leaves_the_report_in_place_and_says_so() {
+        let primary = primary_report();
+        let host = RecordingHost {
+            existing_reports: vec![primary.clone()],
+            report_remove_errors: vec![primary.clone()],
+            ..RecordingHost::default()
+        };
+
+        let err = ScenarioHost::remove_report(&host, &primary).expect_err("scripted failure");
+
+        assert!(err.contains(&primary.display().to_string()), "{err}");
+        assert!(
+            host.report_exists(&primary),
+            "a report that could not be removed still exists"
+        );
     }
 }

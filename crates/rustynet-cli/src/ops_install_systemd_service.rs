@@ -21,7 +21,6 @@
 //! (`NodeRoleTaxonomyExtension_2026-06-11.md` §4).
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use rustynet_control::role_presets::ServiceKind;
 
@@ -265,7 +264,7 @@ fn run_systemctl(args: &[&str], dry_run: bool, steps: &mut Vec<String>) -> Resul
         steps.push(format!("would run: systemctl {}", args.join(" ")));
         return Ok(());
     }
-    let output = Command::new("systemctl")
+    let output = crate::root_exec::command("systemctl")?
         .args(args)
         .output()
         .map_err(|err| format!("systemctl exec failed: {err}"))?;

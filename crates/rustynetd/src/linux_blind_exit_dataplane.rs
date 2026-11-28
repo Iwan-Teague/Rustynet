@@ -14,8 +14,10 @@ use std::process::Command;
 
 pub const DEFAULT_BLIND_EXIT_TUNNEL_IFACE: &str = "rustynet0";
 pub const DEFAULT_BLIND_EXIT_MESH_CIDR: &str = "100.64.0.0/10";
-pub const DEFAULT_NFT_PATH: &str = "nft";
-const DEFAULT_IP_PATH: &str = "ip";
+/// RN-20 follow-up: the default is an absolute system path, never a bare
+/// `PATH`-resolved name. Overrides must still pass the full validation
+/// gauntlet at the spawn site (`capture_nft_ruleset`).
+pub const DEFAULT_NFT_PATH: &str = "/usr/sbin/nft";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LinuxBlindExitDataplaneOptions {
@@ -229,9 +231,46 @@ fn subcheck(name: &str, passed: bool, detail: String) -> LinuxBlindExitDataplane
     }
 }
 
+/// RN-20 follow-up (item 3): resolve the nft binary for the dataplane
+/// capture. The shipped default is one fixed path, which a usr-merge distro
+/// that keeps nft only under `/sbin` or `/usr/bin` never satisfies, so the
+/// default resolves through the enum's validated nft candidate table. An
+/// override is validated as the exact path given, never widened to the table.
+#[cfg(target_os = "linux")]
+fn resolve_dataplane_nft(nft_path: &str) -> Result<std::path::PathBuf, String> {
+    resolve_dataplane_nft_with(nft_path, || {
+        crate::privileged_helper::PrivilegedCommandProgram::Nft.resolve_binary()
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn resolve_dataplane_nft_with(
+    nft_path: &str,
+    resolve_default: impl FnOnce() -> Result<std::path::PathBuf, String>,
+) -> Result<std::path::PathBuf, String> {
+    if nft_path == DEFAULT_NFT_PATH {
+        return resolve_default();
+    }
+    crate::binary_validation::validate_privileged_program_binary(
+        std::path::Path::new(nft_path),
+        "nft",
+    )
+}
+
+// RN-20 follow-up: the spawn site is Linux-only (the caller already returns
+// an unobservable report on any other OS), so the validated resolver use is
+// gated to Linux and a not(linux) stub keeps every target compiling.
+#[cfg(target_os = "linux")]
 fn capture_nft_ruleset(nft_path: &str) -> Result<String, String> {
+    // RN-20 follow-up: `nft_path` used to be spawned raw (the shipped default
+    // was even the bare name `nft`, a `PATH` lookup an unprivileged user can
+    // shadow). Every path — the absolute default and any override — now runs
+    // the shared validation gauntlet before anything spawns, so a relative
+    // or tampered candidate fails closed here.
+    let resolved = resolve_dataplane_nft(nft_path)
+        .map_err(|err| format!("nft binary rejected for the dataplane check: {err}"))?;
     ensure_argv_token("nft path", nft_path)?;
-    let output = Command::new(nft_path)
+    let output = Command::new(&resolved)
         .args(["list", "ruleset"])
         .output()
         .map_err(|err| format!("execute `{nft_path} list ruleset` failed: {err}"))?;
@@ -248,14 +287,27 @@ fn capture_nft_ruleset(nft_path: &str) -> Result<String, String> {
         .map_err(|err| format!("`{nft_path} list ruleset` returned non-UTF-8 output: {err}"))
 }
 
+#[cfg(not(target_os = "linux"))]
+fn capture_nft_ruleset(_nft_path: &str) -> Result<String, String> {
+    Err("linux-blind-exit-dataplane-check requires a Linux host".to_owned())
+}
+
+#[cfg(target_os = "linux")]
 fn detect_default_egress_iface() -> Result<String, String> {
-    let output = Command::new(DEFAULT_IP_PATH)
+    // RN-20 follow-up: `ip` was spawned by bare name (a `PATH` lookup an
+    // unprivileged user can shadow); it now resolves through the shared
+    // validated candidate table.
+    let ip = crate::privileged_helper::PrivilegedCommandProgram::Ip
+        .resolve_binary()
+        .map_err(|err| format!("resolve ip for the blind-exit dataplane check failed: {err}"))?;
+    let output = Command::new(&ip)
         .args(["-o", "-4", "route", "show", "default"])
         .output()
         .map_err(|err| format!("detect default egress interface failed: {err}"))?;
     if !output.status.success() {
         return Err(format!(
-            "`{DEFAULT_IP_PATH} -o -4 route show default` failed with status {}",
+            "`{} -o -4 route show default` failed with status {}",
+            ip.display(),
             output.status
         ));
     }
@@ -264,6 +316,14 @@ fn detect_default_egress_iface() -> Result<String, String> {
     parse_default_route_iface(stdout.as_str())
 }
 
+#[cfg(not(target_os = "linux"))]
+fn detect_default_egress_iface() -> Result<String, String> {
+    Err("linux-blind-exit-dataplane-check requires a Linux host".to_owned())
+}
+
+/// Linux-only parser for `ip -o -4 route show default` output (the spawn
+/// above is Linux-only; the stub keeps non-Linux targets compiling).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn parse_default_route_iface(output: &str) -> Result<String, String> {
     for line in output.lines() {
         let mut parts = line.split_whitespace();
@@ -299,6 +359,322 @@ fn sha256_hex(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // RN-20 follow-up (qwen4 review MEDIUM-1): this module shipped bare-name
+    // defaults (`nft_path: "nft"`, and `ip` spawned by bare name), invisible
+    // to bare-literal greps because the names lived in constants and
+    // variables. The production half must resolve/validate every spawn.
+    #[test]
+    fn dataplane_spawns_only_validated_absolute_binaries() {
+        let source = include_str!("linux_blind_exit_dataplane.rs");
+        let production = source
+            .split("#[cfg(test)]\nmod tests {")
+            .next()
+            .unwrap_or_default();
+        assert!(
+            DEFAULT_NFT_PATH.starts_with('/'),
+            "the shipped nft default must be an absolute path, got {DEFAULT_NFT_PATH}"
+        );
+        let bare_nft = ["Command::new(", "\"nft\")"].concat();
+        let bare_ip = ["Command::new(", "\"ip\")"].concat();
+        assert!(
+            !production.contains(bare_nft.as_str()),
+            "the dataplane check must never spawn a PATH-resolved nft"
+        );
+        assert!(
+            !production.contains(bare_ip.as_str()),
+            "the dataplane check must never spawn a PATH-resolved ip"
+        );
+        assert!(
+            !production.contains("Command::new(nft_path)"),
+            "a raw nft_path must never reach a spawn; it must pass the \
+             validation gauntlet first"
+        );
+        assert_eq!(
+            production.matches("Command::new(&resolved)").count(),
+            1,
+            "nft must spawn the validated resolved variable exactly once"
+        );
+        assert_eq!(
+            production.matches("Command::new(&ip)").count(),
+            1,
+            "ip must spawn the validated resolved variable exactly once"
+        );
+        assert!(
+            production.contains("validate_privileged_program_binary"),
+            "nft_path overrides must pass the shared validation gauntlet"
+        );
+        // X53(b) lesson: the resolver feeding the spawn must be the RIGHT
+        // one — a cross-wired Nft resolver would still leave every count
+        // above green because the spawn variable keeps its name. Compare on
+        // whitespace-stripped text so line wrapping cannot hide a match.
+        let compact: String = production
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .flat_map(str::split_whitespace)
+            .collect();
+        let ip_resolve = ["PrivilegedCommandProgram::Ip", ".resolve_binary()"].concat();
+        assert!(
+            compact.contains(ip_resolve.as_str()),
+            "the egress probe must resolve ip through the validated Ip candidate table"
+        );
+        // RN-20 follow-up (item 3): the shipped default is one fixed path, so
+        // it now resolves through the enum's nft candidate table (usr-merge
+        // fallback); an override is still validated as the exact path given.
+        let nft_resolve = ["PrivilegedCommandProgram::Nft", ".resolve_binary()"].concat();
+        assert!(
+            compact.contains(nft_resolve.as_str()),
+            "the default nft path must resolve through the validated Nft candidate table"
+        );
+        let default_only = "if nft_path == DEFAULT_NFT_PATH {".replace(' ', "");
+        assert!(
+            compact.contains(default_only.as_str()),
+            "only the shipped default may use the candidate table; an override \
+             is validated as the exact path given"
+        );
+        assert_eq!(
+            production.matches("Command::new(").count(),
+            2,
+            "the dataplane production half spawns exactly nft and ip"
+        );
+    }
+
+    // RN-20 follow-up (item 3): the default nft path goes through the enum's
+    // candidate table, so a table resolver's answer (or refusal) is the
+    // dataplane's answer — the fixed default path is never used as a fallback.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn default_nft_path_takes_the_candidate_table_answer_verbatim() {
+        let system_sh = std::fs::canonicalize("/bin/sh").expect("/bin/sh exists");
+        assert_eq!(
+            resolve_dataplane_nft_with(DEFAULT_NFT_PATH, || Ok(system_sh.clone())),
+            Ok(system_sh.clone()),
+            "the shipped default must resolve through the candidate table"
+        );
+        assert_eq!(
+            resolve_dataplane_nft_with(DEFAULT_NFT_PATH, || {
+                Err("nft table exhausted".to_owned())
+            }),
+            Err("nft table exhausted".to_owned()),
+            "a table refusal must propagate; the fixed default is no fallback"
+        );
+    }
+
+    // RN-20 follow-up (item 3): an override is validated as the exact path
+    // given. It never borrows the candidate table's answer, and the table is
+    // never consulted for it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn nft_path_override_is_validated_as_given_and_never_widened() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let system_sh = std::fs::canonicalize("/bin/sh").expect("/bin/sh exists");
+        assert_eq!(
+            resolve_dataplane_nft_with("/bin/sh", || {
+                Err("the candidate table must not be consulted for an override".to_owned())
+            }),
+            Ok(system_sh.clone()),
+            "an override names the binary; it is not widened to the table"
+        );
+        for relative in ["./nft", "nft", "", "../usr/sbin/nft"] {
+            let err = resolve_dataplane_nft_with(relative, || Ok(system_sh.clone()))
+                .expect_err("a relative override must be refused");
+            assert!(
+                err.contains("must be absolute"),
+                "relative override {relative:?} must hit the absolute-path rule, got: {err}"
+            );
+        }
+        // A runner-planted executable offered as the override. The owner rule
+        // is decided from the REAL uid of the created file: owned by a
+        // non-root runner it must be refused as non-root-owned. A root-owned
+        // fixture is legitimately valid for root (the file is clean), so
+        // there the only possible refusal is the ancestor rule; accept
+        // either and assert the reason when it does refuse.
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system clock after the unix epoch")
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "rustynet-dataplane-nft-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("scratch dir");
+        let planted = dir.join("nft");
+        std::fs::copy("/bin/sh", &planted).expect("plant a copy of /bin/sh");
+        std::fs::set_permissions(&planted, std::fs::Permissions::from_mode(0o755))
+            .expect("make the planted copy executable");
+        let override_path = planted.to_str().expect("utf-8 scratch path");
+        let result = resolve_dataplane_nft_with(override_path, || Ok(system_sh.clone()));
+        // A planted override WITHOUT an exec bit must be refused by the
+        // exec-bit rule on EVERY runner, root included (that rule fires before
+        // the owner and ancestor rules). This is the assertion a validator
+        // stub that answers Ok cannot pass, whatever uid the runner has.
+        let dormant = dir.join("nft-without-exec-bit");
+        std::fs::copy("/bin/sh", &dormant).expect("plant a non-executable copy of /bin/sh");
+        std::fs::set_permissions(&dormant, std::fs::Permissions::from_mode(0o600))
+            .expect("make the planted copy non-executable");
+        let dormant_path = dormant.to_str().expect("utf-8 scratch path");
+        let dormant_err = resolve_dataplane_nft_with(dormant_path, || Ok(system_sh.clone()))
+            .expect_err("an override without an exec bit must be refused on every runner");
+        assert!(
+            dormant_err.contains("not executable"),
+            "the exec-bit rule must refuse a non-executable override, got: {dormant_err}"
+        );
+        assert!(
+            !dormant_err.contains("root-owned") && !dormant_err.contains("ancestor"),
+            "the exec-bit rule fires before the owner and ancestor rules, got: {dormant_err}"
+        );
+        let uid = std::fs::metadata(&planted).expect("planted metadata").uid();
+        // The fixture is spent: remove it on EVERY path below, the root
+        // branch's early return included, so repeated runs never leave
+        // planted executables behind under TMPDIR (review finding F2).
+        std::fs::remove_dir_all(&dir).expect("scratch dir removed");
+        if uid == 0 {
+            if let Err(err) = result {
+                assert!(
+                    err.contains("ancestor"),
+                    "a root-owned clean fixture may only be refused by the ancestor rule, got: {err}"
+                );
+            }
+            return;
+        }
+        let err = result.expect_err("a non-root-owned override must be refused");
+        assert!(
+            err.contains("must be root-owned"),
+            "a non-root-owned override must be refused by the owner rule, got: {err}"
+        );
+    }
+
+    // RN-20 follow-up (item 3): with the real resolver, the default resolves
+    // to exactly what the shared nft table resolves to.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn default_nft_path_resolves_exactly_like_the_shared_nft_table() {
+        let via_enum = crate::privileged_helper::PrivilegedCommandProgram::Nft.resolve_binary();
+        if let Err(err) = via_enum.as_ref() {
+            eprintln!("skipping: no validated system nft on this host: {err}");
+            return;
+        }
+        assert_eq!(
+            resolve_dataplane_nft(DEFAULT_NFT_PATH),
+            via_enum,
+            "the shipped default must resolve exactly like the shared nft table"
+        );
+    }
+
+    // RN-20 follow-up (item 3): end to end, the capture spawns the binary
+    // the shared table resolved (differential against a direct spawn of it).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn dataplane_nft_capture_runs_the_resolved_system_nft() {
+        let nft = crate::privileged_helper::PrivilegedCommandProgram::Nft.resolve_binary();
+        let nft = match nft {
+            Ok(nft) => nft,
+            Err(err) => {
+                eprintln!("skipping: no validated system nft on this host: {err}");
+                return;
+            }
+        };
+        let direct = Command::new(&nft)
+            .args(["list", "ruleset"])
+            .output()
+            .expect("spawn the resolved nft");
+        let stdout = String::from_utf8(direct.stdout.clone()).expect("nft stdout is utf-8");
+        let captured = capture_nft_ruleset(DEFAULT_NFT_PATH);
+        if direct.status.success() {
+            assert_eq!(
+                captured,
+                Ok(stdout),
+                "the capture must return the resolved nft's output"
+            );
+        } else {
+            let err = captured.expect_err("a failing nft must fail the capture");
+            assert!(
+                err.contains("list ruleset` failed"),
+                "the capture must report the resolved nft's failure, got: {err}"
+            );
+        }
+    }
+
+    // RN-20 follow-up (item 5): the capture must report the VALIDATOR's
+    // refusal, on every runner. A relative override is refused by the
+    // absolute-path rule, and a planted override without an exec bit by the
+    // exec-bit rule, both before any spawn; neither refusal may be replaced
+    // by a fallback to the configured path.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn dataplane_capture_reports_the_validator_refusal_for_an_override() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let relative = capture_nft_ruleset("./nft")
+            .expect_err("a relative override must be refused before any spawn");
+        assert!(
+            relative.starts_with(
+                "nft binary rejected for the dataplane check: nft binary path must be absolute"
+            ),
+            "a relative override must hit the absolute-path rule, got: {relative}"
+        );
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system clock after the unix epoch")
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "rustynet-dataplane-dormant-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("scratch dir");
+        let dormant = dir.join("nft");
+        std::fs::copy("/bin/sh", &dormant).expect("plant a non-executable copy of /bin/sh");
+        std::fs::set_permissions(&dormant, std::fs::Permissions::from_mode(0o600))
+            .expect("make the planted copy non-executable");
+        let dormant_path = dormant.to_str().expect("utf-8 scratch path").to_owned();
+        let captured = capture_nft_ruleset(dormant_path.as_str());
+        std::fs::remove_dir_all(&dir).expect("scratch dir removed");
+        let err =
+            captured.expect_err("an override without an exec bit must be refused before any spawn");
+        assert!(
+            err.starts_with("nft binary rejected for the dataplane check: ")
+                && err.contains("not executable"),
+            "the capture must report the validator's exec-bit refusal, got: {err}"
+        );
+    }
+
+    /// RN-20 follow-up (item 5): source pin. No production statement of this
+    /// file may turn a resolver answer into a fallback path, and the only
+    /// absolute system path in production code is the reviewed default.
+    #[test]
+    fn dataplane_never_maps_a_resolver_answer_to_a_fallback_path() {
+        let production = include_str!("linux_blind_exit_dataplane.rs")
+            .split("#[cfg(test)]\nmod tests {")
+            .next()
+            .unwrap_or_default();
+        let code: Vec<&str> = production
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .collect();
+        for fallback in [".or_else(", "PathBuf::from("] {
+            assert!(
+                !code.iter().any(|line| line.contains(fallback)),
+                "the production half must not contain the fallback construct {fallback:?}"
+            );
+        }
+        let usr_bin: Vec<&str> = code
+            .iter()
+            .copied()
+            .filter(|line| line.contains("/usr/bin/"))
+            .collect();
+        assert!(
+            usr_bin.is_empty(),
+            "no /usr/bin path belongs in the dataplane production code: {usr_bin:?}"
+        );
+        for line in code.iter().filter(|line| line.contains("/sbin/")) {
+            assert!(
+                line.contains("DEFAULT_NFT_PATH"),
+                "the only /sbin path in the dataplane production code is the reviewed default: {line}"
+            );
+        }
+    }
 
     fn cfg() -> LinuxBlindExitConfig {
         LinuxBlindExitConfig::new("rustynet0", "enp0s1", "100.64.0.0/10").unwrap()

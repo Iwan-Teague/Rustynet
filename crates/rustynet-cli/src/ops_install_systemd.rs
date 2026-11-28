@@ -1073,10 +1073,7 @@ pub(crate) fn execute_ops_install_systemd() -> Result<String, String> {
         ),
         ("RUSTYNET_BACKEND".to_owned(), backend_mode),
         ("RUSTYNET_WG_INTERFACE".to_owned(), wireguard_interface),
-        (
-            "RUSTYNET_WG_LISTEN_PORT".to_owned(),
-            wireguard_listen_port_raw,
-        ),
+        wireguard_listen_port_env_entry(wireguard_listen_port),
         (
             "RUSTYNET_WG_PRIVATE_KEY".to_owned(),
             display_path(wireguard_private_key_path.as_path()),
@@ -1734,6 +1731,13 @@ fn parse_dns_resolver_bind_addr_install(value: &str) -> Result<SocketAddr, Strin
     Ok(addr)
 }
 
+/// D3: the env entry always holds the CANONICAL decimal of the parsed port,
+/// so a raw `051820` or `+51820` spelling is normalised before it is written
+/// (the CS4 pin reader refuses non-canonical spellings).
+fn wireguard_listen_port_env_entry(port: u16) -> (String, String) {
+    ("RUSTYNET_WG_LISTEN_PORT".to_owned(), port.to_string())
+}
+
 fn parse_wireguard_port(value: &str) -> Result<u16, String> {
     let port = value
         .parse::<u16>()
@@ -1741,6 +1745,28 @@ fn parse_wireguard_port(value: &str) -> Result<u16, String> {
     if port == 0 {
         return Err(format!(
             "invalid wireguard listen port: {value} (expected 1-65535)"
+        ));
+    }
+    // R-1 (owner): the gossip and anchor bundle-pull ports are reserved for
+    // those listeners. Refuse the PARSED number (051821/+51821 parse to
+    // 51821), before anything is written: the call site runs ahead of the
+    // env-file write, so a refused port aborts the install (fail closed).
+    if port == rustynetd::gossip_transport::RUSTYNET_GOSSIP_PORT {
+        return Err(format!(
+            "invalid wireguard listen port: {value} (port {port} is reserved for the gossip transport; choose another port)"
+        ));
+    }
+    let anchor_pull_port = rustynetd::daemon::DEFAULT_ANCHOR_BUNDLE_PULL_ADDR
+        .rsplit_once(':')
+        .and_then(|(_, port_text)| port_text.parse::<u16>().ok());
+    let Some(anchor_pull_port) = anchor_pull_port else {
+        return Err(format!(
+            "invalid wireguard listen port: {value} (cannot parse the port of rustynetd::daemon::DEFAULT_ANCHOR_BUNDLE_PULL_ADDR; refusing every port)"
+        ));
+    };
+    if port == anchor_pull_port {
+        return Err(format!(
+            "invalid wireguard listen port: {value} (port {port} is reserved for the anchor bundle pull listener; choose another port)"
         ));
     }
     Ok(port)
@@ -2882,7 +2908,7 @@ fn write_atomic_text_file(
 }
 
 fn run_command_capture(command: &str, args: &[&str]) -> Result<String, String> {
-    let output = Command::new(command)
+    let output = crate::root_exec::command(command)?
         .args(args)
         .output()
         .map_err(|err| format!("execute {} failed: {err}", format_command(command, args)))?;
@@ -2920,6 +2946,11 @@ fn run_command_capture_with_env(
     // `secure_path` from /etc/sudoers, which on the RHEL family omits
     // /usr/local/bin — so a bare spawn fails there and only there. See
     // `ops_e2e::resolve_self_program`.
+    if command != crate::ops_e2e::RUSTYNET_SELF {
+        return Err(format!(
+            "spawn with an environment is reserved for the rustynet self re-exec, got: {command}"
+        ));
+    }
     let resolved = crate::ops_e2e::resolve_self_program(command)?;
     let mut command_builder = Command::new(resolved.as_str());
     command_builder.args(args);
@@ -3030,7 +3061,7 @@ fn wait_for_unix_socket(path: &Path, attempts: usize, sleep_ms: u64) -> Result<(
 fn wait_for_unit_active(unit: &str, attempts: usize, sleep_ms: u64) -> Result<(), String> {
     let mut last_state = String::new();
     for attempt in 1..=attempts {
-        let output = Command::new("systemctl")
+        let output = crate::root_exec::command("systemctl")?
             .args(["is-active", unit])
             .output()
             .map_err(|err| format!("execute systemctl is-active {unit} failed: {err}"))?;
@@ -3076,7 +3107,7 @@ fn ensure_managed_dns_control_plane_ready() -> Result<(), String> {
 }
 
 fn run_command_stream(command: &str, args: &[&str]) -> Result<(), String> {
-    let status = Command::new(command)
+    let status = crate::root_exec::command(command)?
         .args(args)
         .status()
         .map_err(|err| format!("execute {} failed: {err}", format_command(command, args)))?;
@@ -3100,7 +3131,7 @@ fn run_systemctl_status_with_retry(
     let mut last_state = "unknown".to_owned();
     let mut last_exit = "unknown".to_owned();
     for attempt in 1..=attempts {
-        let output = Command::new("systemctl")
+        let output = crate::root_exec::command("systemctl")?
             .args(status_args)
             .output()
             .map_err(|err| format!("execute {command_text} failed: {err}"))?;
@@ -3129,7 +3160,7 @@ fn run_systemctl_status_with_retry(
 }
 
 fn systemctl_unit_active_state(unit: &str) -> Result<String, String> {
-    let output = Command::new("systemctl")
+    let output = crate::root_exec::command("systemctl")?
         .args(["is-active", unit])
         .output()
         .map_err(|err| format!("execute systemctl is-active {unit} failed: {err}"))?;
@@ -3145,7 +3176,7 @@ fn systemctl_unit_active_state(unit: &str) -> Result<String, String> {
 }
 
 fn systemctl_unit_enabled_state(unit: &str) -> Result<String, String> {
-    let output = Command::new("systemctl")
+    let output = crate::root_exec::command("systemctl")?
         .args(["is-enabled", unit])
         .output()
         .map_err(|err| format!("execute systemctl is-enabled {unit} failed: {err}"))?;
@@ -3280,6 +3311,39 @@ mod tests {
         LabTransitAttestation, derive_endpoint_egress_with, read_lab_transit_attestation_at,
         resolve_egress_interface_with, resolve_endpoint_derived_egress,
     };
+
+    #[test]
+    fn with_env_spawn_refuses_non_self_programs() {
+        // Mutation caught: the self-re-exec guard removed (a bare program
+        // would be spawned with an environment).
+        let err = super::run_command_capture_with_env("systemctl", &["--version"], &[])
+            .expect_err("a non-self program must be refused before any spawn");
+        assert!(
+            err.contains("reserved for the rustynet self re-exec"),
+            "{err}"
+        );
+        let err = super::run_command_checked_with_env("ip", &[], &[])
+            .expect_err("a non-self program must be refused before any spawn");
+        assert!(
+            err.contains("reserved for the rustynet self re-exec"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn command_helpers_refuse_unreviewed_programs_before_spawning() {
+        // Mutation caught: a helper reverted to Command::new(command) ("sh"
+        // would run and return Ok instead of being refused before any spawn).
+        let err = super::run_command_capture("not-in-table", &[])
+            .expect_err("an unreviewed program must be refused before any spawn");
+        assert!(err.contains("not in the reviewed table"), "{err}");
+        let err = super::run_command_stream("sh", &[])
+            .expect_err("an unreviewed program must be refused before any spawn");
+        assert!(err.contains("not in the reviewed table"), "{err}");
+        let err = super::run_command_checked("rm", &[])
+            .expect_err("an unreviewed program must be refused before any spawn");
+        assert!(err.contains("not in the reviewed table"), "{err}");
+    }
 
     /// The provenance marker is the ONLY thing that distinguishes a pin this
     /// installer derived from one an operator set. Every value other than the
@@ -4794,6 +4858,172 @@ mod tests {
         )
         .expect_err("invalid exit node id should fail");
         assert!(err.contains("RUSTYNET_ASSIGNMENT_EXIT_NODE_ID"));
+    }
+}
+
+#[cfg(test)]
+mod wg_listen_port_pin_tests {
+    use super::*;
+
+    #[test]
+    fn canonical_env_entry_value() {
+        // Mutation caught: writing the raw spelling (051820/+51820) into the
+        // env file, which the strict CS4 pin reader would then refuse.
+        for raw in ["51820", "051820", "+51820"] {
+            let port = parse_wireguard_port(raw).expect("default port shape");
+            let entry = wireguard_listen_port_env_entry(port);
+            assert_eq!(entry.0, "RUSTYNET_WG_LISTEN_PORT");
+            assert_eq!(entry.1, "51820");
+        }
+    }
+
+    #[test]
+    fn reserved_ports_are_refused() {
+        // I1 (R-1). Mutation caught: refusal on the raw text (leading-zero
+        // bypass), only one port refused, off-by-one range, refusal that
+        // also kills the default 51820.
+        for raw in ["51821", "051821", "+51821"] {
+            let err = parse_wireguard_port(raw).expect_err("gossip port must be refused");
+            assert!(
+                err.contains("reserved for the gossip transport"),
+                "{raw}: {err}"
+            );
+        }
+        for raw in ["51822", "051822", "+51822"] {
+            let err = parse_wireguard_port(raw).expect_err("anchor pull port must be refused");
+            assert!(
+                err.contains("reserved for the anchor bundle pull listener"),
+                "{raw}: {err}"
+            );
+        }
+        for (raw, want) in [
+            ("51819", 51819u16),
+            ("51820", 51820),
+            ("51823", 51823),
+            ("1", 1),
+            ("65535", 65535),
+        ] {
+            assert_eq!(parse_wireguard_port(raw), Ok(want), "{raw}");
+        }
+        for raw in ["0", "65536", "", "abc"] {
+            let err = parse_wireguard_port(raw).expect_err("old range check must stay");
+            assert!(err.contains("expected 1-65535"), "{raw}: {err}");
+        }
+    }
+
+    #[test]
+    fn reserved_ports_come_from_the_daemon_constants() {
+        // I2. Mutation caught: a hard-coded copy that drifts from the daemon.
+        let gossip = rustynetd::gossip_transport::RUSTYNET_GOSSIP_PORT;
+        assert!(parse_wireguard_port(&gossip.to_string()).is_err());
+        let anchor_text = rustynetd::daemon::DEFAULT_ANCHOR_BUNDLE_PULL_ADDR;
+        let anchor_port: u16 = anchor_text
+            .rsplit_once(':')
+            .expect("anchor addr holds a port")
+            .1
+            .parse()
+            .expect("anchor port is a u16");
+        assert_eq!(anchor_port, 51822);
+        let err = parse_wireguard_port(&anchor_port.to_string())
+            .expect_err("anchor pull port must be refused");
+        assert!(
+            err.contains("reserved for the anchor bundle pull listener"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "vm-lab")]
+    fn module_mirrors_match_the_daemon() {
+        // I3. Mutation caught: the checker's mirrors and the installer's
+        // refusal drifting apart.
+        assert_eq!(
+            crate::ops_control_surface_expected_set::GOSSIP_PORT,
+            rustynetd::gossip_transport::RUSTYNET_GOSSIP_PORT
+        );
+        assert_eq!(
+            crate::ops_control_surface_expected_set::ANCHOR_PULL_ADDR,
+            rustynetd::daemon::DEFAULT_ANCHOR_BUNDLE_PULL_ADDR
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "vm-lab")]
+    fn installer_and_checker_agree_on_the_pin() {
+        // D6(d) drift test: the installer's file path and key mirror the
+        // checker's consts, and the checker's reader accepts the canonical
+        // entry the installer writes.
+        assert_eq!(
+            ENV_DST,
+            crate::ops_control_surface_expected_set::DAEMON_ENV_FILE_PATH
+        );
+        let entry = wireguard_listen_port_env_entry(51820);
+        assert_eq!(
+            entry.0,
+            crate::ops_control_surface_expected_set::WG_LISTEN_PORT_ENV_KEY
+        );
+        for port in [1u16, 51820, 65535] {
+            let entry = wireguard_listen_port_env_entry(port);
+            assert_eq!(
+                crate::ops_control_surface_expected_set::parse_wg_listen_port_pin(&format!(
+                    "{}={}\n",
+                    entry.0, entry.1
+                )),
+                Ok(port)
+            );
+        }
+    }
+
+    #[test]
+    fn install_systemd_source_pins_canonical_wg_port_env_entry() {
+        // Mutation caught: the entry call site reverted to writing the raw
+        // port string next to the key instead of the canonicalising helper.
+        let source = include_str!("ops_install_systemd.rs");
+        // Fragments assembled with concat! so this assertion's own source text
+        // never satisfies contains(): the pin reflects production only.
+        let entry_call = concat!(
+            "wireguard_listen_port_env_entry(",
+            "wireguard_listen_port),"
+        );
+        assert!(
+            source.contains(entry_call),
+            "the env entry call site must use wireguard_listen_port_env_entry(wireguard_listen_port)"
+        );
+        let raw_entry = concat!(
+            "\"RUSTYNET_WG_LISTEN_PORT\".to_owned(), ",
+            "wireguard_listen_port_raw"
+        );
+        assert!(
+            !source.contains(raw_entry),
+            "the env entry must not write the raw port string next to the key"
+        );
+    }
+
+    #[test]
+    fn install_systemd_source_pins_env_dst_root_owned_world_readable() {
+        // Mutation caught: the ENV_DST file mode loosened to group/other
+        // writable (0o666/0o664/0o660) instead of root-owned world-readable.
+        let source = include_str!("ops_install_systemd.rs");
+        let call_name = concat!("write_atomic_text_file", "(");
+        let env_dst_arg = concat!("Path::new(", "ENV_DST)");
+        let mut found = false;
+        for segment in source.split(call_name) {
+            if segment.trim_start().starts_with(env_dst_arg) {
+                found = true;
+                let call_text = segment.split(")?;").next().unwrap_or("");
+                assert!(
+                    call_text.contains("0o644"),
+                    "ENV_DST must be written root-owned world-readable (0o644)"
+                );
+                for bad in ["0o666", "0o664", "0o660"] {
+                    assert!(
+                        !call_text.contains(bad),
+                        "ENV_DST write must not use mode {bad}"
+                    );
+                }
+            }
+        }
+        assert!(found, "the ENV_DST write_atomic_text_file call must exist");
     }
 }
 

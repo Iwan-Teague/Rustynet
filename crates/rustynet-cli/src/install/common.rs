@@ -23,7 +23,7 @@ pub(super) const RUSTYNET: &str = "/usr/local/bin/rustynet";
 /// `/usr/bin` — to an attacker-planted binary that then runs as root. Pinning
 /// PATH to the system directories (dscl/codesign/security/chown/chmod/systemctl/
 /// systemd-creds/apt-get/dnf/hostname all live here) closes that hijack.
-pub(super) const TRUSTED_PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
+pub(super) const TRUSTED_PATH: &str = crate::root_exec::TRUSTED_PATH;
 
 /// A [`Command`] for `program` with the sanitized [`TRUSTED_PATH`], so a
 /// bare-name helper cannot be hijacked through an inherited PATH. Every external
@@ -298,5 +298,38 @@ mod tests {
         };
         let msg = deliver_trust_anchor(&a).unwrap();
         assert!(msg.contains("await enrollment"), "{msg}");
+    }
+
+    #[test]
+    fn command_pins_path() {
+        // Mutation caught: PATH inherited from the caller instead of pinned,
+        // or the const drifting from root_exec's single source of truth.
+        let c = command("x");
+        let pinned = c
+            .get_envs()
+            .find(|(key, _)| *key == std::ffi::OsStr::new("PATH"))
+            .and_then(|(_, value)| value);
+        assert_eq!(
+            pinned,
+            Some(std::ffi::OsStr::new(TRUSTED_PATH)),
+            "command() must pin PATH"
+        );
+        assert_eq!(TRUSTED_PATH, crate::root_exec::TRUSTED_PATH);
+    }
+
+    #[test]
+    fn command_clean_runs_with_only_the_pinned_path() {
+        // Mutation caught: PATH not pinned, or the environment not cleared
+        // (any inherited variable would print an extra line).
+        if !Path::new("/usr/bin/env").is_file() {
+            eprintln!("skipping: /usr/bin/env is absent on this host");
+            return;
+        }
+        let output = command_clean("/usr/bin/env")
+            .output()
+            .expect("/usr/bin/env should spawn");
+        assert!(output.status.success());
+        let text = String::from_utf8(output.stdout).expect("env output should be utf8");
+        assert_eq!(text, format!("PATH={TRUSTED_PATH}\n"));
     }
 }

@@ -45,3 +45,13 @@ pub use windows_command::{
 #[cfg(test)]
 #[path = "../../rustynetd/src/witness_listing.rs"]
 mod witness_listing;
+
+// RN-20: the daemon's binary-validation gauntlet (absolute canonical path,
+// regular file, executable, no group/other write bit, root-owned, root-owned
+// ancestor chain on Linux), included verbatim via #[path] so this crate's
+// production `Command::new` sites enforce the identical policy instead of
+// spawning `PATH`-resolved names. Windows has no resolver and fails closed
+// at the call sites.
+#[cfg(unix)]
+#[path = "../../rustynetd/src/binary_validation.rs"]
+mod binary_validation;

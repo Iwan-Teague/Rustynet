@@ -1956,6 +1956,15 @@ pub struct VmLabOrchestrateLiveLabConfig {
     /// commit, see `host_cross_build::validate_prebuilt_dir`); aliases NOT
     /// listed still build on the guest. Empty (the default) changes nothing.
     pub prebuilt_node_binaries: Vec<(String, PathBuf)>,
+    /// `--prebuilt-node-binaries-aarch64 <alias>=<dir>` (repeatable): the
+    /// aarch64 counterpart of `prebuilt_node_binaries` — each dir must hold
+    /// aarch64 Linux ELF binaries (e_machine 0xB7, loader
+    /// /lib/ld-linux-aarch64.so.1) and be listed for an aarch64 Linux `--node`
+    /// alias (the node's probed `uname -m` must agree). Every check the x86_64
+    /// list passes applies unchanged; an alias may appear in at most ONE of
+    /// the two lists (each node ships exactly one architecture). Empty (the
+    /// default) changes nothing.
+    pub prebuilt_node_binaries_aarch64: Vec<(String, PathBuf)>,
     /// `--prebuilt-glibc-floor <ver>`: glibc ceiling for the prebuilt
     /// binaries; `None` means `host_cross_build::DEFAULT_PREBUILT_GLIBC_FLOOR`.
     pub prebuilt_glibc_floor: Option<String>,
@@ -57219,6 +57228,7 @@ EF63D4C9-0E3D-4155-95C2-E758316CC8BA stopping debian-headless-3
             linux_backend: None,
             lab_throwaway_release_manifest: false,
             prebuilt_node_binaries: Vec::new(),
+            prebuilt_node_binaries_aarch64: Vec::new(),
             prebuilt_glibc_floor: None,
             skip_stages: Vec::new(),
         }

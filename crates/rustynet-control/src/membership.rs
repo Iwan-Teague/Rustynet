@@ -2030,6 +2030,7 @@ pub fn persist_membership_watermark(
     path: &Path,
     watermark: &MembershipWatermark,
 ) -> Result<(), String> {
+    let mut attempt = crate::durable_rewrite::Attempt::begin(path);
     if let Some(parent) = path.parent() {
         prepare_membership_parent_dir(parent).map_err(|err| err.to_string())?;
     }
@@ -2037,6 +2038,9 @@ pub fn persist_membership_watermark(
         "version=1\nepoch={}\nstate_root={}\n",
         watermark.epoch, watermark.state_root
     );
+    if attempt.unchanged(payload.as_bytes()) {
+        return Ok(());
+    }
     let temp_path = path.with_extension(format!(
         "tmp.{}.{}",
         std::process::id(),
@@ -2057,7 +2061,8 @@ pub fn persist_membership_watermark(
         let _ = fs::remove_file(&temp_path);
         return Err(err.to_string());
     }
-    if let Err(err) = temp.sync_all() {
+    if let Err(err) = crate::durable_rewrite::sync(&temp, crate::durable_rewrite::SyncOf::TempFile)
+    {
         let _ = fs::remove_file(&temp_path);
         return Err(err.to_string());
     }
@@ -2068,8 +2073,10 @@ pub fn persist_membership_watermark(
     #[cfg(unix)]
     if let Some(parent) = path.parent() {
         let parent_dir = fs::File::open(parent).map_err(|err| err.to_string())?;
-        parent_dir.sync_all().map_err(|err| err.to_string())?;
+        crate::durable_rewrite::sync(&parent_dir, crate::durable_rewrite::SyncOf::ParentDir)
+            .map_err(|err| err.to_string())?;
     }
+    attempt.durable(payload.as_bytes());
     Ok(())
 }
 
@@ -8445,6 +8452,178 @@ mod tests {
         assert_eq!(loaded.epoch, written.epoch);
         assert_eq!(loaded.state_root, written.state_root);
         let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn watermark_with_unchanged_bytes_is_not_rewritten() {
+        use std::os::unix::fs::MetadataExt;
+        let temp_dir = watermark_test_dir("unchanged-bytes");
+        let path = temp_dir.join("watermark");
+        let written = MembershipWatermark {
+            epoch: 41,
+            state_root: "root-bytes-0123".to_owned(),
+        };
+        persist_membership_watermark(&path, &written).expect("persist watermark");
+        let before = std::fs::symlink_metadata(&path)
+            .expect("stat watermark")
+            .ino();
+        persist_membership_watermark(&path, &written).expect("persist watermark again");
+        assert_eq!(
+            std::fs::symlink_metadata(&path)
+                .expect("stat watermark")
+                .ino(),
+            before,
+            "an identical membership watermark must not be fsynced again"
+        );
+        let changed = MembershipWatermark {
+            epoch: 42,
+            state_root: "root-bytes-0123".to_owned(),
+        };
+        persist_membership_watermark(&path, &changed).expect("persist changed watermark");
+        assert_ne!(
+            std::fs::symlink_metadata(&path)
+                .expect("stat watermark")
+                .ino(),
+            before,
+            "changed membership watermark bytes must be rewritten through a new file"
+        );
+        let loaded = load_membership_watermark(&path)
+            .expect("load persisted watermark")
+            .expect("watermark file must exist after persist");
+        assert_eq!(loaded.epoch, 42);
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn watermark_skip_rule_holds_after_every_outcome() {
+        use crate::durable_rewrite::test_seam::assert_skip_protocol;
+        let temp_dir = watermark_test_dir("skip-rule");
+        let path = temp_dir.join("watermark");
+        let first = MembershipWatermark {
+            epoch: 41,
+            state_root: "root-bytes-0123".to_owned(),
+        };
+        let second = MembershipWatermark {
+            epoch: 42,
+            state_root: "root-bytes-0123".to_owned(),
+        };
+        let write = |bytes_a: bool| {
+            persist_membership_watermark(&path, if bytes_a { &first } else { &second })
+        };
+        assert_skip_protocol(&[path.clone()], 1, &write);
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn watermark_refused_parent_forgets_the_durable_write() {
+        use crate::durable_rewrite::test_seam::{arm, counts};
+        use std::os::unix::fs::PermissionsExt;
+        let temp_dir = watermark_test_dir("refused-parent");
+        let path = temp_dir.join("watermark");
+        let watermark = MembershipWatermark {
+            epoch: 41,
+            state_root: "root-bytes-0123".to_owned(),
+        };
+        let guard = arm(None, None);
+        persist_membership_watermark(&path, &watermark).expect("persist watermark");
+        assert_eq!(counts(), (1, 1));
+        let private = std::fs::metadata(&temp_dir)
+            .expect("stat dir")
+            .permissions();
+        let mut shared = private.clone();
+        shared.set_mode(0o770);
+        std::fs::set_permissions(&temp_dir, shared).expect("make the parent group-writable");
+        assert!(
+            persist_membership_watermark(&path, &watermark).is_err(),
+            "a group-writable parent must still be refused"
+        );
+        assert_eq!(counts(), (1, 1), "a refusal comes before any fsync");
+        std::fs::set_permissions(&temp_dir, private).expect("restore the parent mode");
+        persist_membership_watermark(&path, &watermark).expect("persist watermark again");
+        assert_eq!(
+            counts(),
+            (2, 2),
+            "after any error the next identical call is a full write"
+        );
+        drop(guard);
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn watermark_first_call_in_a_fresh_process_is_a_full_write() {
+        use crate::durable_rewrite::test_seam::arm;
+        let temp_dir = watermark_test_dir("first-call");
+        let path = temp_dir.join("watermark");
+        let watermark = MembershipWatermark {
+            epoch: 41,
+            state_root: "root-bytes-0123".to_owned(),
+        };
+        // What a previous process left on disk: the very bytes this call would write.
+        let guard = arm(None, None);
+        persist_membership_watermark(&path, &watermark).expect("persist watermark");
+        drop(guard);
+        // A fresh process has no memory of that write: its first call must not skip.
+        let exe = std::env::current_exe().expect("path of this test binary");
+        let output = std::process::Command::new(&exe)
+            .args([
+                "--exact",
+                "membership::tests::watermark_first_call_child_process",
+                "--nocapture",
+                "--test-threads",
+                "1",
+            ])
+            .env("RUSTYNET_N52_FIRST_CALL_DIR", &temp_dir)
+            .output()
+            .expect("start the test binary again as a fresh process");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success(),
+            "the fresh process did not exit cleanly: {:?}\nstdout: {stdout}\nstderr: {stderr}",
+            output.status
+        );
+        assert!(
+            stdout.contains("running 1 test") && stdout.contains("1 passed"),
+            "the fresh process must run exactly the child test: a path that matches no test also exits 0\nstdout: {stdout}\nstderr: {stderr}"
+        );
+        let report =
+            std::fs::read_to_string(temp_dir.join("child.outcome")).unwrap_or_else(|err| {
+                panic!(
+                    "the fresh process did not report: {err}; status {:?}\nstdout: {stdout}\nstderr: {stderr}",
+                    output.status
+                )
+            });
+        assert_eq!(
+            report.trim(),
+            "Ok(()) (1, 1)",
+            "the first call of a fresh process must be a full write: one temp-file fsync, one parent-dir fsync"
+        );
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn watermark_first_call_child_process() {
+        use crate::durable_rewrite::test_seam::{arm, counts};
+        let Some(dir) = std::env::var_os("RUSTYNET_N52_FIRST_CALL_DIR") else {
+            return;
+        };
+        let dir = std::path::PathBuf::from(dir);
+        let path = dir.join("watermark");
+        let watermark = MembershipWatermark {
+            epoch: 41,
+            state_root: "root-bytes-0123".to_owned(),
+        };
+        let guard = arm(None, None);
+        let outcome = persist_membership_watermark(&path, &watermark);
+        let counts = counts();
+        drop(guard);
+        std::fs::write(dir.join("child.outcome"), format!("{outcome:?} {counts:?}"))
+            .expect("report the outcome to the parent test");
     }
 
     #[test]

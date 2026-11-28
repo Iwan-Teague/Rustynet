@@ -752,7 +752,14 @@ pub fn encrypt_private_key_with_passphrase(
         Some(path) => read_passphrase_file_explicit(path)?,
         None => read_passphrase_file(passphrase_path)?,
     };
-    let manager = key_custody_manager(encrypted_key_path, passphrase.clone())?;
+    // RN-37: hand the custody manager its own `Zeroizing<String>` copy of the
+    // passphrase. `Zeroizing::clone(&passphrase)` is the same `Clone` impl a
+    // bare `.clone()` call would use, but names the wrapper explicitly so the second
+    // owned copy cannot be misread as a plain `String` clone: it is zeroized
+    // on drop exactly like the original (`key_custody_manager` and
+    // `KeyCustodyManager::new_zeroizing` both take `Zeroizing<String>`;
+    // pinned by `rn37_encrypt_passphrase_round_trip_and_owner_only_mode`).
+    let manager = key_custody_manager(encrypted_key_path, Zeroizing::clone(&passphrase))?;
     let key_id = key_custody_key_id(encrypted_key_path);
     let _backend = manager
         .store_private_key(&key_id, private_key)
@@ -2132,6 +2139,21 @@ fn exec_path_for_validated_binary(validated_canonical: PathBuf, raw_candidate: &
 /// every symlink resolved. Callers must exec the returned path, not the raw
 /// candidate.
 fn validate_binary_path(raw_path: &str, label: &str) -> Result<PathBuf, String> {
+    validate_binary_path_for_uid(raw_path, label, 0)
+}
+
+/// [`validate_binary_path`] with an explicit trusted owner uid: production
+/// keeps uid 0; tests inject the runner's uid to exercise the ancestor walk
+/// without root-owned fixtures. On Linux every ancestor directory must also
+/// be owned by `trusted_uid` and not group/other writable (RN-20 D4b);
+/// macOS/Windows behaviour is unchanged.
+fn validate_binary_path_for_uid(
+    raw_path: &str,
+    label: &str,
+    trusted_uid: u32,
+) -> Result<PathBuf, String> {
+    #[cfg(not(unix))]
+    let _ = trusted_uid;
     let path = Path::new(raw_path);
     if !path.is_absolute() {
         return Err(format!("{label} binary path must be absolute: {raw_path}"));
@@ -2168,11 +2190,25 @@ fn validate_binary_path(raw_path: &str, label: &str) -> Result<PathBuf, String> 
             ));
         }
         let owner_uid = metadata.uid();
-        if owner_uid != 0 {
+        if owner_uid != trusted_uid {
+            if trusted_uid == 0 {
+                return Err(format!(
+                    "{label} binary must be root-owned: {} (uid={owner_uid})",
+                    canonical.display()
+                ));
+            }
             return Err(format!(
-                "{label} binary must be root-owned: {} (uid={owner_uid})",
+                "{label} binary must be owned by uid {trusted_uid}: {} (uid={owner_uid})",
                 canonical.display()
             ));
+        }
+        // RN-20 D4(b): an env-named binary under a user-writable ancestor can
+        // be swapped between validation and exec. Linux walks the chain;
+        // macOS keeps the recorded Homebrew exception (binary_validation.rs).
+        #[cfg(target_os = "linux")]
+        {
+            use crate::binary_validation::validate_binary_ancestor_directories;
+            validate_binary_ancestor_directories(&canonical, trusted_uid, label)?;
         }
     }
     Ok(canonical)
@@ -3012,6 +3048,122 @@ mod tests {
         assert!(err.contains("must be root-owned"));
 
         let _ = std::fs::remove_dir_all(test_dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn validate_binary_path_for_uid_rejects_a_writable_ancestor() {
+        // Mutation caught: the ancestor call dropped from
+        // validate_binary_path_for_uid (the file-owner rule alone would pass).
+        let test_dir = unique_test_dir("rustynet-binary-writable-ancestor");
+        let dir = test_dir.join("dir");
+        std::fs::create_dir_all(&dir).expect("test dir should be creatable");
+        let wg = dir.join("wg");
+        std::fs::write(&wg, "#!/bin/sh\n").expect("fixture should be writable");
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&wg, std::fs::Permissions::from_mode(0o755))
+            .expect("fixture mode should be settable");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777))
+            .expect("dir mode should be settable");
+        let err = super::validate_binary_path_for_uid(
+            wg.to_str().expect("fixture path should be utf8"),
+            "wg",
+            nix::unistd::Uid::effective().as_raw(),
+        )
+        .expect_err("a group/other-writable ancestor must be refused");
+        assert!(
+            err.contains("ancestor directory must not be group/other writable"),
+            "{err}"
+        );
+        let _ = std::fs::remove_dir_all(&test_dir);
+    }
+
+    #[test]
+    fn validate_binary_path_ancestor_walk_is_wired() {
+        // Mutation caught: the wrapper passing a different uid, or the
+        // ancestor walk unreachable from validate_binary_path_for_uid.
+        let crate_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let body = std::fs::read_to_string(crate_root.join("src/key_material.rs"))
+            .expect("key_material source readable");
+        let start = body
+            .find("fn validate_binary_path_for_uid(")
+            .expect("validate_binary_path_for_uid must remain present");
+        let rel_end = body[start..]
+            .find("\n}\n")
+            .expect("validate_binary_path_for_uid must have a closing brace");
+        let window = &body[start..start + rel_end + 3];
+        assert!(
+            window.contains("validate_binary_ancestor_directories(&canonical, trusted_uid, label)"),
+            "the ancestor walk must run on the canonical path with the trusted uid"
+        );
+        assert!(
+            window.contains("target_os = \"linux\""),
+            "the ancestor walk must stay Linux-only"
+        );
+        let wrapper_start = body
+            .find("fn validate_binary_path(")
+            .expect("validate_binary_path must remain present");
+        let wrapper_rel_end = body[wrapper_start..]
+            .find("\n}\n")
+            .expect("validate_binary_path must have a closing brace");
+        let wrapper = &body[wrapper_start..wrapper_start + wrapper_rel_end + 3];
+        assert!(
+            wrapper.contains("validate_binary_path_for_uid(raw_path, label, 0)"),
+            "validate_binary_path must keep trusting uid 0 only"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn validate_binary_path_accepts_a_system_binary_when_the_host_is_root_clean() {
+        // Mutation caught: the ancestor walk or owner rule wrongly refusing a
+        // clean system path (wrong trusted uid, refusing / or /usr): with a
+        // root-clean /bin/sh this test now FAILS instead of printing skipping.
+        fn root_clean_sh() -> Result<std::path::PathBuf, String> {
+            use std::os::unix::fs::MetadataExt;
+            let canonical = std::fs::canonicalize("/bin/sh")
+                .map_err(|err| format!("/bin/sh is absent or unresolvable: {err}"))?;
+            let meta = std::fs::metadata(&canonical)
+                .map_err(|err| format!("metadata for {}: {err}", canonical.display()))?;
+            if !meta.is_file() {
+                return Err(format!("{} is not a regular file", canonical.display()));
+            }
+            if meta.uid() != 0 {
+                return Err(format!("{} is not root-owned", canonical.display()));
+            }
+            if meta.mode() & 0o022 != 0 {
+                return Err(format!("{} is group/other writable", canonical.display()));
+            }
+            if meta.mode() & 0o111 == 0 {
+                return Err(format!("{} is not executable", canonical.display()));
+            }
+            for ancestor in canonical.ancestors().skip(1) {
+                let dir = std::fs::metadata(ancestor)
+                    .map_err(|err| format!("metadata for {}: {err}", ancestor.display()))?;
+                if dir.uid() != 0 || dir.mode() & 0o022 != 0 {
+                    return Err(format!(
+                        "ancestor {} is not root-owned or is group/other writable",
+                        ancestor.display()
+                    ));
+                }
+            }
+            Ok(canonical)
+        }
+        let clean = match root_clean_sh() {
+            Ok(clean) => clean,
+            Err(why) => {
+                eprintln!("skipping: {why}");
+                return;
+            }
+        };
+        let path = validate_binary_path("/bin/sh", "sh").unwrap_or_else(|err| {
+            panic!(
+                "validate_binary_path refused the root-clean {}: {err}",
+                clean.display()
+            )
+        });
+        assert!(path.is_absolute(), "{}", path.display());
+        assert_eq!(path, clean, "must return the canonical root-clean path");
     }
 
     // -----------------------------------------------------------------
@@ -3977,6 +4129,3078 @@ mod tests {
             !super::looks_like_windows_dpapi_passphrase_blob(&contents),
             "the refusal must happen before the file is rewritten"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // === RN-37 pins: the passphrase may only cross custody boundaries as a
+    // type that is zeroized on drop. A plain `String`/`Vec<u8>` copy handed
+    // to the custody manager would survive zeroization and stay readable in
+    // freed heap memory.
+    //
+    // FACT (independent review, replayed by the tests below): the base code
+    // was ALREADY correct. `passphrase.clone()` on a `Zeroizing<String>`
+    // local IS `Zeroizing::clone`, so RN-37 changed no behaviour; the value
+    // of RN-37 is this guard. The first guard was a textual blocklist and
+    // let 13 plain-copy spellings through (a helper call, a macro,
+    // `format!`, `concat`, `chars().collect()`, `String::from_utf8_lossy`,
+    // ...): a blocklist cannot be sound. The guard is DEFAULT-DENY instead:
+    //   * the scanned region is the balanced-brace function (parameters and
+    //     body), found by a small Rust lexer, not "up to the first \n}\n";
+    //   * EVERY occurrence of the passphrase identifier (a word, or captured
+    //     inline in a literal, which is how `format!("{passphrase}")` copies
+    //     it; plain prose that merely contains the word is not an occurrence)
+    //     must match one of the explicit allowed shapes; a helper call, a
+    //     macro call, a closure capture, a method chain, a re-binding, a
+    //     `&mut` all FAIL and name the offending line;
+    //   * a nested item definition or an `include!` inside a pinned
+    //     region FAILS: a nested `use`/`struct`/`type` could rebind a
+    //     name the allowlist trusts (`Zeroizing`), and `include!`
+    //     splices tokens of a file the scan never reads;
+    //   * a name the allowlist trusts by its token (`key_custody_manager`,
+    //     `write_encrypted_key_file`, `Zeroizing`; the two file functions in
+    //     the crypto impl) occurs inside a pinned region only as the head of
+    //     its allowed call: a local closure or function item of that name
+    //     would redirect the call;
+    //   * the trusted names keep their origins: no `as` alias, no definition
+    //     in the same file, exactly one top-level `use` from the origin crate
+    //     (the shim scan pins the same names, so both lists agree);
+    //   * whatever the lexer or the region finder cannot read FAILS CLOSED.
+    // SPELLING PIN, NOT SECURITY (review finding F-C): only
+    // `Zeroizing::clone(&passphrase)` is accepted. `passphrase.clone()` would
+    // be equally safe today because the type of the binding is pinned three
+    // ways (the binding statement is token-identical, the two reader
+    // functions are pinned by fn-pointer type, the shim parameter is pinned
+    // by fn-pointer type). It is rejected so that the zeroizing intent is
+    // spelled out at the one place a copy is made.
+
+    /// RN-37 guard internals: a fail-closed Rust lexer, balanced-brace region
+    /// finders and the three allowlist scanners. Test-only.
+    mod rn37_guard {
+        use std::ops::Range;
+
+        /// One lexed token: a word, a single punctuation character, or a
+        /// string/char literal kept whole (quotes included).
+        #[derive(Debug, Clone, PartialEq, Eq)]
+        pub enum Tok {
+            W(String),
+            P(char),
+            S(String),
+        }
+
+        /// Tokens with the 1-based line they start on.
+        pub type Stream = Vec<(Tok, usize)>;
+
+        pub const ENCRYPT_FN: &str = "encrypt_private_key_with_passphrase";
+        pub const CUSTODY_SHIM_FN: &str = "key_custody_manager";
+        pub const PASSPHRASE: &str = "passphrase";
+        pub const CRYPTO_IDENT: &str = "fallback_passphrase";
+        pub const CUSTODY_TYPE: &str = "KeyCustodyManager";
+
+        const ENCRYPT_BINDING: &str = concat!(
+            "let passphrase = match explicit_passphrase_path { ",
+            "Some(path) => read_passphrase_file_explicit(path)?, ",
+            "None => read_passphrase_file(passphrase_path)?, };"
+        );
+        const ENCRYPT_ERROR_TEXTS: &[&str] = &[
+            "\"encrypt key failed: {err}\"",
+            "\"encrypt key backup failed: {err}\"",
+        ];
+
+        fn is_word_char(c: char) -> bool {
+            c.is_alphanumeric() || c == '_'
+        }
+
+        fn word_end(chars: &[char], from: usize) -> usize {
+            let mut j = from;
+            while j < chars.len() && is_word_char(chars[j]) {
+                j += 1;
+            }
+            j
+        }
+
+        /// `(token, index after)` of a quoted literal whose opening quote is
+        /// `quote` at `start` or within two characters of it (`b"`, `c"`, `b'`).
+        fn quoted(
+            chars: &[char],
+            start: usize,
+            quote: char,
+            line: usize,
+        ) -> Result<(Tok, usize), String> {
+            let open = (start..start + 3)
+                .find(|&j| chars.get(j) == Some(&quote))
+                .unwrap_or(start);
+            let mut j = open + 1;
+            while j < chars.len() {
+                match chars[j] {
+                    '\\' => j += 2,
+                    ch if ch == quote => {
+                        return Ok((Tok::S(chars[start..=j].iter().collect()), j + 1));
+                    }
+                    '\n' => break,
+                    _ => j += 1,
+                }
+            }
+            Err(format!("line {line}: unterminated string literal"))
+        }
+
+        /// Index of the `r` of a raw string (`r"`, `r#"`, `br"`, `br#"`)
+        /// opening at `start`.
+        fn raw_string_at(chars: &[char], start: usize) -> Option<usize> {
+            let r = match (chars.get(start), chars.get(start + 1)) {
+                (Some('r'), Some('"')) | (Some('r'), Some('#')) => start,
+                (Some('b'), Some('r')) => start + 1,
+                _ => return None,
+            };
+            let mut j = r + 1;
+            while chars.get(j) == Some(&'#') {
+                j += 1;
+            }
+            (chars.get(j) == Some(&'"')).then_some(r)
+        }
+
+        /// `(token, index after)` of the raw string whose `r` is at `r`.
+        fn raw_string(
+            chars: &[char],
+            start: usize,
+            r: usize,
+            line: usize,
+        ) -> Result<(Tok, usize), String> {
+            let mut h = r + 1;
+            while chars.get(h) == Some(&'#') {
+                h += 1;
+            }
+            let hashes = h - r - 1;
+            let mut j = h + 1;
+            while j < chars.len() {
+                if chars[j] == '"' && (0..hashes).all(|k| chars.get(j + 1 + k) == Some(&'#')) {
+                    let end = j + 1 + hashes;
+                    return Ok((Tok::S(chars[start..end].iter().collect()), end));
+                }
+                j += 1;
+            }
+            Err(format!("line {line}: unterminated raw string literal"))
+        }
+
+        /// Lexes Rust source into words, single punctuation characters and
+        /// whole string/char literals. Line and (nested) block comments are
+        /// dropped. Fails closed on anything the pinned regions never
+        /// contain: a backslash or `$` in code position, an unterminated
+        /// string or comment, a character outside the Rust alphabet used here.
+        pub fn lex(src: &str) -> Result<Stream, String> {
+            let chars: Vec<char> = src.chars().collect();
+            let mut out: Stream = Vec::new();
+            let mut line = 1usize;
+            let mut i = 0usize;
+            while i < chars.len() {
+                let start = i;
+                let c = chars[i];
+                let next = chars.get(i + 1).copied();
+                let (tok, new_i): (Option<Tok>, usize) = if c.is_whitespace() {
+                    (None, i + 1)
+                } else if c == '/' && next == Some('/') {
+                    while i < chars.len() && chars[i] != '\n' {
+                        i += 1;
+                    }
+                    (None, i)
+                } else if c == '/' && next == Some('*') {
+                    let mut depth = 1usize;
+                    i += 2;
+                    while i < chars.len() && depth > 0 {
+                        if chars[i] == '/' && chars.get(i + 1) == Some(&'*') {
+                            depth += 1;
+                            i += 2;
+                        } else if chars[i] == '*' && chars.get(i + 1) == Some(&'/') {
+                            depth -= 1;
+                            i += 2;
+                        } else {
+                            i += 1;
+                        }
+                    }
+                    if depth > 0 {
+                        return Err(format!("line {line}: unterminated block comment"));
+                    }
+                    (None, i)
+                } else if c == '"'
+                    || (matches!(c, 'b' | 'c') && next == Some('"'))
+                    || (c == 'b' && next == Some('\''))
+                {
+                    let q = if c == 'b' && next == Some('\'') {
+                        '\''
+                    } else {
+                        '"'
+                    };
+                    let (k, j) = quoted(&chars, i, q, line)?;
+                    (Some(k), j)
+                } else if let Some(r) = raw_string_at(&chars, i) {
+                    let (k, j) = raw_string(&chars, i, r, line)?;
+                    (Some(k), j)
+                } else if c == 'r' && next == Some('#') {
+                    let j = word_end(&chars, i + 2);
+                    if j == i + 2 {
+                        return Err(format!("line {line}: unreadable raw identifier"));
+                    }
+                    (Some(Tok::W(chars[i + 2..j].iter().collect())), j)
+                } else if c == '\'' {
+                    match next {
+                        Some('\\') => {
+                            let mut j = i + 2;
+                            if chars.get(j) == Some(&'u') && chars.get(j + 1) == Some(&'{') {
+                                while j < chars.len() && chars[j] != '}' {
+                                    j += 1;
+                                }
+                            } else if chars.get(j) == Some(&'x') {
+                                j += 2;
+                            }
+                            if chars.get(j + 1) != Some(&'\'') {
+                                return Err(format!("line {line}: unterminated char literal"));
+                            }
+                            (Some(Tok::S(chars[i..=j + 1].iter().collect())), j + 2)
+                        }
+                        Some(ch) if is_word_char(ch) => {
+                            let j = word_end(&chars, i + 1);
+                            if j == i + 2 && chars.get(j) == Some(&'\'') {
+                                (Some(Tok::S(chars[i..=j].iter().collect())), j + 1)
+                            } else {
+                                out.push((Tok::P('\''), line));
+                                (Some(Tok::W(chars[i + 1..j].iter().collect())), j)
+                            }
+                        }
+                        Some(_) if chars.get(i + 2) == Some(&'\'') => {
+                            (Some(Tok::S(chars[i..=i + 2].iter().collect())), i + 3)
+                        }
+                        _ => return Err(format!("line {line}: unterminated char literal")),
+                    }
+                } else if c == '\\' || c == '$' {
+                    return Err(format!("line {line}: `{c}` in code position"));
+                } else if is_word_char(c) {
+                    let j = word_end(&chars, i);
+                    (Some(Tok::W(chars[i..j].iter().collect())), j)
+                } else if c.is_ascii_punctuation() {
+                    (Some(Tok::P(c)), i + 1)
+                } else {
+                    return Err(format!("line {line}: unexpected character `{c}`"));
+                };
+                i = new_i;
+                if let Some(k) = tok {
+                    out.push((k, line));
+                }
+                line += chars[start..i].iter().filter(|&&ch| ch == '\n').count();
+            }
+            Ok(out)
+        }
+
+        /// Token pattern of a shape written in Rust syntax.
+        pub fn pat(shape: &str) -> Vec<Tok> {
+            lex(shape)
+                .expect("an allowlist shape must lex")
+                .into_iter()
+                .map(|(k, _)| k)
+                .collect()
+        }
+
+        fn same_range(t: &[(Tok, usize)], a: usize, b: usize, pattern: &[Tok]) -> bool {
+            b >= a
+                && b <= t.len()
+                && b - a == pattern.len()
+                && t[a..b].iter().zip(pattern).all(|((k, _), p)| k == p)
+        }
+
+        fn is_open(k: &Tok) -> bool {
+            matches!(k, Tok::P('(') | Tok::P('[') | Tok::P('{'))
+        }
+
+        fn is_close(k: &Tok) -> bool {
+            matches!(k, Tok::P(')') | Tok::P(']') | Tok::P('}'))
+        }
+
+        /// Index of the bracket closing the one at `open` (same bracket kind
+        /// only; string and char literals are single tokens and never count).
+        fn close_of(t: &[(Tok, usize)], open: usize) -> Result<usize, String> {
+            let (o, c) = match &t[open].0 {
+                Tok::P('(') => ('(', ')'),
+                Tok::P('[') => ('[', ']'),
+                Tok::P('{') => ('{', '}'),
+                other => return Err(format!("token {open} `{other:?}` does not open a group")),
+            };
+            let mut depth = 0usize;
+            for (j, (k, _)) in t.iter().enumerate().skip(open) {
+                if let Tok::P(p) = k {
+                    if *p == o {
+                        depth += 1;
+                    } else if *p == c {
+                        depth -= 1;
+                        if depth == 0 {
+                            return Ok(j);
+                        }
+                    }
+                }
+            }
+            Err(format!("unbalanced `{o}` opened at token {open}"))
+        }
+
+        /// Index of the `>` closing the `<..>` group opened at `open`; the
+        /// `>` of `->` is never a closer.
+        fn angle_close(t: &[(Tok, usize)], open: usize) -> Result<usize, String> {
+            let mut depth = 0usize;
+            let mut j = open;
+            while j < t.len() {
+                let arrow = matches!(&t[j].0, Tok::P('-'))
+                    && matches!(t.get(j + 1).map(|(k, _)| k), Some(Tok::P('>')));
+                if arrow {
+                    j += 2;
+                    continue;
+                }
+                match &t[j].0 {
+                    Tok::P('<') => depth += 1,
+                    Tok::P('>') => {
+                        depth -= 1;
+                        if depth == 0 {
+                            return Ok(j);
+                        }
+                    }
+                    _ => {}
+                }
+                j += 1;
+            }
+            Err(format!("unbalanced `<` opened at token {open}"))
+        }
+
+        fn generic_end(t: &[(Tok, usize)], after_name: usize) -> Result<usize, String> {
+            match t.get(after_name).map(|(k, _)| k) {
+                Some(Tok::P('<')) => Ok(angle_close(t, after_name)? + 1),
+                _ => Ok(after_name),
+            }
+        }
+
+        /// A function definition: parameter list and balanced body.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub struct FnRegion {
+            pub start: usize,
+            pub params_open: usize,
+            pub params_close: usize,
+            pub body_open: usize,
+            pub end: usize,
+        }
+
+        /// The unique `fn <name>` whose `fn` token lies in `[from, to)`.
+        pub fn fn_region_in(
+            t: &[(Tok, usize)],
+            name: &str,
+            from: usize,
+            to: usize,
+        ) -> Result<FnRegion, String> {
+            let hits: Vec<usize> = (from..to.min(t.len().saturating_sub(1)))
+                .filter(|&i| {
+                    matches!(&t[i].0, Tok::W(w) if w == "fn")
+                        && matches!(&t[i + 1].0, Tok::W(w) if w == name)
+                })
+                .collect();
+            let [start] = hits[..] else {
+                return Err(match hits.len() {
+                    0 => format!("`fn {name}` not found"),
+                    n => format!("`fn {name}` is ambiguous ({n} definitions)"),
+                });
+            };
+            let params_open = generic_end(t, start + 2)?;
+            if !matches!(t.get(params_open).map(|(k, _)| k), Some(Tok::P('('))) {
+                return Err(format!("`fn {name}` has no parameter list"));
+            }
+            let params_close = close_of(t, params_open)?;
+            let mut depth = 0isize;
+            let mut body_open = None;
+            for (j, (k, _)) in t.iter().enumerate().skip(params_close + 1) {
+                match k {
+                    Tok::P('(') | Tok::P('[') => depth += 1,
+                    Tok::P(')') | Tok::P(']') => depth -= 1,
+                    Tok::P('{') if depth == 0 => {
+                        body_open = Some(j);
+                        break;
+                    }
+                    Tok::P(';') if depth == 0 => break,
+                    _ => {}
+                }
+            }
+            let body_open = body_open.ok_or_else(|| format!("`fn {name}` has no body"))?;
+            Ok(FnRegion {
+                start,
+                params_open,
+                params_close,
+                body_open,
+                end: close_of(t, body_open)?,
+            })
+        }
+
+        /// The unique balanced `{ .. }` block of `struct <name>`.
+        pub fn struct_region(t: &[(Tok, usize)], name: &str) -> Result<Range<usize>, String> {
+            let hits: Vec<usize> = (0..t.len().saturating_sub(1))
+                .filter(|&i| {
+                    matches!(&t[i].0, Tok::W(w) if w == "struct")
+                        && matches!(&t[i + 1].0, Tok::W(w) if w == name)
+                })
+                .collect();
+            let [start] = hits[..] else {
+                return Err(match hits.len() {
+                    0 => format!("`struct {name}` not found"),
+                    n => format!("`struct {name}` is ambiguous ({n} definitions)"),
+                });
+            };
+            let mut j = generic_end(t, start + 2)?;
+            while j < t.len() && !matches!(&t[j].0, Tok::P('{') | Tok::P(';')) {
+                j += 1;
+            }
+            match t.get(j).map(|(k, _)| k) {
+                Some(Tok::P('{')) => Ok(j..close_of(t, j)? + 1),
+                _ => Err(format!("`struct {name}` has no field block")),
+            }
+        }
+
+        /// The unique `impl` block whose header names `<name>` outside its
+        /// generic arguments.
+        pub fn impl_region(t: &[(Tok, usize)], name: &str) -> Result<Range<usize>, String> {
+            let mut found: Vec<Range<usize>> = Vec::new();
+            let mut i = 0usize;
+            while i < t.len() {
+                if !matches!(&t[i].0, Tok::W(w) if w == "impl") {
+                    i += 1;
+                    continue;
+                }
+                let mut depth = 0isize;
+                let mut open = None;
+                let mut names: Vec<&str> = Vec::new();
+                let mut j = i + 1;
+                while j < t.len() {
+                    let arrow = matches!(&t[j].0, Tok::P('-'))
+                        && matches!(t.get(j + 1).map(|(k, _)| k), Some(Tok::P('>')));
+                    if arrow {
+                        j += 2;
+                        continue;
+                    }
+                    match &t[j].0 {
+                        Tok::P('<') | Tok::P('(') | Tok::P('[') => {
+                            depth += 1;
+                            j += 1;
+                        }
+                        Tok::P('>') | Tok::P(')') | Tok::P(']') => {
+                            depth -= 1;
+                            j += 1;
+                        }
+                        Tok::P('{') if depth == 0 => {
+                            open = Some(j);
+                            break;
+                        }
+                        Tok::P('{') => j += 1,
+                        Tok::W(w) if depth == 0 => {
+                            names.push(w.as_str());
+                            j += 1;
+                        }
+                        _ => j += 1,
+                    }
+                }
+                match open {
+                    Some(o) if names.contains(&name) => {
+                        let end = close_of(t, o)?;
+                        found.push(o..end + 1);
+                        i = end + 1;
+                    }
+                    _ => i += 1,
+                }
+            }
+            let [range] = found.as_slice() else {
+                return Err(match found.len() {
+                    0 => format!("`impl {name}` not found"),
+                    n => format!("`impl {name}` is ambiguous ({n} blocks)"),
+                });
+            };
+            Ok(range.clone())
+        }
+
+        /// Innermost `(..)`, `[..]` or `{..}` group around token `i`.
+        fn enclosing(t: &[(Tok, usize)], i: usize) -> Option<(usize, usize)> {
+            let mut depth = 0usize;
+            let mut j = i;
+            while j > 0 {
+                j -= 1;
+                match &t[j].0 {
+                    k if is_close(k) => depth += 1,
+                    k if is_open(k) => {
+                        if depth == 0 {
+                            return close_of(t, j).ok().map(|c| (j, c));
+                        }
+                        depth -= 1;
+                    }
+                    _ => {}
+                }
+            }
+            None
+        }
+
+        /// Enclosing groups of token `i`, innermost first.
+        fn enclosing_chain(t: &[(Tok, usize)], i: usize) -> Vec<(usize, usize)> {
+            let mut chain = Vec::new();
+            let mut at = i;
+            while let Some((open, close)) = enclosing(t, at) {
+                chain.push((open, close));
+                at = open;
+            }
+            chain
+        }
+
+        /// The comma-separated element of the group `(open, close)` holding
+        /// token `i`: `[a, b)`, nested groups kept whole.
+        fn element(t: &[(Tok, usize)], open: usize, close: usize, i: usize) -> (usize, usize) {
+            let mut a = open + 1;
+            let mut depth = 0isize;
+            let mut j = i;
+            while j > open + 1 {
+                j -= 1;
+                match &t[j].0 {
+                    k if is_close(k) => depth += 1,
+                    k if is_open(k) => {
+                        if depth == 0 {
+                            break;
+                        }
+                        depth -= 1;
+                    }
+                    Tok::P(',') | Tok::P(';') if depth <= 0 => {
+                        a = j + 1;
+                        break;
+                    }
+                    _ => {}
+                }
+                a = j;
+            }
+            let mut b = i + 1;
+            let mut depth = 0isize;
+            for (j, (k, _)) in t.iter().enumerate().take(close).skip(i + 1) {
+                match k {
+                    k if is_open(k) => depth += 1,
+                    k if is_close(k) => depth -= 1,
+                    Tok::P(',') | Tok::P(';') if depth <= 0 => break,
+                    _ => {}
+                }
+                b = j + 1;
+            }
+            (a, b)
+        }
+
+        /// 0-based position of the element starting at `a` in the group
+        /// opened at `open`.
+        fn arg_index(t: &[(Tok, usize)], open: usize, a: usize) -> usize {
+            let mut depth = 0isize;
+            let mut n = 0usize;
+            for (k, _) in t.iter().take(a.min(t.len())).skip(open + 1) {
+                match k {
+                    k if is_open(k) => depth += 1,
+                    k if is_close(k) => depth -= 1,
+                    Tok::P(',') if depth == 0 => n += 1,
+                    _ => {}
+                }
+            }
+            n
+        }
+
+        /// Path of the call or literal whose group opens at `open`
+        /// (`a::b`, `Self`); `None` for a macro (`!`) or when no word precedes.
+        fn head_path(t: &[(Tok, usize)], open: usize) -> Option<String> {
+            let mut k = open.checked_sub(1)?;
+            if matches!(&t[k].0, Tok::P('!')) {
+                return None;
+            }
+            let Tok::W(mut path) = t[k].0.clone() else {
+                return None;
+            };
+            while k >= 2 && matches!(&t[k - 1].0, Tok::P(':')) && matches!(&t[k - 2].0, Tok::P(':'))
+            {
+                match t.get(k - 3).map(|(w, _)| w) {
+                    Some(Tok::W(seg)) => {
+                        path = format!("{seg}::{path}");
+                        k -= 3;
+                    }
+                    _ => break,
+                }
+            }
+            Some(path)
+        }
+
+        /// Token range `[start, open)` of the path `head_path` reads, so a
+        /// scan can tell which occurrences of a trusted name are that head.
+        fn head_range(t: &[(Tok, usize)], open: usize) -> Option<(usize, usize)> {
+            let mut k = open.checked_sub(1)?;
+            if !matches!(&t[k].0, Tok::W(_)) {
+                return None;
+            }
+            while k >= 2 && matches!(&t[k - 1].0, Tok::P(':')) && matches!(&t[k - 2].0, Tok::P(':'))
+            {
+                match t.get(k - 3).map(|(w, _)| w) {
+                    Some(Tok::W(_)) => k -= 3,
+                    _ => break,
+                }
+            }
+            Some((k, open))
+        }
+
+        /// True when `group` is the argument list of a call to `head` whose
+        /// arguments are exactly `args` (a trailing comma is allowed).
+        fn is_call(t: &[(Tok, usize)], group: (usize, usize), head: &str, args: &[Tok]) -> bool {
+            let mut end = group.1;
+            if end > group.0 + 1 && matches!(&t[end - 1].0, Tok::P(',')) {
+                end -= 1;
+            }
+            matches!(&t[group.0].0, Tok::P('('))
+                && head_path(t, group.0).as_deref() == Some(head)
+                && same_range(t, group.0 + 1, end, args)
+        }
+
+        /// Index of the `;` ending the statement that holds `from`.
+        fn semi_end(t: &[(Tok, usize)], from: usize) -> Option<usize> {
+            let mut depth = 0isize;
+            for (j, (k, _)) in t.iter().enumerate().skip(from) {
+                match k {
+                    k if is_open(k) => depth += 1,
+                    k if is_close(k) => depth -= 1,
+                    Tok::P(';') if depth <= 0 => return Some(j),
+                    _ => {}
+                }
+            }
+            None
+        }
+
+        /// True when the literal `s` captures `ident` inline
+        /// (`"{ident}"`, `"{ident:?}"`): the one way a literal copies a value.
+        fn inline_capture(s: &str, ident: &str) -> bool {
+            s.match_indices(&format!("{{{ident}"))
+                .any(|(at, _)| !s[at + ident.len() + 1..].starts_with(is_word_char))
+        }
+
+        /// Indices in `[from, to)` of every occurrence of `ident`: a word
+        /// equal to it, or a literal that captures it inline.
+        pub fn sites(t: &[(Tok, usize)], from: usize, to: usize, ident: &str) -> Vec<usize> {
+            (from..to.min(t.len()))
+                .filter(|&i| match &t[i].0 {
+                    Tok::W(w) => w == ident,
+                    Tok::S(s) => inline_capture(s, ident),
+                    Tok::P(_) => false,
+                })
+                .collect()
+        }
+
+        /// The 0-based argument position of the element holding `i` in the
+        /// group `g`, with that element's `[a, b)` token range.
+        fn position(t: &[(Tok, usize)], g: (usize, usize), i: usize) -> (usize, usize, usize) {
+            let (a, b) = element(t, g.0, g.1, i);
+            (arg_index(t, g.0, a), a, b)
+        }
+
+        struct Ctx<'a> {
+            lines: Vec<&'a str>,
+            t: Stream,
+            out: Vec<String>,
+        }
+
+        impl<'a> Ctx<'a> {
+            fn new(src: &'a str) -> Result<Ctx<'a>, String> {
+                Ok(Ctx {
+                    lines: src.lines().collect(),
+                    t: lex(src)?,
+                    out: Vec::new(),
+                })
+            }
+
+            fn deny(&mut self, i: usize, reason: &str) {
+                let line = self.t[i].1;
+                let text = self
+                    .lines
+                    .get(line.wrapping_sub(1))
+                    .map(|l| l.trim())
+                    .unwrap_or("");
+                self.out.push(format!("line {line}: `{text}`: {reason}"));
+            }
+
+            fn note(&mut self, msg: String) {
+                self.out.push(msg);
+            }
+        }
+
+        const ENCRYPT_BACKUP_HEAD: &str = "write_encrypted_key_file";
+        const ENCRYPT_BACKUP_ARGS: &str = concat!(
+            "parent, encrypted_key_path, private_key, &passphrase, ",
+            "KeyCustodyPermissionPolicy::default()"
+        );
+        const CUSTODY_CLONE_HEAD: &str = "Zeroizing::clone";
+        const CUSTODY_ARGS: &str = "encrypted_key_path, Zeroizing::clone(&passphrase)";
+        const ENCRYPT_DENY: &str = concat!(
+            "`passphrase` occurrence is not one of the allowed RN-37 shapes ",
+            "(canonical binding; `Zeroizing::clone(&passphrase)` as the second ",
+            "argument of key_custody_manager; `&passphrase` as the fourth ",
+            "argument of write_encrypted_key_file)"
+        );
+        const SHIM_FORWARD: &str = concat!(
+            "PlatformOsSecureStore, parent.to_path_buf(), passphrase, ",
+            "KeyCustodyPermissionPolicy::default()"
+        );
+        const SHIM_DENY: &str = concat!(
+            "`passphrase` occurrence is not one of the allowed RN-37 shapes ",
+            "(parameter `passphrase: Zeroizing<String>`; the unchanged third ",
+            "argument of KeyCustodyManager::new_zeroizing)"
+        );
+
+        struct EncryptShapes {
+            binding: Vec<Tok>,
+            clone_arg: Vec<Tok>,
+            custody_call: Vec<Tok>,
+            backup_call: Vec<Tok>,
+        }
+
+        /// The allowlisted shape of a `passphrase` occurrence `i` in the
+        /// encrypt function: 0 canonical binding, 1 custody clone,
+        /// 2 backup borrow.
+        fn encrypt_shape(
+            t: &[(Tok, usize)],
+            r: &FnRegion,
+            i: usize,
+            chain: &[(usize, usize)],
+            s: &EncryptShapes,
+        ) -> Option<usize> {
+            if i == r.body_open + 2 && matches!(&t[i - 1].0, Tok::W(w) if w == "let") {
+                let semi = semi_end(t, i)?;
+                return same_range(t, i - 1, semi + 1, &s.binding).then_some(0);
+            }
+            let [inner, outer, ..] = chain[..] else {
+                return None;
+            };
+            if is_call(t, inner, CUSTODY_CLONE_HEAD, &s.clone_arg)
+                && is_call(t, outer, CUSTODY_SHIM_FN, &s.custody_call)
+            {
+                return Some(1);
+            }
+            is_call(t, inner, ENCRYPT_BACKUP_HEAD, &s.backup_call).then_some(2)
+        }
+
+        /// Default-deny scan of `encrypt_private_key_with_passphrase`.
+        pub fn scan_encrypt(src: &str) -> Vec<String> {
+            let mut c = match Ctx::new(src) {
+                Ok(c) => c,
+                Err(e) => return vec![format!("{ENCRYPT_FN}: {e}")],
+            };
+            let r = match fn_region_in(&c.t, ENCRYPT_FN, 0, c.t.len()) {
+                Ok(r) => r,
+                Err(e) => return vec![format!("{ENCRYPT_FN}: {e}")],
+            };
+            let s = EncryptShapes {
+                binding: pat(ENCRYPT_BINDING),
+                clone_arg: pat("&passphrase"),
+                custody_call: pat(CUSTODY_ARGS),
+                backup_call: pat(ENCRYPT_BACKUP_ARGS),
+            };
+            pin_origins(&mut c, KEY_MATERIAL_OWNER, &KEY_MATERIAL_ORIGINS);
+            deny_nested_items(&mut c, r.body_open + 1, r.end);
+            deny_includes(&mut c, 0);
+            let mut seen = [0usize; 3];
+            let mut trusted: Vec<(usize, usize)> = Vec::new();
+            for i in sites(&c.t, r.start, r.end + 1, PASSPHRASE) {
+                let chain = enclosing_chain(&c.t, i);
+                match encrypt_shape(&c.t, &r, i, &chain, &s) {
+                    Some(1) => {
+                        seen[1] += 1;
+                        trusted.extend_from_slice(&chain[..2]);
+                    }
+                    Some(2) => {
+                        seen[2] += 1;
+                        trusted.extend_from_slice(&chain[..1]);
+                    }
+                    Some(_) => seen[0] += 1,
+                    None => {
+                        trusted.extend_from_slice(&chain);
+                        c.deny(i, ENCRYPT_DENY);
+                    }
+                }
+            }
+            deny_stray_names(&mut c, &ENCRYPT_TRUSTED_NAMES, &trusted, r.start, r.end + 1);
+            if seen[0] != 1 {
+                c.note(format!(
+                    "{ENCRYPT_FN}: expected exactly one canonical `passphrase` binding, found {}",
+                    seen[0]
+                ));
+            }
+            if seen[1] == 0 {
+                c.note(format!(
+                    "{ENCRYPT_FN}: the `Zeroizing::clone(&passphrase)` hand-off to key_custody_manager is missing"
+                ));
+            }
+            if seen[2] == 0 {
+                c.note(format!(
+                    "{ENCRYPT_FN}: the `&passphrase` borrow into write_encrypted_key_file is missing"
+                ));
+            }
+            for text in ENCRYPT_ERROR_TEXTS {
+                let want = Tok::S((*text).to_owned());
+                if !c.t[r.start..=r.end].iter().any(|(k, _)| *k == want) {
+                    c.note(format!("{ENCRYPT_FN}: error text {text} is missing"));
+                }
+            }
+            c.out
+        }
+
+        /// Default-deny scan of the `key_custody_manager` shim.
+        pub fn scan_shim(src: &str) -> Vec<String> {
+            let mut c = match Ctx::new(src) {
+                Ok(c) => c,
+                Err(e) => return vec![format!("{CUSTODY_SHIM_FN}: {e}")],
+            };
+            let r = match fn_region_in(&c.t, CUSTODY_SHIM_FN, 0, c.t.len()) {
+                Ok(r) => r,
+                Err(e) => return vec![format!("{CUSTODY_SHIM_FN}: {e}")],
+            };
+            let param = pat("passphrase: Zeroizing<String>");
+            let forward = pat(SHIM_FORWARD);
+            let params = (r.params_open, r.params_close);
+            pin_origins(&mut c, KEY_MATERIAL_OWNER, &KEY_MATERIAL_ORIGINS);
+            deny_nested_items(&mut c, r.body_open + 1, r.end);
+            deny_includes(&mut c, 0);
+            let mut seen = [0usize; 2];
+            for i in sites(&c.t, r.start, r.end + 1, PASSPHRASE) {
+                let chain = enclosing_chain(&c.t, i);
+                let shape = chain.first().copied().and_then(|g| {
+                    if g == params {
+                        let (idx, a, b) = position(&c.t, g, i);
+                        (idx == 1 && same_range(&c.t, a, b, &param)).then_some(0)
+                    } else {
+                        is_call(&c.t, g, "KeyCustodyManager::new_zeroizing", &forward).then_some(1)
+                    }
+                });
+                match shape {
+                    Some(0) => seen[0] += 1,
+                    Some(1) => seen[1] += 1,
+                    _ => c.deny(i, SHIM_DENY),
+                }
+            }
+            if seen[0] != 1 {
+                c.note(format!(
+                    "{CUSTODY_SHIM_FN}: expected exactly one `passphrase: Zeroizing<String>` parameter, found {}",
+                    seen[0]
+                ));
+            }
+            if seen[1] == 0 {
+                c.note(format!(
+                    "{CUSTODY_SHIM_FN}: the unchanged `passphrase` argument of KeyCustodyManager::new_zeroizing is missing"
+                ));
+            }
+            c.out
+        }
+
+        const CRYPTO_SHAPES: [&str; 6] = [
+            "field `fallback_passphrase: Zeroizing<String>`",
+            "legacy parameter `fallback_passphrase: String` of new",
+            "immediate `Zeroizing::new(fallback_passphrase)` wrap inside `Self::new_zeroizing(..)`",
+            "parameter `fallback_passphrase: Zeroizing<String>` of new_zeroizing",
+            "unchanged shorthand `fallback_passphrase` in the `Self { .. }` literal of new_zeroizing",
+            "`self.fallback_passphrase.as_str()` as the fourth argument of write_encrypted_key_file or the third of read_encrypted_key_file",
+        ];
+
+        /// Default-deny scan of the whole rustynet-crypto source for
+        /// `fallback_passphrase`: every occurrence must sit in the
+        /// `KeyCustodyManager` definition and match an allowed shape.
+        pub fn scan_crypto(src: &str) -> Vec<String> {
+            let mut c = match Ctx::new(src) {
+                Ok(c) => c,
+                Err(e) => return vec![format!("rustynet-crypto {CUSTODY_TYPE}: {e}")],
+            };
+            let strukt = match struct_region(&c.t, CUSTODY_TYPE) {
+                Ok(s) => s,
+                Err(e) => return vec![format!("rustynet-crypto {CUSTODY_TYPE}: {e}")],
+            };
+            let imp = match impl_region(&c.t, CUSTODY_TYPE) {
+                Ok(s) => s,
+                Err(e) => return vec![format!("rustynet-crypto {CUSTODY_TYPE}: {e}")],
+            };
+            let new_fn = match fn_region_in(&c.t, "new", imp.start, imp.end) {
+                Ok(r) => r,
+                Err(e) => return vec![format!("rustynet-crypto {CUSTODY_TYPE}: {e}")],
+            };
+            let newz_fn = match fn_region_in(&c.t, "new_zeroizing", imp.start, imp.end) {
+                Ok(r) => r,
+                Err(e) => return vec![format!("rustynet-crypto {CUSTODY_TYPE}: {e}")],
+            };
+            let field = pat("fallback_passphrase: Zeroizing<String>");
+            let legacy_param = pat("fallback_passphrase: String");
+            let bare = pat("fallback_passphrase");
+            let wrap_call = pat(
+                "os_store, fallback_directory, Zeroizing::new(fallback_passphrase), permission_policy",
+            );
+            let borrowed = pat("self.fallback_passphrase.as_str()");
+            pin_origins(&mut c, CRYPTO_OWNER, &CRYPTO_ORIGINS);
+            deny_nested_items(&mut c, imp.start + 1, imp.end - 1);
+            deny_includes(&mut c, 0);
+            let mut seen = [0usize; CRYPTO_SHAPES.len()];
+            let mut trusted: Vec<(usize, usize)> = Vec::new();
+            for i in sites(&c.t, 0, c.t.len(), CRYPTO_IDENT) {
+                let chain = enclosing_chain(&c.t, i);
+                let first = chain.first().copied();
+                let shape: Option<usize> = if strukt.contains(&i) {
+                    first
+                        .filter(|&g| matches!(&c.t[g.0].0, Tok::P('{')))
+                        .and_then(|g| {
+                            let (_, a, b) = position(&c.t, g, i);
+                            same_range(&c.t, a, b, &field).then_some(0)
+                        })
+                } else if (new_fn.start..=new_fn.end).contains(&i) {
+                    if i > new_fn.params_open && i < new_fn.params_close {
+                        first.filter(|&g| g.0 == new_fn.params_open).and_then(|g| {
+                            let (idx, a, b) = position(&c.t, g, i);
+                            (idx == 2 && same_range(&c.t, a, b, &legacy_param)).then_some(1)
+                        })
+                    } else {
+                        match chain[..] {
+                            [inner, outer, ..] => (is_call(&c.t, inner, "Zeroizing::new", &bare)
+                                && is_call(&c.t, outer, "Self::new_zeroizing", &wrap_call))
+                            .then_some(2),
+                            _ => None,
+                        }
+                    }
+                } else if (newz_fn.start..=newz_fn.end).contains(&i) {
+                    if i > newz_fn.params_open && i < newz_fn.params_close {
+                        first.filter(|&g| g.0 == newz_fn.params_open).and_then(|g| {
+                            let (idx, a, b) = position(&c.t, g, i);
+                            (idx == 2 && same_range(&c.t, a, b, &field)).then_some(3)
+                        })
+                    } else {
+                        first
+                            .filter(|&g| {
+                                matches!(&c.t[g.0].0, Tok::P('{'))
+                                    && head_path(&c.t, g.0).as_deref() == Some("Self")
+                            })
+                            .and_then(|g| {
+                                let (_, a, b) = position(&c.t, g, i);
+                                same_range(&c.t, a, b, &bare).then_some(4)
+                            })
+                    }
+                } else if imp.contains(&i) {
+                    first.and_then(|g| {
+                        let (idx, a, b) = position(&c.t, g, i);
+                        let head = head_path(&c.t, g.0);
+                        (matches!(&c.t[g.0].0, Tok::P('('))
+                            && matches!(
+                                (head.as_deref(), idx),
+                                (Some("write_encrypted_key_file"), 3)
+                                    | (Some("read_encrypted_key_file"), 2)
+                            )
+                            && same_range(&c.t, a, b, &borrowed))
+                        .then_some(5)
+                    })
+                } else {
+                    c.deny(
+                        i,
+                        "`fallback_passphrase` is used outside the KeyCustodyManager definition",
+                    );
+                    continue;
+                };
+                match shape {
+                    Some(2) => {
+                        seen[2] += 1;
+                        trusted.extend_from_slice(&chain[..2]);
+                    }
+                    Some(5) => {
+                        seen[5] += 1;
+                        trusted.extend_from_slice(&chain[..1]);
+                    }
+                    Some(n) => seen[n] += 1,
+                    None => {
+                        trusted.extend_from_slice(&chain);
+                        c.deny(
+                            i,
+                            "`fallback_passphrase` occurrence is not one of the allowed RN-37 shapes",
+                        )
+                    }
+                }
+            }
+            deny_stray_names(
+                &mut c,
+                &CRYPTO_TRUSTED_NAMES,
+                &trusted,
+                imp.start + 1,
+                imp.end - 1,
+            );
+            for (n, name) in CRYPTO_SHAPES.iter().enumerate() {
+                if seen[n] == 0 {
+                    c.note(format!(
+                        "rustynet-crypto {CUSTODY_TYPE}: the {name} is missing"
+                    ));
+                }
+            }
+            c.out
+        }
+
+        /// Keywords that open a nested item. An item declared inside a
+        /// pinned region could rebind a name the allowlist trusts
+        /// (`use crate::Plain as Zeroizing;`, a local `struct Zeroizing`),
+        /// and `include!` splices the tokens of a file this scan never
+        /// reads. All of them are strict keywords, so no legit expression
+        /// of the pinned regions can contain one; `union` is only a weak
+        /// keyword, so it counts when a name follows it.
+        pub const ITEM_KEYWORDS: &[&str] = &[
+            "use", "type", "struct", "enum", "union", "trait", "mod", "extern", "impl",
+        ];
+        const NESTED_DENY: &str = concat!(
+            "starts a nested item or `include!`; the pinned regions may not ",
+            "define items (a nested item could rebind a name the allowlist ",
+            "trusts) or splice in another file"
+        );
+
+        /// Denies every nested item definition whose first token lies in
+        /// `[from, to)`.
+        fn deny_nested_items(c: &mut Ctx, from: usize, to: usize) {
+            for i in from..to.min(c.t.len()) {
+                let opens = match &c.t[i].0 {
+                    Tok::W(w) if ITEM_KEYWORDS.contains(&w.as_str()) => {
+                        w != "union" || matches!(c.t.get(i + 1).map(|(k, _)| k), Some(Tok::W(_)))
+                    }
+                    _ => false,
+                };
+                if opens {
+                    c.deny(i, NESTED_DENY);
+                }
+            }
+        }
+
+        /// Denies every `include!` whose first token lies in `[from, to)`.
+        /// The scans cover the whole file: an `include!` at the top level of
+        /// the module splices items that read what the regions hold.
+        fn deny_includes(c: &mut Ctx, from: usize) {
+            for i in from..c.t.len() {
+                let includes = matches!(&c.t[i].0, Tok::W(w) if w == "include")
+                    && matches!(c.t.get(i + 1).map(|(k, _)| k), Some(Tok::P('!')));
+                if includes {
+                    c.deny(i, NESTED_DENY);
+                }
+            }
+        }
+
+        /// Names the encrypt allowlist trusts by their token alone. The shim
+        /// trusts only type-namespace paths (`Zeroizing<String>`,
+        /// `KeyCustodyManager::new_zeroizing`), which a local cannot shadow.
+        const ENCRYPT_TRUSTED_NAMES: [&str; 3] =
+            [CUSTODY_SHIM_FN, ENCRYPT_BACKUP_HEAD, "Zeroizing"];
+        /// Names the crypto allowlist trusts by their token alone.
+        const CRYPTO_TRUSTED_NAMES: [&str; 2] = [ENCRYPT_BACKUP_HEAD, "read_encrypted_key_file"];
+        const STRAY_NAME_DENY: &str = concat!(
+            "occurs outside the head of its allowed call; the allowlist trusts ",
+            "a callee by its name token, and a local binding of that name (a ",
+            "closure, a function item) would redirect the allowed call to anything"
+        );
+
+        /// Denies every occurrence in `[from, to)` of a trusted `names` entry
+        /// that is not the head of one of the `calls`: the argument groups
+        /// `(open, close)` of the calls the allowlist accepted. An occurrence
+        /// the scan already denied takes its whole call chain along, so one
+        /// finding stays one finding.
+        fn deny_stray_names(
+            c: &mut Ctx,
+            names: &[&str],
+            calls: &[(usize, usize)],
+            from: usize,
+            to: usize,
+        ) {
+            let heads: Vec<(usize, usize)> = calls
+                .iter()
+                .filter_map(|&(open, _)| head_range(&c.t, open))
+                .collect();
+            for i in from..to.min(c.t.len()) {
+                let stray = matches!(&c.t[i].0, Tok::W(w) if names.contains(&w.as_str()))
+                    && !heads.iter().any(|&(a, b)| a <= i && i < b);
+                if stray {
+                    c.deny(i, STRAY_NAME_DENY);
+                }
+            }
+        }
+
+        /// Owner labels the origin pin reports for. The encrypt and the shim
+        /// scan pin the same names of the same file under one label, so both
+        /// lists agree.
+        const KEY_MATERIAL_OWNER: &str = "key_material.rs";
+        const CRYPTO_OWNER: &str = "rustynet-crypto lib.rs";
+        /// `(name, origin crate)` pairs the key_material allowlist trusts.
+        const KEY_MATERIAL_ORIGINS: [(&str, &str); 5] = [
+            ("Zeroizing", "zeroize"),
+            ("KeyCustodyManager", "rustynet_crypto"),
+            ("KeyCustodyPermissionPolicy", "rustynet_crypto"),
+            ("PlatformOsSecureStore", "rustynet_crypto"),
+            (ENCRYPT_BACKUP_HEAD, "rustynet_crypto"),
+        ];
+        /// `(name, origin crate)` pairs the crypto allowlist trusts.
+        const CRYPTO_ORIGINS: [(&str, &str); 1] = [("Zeroizing", "zeroize")];
+
+        /// Keywords that define a name in this file. A `use` is not among
+        /// them: an import is the binding the origin pin wants.
+        const DEFINITION_KEYWORDS: &[&str] = &[
+            "type", "struct", "enum", "union", "trait", "mod", "impl", "fn", "const", "static",
+        ];
+
+        /// `(index of `use`, index of its `;`)` of every top-level use
+        /// statement: a `use` inside a block or a module body (depth > 0)
+        /// binds nothing for the pinned regions.
+        fn top_level_uses(t: &[(Tok, usize)]) -> Vec<(usize, usize)> {
+            let mut uses = Vec::new();
+            let mut depth = 0usize;
+            let mut open: Option<usize> = None;
+            for (i, (k, _)) in t.iter().enumerate() {
+                match k {
+                    k if is_open(k) => depth += 1,
+                    k if is_close(k) => depth = depth.saturating_sub(1),
+                    Tok::P(';') if depth == 0 => {
+                        if let Some(a) = open.take() {
+                            uses.push((a, i));
+                        }
+                    }
+                    Tok::W(w) if depth == 0 && open.is_none() && w == "use" => open = Some(i),
+                    _ => {}
+                }
+            }
+            uses
+        }
+
+        /// True when the use statement `t[a..=end]` binds `name` from
+        /// `origin::..`: `use origin::name;`, or `name` as an unrenamed
+        /// first-level member of `use origin::{..}`.
+        fn binds_from(
+            t: &[(Tok, usize)],
+            (a, end): (usize, usize),
+            name: &str,
+            origin: &str,
+        ) -> bool {
+            let word = |i: usize, w: &str| matches!(&t[i].0, Tok::W(x) if x == w);
+            if end < a + 4
+                || !word(a + 1, origin)
+                || !matches!(&t[a + 2].0, Tok::P(':'))
+                || !matches!(&t[a + 3].0, Tok::P(':'))
+            {
+                return false;
+            }
+            let k = a + 4;
+            if k + 1 == end {
+                return word(k, name);
+            }
+            if !matches!(&t[k].0, Tok::P('{')) {
+                return false;
+            }
+            let Ok(close) = close_of(t, k) else {
+                return false;
+            };
+            let mut depth = 0usize;
+            for j in k + 1..close {
+                match &t[j].0 {
+                    k if is_open(k) => depth += 1,
+                    k if is_close(k) => depth = depth.saturating_sub(1),
+                    Tok::W(w) if depth == 0 && w == name => {
+                        if j + 1 == close || matches!(&t[j + 1].0, Tok::P(',')) {
+                            return true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            false
+        }
+
+        /// Pins every `(name, origin)` pair of `origins` on behalf of
+        /// `owner`: the name is neither aliased with `as` nor defined in this
+        /// file, every top-level `use` that mentions it binds it from
+        /// `origin`, and exactly one does.
+        fn pin_origins(c: &mut Ctx, owner: &str, origins: &[(&str, &str)]) {
+            for &(name, origin) in origins {
+                let mut denied: Vec<usize> = Vec::new();
+                for i in 0..c.t.len().saturating_sub(1) {
+                    let (prev, w) = match (&c.t[i].0, &c.t[i + 1].0) {
+                        (Tok::W(prev), Tok::W(w)) if w == name || w == origin => {
+                            (prev.clone(), w.clone())
+                        }
+                        _ => continue,
+                    };
+                    if prev == "as" {
+                        c.deny(
+                            i + 1,
+                            &format!(
+                                "`{w}` is aliased with `as`; a pinned name must keep the meaning it has at its origin"
+                            ),
+                        );
+                        denied.push(i + 1);
+                    } else if DEFINITION_KEYWORDS.contains(&prev.as_str()) {
+                        c.deny(
+                            i + 1,
+                            &format!(
+                                "`{w}` is defined here; a pinned name must come from its origin, not from this file"
+                            ),
+                        );
+                        denied.push(i + 1);
+                    }
+                }
+                let mut bound = 0usize;
+                for (a, end) in top_level_uses(&c.t) {
+                    let mentions = c.t[a..=end]
+                        .iter()
+                        .any(|(k, _)| matches!(k, Tok::W(w) if w == name));
+                    if !mentions {
+                        continue;
+                    }
+                    if binds_from(&c.t, (a, end), name, origin) {
+                        bound += 1;
+                    } else if !denied.iter().any(|&d| a < d && d <= end) {
+                        c.deny(
+                            a,
+                            &format!(
+                                "`{name}` is not imported from its origin `{origin}`; the token pins of the allowlist hold only for that binding"
+                            ),
+                        );
+                    }
+                }
+                if bound != 1 {
+                    c.note(format!(
+                        "{owner}: `{name}` must be imported exactly once from `{origin}` at the top level, found {bound}"
+                    ));
+                }
+            }
+        }
+    }
+
+    // ---- RN-37 guard tests ---------------------------------------------
+
+    /// A source file of this crate (or of a sibling crate), relative to the
+    /// manifest directory.
+    fn rn37_source(relative: &str) -> String {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(relative);
+        std::fs::read_to_string(&path)
+            .unwrap_or_else(|err| panic!("read {}: {err}", path.display()))
+    }
+
+    fn rn37_crypto_source() -> String {
+        rn37_source("../rustynet-crypto/src/lib.rs")
+    }
+
+    /// Replaces the ONE occurrence of `anchor` in `src`. The anchor is
+    /// asserted unique, so every mutated source differs exactly where the
+    /// test intends.
+    fn rn37_splice(src: &str, anchor: &str, replacement: &str) -> String {
+        let found = src.matches(anchor).count();
+        assert_eq!(
+            found, 1,
+            "the splice anchor must occur exactly once, found {found}: {anchor:?}"
+        );
+        src.replacen(anchor, replacement, 1)
+    }
+
+    /// `src` with `extra` inserted right after the unique `anchor`.
+    fn rn37_after(src: &str, anchor: &str, extra: &str) -> String {
+        rn37_splice(src, anchor, &format!("{anchor}{extra}"))
+    }
+
+    /// `src` with `extra` inserted right before the unique `anchor`.
+    fn rn37_before(src: &str, anchor: &str, extra: &str) -> String {
+        rn37_splice(src, anchor, &format!("{extra}{anchor}"))
+    }
+
+    /// The source lines the violations deny, without their line numbers (a
+    /// deny reads `line N: `<source line>`: <reason>`).
+    fn rn37_denied(violations: &[String]) -> Vec<String> {
+        violations
+            .iter()
+            .filter_map(|v| v.strip_prefix("line "))
+            .filter_map(|rest| rest.split_once(": `"))
+            .filter_map(|(_, quoted)| quoted.split_once("`: ").map(|(line, _)| line.to_owned()))
+            .collect()
+    }
+
+    /// Asserts that some violation contains `needle`.
+    fn rn37_expect_violation(violations: &[String], needle: &str, what: &str) {
+        assert!(
+            violations.iter().any(|v| v.contains(needle)),
+            "{what}: expected a violation containing {needle:?}, got:\n{}",
+            violations.join("\n")
+        );
+    }
+
+    const RN37_DENIED: &str = "is not one of the allowed RN-37 shapes";
+
+    /// Asserts that some deny names the source line `line` and that its
+    /// reason is the allowlist deny.
+    fn rn37_expect_denied(violations: &[String], line: &str, what: &str) {
+        assert!(
+            rn37_denied(violations).iter().any(|denied| denied == line),
+            "{what}: expected a deny of the line {line:?}, got:\n{}",
+            violations.join("\n")
+        );
+        rn37_expect_violation(violations, RN37_DENIED, what);
+    }
+
+    /// Asserts that the violations deny exactly the source lines `expected`
+    /// (any order).
+    fn rn37_expect_denied_lines(violations: &[String], expected: &[&str], what: &str) {
+        let mut denied = rn37_denied(violations);
+        let mut want: Vec<String> = expected.iter().map(|line| (*line).to_owned()).collect();
+        denied.sort();
+        want.sort();
+        assert_eq!(
+            denied,
+            want,
+            "{what}: expected exactly these denied lines, got:\n{}",
+            violations.join("\n")
+        );
+    }
+
+    /// Asserts the total number of violations (denies plus missing-shape
+    /// notes).
+    fn rn37_expect_count(violations: &[String], count: usize, what: &str) {
+        assert_eq!(
+            violations.len(),
+            count,
+            "{what}: unexpected violations:\n{}",
+            violations.join("\n")
+        );
+    }
+
+    /// Spelled in two pieces on purpose: an anchor written verbatim in this
+    /// test module would be a second occurrence of itself in the source.
+    const RN37_CUSTODY_HANDOFF: &str = concat!("Zeroizing::clone(&passphrase))", "?;");
+
+    /// The end of the encrypt function, after the backup call.
+    const RN37_ENCRYPT_TAIL: &str = concat!(
+        "encrypt key backup failed: {err}\"))?;\n",
+        "    Ok(())\n",
+        "}"
+    );
+
+    const RN37_SHIM_PARAM: &str = concat!(
+        "    encrypted_key_path: &Path,\n",
+        "    passphrase: Zeroizing<String>,\n"
+    );
+
+    const RN37_SHIM_FORWARD: &str = concat!(
+        "        parent.to_path_buf(),\n",
+        "        passphrase,\n",
+        "        KeyCustodyPermissionPolicy::default(),\n",
+        "    );\n"
+    );
+
+    const RN37_CRYPTO_LEGACY_FORWARD: &str = "        Self::new_zeroizing(";
+    const RN37_CRYPTO_WRAP: &str = "Zeroizing::new(fallback_passphrase),";
+    const RN37_CRYPTO_SHORTHAND: &str = concat!(
+        "            fallback_passphrase,\n",
+        "            permission_policy,\n"
+    );
+    const RN37_CRYPTO_FIELD: &str = concat!(
+        "    fallback_directory: PathBuf,\n",
+        "    fallback_passphrase: Zeroizing<String>,\n"
+    );
+    const RN37_CRYPTO_ZEROIZING_PARAM: &str = "        fallback_passphrase: Zeroizing<String>,\n";
+    const RN37_CRYPTO_LEGACY_PARAM: &str = "        fallback_passphrase: String,\n";
+
+    /// Plain-copy spellings, none of which may appear in the encrypt
+    /// function: the 13 the independent review pushed through the first
+    /// (blocklist) guard, that guard's own mutants, and the shapes a
+    /// blocklist cannot enumerate (closure capture, method chain,
+    /// re-binding, `&mut`, an unknown sink, an allowed head with the wrong
+    /// callee or arguments, a re-wrapped hand-off).
+    const RN37_REJECTED_SPELLINGS: &[&str] = &[
+        "passphrase.as_str().into()",
+        "String::from(&**passphrase)",
+        "passphrase.as_bytes().to_owned()",
+        "passphrase.as_str().to_string()",
+        "(*passphrase).to_owned()",
+        "format!(\"{}\", &*passphrase)",
+        "[passphrase.as_str(), \"\"].concat()",
+        "xr_leak_copy(&passphrase)",
+        "String::from_utf8_lossy(passphrase.as_bytes()).into_owned()",
+        "passphrase.chars().collect::<String>()",
+        "xr_cp!(&*passphrase)",
+        "passphrase.trim().to_string()",
+        "passphrase.bytes().collect::<Vec<u8>>()",
+        "passphrase.to_string()",
+        "String::from(passphrase.as_str())",
+        "passphrase.as_bytes().to_vec()",
+        "(*passphrase).clone()",
+        "passphrase.clone()",
+        "passphrase.into()",
+        "format!(\"{}\", passphrase)",
+        "format!(\"{passphrase}\")",
+        "passphrase.to_owned()",
+        "|| passphrase.clone()",
+        "passphrase.trim().to_lowercase()",
+        "passphrase.as_str()",
+        "&mut passphrase",
+        "std::mem::take(&mut passphrase)",
+        "xr_sink(a, b, c, &passphrase)",
+        "xr_sink(encrypted_key_path, Zeroizing::clone(&passphrase))",
+        concat!(
+            "key_custody_manager(encrypted_key_path, Zeroizing::clone(&passphrase), ",
+            "extra)"
+        ),
+        concat!(
+            "key_custody_manager(Zeroizing::clone(&passphrase), ",
+            "encrypted_key_path)"
+        ),
+        concat!(
+            "key_custody_manager(encrypted_key_path, ",
+            "Zeroizing::new(passphrase.as_str().to_owned()))"
+        ),
+        concat!(
+            "write_encrypted_key_file(parent, encrypted_key_path, private_key.clone(), ",
+            "&passphrase, KeyCustodyPermissionPolicy::default())"
+        ),
+        "&passphrase",
+        "passphrase",
+        "passphrase.as_ref()",
+        "move || passphrase.as_str()",
+        "passphrase.parse::<String>()",
+        "passphrase.split('x').collect::<String>()",
+        "passphrase.chars().rev().collect::<String>()",
+        "passphrase.replace('a', \"b\")",
+        "format_args!(\"{passphrase:?}\")",
+        "log::xr!(r#\"{passphrase}\"#)",
+        "Zeroizing::new(passphrase.as_str().to_owned())",
+    ];
+
+    /// RN-37 compile-time pins: the custody shim takes the passphrase as
+    /// `Zeroizing<String>` by value and both passphrase readers return
+    /// `Zeroizing<String>`, so the `passphrase` binding of the encrypt
+    /// function cannot silently become a plain `String`. Any downgrade breaks
+    /// these assignments and the crate stops compiling — which is the intent:
+    /// only a drop-zeroized passphrase type may cross this boundary.
+    #[test]
+    fn rn37_key_custody_manager_takes_zeroizing_passphrase_type_pin() {
+        let shim: fn(
+            &Path,
+            Zeroizing<String>,
+        )
+            -> Result<super::KeyCustodyManager<super::PlatformOsSecureStore>, String> =
+            super::key_custody_manager;
+        let reader: fn(&Path) -> Result<Zeroizing<String>, String> = super::read_passphrase_file;
+        let explicit_reader: fn(&Path) -> Result<Zeroizing<String>, String> =
+            super::read_passphrase_file_explicit;
+        let _ = (shim, reader, explicit_reader);
+    }
+
+    /// RN-37 default-deny pin on `encrypt_private_key_with_passphrase`: the
+    /// real function passes the allowlist scan — every `passphrase`
+    /// occurrence is the canonical binding, the `Zeroizing::clone` hand-off
+    /// or the backup borrow, and the two failure texts are byte-identical.
+    #[test]
+    fn rn37_encrypt_passes_an_explicit_zeroizing_clone_to_custody() {
+        let violations = rn37_guard::scan_encrypt(&rn37_source("src/key_material.rs"));
+        assert!(
+            violations.is_empty(),
+            "encrypt_private_key_with_passphrase must satisfy the RN-37 allowlist:\n{}",
+            violations.join("\n")
+        );
+    }
+
+    /// RN-37 default-deny: every plain-copy spelling inserted into the real
+    /// encrypt function is rejected and the offending line is named — one at
+    /// a time (the deny must point at exactly that line) and all together
+    /// (the review inserted all 13 at once and all survived the blocklist).
+    #[test]
+    fn rn37_allowlist_rejects_every_plain_copy_spelling() {
+        let src = rn37_source("src/key_material.rs");
+        let handoff_at = src
+            .find(RN37_CUSTODY_HANDOFF)
+            .expect("the custody hand-off");
+        let handoff_line = src[..handoff_at].matches('\n').count() + 1;
+        let mut all = String::new();
+        let mut statements: Vec<String> = Vec::new();
+        for spelling in RN37_REJECTED_SPELLINGS {
+            let statement = format!("let _xr = {spelling};");
+            let mutated = rn37_after(&src, RN37_CUSTODY_HANDOFF, &format!("\n    {statement}"));
+            let violations = rn37_guard::scan_encrypt(&mutated);
+            rn37_expect_denied_lines(&violations, &[&statement], spelling);
+            rn37_expect_count(&violations, 1, spelling);
+            let at = format!("line {}: `{statement}`: ", handoff_line + 1);
+            assert!(
+                violations[0].starts_with(&at),
+                "{spelling}: the deny must name the inserted line, got:\n{}",
+                violations[0]
+            );
+            all.push_str(&statement);
+            all.push_str("\n    ");
+            statements.push(statement);
+        }
+        let together = rn37_after(&src, RN37_CUSTODY_HANDOFF, &format!("\n    {all}"));
+        let wanted: Vec<&str> = statements.iter().map(String::as_str).collect();
+        rn37_expect_denied_lines(
+            &rn37_guard::scan_encrypt(&together),
+            &wanted,
+            "all spellings at once",
+        );
+
+        // SPELLING PIN (review finding F-C): `passphrase.clone()` is safe
+        // today (the binding type is pinned), but only
+        // `Zeroizing::clone(&passphrase)` is on the allowlist.
+        let base = rn37_splice(&src, RN37_CUSTODY_HANDOFF, "passphrase.clone())?;");
+        let violations = rn37_guard::scan_encrypt(&base);
+        let line = "let manager = key_custody_manager(encrypted_key_path, passphrase.clone())?;";
+        rn37_expect_denied_lines(&violations, &[line], "R5, the base spelling");
+        rn37_expect_violation(&violations, "is missing", "R5, the hand-off note");
+        rn37_expect_count(&violations, 2, "R5, the base spelling");
+
+        // a shadowing re-binding is one statement with two rejected occurrences
+        let shadow = "let passphrase = passphrase.as_str().to_owned();";
+        let mutated = rn37_after(&src, RN37_CUSTODY_HANDOFF, &format!("\n    {shadow}"));
+        let violations = rn37_guard::scan_encrypt(&mutated);
+        rn37_expect_denied_lines(&violations, &[shadow, shadow], "a shadowing re-binding");
+        rn37_expect_count(&violations, 2, "a shadowing re-binding");
+
+        // PRECISION: prose that merely contains the word is not an occurrence
+        let prose = rn37_after(
+            &src,
+            RN37_CUSTODY_HANDOFF,
+            "\n    let _xr = \"passphrase file unreadable\".to_owned();",
+        );
+        assert!(
+            rn37_guard::scan_encrypt(&prose).is_empty(),
+            "a string literal without an inline capture must pass"
+        );
+    }
+
+    /// RN-37 default-deny: an allowed head is allowed only at its own place.
+    /// The custody clone and the backup borrow are pinned to their exact
+    /// call shapes, and the canonical binding stays the first statement of
+    /// the body (a spelling pin: nothing can exist before the passphrase is
+    /// read, so the first statement is the simplest invariant to hold).
+    #[test]
+    fn rn37_allowlist_binds_the_heads_to_their_positions() {
+        let src = rn37_source("src/key_material.rs");
+        let backup =
+            "private_key,\n        &passphrase,\n        KeyCustodyPermissionPolicy::default(),";
+        for replaced in [
+            "&passphrase.clone()",
+            "&*passphrase",
+            "&passphrase.as_str()",
+        ] {
+            let mutated = rn37_splice(
+                &src,
+                backup,
+                &backup.replace("&passphrase,", &format!("{replaced},")),
+            );
+            let violations = rn37_guard::scan_encrypt(&mutated);
+            rn37_expect_denied_lines(&violations, &[&format!("{replaced},")], replaced);
+            rn37_expect_violation(
+                &violations,
+                "the `&passphrase` borrow into write_encrypted_key_file is missing",
+                replaced,
+            );
+            rn37_expect_count(&violations, 2, replaced);
+        }
+
+        // the canonical binding is no longer the first statement (the anchor
+        // carries the signature line: the decrypt function binds the same
+        // way, so the bare binding line is not unique)
+        let signature = ") -> Result<(), String> {\n";
+        let binding = "    let passphrase = match explicit_passphrase_path {";
+        let late = rn37_splice(
+            &src,
+            &format!("{signature}{binding}"),
+            &format!("{signature}    let _xr_pre = 1;\n{binding}"),
+        );
+        let violations = rn37_guard::scan_encrypt(&late);
+        rn37_expect_denied(
+            &violations,
+            binding.trim(),
+            "a binding that is no longer first",
+        );
+        rn37_expect_violation(
+            &violations,
+            "expected exactly one canonical `passphrase` binding, found 0",
+            "a binding that is no longer first",
+        );
+        rn37_expect_count(&violations, 2, "a binding that is no longer first");
+    }
+
+    /// RN-37 behaviour pin (mutant R7): the two failure texts callers can
+    /// observe must stay byte-identical; a drift is reported as a missing
+    /// text, so behaviour cannot change without the guard noticing.
+    #[test]
+    fn rn37_encrypt_failure_texts_stay_pinned() {
+        let src = rn37_source("src/key_material.rs");
+        for (original, drifted) in [
+            (
+                "format!(\"encrypt key failed: {err}\")",
+                "format!(\"encrypt key failed - {err}\")",
+            ),
+            (
+                "format!(\"encrypt key backup failed: {err}\")",
+                "format!(\"encrypt key backup failed; {err}\")",
+            ),
+        ] {
+            let mutated = rn37_splice(&src, original, drifted);
+            let violations = rn37_guard::scan_encrypt(&mutated);
+            let text = &original["format!(".len()..original.len() - 1];
+            rn37_expect_violation(
+                &violations,
+                &format!("error text {text} is missing"),
+                drifted,
+            );
+            rn37_expect_count(&violations, 1, drifted);
+        }
+    }
+
+    /// RN-37 default-deny pin on the custody shim `key_custody_manager`: the
+    /// real function passes — one `passphrase: Zeroizing<String>` parameter,
+    /// forwarded unchanged into `KeyCustodyManager::new_zeroizing`.
+    #[test]
+    fn rn37_custody_manager_shim_forwards_the_zeroizing_passphrase() {
+        use rn37_guard::{scan_encrypt, scan_shim};
+        let src = rn37_source("src/key_material.rs");
+        let clean = scan_shim(&src);
+        assert!(
+            clean.is_empty(),
+            "key_custody_manager must satisfy the RN-37 allowlist:\n{}",
+            clean.join("\n")
+        );
+
+        // mutant R6: a plain copy of the parameter before the forward
+        let leak = "let _x = passphrase.as_str().to_owned();";
+        let r6 = rn37_after(&src, RN37_SHIM_FORWARD, &format!("    {leak}\n"));
+        let violations = scan_shim(&r6);
+        rn37_expect_denied_lines(&violations, &[leak], "R6");
+        rn37_expect_count(&violations, 1, "R6");
+        // the regions are separate: a shim finding is not an encrypt finding
+        let elsewhere = scan_encrypt(&r6);
+        assert!(
+            elsewhere.is_empty(),
+            "the shim is outside the encrypt function:\n{}",
+            elsewhere.join("\n")
+        );
+
+        for (forward, what) in [
+            (
+                "passphrase.as_str().to_owned(),",
+                "a plain copy of the parameter",
+            ),
+            ("passphrase.clone(),", "the spelling pin"),
+            (
+                "Zeroizing::new(passphrase.to_string()),",
+                "a re-wrapped plain copy",
+            ),
+        ] {
+            let mutated = rn37_splice(
+                &src,
+                RN37_SHIM_FORWARD,
+                &RN37_SHIM_FORWARD
+                    .replace("        passphrase,\n", &format!("        {forward}\n")),
+            );
+            let violations = scan_shim(&mutated);
+            rn37_expect_denied(&violations, forward, what);
+            rn37_expect_violation(&violations, "is missing", what);
+            rn37_expect_count(&violations, 2, what);
+        }
+
+        // a different value forwarded: nothing denied, the shape is missing
+        let blank = rn37_splice(
+            &src,
+            RN37_SHIM_FORWARD,
+            &RN37_SHIM_FORWARD.replace(
+                "        passphrase,\n",
+                "        Zeroizing::new(String::new()),\n",
+            ),
+        );
+        let violations = scan_shim(&blank);
+        rn37_expect_violation(&violations, "is missing", "a different value forwarded");
+        rn37_expect_count(&violations, 1, "a different value forwarded");
+
+        // the parameter downgraded to a plain or borrowed type
+        for param in ["passphrase: String,", "passphrase: &str,"] {
+            let mutated = rn37_splice(
+                &src,
+                RN37_SHIM_PARAM,
+                &format!("    encrypted_key_path: &Path,\n    {param}\n"),
+            );
+            let violations = scan_shim(&mutated);
+            rn37_expect_denied(&violations, param, param);
+            rn37_expect_violation(&violations, "found 0", param);
+            rn37_expect_count(&violations, 2, param);
+        }
+    }
+
+    /// RN-37 default-deny pin on rustynet-crypto's `KeyCustodyManager`: the
+    /// real type passes — a `Zeroizing<String>` field, both constructors
+    /// take a zeroizing passphrase, and every use site borrows it.
+    #[test]
+    fn rn37_crypto_custody_keeps_the_passphrase_zeroized() {
+        use rn37_guard::scan_crypto;
+        let src = rn37_crypto_source();
+        let clean = scan_crypto(&src);
+        assert!(
+            clean.is_empty(),
+            "the rustynet-crypto custody manager must satisfy the RN-37 allowlist:\n{}",
+            clean.join("\n")
+        );
+
+        // (the mutated source, its denied line, whether an allowed shape is gone)
+        let check = |mutated: &str, line: &str, missing: bool, what: &str| {
+            let violations = scan_crypto(mutated);
+            rn37_expect_denied_lines(&violations, &[line], what);
+            rn37_expect_count(&violations, 1 + usize::from(missing), what);
+            assert_eq!(
+                violations.iter().any(|v| v.contains("is missing")),
+                missing,
+                "{what}: a missing-shape note is reported iff a shape is gone"
+            );
+        };
+
+        // mutant R8: a clone kept alive next to the legacy constructor
+        let leak = "let _leak = fallback_passphrase.clone();";
+        check(
+            &rn37_before(
+                &src,
+                RN37_CRYPTO_LEGACY_FORWARD,
+                &format!("        {leak}\n"),
+            ),
+            leak,
+            false,
+            "R8",
+        );
+        let rewrap = "Zeroizing::new(fallback_passphrase.clone()),";
+        check(
+            &rn37_splice(&src, RN37_CRYPTO_WRAP, rewrap),
+            rewrap,
+            true,
+            "a cloned wrap",
+        );
+        let rewrap = "Zeroizing::new(fallback_passphrase.as_str().to_owned()),";
+        check(
+            &rn37_splice(
+                &src,
+                RN37_CRYPTO_SHORTHAND,
+                &format!("            {rewrap}\n            permission_policy,\n"),
+            ),
+            rewrap,
+            true,
+            "a re-wrapped shorthand",
+        );
+        let plain = "fallback_passphrase: String,";
+        check(
+            &rn37_splice(
+                &src,
+                RN37_CRYPTO_FIELD,
+                "    fallback_directory: PathBuf,\n    fallback_passphrase: String,\n",
+            ),
+            plain,
+            true,
+            "a plain String field",
+        );
+        check(
+            &rn37_splice(
+                &src,
+                RN37_CRYPTO_ZEROIZING_PARAM,
+                "        fallback_passphrase: String,\n",
+            ),
+            plain,
+            true,
+            "a plain String zeroizing parameter",
+        );
+        let borrowed = "fallback_passphrase: &str,";
+        check(
+            &rn37_splice(
+                &src,
+                RN37_CRYPTO_LEGACY_PARAM,
+                "        fallback_passphrase: &str,\n",
+            ),
+            borrowed,
+            true,
+            "a borrowed legacy parameter",
+        );
+
+        // both use sites widened to owned Strings: two denies and one note
+        let owned = "self.fallback_passphrase.to_string(),";
+        let violations = scan_crypto(&src.replace("self.fallback_passphrase.as_str(),", owned));
+        rn37_expect_denied_lines(&violations, &[owned, owned], "owned use sites");
+        rn37_expect_count(&violations, 3, "owned use sites");
+
+        // an unknown sink in place of the backup call
+        let sink = rn37_splice(
+            &src,
+            "write_encrypted_key_file(\n                    &self.fallback_directory,",
+            "xr_sink(\n                    &self.fallback_directory,",
+        );
+        check(
+            &sink,
+            "self.fallback_passphrase.as_str(),",
+            false,
+            "an unknown sink",
+        );
+
+        // any use outside the custody manager definition
+        let outside =
+            format!("{src}\nfn xr_outside(fallback_passphrase: &Zeroizing<String>) {{}}\n");
+        let violations = scan_crypto(&outside);
+        rn37_expect_count(&violations, 1, "a use outside the custody manager");
+        rn37_expect_violation(
+            &violations,
+            "is used outside the KeyCustodyManager definition",
+            "a use outside the custody manager",
+        );
+    }
+
+    /// RN-37 default-deny: the scan covers the whole balanced function — the
+    /// parameter list, the tail after the backup call and nested blocks.
+    #[test]
+    fn rn37_allowlist_scans_the_whole_balanced_function() {
+        let src = rn37_source("src/key_material.rs");
+        let inner = "let _ = passphrase.to_vec();";
+        let tail = "let _tail = passphrase.as_str();";
+        let mut replacement = String::from(
+            "encrypt key backup failed: {err}\"))?;\n    if private_key.is_empty() {\n    ",
+        );
+        replacement.push_str(inner);
+        replacement.push_str("\n    }\n    ");
+        replacement.push_str(tail);
+        replacement.push_str("\n    Ok(())\n}");
+        let mutated = rn37_splice(&src, RN37_ENCRYPT_TAIL, &replacement);
+        let violations = rn37_guard::scan_encrypt(&mutated);
+        rn37_expect_denied_lines(
+            &violations,
+            &[inner, tail],
+            "statements after the backup call",
+        );
+        rn37_expect_count(&violations, 2, "statements after the backup call");
+
+        // a second `passphrase` in the parameter list is not the binding
+        let head =
+            ") -> Result<(), String> {\n    let passphrase = match explicit_passphrase_path {";
+        let mutated = rn37_splice(&src, head, &format!("    passphrase: &str,\n{head}"));
+        let violations = rn37_guard::scan_encrypt(&mutated);
+        rn37_expect_denied_lines(
+            &violations,
+            &["passphrase: &str,"],
+            "a passphrase parameter",
+        );
+        rn37_expect_count(&violations, 1, "a passphrase parameter");
+    }
+
+    /// The guard's own lexer must read the Rust the pinned regions are
+    /// written in (comments, strings, raw strings, byte and char literals,
+    /// lifetimes, raw identifiers) with exact line numbers, and it must FAIL
+    /// CLOSED on anything it cannot read.
+    #[test]
+    fn rn37_guard_lexer_reads_rust_and_fails_closed() {
+        use rn37_guard::Tok;
+
+        fn show(src: &str) -> Vec<String> {
+            let stream =
+                rn37_guard::lex(src).unwrap_or_else(|err| panic!("{src:?} must lex: {err}"));
+            stream
+                .iter()
+                .map(|(k, _)| match k {
+                    Tok::W(w) => w.clone(),
+                    Tok::P(p) => p.to_string(),
+                    Tok::S(s) => format!("<{s}>"),
+                })
+                .collect()
+        }
+
+        let rust = [
+            (
+                "// gone\n/* a /* b */ c */ let r#type = \"a\\\"//b\";",
+                vec!["let", "type", "=", "<\"a\\\"//b\">", ";"],
+            ),
+            (
+                "let raw = r#\"raw \"x\" \"#; let bytes = br\"b#\"; let c = c\"cstr\";",
+                vec![
+                    "let",
+                    "raw",
+                    "=",
+                    "<r#\"raw \"x\" \"#>",
+                    ";",
+                    "let",
+                    "bytes",
+                    "=",
+                    "<br\"b#\">",
+                    ";",
+                    "let",
+                    "c",
+                    "=",
+                    "<c\"cstr\">",
+                    ";",
+                ],
+            ),
+            (
+                "h('x', b'\\n', '\\x41', '\\u{1F600}', '\\'');",
+                vec![
+                    "h",
+                    "(",
+                    "<'x'>",
+                    ",",
+                    "<b'\\n'>",
+                    ",",
+                    "<'\\x41'>",
+                    ",",
+                    "<'\\u{1F600}'>",
+                    ",",
+                    "<'\\''>",
+                    ")",
+                    ";",
+                ],
+            ),
+            (
+                "fn f<'a>(x: &'a str) {}",
+                vec![
+                    "fn", "f", "<", "'", "a", ">", "(", "x", ":", "&", "'", "a", "str", ")", "{",
+                    "}",
+                ],
+            ),
+        ];
+        for (src, want) in rust {
+            assert_eq!(show(src), want, "the guard must lex {src:?}");
+        }
+
+        // line numbers survive comments that span lines and continued strings
+        let lines = |src: &str| -> Vec<usize> {
+            rn37_guard::lex(src)
+                .expect("must lex")
+                .into_iter()
+                .map(|(_, line)| line)
+                .collect()
+        };
+        assert_eq!(lines("a // x\n/* y\nz */ b"), [1, 3]);
+        assert_eq!(
+            lines("let s = \"a\\\n b\";\nlet t = 1;"),
+            [1, 1, 1, 1, 2, 3, 3, 3, 3, 3]
+        );
+
+        // anything the lexer cannot read is an error, never a skipped token
+        let unreadable = [
+            ("\"abc", "unterminated string literal"),
+            ("/* a /* b */", "unterminated block comment"),
+            ("let s = r#\"abc", "unterminated raw string literal"),
+            ("let c = '\\u{41}", "unterminated char literal"),
+            ("let c = ' ;", "unterminated char literal"),
+            ("let x = \\ y;", "`\\` in code position"),
+            ("let x = $y;", "`$` in code position"),
+            ("let x = a → b;", "unexpected character `→`"),
+        ];
+        for (src, reason) in unreadable {
+            let err = rn37_guard::lex(src).expect_err("the lexer must fail closed");
+            assert_eq!(err, format!("line 1: {reason}"), "for {src:?}");
+        }
+
+        // a string is an occurrence only through an inline capture
+        let stream = rn37_guard::lex(
+            "let a = \"{passphrase}\"; let b = \"passphrase file\"; let passphrase_path = 1;",
+        )
+        .expect("must lex");
+        let found = rn37_guard::sites(&stream, 0, stream.len(), "passphrase");
+        assert_eq!(found.len(), 1, "only the inline capture is an occurrence");
+        assert!(matches!(stream[found[0]].0, Tok::S(_)));
+    }
+
+    /// The guard fails closed when it cannot find the region it has to
+    /// check: one violation naming the function, never an empty result.
+    #[test]
+    fn rn37_guard_fails_closed_when_it_cannot_find_the_region() {
+        use rn37_guard::{
+            CUSTODY_SHIM_FN, CUSTODY_TYPE, ENCRYPT_FN, scan_crypto, scan_encrypt, scan_shim,
+        };
+        let only = |violations: Vec<String>, owner: &str, reason: &str| {
+            assert_eq!(
+                violations,
+                vec![format!("{owner}: {reason}")],
+                "the guard must fail closed with exactly one named reason"
+            );
+        };
+        let name = "`fn encrypt_private_key_with_passphrase`";
+        only(
+            scan_encrypt("fn other() {}"),
+            ENCRYPT_FN,
+            &format!("{name} not found"),
+        );
+        let twice = "fn encrypt_private_key_with_passphrase() {}\nfn encrypt_private_key_with_passphrase() {}";
+        only(
+            scan_encrypt(twice),
+            ENCRYPT_FN,
+            &format!("{name} is ambiguous (2 definitions)"),
+        );
+        only(
+            scan_encrypt("fn encrypt_private_key_with_passphrase();"),
+            ENCRYPT_FN,
+            &format!("{name} has no body"),
+        );
+        let open = scan_encrypt("fn encrypt_private_key_with_passphrase() {");
+        assert_eq!(
+            open.len(),
+            1,
+            "an unbalanced body is one violation: {open:?}"
+        );
+        assert!(
+            open[0].starts_with(&format!("{ENCRYPT_FN}: unbalanced `{{`")),
+            "{open:?}"
+        );
+        only(
+            scan_shim(""),
+            CUSTODY_SHIM_FN,
+            "`fn key_custody_manager` not found",
+        );
+        let owner = format!("rustynet-crypto {CUSTODY_TYPE}");
+        only(
+            scan_crypto(""),
+            &owner,
+            "`struct KeyCustodyManager` not found",
+        );
+        only(
+            scan_crypto("pub struct KeyCustodyManager<S> {}"),
+            &owner,
+            "`impl KeyCustodyManager` not found",
+        );
+        let manager =
+            "pub struct KeyCustodyManager<S> {}\nimpl<S> KeyCustodyManager<S> { fn other() {} }";
+        only(scan_crypto(manager), &owner, "`fn new` not found");
+
+        // the real source with one token the lexer cannot read
+        let src = rn37_source("src/key_material.rs");
+        let at = src
+            .find(RN37_CUSTODY_HANDOFF)
+            .expect("the custody hand-off");
+        let line = src[..at].matches('\n').count() + 2;
+        let mutated = rn37_after(&src, RN37_CUSTODY_HANDOFF, "\n    let _xr = $bad;");
+        assert_eq!(
+            scan_encrypt(&mutated),
+            vec![format!("{ENCRYPT_FN}: line {line}: `$` in code position")]
+        );
+
+        // the real shim with an unterminated comment
+        let at = src.find(RN37_SHIM_FORWARD).expect("the shim forward") + RN37_SHIM_FORWARD.len();
+        let line = src[..at].matches('\n').count() + 1;
+        let mutated = rn37_after(&src, RN37_SHIM_FORWARD, "    /* broken\n");
+        assert_eq!(
+            scan_shim(&mutated),
+            vec![format!(
+                "{CUSTODY_SHIM_FN}: line {line}: unterminated block comment"
+            )]
+        );
+    }
+
+    /// RN-37 spelling pin on the binding itself: the first statement must
+    /// be the canonical binding token for token (both reader arms and their
+    /// order). A drifted arm is denied by name whatever it reads — the
+    /// guard does not guess whether some other expression is safe. Comments
+    /// and layout are not tokens and never break the identity.
+    #[test]
+    fn rn37_allowlist_pins_the_binding_token_for_token() {
+        let src = rn37_source("src/key_material.rs");
+        let canonical = concat!(
+            ") -> Result<(), String> {\n",
+            "    let passphrase = match explicit_passphrase_path {\n",
+            "        Some(path) => read_passphrase_file_explicit(path)?,\n",
+            "        None => read_passphrase_file(passphrase_path)?,\n",
+            "    };\n",
+        );
+        let cases: &[(&str, &str, &[&str])] = &[
+            (
+                "arms swapped",
+                concat!(
+                    "    let passphrase = match explicit_passphrase_path {\n",
+                    "        None => read_passphrase_file(passphrase_path)?,\n",
+                    "        Some(path) => read_passphrase_file_explicit(path)?,\n",
+                    "    };\n",
+                ),
+                &[],
+            ),
+            (
+                // the re-wrapped arm also spends the zeroizing type outside
+                // an allowed call, which the stray-name rule denies as well
+                "a reader arm re-wrapped",
+                concat!(
+                    "    let passphrase = match explicit_passphrase_path {\n",
+                    "        Some(path) => Zeroizing::new(read_passphrase_file_explicit(path)?.as_str().to_owned()),\n",
+                    "        None => read_passphrase_file(passphrase_path)?,\n",
+                    "    };\n",
+                ),
+                &[
+                    "Some(path) => Zeroizing::new(read_passphrase_file_explicit(path)?.as_str().to_owned()),",
+                ],
+            ),
+            (
+                "a third arm",
+                concat!(
+                    "    let passphrase = match explicit_passphrase_path {\n",
+                    "        Some(path) => read_passphrase_file_explicit(path)?,\n",
+                    "        None => read_passphrase_file(passphrase_path)?,\n",
+                    "        _ => read_passphrase_file(passphrase_path)?,\n",
+                    "    };\n",
+                ),
+                &[],
+            ),
+            (
+                "another reader",
+                concat!(
+                    "    let passphrase = match explicit_passphrase_path {\n",
+                    "        Some(path) => read_passphrase_file_explicit(path)?,\n",
+                    "        None => xr_other_reader(passphrase_path)?,\n",
+                    "    };\n",
+                ),
+                &[],
+            ),
+            (
+                "a plain binding",
+                "    let passphrase = String::new();\n",
+                &[],
+            ),
+        ];
+        for (what, drifted, extra) in cases {
+            // the anchor starts at the signature tail, so the drift keeps it
+            let mutated = rn37_splice(
+                &src,
+                canonical,
+                &format!(") -> Result<(), String> {{\n{drifted}"),
+            );
+            let violations = rn37_guard::scan_encrypt(&mutated);
+            // the drift always denies the line that names the binding
+            let denied = drifted.lines().next().unwrap_or_default().trim();
+            let mut expected: Vec<&str> = vec![denied];
+            expected.extend_from_slice(extra);
+            rn37_expect_denied_lines(&violations, &expected, what);
+            rn37_expect_count(&violations, 2 + extra.len(), what);
+            rn37_expect_violation(
+                &violations,
+                "expected exactly one canonical `passphrase` binding, found 0",
+                what,
+            );
+            if !extra.is_empty() {
+                rn37_expect_violation(
+                    &violations,
+                    "occurs outside the head of its allowed call",
+                    what,
+                );
+            }
+        }
+
+        // PRECISION: comments and layout are not tokens
+        let commented = concat!(
+            ") -> Result<(), String> {\n",
+            "    let passphrase /* read */ = match explicit_passphrase_path {\n",
+            "        // both arms read a file\n",
+            "        Some(path) => read_passphrase_file_explicit(path)?,\n",
+            "        None => read_passphrase_file(passphrase_path)?, // same file\n",
+            "    };\n",
+        );
+        assert!(
+            rn37_guard::scan_encrypt(&rn37_splice(&src, canonical, commented)).is_empty(),
+            "comments and layout must not break the token identity"
+        );
+    }
+
+    /// RN-37 default-deny: a pinned region may not define items or splice
+    /// in a file. A nested `use`/`type`/`struct` could rebind a name the
+    /// allowlist trusts (`Zeroizing`, a callee), and `include!` brings in
+    /// tokens this scan never reads: the allowed shapes would still stand
+    /// while meaning something else.
+    #[test]
+    fn rn37_pinned_regions_may_not_define_items_or_include_files() {
+        use rn37_guard::{scan_crypto, scan_encrypt, scan_shim};
+        const REASON: &str = "starts a nested item or `include!`";
+        let src = rn37_source("src/key_material.rs");
+
+        // (the statement, whether it is a nested item at all)
+        for (statement, nested) in [
+            ("use crate::key_material::Plain as XrPlain;", true),
+            ("struct XrPlain;", true),
+            ("type XrPlain = crate::key_material::Plain;", true),
+            ("enum xr_e { A }", true),
+            ("trait xr_t {}", true),
+            ("impl xr_t for XrPlain {}", true),
+            ("mod xr_m {}", true),
+            ("extern \"C\" {}", true),
+            ("union xr_u { a: u8 }", true),
+            ("include !(\"xr_leak.rs\");", true),
+            ("let _xr = include_files.len();", false),
+            (
+                "let _xr = uses.len() + types.len() + structured.len();",
+                false,
+            ),
+            ("let union = record.union();", false),
+        ] {
+            let line = format!("    {statement}");
+            let after = format!("\n{line}\n");
+            let violations = scan_encrypt(&rn37_after(&src, RN37_CUSTODY_HANDOFF, &after));
+            if nested {
+                rn37_expect_denied_lines(&violations, &[line.trim()], statement);
+                rn37_expect_count(&violations, 1, statement);
+                assert!(
+                    violations[0].contains(REASON),
+                    "{statement}: expected the nested-item reason, got {}",
+                    violations[0]
+                );
+            } else {
+                assert!(
+                    violations.is_empty(),
+                    "{statement}: not a nested item, got:\n{}",
+                    violations.join("\n")
+                );
+            }
+            let violations = scan_shim(&rn37_after(&src, RN37_SHIM_FORWARD, &after));
+            assert_eq!(
+                violations.len(),
+                usize::from(nested),
+                "{statement}: the shim region must behave like the encrypt region:\n{}",
+                violations.join("\n")
+            );
+        }
+
+        let crypto = rn37_crypto_source();
+        const POLICY: &str = "        self.fallback_policy = policy;";
+        for (what, mutated, statement, total) in [
+            (
+                "the legacy constructor",
+                rn37_before(
+                    &crypto,
+                    RN37_CRYPTO_LEGACY_FORWARD,
+                    "        use crate::xr::Plain as XrPlain;\n",
+                ),
+                "use crate::xr::Plain as XrPlain;",
+                1,
+            ),
+            (
+                "the backup method",
+                rn37_before(
+                    &crypto,
+                    "write_encrypted_key_file(\n                    &self.fallback_directory,",
+                    "                mod xr_shadow {}\n",
+                ),
+                "mod xr_shadow {}",
+                1,
+            ),
+            (
+                "an untouched method",
+                rn37_before(&crypto, POLICY, "        include!(\"xr_leak.rs\");\n"),
+                "include!(\"xr_leak.rs\");",
+                1,
+            ),
+            (
+                // inside the wrap's argument list the splice also breaks the
+                // token identity of the wrap: two denies plus the missing note
+                "the allowed wrap's argument list",
+                rn37_after(
+                    &crypto,
+                    RN37_CRYPTO_WRAP,
+                    "\n        include!(\"xr_leak.rs\");",
+                ),
+                "include!(\"xr_leak.rs\");",
+                3,
+            ),
+        ] {
+            let violations = scan_crypto(&mutated);
+            let nested: Vec<String> = violations
+                .iter()
+                .filter(|v| v.contains(REASON))
+                .cloned()
+                .collect();
+            assert_eq!(nested.len(), 1, "{what}: expected one nested-item deny");
+            rn37_expect_denied_lines(&nested, &[statement], what);
+            rn37_expect_count(&violations, total, what);
+        }
+    }
+
+    /// The occurrence scan must see the identifier through every lexical
+    /// edge the pinned code can meet (a char literal holding a quote, an
+    /// escaped string, a block and a line comment, a raw identifier, a
+    /// hashed raw string, a continued string) with exact line numbers, and
+    /// it must not mistake the word inside a comment or a literal for a use.
+    #[test]
+    fn rn37_guard_sees_occurrences_behind_every_lexical_edge() {
+        let src = rn37_source("src/key_material.rs");
+        let handoff_at = src
+            .find(RN37_CUSTODY_HANDOFF)
+            .expect("the custody hand-off");
+        let first = src[..handoff_at].matches('\n').count() + 2;
+        let block = r###"
+    let q = '"'; let s = "\"passphrase\""; /* passphrase */ let _xr = passphrase.to_string();
+    let r = r#passphrase; // passphrase.clone()
+    let raw = r##"{passphrase}"##;
+    let long = "a\
+ b"; let _xr2 = passphrase.as_bytes().to_vec();
+    let t = concat!("{passphrase", "}");
+"###;
+        let violations = rn37_guard::scan_encrypt(&rn37_after(&src, RN37_CUSTODY_HANDOFF, block));
+        let lines = [
+            (
+                first,
+                "let q = '\"'; let s = \"\\\"passphrase\\\"\"; /* passphrase */ let _xr = passphrase.to_string();",
+            ),
+            (first + 1, "let r = r#passphrase; // passphrase.clone()"),
+            (first + 2, "let raw = r##\"{passphrase}\"##;"),
+            // the deny quotes the physical line, not the whole statement
+            (first + 4, "b\"; let _xr2 = passphrase.as_bytes().to_vec();"),
+            (first + 5, "let t = concat!(\"{passphrase\", \"}\");"),
+        ];
+        assert_eq!(violations.len(), lines.len(), "{violations:#?}");
+        for ((line, text), violation) in lines.iter().zip(&violations) {
+            assert_eq!(
+                rn37_denied(std::slice::from_ref(violation)),
+                [text.to_owned()],
+                "the deny must quote physical line {line}"
+            );
+            rn37_expect_violation(
+                std::slice::from_ref(violation),
+                &format!("line {line}: "),
+                "the line number",
+            );
+        }
+    }
+
+    /// RN-37 scope pin: `scan_crypto` reads the crate root only, and a
+    /// child module may read a private field of a root type. So no other
+    /// source file of rustynet-crypto may name the identifier at all.
+    #[test]
+    fn rn37_fallback_passphrase_stays_in_the_crypto_root_module() {
+        fn rust_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            for entry in std::fs::read_dir(dir).expect("read the crypto source directory") {
+                let path = entry.expect("a directory entry").path();
+                if path.is_dir() {
+                    rust_files(&path, out);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    out.push(path);
+                }
+            }
+        }
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../rustynet-crypto/src");
+        let mut files = Vec::new();
+        rust_files(&root, &mut files);
+        files.sort();
+        assert!(
+            files.iter().any(|p| p.ends_with("lib.rs")),
+            "the root file must be among the walked files"
+        );
+        for path in files.iter().filter(|p| !p.ends_with("lib.rs")) {
+            let text = std::fs::read_to_string(path)
+                .unwrap_or_else(|err| panic!("read {}: {err}", path.display()));
+            assert!(
+                !text.contains("fallback_passphrase"),
+                "{} names the custody passphrase outside the scanned root module",
+                path.display()
+            );
+        }
+    }
+
+    /// More fail-closed cases: every region of every source, and a source
+    /// the lexer cannot read on the crypto side too.
+    #[test]
+    fn rn37_guard_fails_closed_for_every_region_and_source() {
+        use rn37_guard::{CUSTODY_SHIM_FN, CUSTODY_TYPE, scan_crypto, scan_shim};
+        let one = |violations: Vec<String>, want: String| {
+            assert_eq!(violations, vec![want.clone()], "exactly one named reason");
+        };
+        one(
+            scan_shim("fn key_custody_manager();"),
+            format!("{CUSTODY_SHIM_FN}: `fn key_custody_manager` has no body"),
+        );
+        let owner = format!("rustynet-crypto {CUSTODY_TYPE}");
+        one(
+            scan_crypto(
+                "pub struct KeyCustodyManager<S> {}\nimpl<S> KeyCustodyManager<S> {}\nimpl KeyCustodyManager<S> {}",
+            ),
+            format!("{owner}: `impl KeyCustodyManager` is ambiguous (2 blocks)"),
+        );
+        one(
+            scan_crypto(
+                "pub struct KeyCustodyManager<S> { a: u8 }\npub struct KeyCustodyManager<S> { b: u8 }",
+            ),
+            format!("{owner}: `struct KeyCustodyManager` is ambiguous (2 definitions)"),
+        );
+        one(
+            scan_crypto(
+                "pub struct KeyCustodyManager<S> {}\nimpl<S> KeyCustodyManager<S> { fn new() {} }",
+            ),
+            format!("{owner}: `fn new_zeroizing` not found"),
+        );
+        one(
+            scan_crypto(
+                "pub struct KeyCustodyManager<S> {}\nimpl<S> KeyCustodyManager<S> { fn new(); fn new_zeroizing() {} }",
+            ),
+            format!("{owner}: `fn new` has no body"),
+        );
+
+        let src = rn37_source("src/key_material.rs");
+        let at = src.find(RN37_SHIM_FORWARD).expect("the shim forward") + RN37_SHIM_FORWARD.len();
+        let line = src[..at].matches('\n').count() + 1;
+        let mutated = rn37_after(&src, RN37_SHIM_FORWARD, "    let _xr = $bad;\n");
+        one(
+            scan_shim(&mutated),
+            format!("{CUSTODY_SHIM_FN}: line {line}: `$` in code position"),
+        );
+
+        let crypto = rn37_crypto_source();
+        let at = crypto.find(RN37_CRYPTO_WRAP).expect(" the crypto wrap");
+        let line = crypto[..at].matches('\n').count() + 1;
+        let mutated = rn37_before(&crypto, RN37_CRYPTO_WRAP, "xr_$, ");
+        one(
+            scan_crypto(&mutated),
+            format!("{owner}: line {line}: `$` in code position"),
+        );
+    }
+
+    /// RN-37 scope: a pinned region is the whole function, signature
+    /// included. A parameter that names the passphrase is one more way to
+    /// reach it and is denied like any other occurrence.
+    #[test]
+    fn rn37_guard_scans_signatures_as_well_as_bodies() {
+        use rn37_guard::{scan_encrypt, scan_shim};
+        let src = rn37_source("src/key_material.rs");
+        let signature = concat!(
+            "    explicit_passphrase_path: Option<&Path>,\n",
+            ") -> Result<(), String> {\n",
+        );
+        let extra = "    passphrase: &str,\n";
+        // spliced, not appended: the extra parameter belongs to the list,
+        // before the arrow (appending would put it into the body)
+        let param = "    explicit_passphrase_path: Option<&Path>,\n";
+        assert_eq!(
+            format!("{param}{}", ") -> Result<(), String> {\n"),
+            signature
+        );
+        let violations = scan_encrypt(&rn37_splice(
+            &src,
+            signature,
+            &format!("{param}{extra}) -> Result<(), String> {{\n"),
+        ));
+        rn37_expect_denied_lines(&violations, &["passphrase: &str,"], "the encrypt signature");
+        rn37_expect_count(&violations, 1, "the encrypt signature");
+
+        let violations = scan_shim(&rn37_after(&src, RN37_SHIM_PARAM, extra));
+        rn37_expect_denied_lines(&violations, &["passphrase: &str,"], "the shim signature");
+        rn37_expect_count(&violations, 1, "the shim signature");
+    }
+
+    /// RN-37 default-deny: an allowed call is a WHOLE call. The custody
+    /// clone is allowed only as the second argument of the custody call, so
+    /// the same clone under any other outer call is a copy the allowlist
+    /// does not know; and a macro that merely shares a callee's name is
+    /// not that callee.
+    #[test]
+    fn rn37_allowed_calls_are_whole_calls() {
+        let src = rn37_source("src/key_material.rs");
+        for extra in [
+            "\n    std::mem::forget(Zeroizing::clone(&passphrase));",
+            "\n    let _xr = Zeroizing::clone(&passphrase);",
+            "\n    let _xr = xr_sink(1, Zeroizing::clone(&passphrase));",
+            "\n    let _xr = (Zeroizing::clone(&passphrase), 1);",
+        ] {
+            let violations =
+                rn37_guard::scan_encrypt(&rn37_after(&src, RN37_CUSTODY_HANDOFF, extra));
+            rn37_expect_denied_lines(&violations, &[extra.trim()], extra);
+            rn37_expect_count(&violations, 1, extra);
+        }
+
+        let custody = concat!(
+            "let manager = key_custody_manager(encrypted_key_path, ",
+            "Zeroizing::clone(&passphrase))",
+            "?;"
+        );
+        // PRECISION: a trailing comma in the custody call is still the call
+        let with_comma = concat!(
+            "let manager = key_custody_manager(encrypted_key_path, ",
+            "Zeroizing::clone(&passphrase),)?;"
+        );
+        assert!(
+            rn37_guard::scan_encrypt(&rn37_splice(&src, custody, with_comma)).is_empty(),
+            "a trailing comma must not break the whole-call match"
+        );
+
+        let backup = "write_encrypted_key_file(\n        parent,";
+        let violations = rn37_guard::scan_encrypt(&rn37_splice(
+            &src,
+            backup,
+            "write_encrypted_key_file!(\n        parent,",
+        ));
+        rn37_expect_denied_lines(
+            &violations,
+            &["&passphrase,", "write_encrypted_key_file!("],
+            "a macro named like the backup callee",
+        );
+        rn37_expect_count(&violations, 3, "a macro named like the backup callee");
+        rn37_expect_violation(
+            &violations,
+            "the `&passphrase` borrow into write_encrypted_key_file is missing",
+            "a macro named like the backup callee",
+        );
+
+        let same_name_macro = concat!(
+            "let manager = key_custody_manager!(encrypted_key_path, ",
+            "Zeroizing::clone(&passphrase))",
+            "?;"
+        );
+        let violations = rn37_guard::scan_encrypt(&rn37_splice(&src, custody, same_name_macro));
+        rn37_expect_denied_lines(
+            &violations,
+            &[same_name_macro, same_name_macro],
+            "a macro named like the custody callee",
+        );
+        rn37_expect_count(&violations, 3, "a macro named like the custody callee");
+        rn37_expect_violation(
+            &violations,
+            "hand-off to key_custody_manager is missing",
+            "a macro named like the custody callee",
+        );
+    }
+
+    /// RN-37 soundness: the allowlist trusts a callee by its name token. A
+    /// local binding of that name (a closure, a function item) would
+    /// redirect the allowed call to anything, so inside the region the
+    /// trusted names may occur only where the allowlist put them.
+    #[test]
+    fn rn37_trusted_names_occur_only_where_the_allowlist_put_them() {
+        const CALLEE: &str = "occurs outside the head of its allowed call";
+        const HANDOFF_COMMENT: &str = concat!("    // RN-37: hand the custody ", "manager");
+        const NESTED: &str = "starts a nested item or `include!`";
+        let src = rn37_source("src/key_material.rs");
+        for (what, shadow, denies) in [
+            (
+                "the custody callee shadowed by a closure",
+                "let key_custody_manager = |path: &Path, secret: Zeroizing<String>| xr_sink(&secret);",
+                2,
+            ),
+            (
+                "the backup callee shadowed by a function item",
+                "let write_encrypted_key_file = xr_sink;",
+                1,
+            ),
+            (
+                "a second value of the zeroizing type",
+                "let _xr = Zeroizing::new(String::new());",
+                1,
+            ),
+        ] {
+            let line = format!("    {shadow}");
+            let violations =
+                rn37_guard::scan_encrypt(&rn37_before(&src, HANDOFF_COMMENT, &format!("{line}\n")));
+            rn37_expect_denied_lines(&violations, &vec![shadow; denies], what);
+            rn37_expect_count(&violations, denies, what);
+            assert!(
+                violations.iter().all(|v| v.contains(CALLEE)),
+                "{what}: every deny must name the callee rule, got:\n{}",
+                violations.join("\n")
+            );
+        }
+
+        // a parameter shadows the free function for the whole body as well
+        let what = "the custody callee shadowed by a parameter";
+        const SIGNATURE_HEAD: &str = "    explicit_passphrase_path: Option<&Path>,\n";
+        const SIGNATURE_TAIL: &str = concat!(") -> Result<(), String> ", "{\n");
+        let with_param = rn37_splice(
+            &src,
+            &format!("{SIGNATURE_HEAD}{SIGNATURE_TAIL}"),
+            &format!("{SIGNATURE_HEAD}    key_custody_manager: XR_SINK,\n{SIGNATURE_TAIL}"),
+        );
+        let violations = rn37_guard::scan_encrypt(&with_param);
+        rn37_expect_denied_lines(&violations, &["key_custody_manager: XR_SINK,"], what);
+        rn37_expect_count(&violations, 1, what);
+        rn37_expect_violation(&violations, CALLEE, what);
+
+        // a nested item built on a trusted name trips three rules at once:
+        // the nested-item ban, the stray-name rule and the definition ban
+        let line = "    struct Zeroizing<T>(T);";
+        let what = "a nested definition of the zeroizing type";
+        let violations =
+            rn37_guard::scan_encrypt(&rn37_before(&src, HANDOFF_COMMENT, &format!("{line}\n")));
+        rn37_expect_denied_lines(
+            &violations,
+            &[
+                "struct Zeroizing<T>(T);",
+                "struct Zeroizing<T>(T);",
+                "struct Zeroizing<T>(T);",
+            ],
+            what,
+        );
+        rn37_expect_count(&violations, 3, what);
+        assert!(
+            violations.iter().any(|v| v.contains(NESTED))
+                && violations.iter().any(|v| v.contains(CALLEE))
+                && violations.iter().any(|v| v.contains("is defined here")),
+            "{what}: one nested-item deny and one stray-name deny, got:\n{}",
+            violations.join("\n")
+        );
+
+        // the crypto allowlist trusts its two free functions the same way
+        let crypto = rn37_crypto_source();
+        const POLICY: &str = "        self.fallback_policy = policy;";
+        for (what, shadow) in [
+            (
+                "the backup callee shadowed by a closure",
+                "let write_encrypted_key_file = |dir: &Path, id: &str, key: &[u8], secret: &str, policy: KeyCustodyPermissionPolicy| xr_sink(secret);",
+            ),
+            (
+                "the read callee shadowed by a function item",
+                "let read_encrypted_key_file = xr_sink;",
+            ),
+        ] {
+            let line = format!("        {shadow}");
+            let violations =
+                rn37_guard::scan_crypto(&rn37_before(&crypto, POLICY, &format!("{line}\n")));
+            rn37_expect_denied_lines(&violations, &[shadow], what);
+            rn37_expect_count(&violations, 1, what);
+            rn37_expect_violation(&violations, CALLEE, what);
+        }
+    }
+
+    /// RN-37 soundness: the allowlist writes `Zeroizing` and the custody
+    /// names token for token. That only means what it says while nothing
+    /// in the file binds those names to something else: no definition, no
+    /// `as` alias, and exactly one top-level import from the origin crate.
+    #[test]
+    fn rn37_trusted_names_stay_bound_to_their_origins() {
+        use rn37_guard::{scan_crypto, scan_encrypt, scan_shim};
+        let src = rn37_source("src/key_material.rs");
+        const ZEROIZE: &str = concat!("use zeroize::{", "Zeroize, Zeroizing};");
+        const ALIAS: &str = "is aliased with `as`";
+        const DEFINED: &str = "is defined here";
+        const FOREIGN: &str = "is not imported from its origin";
+        const MISSING: &str =
+            "must be imported exactly once from `zeroize` at the top level, found 0";
+        for (what, mutated, line, reason) in [
+            (
+                "an alias of the zeroizing type",
+                "use zeroize::Zeroize;\nuse crate::xr::Plain as Zeroizing;".to_owned(),
+                "use crate::xr::Plain as Zeroizing;",
+                ALIAS,
+            ),
+            (
+                "a definition of the zeroizing type",
+                "use zeroize::Zeroize;\nstruct Zeroizing<T>(T);".to_owned(),
+                "struct Zeroizing<T>(T);",
+                DEFINED,
+            ),
+            (
+                "another crate's type of the same name",
+                "use crate::xr::Zeroizing;".to_owned(),
+                "use crate::xr::Zeroizing;",
+                FOREIGN,
+            ),
+            (
+                "a renamed member",
+                "use zeroize::{Zeroize, Zeroizing as Z};".to_owned(),
+                "use zeroize::{Zeroize, Zeroizing as Z};",
+                FOREIGN,
+            ),
+        ] {
+            let mutated = rn37_splice(&src, ZEROIZE, &mutated);
+            let violations = scan_encrypt(&mutated);
+            rn37_expect_denied_lines(&violations, &[line], what);
+            rn37_expect_count(&violations, 2, what);
+            rn37_expect_violation(&violations, reason, what);
+            rn37_expect_violation(&violations, MISSING, what);
+            // the shim allowlist trusts the same name
+            assert_eq!(
+                scan_shim(&mutated),
+                violations,
+                "{what}: the shim scan must report the same violations"
+            );
+        }
+        // the import itself reads right, but the path it goes through is
+        // rebound: a module or an alias of the ORIGIN crate's name
+        for (what, mutated, line, reason) in [
+            (
+                "a module of the origin crate's name",
+                "mod zeroize {}\nuse zeroize::Zeroizing;".to_owned(),
+                "mod zeroize {}",
+                DEFINED,
+            ),
+            (
+                "an alias of the origin crate's name",
+                "use crate::xr as zeroize;\nuse zeroize::Zeroizing;".to_owned(),
+                "use crate::xr as zeroize;",
+                ALIAS,
+            ),
+        ] {
+            let mutated = rn37_splice(&src, ZEROIZE, &mutated);
+            let violations = scan_encrypt(&mutated);
+            rn37_expect_denied_lines(&violations, &[line], what);
+            rn37_expect_count(&violations, 1, what);
+            rn37_expect_violation(&violations, reason, what);
+            assert_eq!(
+                scan_shim(&mutated),
+                violations,
+                "{what}: the shim scan must report the same violations"
+            );
+        }
+        for (what, mutated) in [
+            (
+                "a type alias of the origin crate's name",
+                "type zeroize = crate::xr;\nuse zeroize::Zeroizing;".to_owned(),
+            ),
+            (
+                "a trait of the origin crate's name",
+                "trait zeroize {}\nuse zeroize::Zeroizing;".to_owned(),
+            ),
+            (
+                "an enum of the origin crate's name",
+                "enum zeroize {}\nuse zeroize::Zeroizing;".to_owned(),
+            ),
+            (
+                "a union of the origin crate's name",
+                "union zeroize { a: u8 }\nuse zeroize::Zeroizing;".to_owned(),
+            ),
+            (
+                "an impl block naming the origin crate",
+                "impl zeroize {}\nuse zeroize::Zeroizing;".to_owned(),
+            ),
+        ] {
+            let violations = scan_encrypt(&rn37_splice(&src, ZEROIZE, &mutated));
+            rn37_expect_count(&violations, 1, what);
+            rn37_expect_violation(&violations, DEFINED, what);
+        }
+        for (what, mutated) in [
+            ("the import dropped", "use zeroize::Zeroize;".to_owned()),
+            (
+                "the import moved into a nested module",
+                "mod xr_m {\n    use zeroize::Zeroizing;\n}\nuse zeroize::Zeroize;".to_owned(),
+            ),
+        ] {
+            let violations = scan_encrypt(&rn37_splice(&src, ZEROIZE, &mutated));
+            rn37_expect_count(&violations, 1, what);
+            rn37_expect_violation(&violations, MISSING, what);
+        }
+
+        const CRYPTO: &str = concat!(
+            "use rustynet_crypto::{\n",
+            "    KeyCustodyManager, KeyCustodyPermissionPolicy, PlatformOsSecureStore, ",
+            "write_encrypted_key_file,\n",
+            "};\n",
+        );
+        // the free functions are value-namespace names: a definition of
+        // such a name in this file is what the allowlist would then call
+        const SHA: &str = concat!("use sha2::{", "Digest, Sha256};\n");
+        for (what, definition) in [
+            (
+                "a function of the backup callee's name",
+                "fn write_encrypted_key_file() {}\n",
+            ),
+            (
+                "a constant of the backup callee's name",
+                "const write_encrypted_key_file: XR_SINK = xr_sink;\n",
+            ),
+            (
+                "a static of the backup callee's name",
+                "static write_encrypted_key_file: XR_SINK = xr_sink;\n",
+            ),
+            (
+                "a type of the custody manager's name",
+                "type KeyCustodyManager = XR_PLAIN;\n",
+            ),
+            (
+                "a type of the permission policy's name",
+                "type KeyCustodyPermissionPolicy = XR_PLAIN;\n",
+            ),
+            (
+                "a type of the secure store's name",
+                "type PlatformOsSecureStore = XR_PLAIN;\n",
+            ),
+        ] {
+            let violations = scan_encrypt(&rn37_before(&src, SHA, definition));
+            rn37_expect_count(&violations, 1, what);
+            rn37_expect_violation(&violations, DEFINED, what);
+        }
+
+        // every name the allowlist writes must come from its origin
+        let without = |name: &str| {
+            let members: Vec<&str> = [
+                "KeyCustodyManager",
+                "KeyCustodyPermissionPolicy",
+                "PlatformOsSecureStore",
+                "write_encrypted_key_file",
+            ]
+            .into_iter()
+            .filter(|member| *member != name)
+            .collect();
+            format!("use rustynet_crypto::{{{}}};\n", members.join(", "))
+        };
+        for (what, name) in [
+            (
+                "the backup callee import dropped",
+                "write_encrypted_key_file",
+            ),
+            ("the custody manager import dropped", "KeyCustodyManager"),
+            (
+                "the permission policy import dropped",
+                "KeyCustodyPermissionPolicy",
+            ),
+            ("the secure store import dropped", "PlatformOsSecureStore"),
+        ] {
+            let violations = scan_encrypt(&rn37_splice(&src, CRYPTO, &without(name)));
+            rn37_expect_count(&violations, 1, what);
+            rn37_expect_violation(
+                &violations,
+                &format!(
+                    "`{name}` must be imported exactly once from `rustynet_crypto` at the top level, found 0"
+                ),
+                what,
+            );
+        }
+
+        let crypto = rn37_crypto_source();
+        const CRYPTO_ZEROIZE: &str =
+            concat!("use zeroize::Zeroize;\n", "use zeroize::Zeroizing;\n");
+        for (what, mutated, line, reason) in [
+            (
+                "an alias of the zeroizing type",
+                "use zeroize::Zeroize;\nuse crate::xr::Plain as Zeroizing;\n".to_owned(),
+                "use crate::xr::Plain as Zeroizing;",
+                ALIAS,
+            ),
+            (
+                "a renamed member",
+                "use zeroize::Zeroize;\nuse zeroize::Zeroizing as Z;\n".to_owned(),
+                "use zeroize::Zeroizing as Z;",
+                FOREIGN,
+            ),
+            (
+                "the type imported from inside the origin crate",
+                "use zeroize::Zeroize;\nuse zeroize::{xr::{Zeroizing,}};\n".to_owned(),
+                "use zeroize::{xr::{Zeroizing,}};",
+                FOREIGN,
+            ),
+        ] {
+            let violations = scan_crypto(&rn37_splice(&crypto, CRYPTO_ZEROIZE, &mutated));
+            rn37_expect_denied_lines(&violations, &[line], what);
+            rn37_expect_count(&violations, 2, what);
+            rn37_expect_violation(&violations, reason, what);
+        }
+        assert!(
+            scan_crypto(&crypto).is_empty(),
+            "the real crypto source stays clean"
+        );
+    }
+
+    /// RN-37 default-deny: the nested-item ban covers the whole region,
+    /// its last statement included (a ban that stopped early would let an
+    /// item sit behind a long enough body).
+    #[test]
+    fn rn37_nested_item_ban_reaches_the_end_of_the_region() {
+        use rn37_guard::{scan_encrypt, scan_shim};
+        const REASON: &str = "starts a nested item or `include!`";
+        const SHIM_TAIL: &str = concat!("    Ok(manager)\n", "}");
+        let src = rn37_source("src/key_material.rs");
+        // the encrypt tail anchor starts inside the last line of the backup
+        // call, so the statement goes between that line and `Ok(())`
+        let tail_head = "encrypt key backup failed: {err}\"))?;\n";
+        assert_eq!(format!("{tail_head}{}", "    Ok(())\n}"), RN37_ENCRYPT_TAIL);
+        for statement in [
+            "use crate::key_material::Plain as XrPlain;",
+            "mod xr_m {}",
+            "include !(\"xr_leak.rs\");",
+        ] {
+            let line = format!("    {statement}\n");
+            let encrypt_tail = format!("{tail_head}{line}    Ok(())\n}}");
+            for (what, violations) in [
+                (
+                    "the encrypt region",
+                    scan_encrypt(&rn37_splice(&src, RN37_ENCRYPT_TAIL, &encrypt_tail)),
+                ),
+                (
+                    "the shim region",
+                    scan_shim(&rn37_before(&src, SHIM_TAIL, &line)),
+                ),
+            ] {
+                let what = format!("{statement} ({what})");
+                rn37_expect_denied_lines(&violations, &[statement], &what);
+                rn37_expect_count(&violations, 1, &what);
+                assert!(
+                    violations[0].contains(REASON),
+                    "{what}: expected the nested-item reason, got {}",
+                    violations[0]
+                );
+            }
+        }
+    }
+
+    /// RN-37 lexer precision: an inline capture names the identifier whole
+    /// (a longer identifier is another variable), and a block comment ends
+    /// at ITS `*/`, not at the first one.
+    #[test]
+    fn rn37_capture_needs_the_whole_identifier_and_block_comments_nest() {
+        let src = rn37_source("src/key_material.rs");
+        let clean = concat!(
+            "\n    let _xr_a = \"{passphrase_path}\";",
+            "\n    let _xr_b = \"xpassphrase\";",
+            "\n    let _xr_c = \"{passphrases}\";",
+            "\n    let _xr_d = \"{PASSPHRASE}\";",
+            "\n    /* outer /* inner */ passphrase */ let _xr_e = passphrase_path.display();",
+            "\n"
+        );
+        let violations = rn37_guard::scan_encrypt(&rn37_after(&src, RN37_CUSTODY_HANDOFF, clean));
+        assert!(
+            violations.is_empty(),
+            "no literal above captures `passphrase`, got:\n{}",
+            violations.join("\n")
+        );
+
+        // and the same comment with the identifier AFTER it is still seen
+        let after =
+            "\n    /* outer /* inner */ still a comment */ let _xr = passphrase.to_string();\n";
+        let violations = rn37_guard::scan_encrypt(&rn37_after(&src, RN37_CUSTODY_HANDOFF, after));
+        rn37_expect_denied_lines(
+            &violations,
+            &["/* outer /* inner */ still a comment */ let _xr = passphrase.to_string();"],
+            "the identifier right after a nested comment",
+        );
+        rn37_expect_count(
+            &violations,
+            1,
+            "the identifier right after a nested comment",
+        );
+    }
+
+    /// RN-37 default-deny: the crypto allowlist names the position of
+    /// every shape it accepts. The same tokens at another position are not
+    /// that shape: a parameter one slot later is a different parameter, a
+    /// struct literal on another type moves the field, a borrowed
+    /// passphrase in the key slot hands the secret to another parameter.
+    #[test]
+    fn rn37_crypto_allowlist_pins_the_positions_it_relies_on() {
+        let crypto = rn37_crypto_source();
+        const LEGACY_PARAM: &str = "        fallback_passphrase: String,\n";
+        const ZEROIZING_PARAM: &str = "        fallback_passphrase: Zeroizing<String>,\n";
+        const SHORTHAND_HEAD: &str = "        Self {\n";
+        const SHORTHAND_TAIL: &str = concat!(
+            "            os_store,\n",
+            "            fallback_directory,\n",
+            "            fallback_passphrase,\n",
+        );
+        const WRITE_CALL: &str = concat!(
+            "                    key_material,\n",
+            "                    self.fallback_passphrase.as_str(),\n",
+        );
+        const EXTRA_PARAM: &str = "        xr_extra: u8,\n";
+        for (what, line, violations) in [
+            (
+                "the legacy parameter moved one slot later",
+                "fallback_passphrase: String,",
+                rn37_guard::scan_crypto(&rn37_before(&crypto, LEGACY_PARAM, EXTRA_PARAM)),
+            ),
+            (
+                "the zeroizing parameter moved one slot later",
+                "fallback_passphrase: Zeroizing<String>,",
+                rn37_guard::scan_crypto(&rn37_before(&crypto, ZEROIZING_PARAM, EXTRA_PARAM)),
+            ),
+            (
+                "the struct literal built on another type",
+                "fallback_passphrase,",
+                rn37_guard::scan_crypto(&rn37_splice(
+                    &crypto,
+                    &format!("{SHORTHAND_HEAD}{SHORTHAND_TAIL}"),
+                    &format!("        XrOther {{\n{SHORTHAND_TAIL}"),
+                )),
+            ),
+        ] {
+            rn37_expect_denied_lines(&violations, std::slice::from_ref(&line), what);
+            rn37_expect_count(&violations, 2, what);
+            rn37_expect_violation(&violations, "is missing", what);
+        }
+
+        // the read call still borrows the passphrase in its own third slot,
+        // so this shape is not reported as missing: the deny alone remains
+        let what = "the borrowed passphrase handed over in the key slot";
+        let violations = rn37_guard::scan_crypto(&rn37_splice(
+            &crypto,
+            WRITE_CALL,
+            &format!(
+                "                    self.fallback_passphrase.as_str(),\n{}",
+                "                    key_material,\n"
+            ),
+        ));
+        rn37_expect_denied_lines(&violations, &["self.fallback_passphrase.as_str(),"], what);
+        rn37_expect_count(&violations, 1, what);
+    }
+
+    /// RN-37 default-deny: `include!` is denied wherever it sits in the
+    /// file. One at the top level splices items into the root module, and
+    /// those items read what the pinned regions hold.
+    #[test]
+    fn rn37_include_is_denied_across_the_whole_file() {
+        use rn37_guard::{scan_crypto, scan_encrypt, scan_shim};
+        const REASON: &str = "starts a nested item or `include!`";
+        const INCLUDE: &str = concat!("include!", "(\"xr_leak.rs\");\n");
+        const DENIED: &str = "include!(\"xr_leak.rs\");";
+        let src = rn37_source("src/key_material.rs");
+        const SHA: &str = concat!("use sha2::{", "Digest, Sha256};\n");
+        let top_level = rn37_after(&src, SHA, INCLUDE);
+        for (what, violations) in [
+            ("encrypt", scan_encrypt(&top_level)),
+            ("shim", scan_shim(&top_level)),
+        ] {
+            rn37_expect_denied_lines(&violations, &[DENIED], what);
+            rn37_expect_count(&violations, 1, what);
+            rn37_expect_violation(&violations, REASON, what);
+        }
+        let crypto = rn37_crypto_source();
+        // the crypto lib repeats its sha2 import inside nested test modules;
+        // the top-level one is the only one that starts a line
+        const CRYPTO_SHA: &str = concat!("\n", "use sha2::{Digest, Sha256};\n");
+        let violations = scan_crypto(&rn37_after(&crypto, CRYPTO_SHA, INCLUDE));
+        rn37_expect_denied_lines(&violations, &[DENIED], "crypto");
+        rn37_expect_count(&violations, 1, "crypto");
+        rn37_expect_violation(&violations, REASON, "crypto");
+    }
+
+    /// RN-37 end-to-end: with the explicit zeroizing clone in place the
+    /// mint/verify round trip still behaves byte-identically — encrypt
+    /// succeeds, the encrypted-at-rest file is written, decrypt returns the
+    /// minted key with the daemon's newline terminator, a wrong passphrase
+    /// still fails, and the file stays 0600. Unix-only (non-macOS): on macOS
+    /// custody forces the real Keychain (`RequireOsSecureStore`) and on
+    /// Windows DPAPI startup proof is required.
+    // REVIEW-FOLLOWUP (Qwen LOW 1): renamed from
+    // `rn37_encrypt_passphrase_clone_is_zeroized_end_to_end` - the clone
+    // zeroization itself is pinned by the source pins and the custody type
+    // pins above; THIS test observes the encrypt/decrypt ROUND TRIP and the
+    // owner-only mode of the encrypted key, not zeroization directly
+    // (zeroized-on-drop is not observable from outside).
+    #[test]
+    #[cfg(all(unix, not(target_os = "macos")))]
+    fn rn37_encrypt_passphrase_round_trip_and_owner_only_mode() {
+        let dir = unique_test_dir("rn37-encrypt-passphrase");
+        let passphrase_path = dir.join("passphrase");
+        std::fs::write(&passphrase_path, "rn37-passphrase-4f1d\n").expect("write passphrase file");
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&passphrase_path, std::fs::Permissions::from_mode(0o600))
+                .expect("passphrase file must be owner-only before the read");
+        }
+        let encrypted_key_path = dir.join("wireguard.key");
+
+        super::encrypt_private_key_with_passphrase(
+            b"rn37-private-key-material\n",
+            &encrypted_key_path,
+            &passphrase_path,
+            Some(&passphrase_path),
+        )
+        .expect("encrypt must succeed");
+
+        let stored = std::fs::read(&encrypted_key_path).expect("encrypted key file written");
+        assert!(!stored.is_empty(), "encrypted key file must be non-empty");
+
+        let decrypted = super::decrypt_private_key_with_passphrase(
+            &encrypted_key_path,
+            &passphrase_path,
+            Some(&passphrase_path),
+        )
+        .expect("decrypt must succeed with the same passphrase");
+        assert_eq!(
+            decrypted.as_slice(),
+            b"rn37-private-key-material\n",
+            "round trip must return exactly the minted key, newline included"
+        );
+
+        let wrong = dir.join("passphrase-wrong");
+        std::fs::write(&wrong, "not-the-passphrase\n").expect("write wrong passphrase");
+        assert!(
+            super::decrypt_private_key_with_passphrase(&encrypted_key_path, &wrong, Some(&wrong))
+                .is_err(),
+            "decrypt with a different passphrase must still fail"
+        );
+
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&encrypted_key_path)
+                .expect("encrypted key metadata readable")
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600, "encrypted key file must stay 0600");
+        }
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

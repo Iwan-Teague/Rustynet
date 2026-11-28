@@ -140,8 +140,12 @@ pub fn target_triple(platform: VmGuestPlatform, arch: &str) -> Result<String, St
     Ok(triple.to_owned())
 }
 
+/// A CPU architecture a prebuilt directory may target. `Arch` is the probed
+/// `uname -m` vocabulary AND the ELF/loader vocabulary the prebuilt checks
+/// enforce: each value pins an `e_machine`, a dynamic loader, and a label for
+/// error messages (see the accessors below).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Arch {
+pub enum Arch {
     X86_64,
     Aarch64,
 }
@@ -153,6 +157,35 @@ fn normalise_arch(arch: &str) -> Result<Arch, String> {
         other => Err(format!(
             "unsupported CPU arch '{other}' for host-cross build; expected x86_64 or aarch64"
         )),
+    }
+}
+
+impl Arch {
+    /// The ELF `e_machine` value a prebuilt binary must carry for this
+    /// architecture: 0x3E (x86_64) or 0xB7 (aarch64). Anything else is refused.
+    fn elf_machine(self) -> u16 {
+        match self {
+            Arch::X86_64 => 0x3E,
+            Arch::Aarch64 => 0xB7,
+        }
+    }
+
+    /// The only dynamic loader the lab guests provide for this architecture's
+    /// glibc binaries. A PT_INTERP naming anything else (musl, a build-host
+    /// path) would not start.
+    fn glibc_interpreter(self) -> &'static [u8] {
+        match self {
+            Arch::X86_64 => X86_64_GLIBC_INTERPRETER,
+            Arch::Aarch64 => AARCH64_GLIBC_INTERPRETER,
+        }
+    }
+
+    /// The `uname -m`-style label used in refusal messages.
+    fn label(self) -> &'static str {
+        match self {
+            Arch::X86_64 => "x86_64",
+            Arch::Aarch64 => "aarch64",
+        }
     }
 }
 
@@ -527,18 +560,27 @@ fn is_lower_hex(value: &str, len: usize) -> bool {
 /// absolute (the manifest stores absolute paths and the orchestrator's cwd is a
 /// snapshot repo, so a relative path would silently mean something else).
 pub fn parse_prebuilt_node_binaries_arg(raw: &str) -> Result<(String, PathBuf), String> {
-    let (alias, dir) = raw.split_once('=').ok_or_else(|| {
-        format!("invalid --prebuilt-node-binaries value '{raw}': expected <alias>=<dir>")
-    })?;
+    parse_prebuilt_node_binaries_arg_for(raw, "--prebuilt-node-binaries")
+}
+
+/// [`parse_prebuilt_node_binaries_arg`] for the `--prebuilt-node-binaries-aarch64`
+/// flag: identical contract, error messages name the flag actually used.
+pub fn parse_prebuilt_node_binaries_arg_for(
+    raw: &str,
+    flag: &str,
+) -> Result<(String, PathBuf), String> {
+    let (alias, dir) = raw
+        .split_once('=')
+        .ok_or_else(|| format!("invalid {flag} value '{raw}': expected <alias>=<dir>"))?;
     if alias.is_empty() || dir.is_empty() {
         return Err(format!(
-            "invalid --prebuilt-node-binaries value '{raw}': alias and dir must be non-empty"
+            "invalid {flag} value '{raw}': alias and dir must be non-empty"
         ));
     }
     let dir = PathBuf::from(dir);
     if !dir.is_absolute() {
         return Err(format!(
-            "invalid --prebuilt-node-binaries value '{raw}': dir must be an absolute path"
+            "invalid {flag} value '{raw}': dir must be an absolute path"
         ));
     }
     Ok((alias.to_owned(), dir))
@@ -566,7 +608,22 @@ pub fn check_prebuilt_flags(
     glibc_floor: Option<&str>,
     allow_dirty: bool,
 ) -> Result<(), String> {
-    if prebuilt.is_empty() {
+    check_prebuilt_flags_for_arch(source_mode, prebuilt, &[], glibc_floor, allow_dirty)
+}
+
+/// [`check_prebuilt_flags`] over BOTH architecture lists: `prebuilt`
+/// (x86_64 binaries) and `prebuilt_aarch64` (aarch64 binaries). The glibc
+/// floor must have at least one prebuilt binary across the union; an alias
+/// listed in BOTH lists would ship two different binary sets to one node, so
+/// it is refused — every alias takes exactly one architecture.
+pub fn check_prebuilt_flags_for_arch(
+    source_mode: Option<&str>,
+    prebuilt: &[(String, PathBuf)],
+    prebuilt_aarch64: &[(String, PathBuf)],
+    glibc_floor: Option<&str>,
+    allow_dirty: bool,
+) -> Result<(), String> {
+    if prebuilt.is_empty() && prebuilt_aarch64.is_empty() {
         if glibc_floor.is_some() {
             return Err(
                 "--prebuilt-glibc-floor requires at least one --prebuilt-node-binaries".to_owned(),
@@ -589,11 +646,25 @@ pub fn check_prebuilt_flags(
                 .to_owned(),
         );
     }
-    let mut seen = BTreeSet::new();
+    let mut seen_x86 = BTreeSet::new();
     for (alias, _) in prebuilt {
-        if !seen.insert(alias.as_str()) {
+        if !seen_x86.insert(alias.as_str()) {
             return Err(format!(
                 "--prebuilt-node-binaries lists alias '{alias}' more than once"
+            ));
+        }
+    }
+    let mut seen_aarch64 = BTreeSet::new();
+    for (alias, _) in prebuilt_aarch64 {
+        if !seen_aarch64.insert(alias.as_str()) {
+            return Err(format!(
+                "--prebuilt-node-binaries-aarch64 lists alias '{alias}' more than once"
+            ));
+        }
+        if seen_x86.contains(alias.as_str()) {
+            return Err(format!(
+                "alias '{alias}' is listed with both --prebuilt-node-binaries and \
+                 --prebuilt-node-binaries-aarch64; each alias ships exactly one architecture"
             ));
         }
     }
@@ -606,16 +677,28 @@ pub fn check_prebuilt_targets(
     prebuilt: &[(String, PathBuf)],
     nodes: &[(String, VmGuestPlatform)],
 ) -> Result<(), String> {
+    check_prebuilt_targets_for(prebuilt, nodes, "--prebuilt-node-binaries", Arch::X86_64)
+}
+
+/// [`check_prebuilt_targets`] parameterised by the flag the entries came from
+/// (named in the errors) and the architecture the binaries were built for.
+pub fn check_prebuilt_targets_for(
+    prebuilt: &[(String, PathBuf)],
+    nodes: &[(String, VmGuestPlatform)],
+    flag: &str,
+    arch: Arch,
+) -> Result<(), String> {
     for (alias, _) in prebuilt {
         match nodes.iter().find(|(a, _)| a == alias) {
             None => {
                 return Err(format!(
-                    "--prebuilt-node-binaries alias '{alias}' is not one of the --node aliases for this run"
+                    "{flag} alias '{alias}' is not one of the --node aliases for this run"
                 ));
             }
             Some((_, platform)) if *platform != VmGuestPlatform::Linux => {
                 return Err(format!(
-                    "--prebuilt-node-binaries alias '{alias}' is a {platform:?} node; prebuilt binaries are Linux x86_64 only"
+                    "{flag} alias '{alias}' is a {platform:?} node; prebuilt binaries are Linux {} only",
+                    arch.label()
                 ));
             }
             Some(_) => {}
@@ -627,13 +710,24 @@ pub fn check_prebuilt_targets(
 /// The probed `uname -m` of a prebuilt-binary node must be x86_64 (the only
 /// architecture the prebuilt ELF check accepts).
 pub fn require_prebuilt_arch(alias: &str, uname_m: &str) -> Result<(), String> {
-    match normalise_arch(uname_m)? {
-        Arch::X86_64 => Ok(()),
-        Arch::Aarch64 => Err(format!(
-            "prebuilt binaries for '{alias}': node reports arch '{}' but prebuilt binaries are x86_64 only",
-            uname_m.trim()
-        )),
+    require_prebuilt_arch_for(alias, uname_m, Arch::X86_64)
+}
+
+/// [`require_prebuilt_arch`] for the architecture the alias's prebuilt
+/// directory was validated for. The probed token must name exactly that
+/// architecture: an unrecognised token is refused (never defaulted to x86_64),
+/// and a node of the other supported architecture is refused with the same
+/// wording, naming the expected arch.
+pub fn require_prebuilt_arch_for(alias: &str, uname_m: &str, arch: Arch) -> Result<(), String> {
+    let probed = normalise_arch(uname_m)?;
+    if probed == arch {
+        return Ok(());
     }
+    Err(format!(
+        "prebuilt binaries for '{alias}': node reports arch '{}' but prebuilt binaries are {} only",
+        uname_m.trim(),
+        arch.label()
+    ))
 }
 
 /// The prebuilt dir and its files must belong to the user running the
@@ -731,6 +825,13 @@ fn read_regular_file(path: &Path, what: &str) -> Result<Vec<u8>, String> {
 
 /// ELF64 little-endian x86_64 header check on the file bytes.
 fn check_elf_x86_64(name: &str, bytes: &[u8]) -> Result<(), String> {
+    check_elf_arch(name, bytes, Arch::X86_64)
+}
+
+/// [`check_elf_x86_64`] parameterised by the architecture the binaries claim:
+/// ELF64 little-endian, ET_EXEC/ET_DYN, the architecture's `e_machine`
+/// ([`Arch::elf_machine`]) and its dynamic loader ([`Arch::glibc_interpreter`]).
+fn check_elf_arch(name: &str, bytes: &[u8], arch: Arch) -> Result<(), String> {
     if bytes.len() < 64 || bytes[..4] != [0x7f, b'E', b'L', b'F'] {
         return Err(format!("prebuilt {name} is not an ELF file (bad magic)"));
     }
@@ -753,17 +854,23 @@ fn check_elf_x86_64(name: &str, bytes: &[u8]) -> Result<(), String> {
         ));
     }
     let machine = u16::from_le_bytes([bytes[18], bytes[19]]);
-    if machine != 0x3E {
+    let expected_machine = arch.elf_machine();
+    if machine != expected_machine {
         return Err(format!(
-            "prebuilt {name} has e_machine {machine:#x}, expected 0x3e (x86_64)"
+            "prebuilt {name} has e_machine {machine:#x}, expected {expected_machine:#x} ({})",
+            arch.label()
         ));
     }
-    check_elf_interpreter(name, bytes)
+    check_elf_interpreter(name, bytes, arch)
 }
 
 /// The only dynamic loader the lab guests provide for x86_64 glibc binaries. A
 /// PT_INTERP naming anything else (musl, a build-host path) would not start.
 const X86_64_GLIBC_INTERPRETER: &[u8] = b"/lib64/ld-linux-x86-64.so.2";
+
+/// The only dynamic loader the lab guests provide for aarch64 glibc binaries
+/// (the arm64 counterpart of [`X86_64_GLIBC_INTERPRETER`]).
+const AARCH64_GLIBC_INTERPRETER: &[u8] = b"/lib/ld-linux-aarch64.so.1";
 
 fn malformed_phdrs(name: &str) -> String {
     format!("prebuilt {name} has a malformed ELF program header table")
@@ -828,10 +935,12 @@ fn elf_segments(name: &str, bytes: &[u8]) -> Result<Vec<Segment>, String> {
     Ok(out)
 }
 
-/// If the ELF has a PT_INTERP program header it must name
-/// [`X86_64_GLIBC_INTERPRETER`]; a static binary (no PT_INTERP) is fine. Any
-/// out-of-bounds program-header table or interpreter string is an error.
-fn check_elf_interpreter(name: &str, bytes: &[u8]) -> Result<(), String> {
+/// If the ELF has a PT_INTERP program header it must name `arch`'s dynamic
+/// loader ([`Arch::glibc_interpreter`]); a static binary (no PT_INTERP) is
+/// fine. Any out-of-bounds program-header table or interpreter string is an
+/// error.
+fn check_elf_interpreter(name: &str, bytes: &[u8], arch: Arch) -> Result<(), String> {
+    let expected = arch.glibc_interpreter();
     for seg in elf_segments(name, bytes)? {
         if seg.p_type != 3 {
             continue; // not PT_INTERP
@@ -847,11 +956,11 @@ fn check_elf_interpreter(name: &str, bytes: &[u8]) -> Result<(), String> {
         let interp = interp
             .strip_suffix(&[0])
             .ok_or_else(|| malformed_phdrs(name))?;
-        if interp != X86_64_GLIBC_INTERPRETER {
+        if interp != expected {
             return Err(format!(
                 "prebuilt {name} requests interpreter '{}', expected '{}'",
                 String::from_utf8_lossy(interp),
-                String::from_utf8_lossy(X86_64_GLIBC_INTERPRETER)
+                String::from_utf8_lossy(expected)
             ));
         }
     }
@@ -1108,6 +1217,21 @@ pub fn validate_prebuilt_dir(
     expected_commit: &str,
     glibc_floor: &str,
 ) -> Result<ValidatedPrebuiltDir, String> {
+    validate_prebuilt_dir_for_arch(dir, expected_commit, glibc_floor, Arch::X86_64)
+}
+
+/// [`validate_prebuilt_dir`] parameterised by the architecture the directory's
+/// binaries claim: every binary must be an ELF64 of exactly `arch`
+/// ([`check_elf_arch`]) requesting `arch`'s loader, with its glibc requirement
+/// within `glibc_floor` and its sha256 matching the descriptor. All other
+/// checks (owner/mode, commit label, descriptor strictness) are identical for
+/// both architectures.
+pub fn validate_prebuilt_dir_for_arch(
+    dir: &Path,
+    expected_commit: &str,
+    glibc_floor: &str,
+    arch: Arch,
+) -> Result<ValidatedPrebuiltDir, String> {
     check_prebuilt_dir_trusted(dir)?;
     let descriptor_path = dir.join(PREBUILT_DESCRIPTOR_FILENAME);
     let descriptor_bytes = read_regular_file(&descriptor_path, PREBUILT_DESCRIPTOR_FILENAME)?;
@@ -1141,6 +1265,7 @@ pub fn validate_prebuilt_dir(
             &descriptor,
             &descriptor_path,
             glibc_floor,
+            arch,
             &mut glibc_max,
         )?;
         sha256.insert((*name).to_owned(), got);
@@ -1169,6 +1294,7 @@ pub fn validate_prebuilt_dir(
                     &descriptor,
                     &descriptor_path,
                     glibc_floor,
+                    arch,
                     &mut glibc_max,
                 )?;
                 lab_tools.insert((*name).to_owned(), (path, got));
@@ -1185,20 +1311,21 @@ pub fn validate_prebuilt_dir(
 }
 
 /// Every check one prebuilt binary must pass: a non-empty regular file, an
-/// x86_64 ELF64 within the glibc floor, whose sha256 matches the descriptor.
-/// Returns its path and verified hash, and folds its glibc requirement into
-/// `glibc_max`.
+/// ELF64 of exactly `arch` within the glibc floor, whose sha256 matches the
+/// descriptor. Returns its path and verified hash, and folds its glibc
+/// requirement into `glibc_max`.
 fn check_prebuilt_binary(
     dir: &Path,
     name: &str,
     descriptor: &PrebuiltDescriptor,
     descriptor_path: &Path,
     glibc_floor: &str,
+    arch: Arch,
     glibc_max: &mut Option<GlibcVersion>,
 ) -> Result<(PathBuf, String), String> {
     let path = dir.join(name);
     let bytes = read_regular_file(&path, name)?;
-    check_elf_x86_64(name, &bytes)?;
+    check_elf_arch(name, &bytes, arch)?;
     // Reuse check_glibc_floor's floor parsing/comparison/message on the
     // version the ELF really requires.
     let required = elf_required_glibc(name, &bytes)?
@@ -1242,34 +1369,81 @@ pub fn prepare_prebuilt_node_binaries(
     expected_commit: &str,
     glibc_floor: &str,
 ) -> Result<usize, String> {
+    prepare_prebuilt_node_binaries_for_archs(
+        report_dir,
+        prebuilt,
+        &[],
+        expected_commit,
+        glibc_floor,
+    )
+}
+
+/// [`prepare_prebuilt_node_binaries`] over BOTH architecture lists: entries in
+/// `prebuilt` are validated as x86_64, entries in `prebuilt_aarch64` as
+/// aarch64. The manifest format is unchanged (alias -> absolute binary paths);
+/// the provenance gains an `"arch": "aarch64"` field on aarch64 entries ONLY,
+/// so an x86_64 run's provenance is byte-identical to the
+/// single-architecture format. An alias present in both lists is refused:
+/// every alias ships exactly one architecture.
+pub fn prepare_prebuilt_node_binaries_for_archs(
+    report_dir: &Path,
+    prebuilt: &[(String, PathBuf)],
+    prebuilt_aarch64: &[(String, PathBuf)],
+    expected_commit: &str,
+    glibc_floor: &str,
+) -> Result<usize, String> {
+    // Fail closed (defense in depth with `check_prebuilt_flags_for_arch`):
+    // an alias in both lists would be validated against two architectures —
+    // one of the two ELF checks necessarily failing — and, were that ever
+    // bypassed, would ship two binary sets to one node.
+    for (alias, _) in prebuilt {
+        if prebuilt_aarch64.iter().any(|(a, _)| a == alias) {
+            return Err(format!(
+                "alias '{alias}' is listed with both --prebuilt-node-binaries and \
+                 --prebuilt-node-binaries-aarch64; each alias ships exactly one architecture"
+            ));
+        }
+    }
     let mut manifest: std::collections::BTreeMap<String, Vec<PathBuf>> =
         std::collections::BTreeMap::new();
     let mut nodes = serde_json::Map::new();
-    for (alias, dir) in prebuilt {
-        let validated = validate_prebuilt_dir(dir, expected_commit, glibc_floor)
-            .map_err(|e| format!("prebuilt binaries for '{alias}': {e}"))?;
-        nodes.insert(
-            alias.clone(),
-            serde_json::json!({
-                "dir": dir.display().to_string(),
-                "source_commit": validated.source_commit,
-                "sha256": validated.sha256,
-                "glibc_max": validated.glibc_max.as_ref().map(ToString::to_string),
-                "lab_tools": validated
-                    .lab_tools
-                    .iter()
-                    .map(|(name, (path, sha))| {
-                        (
-                            name.clone(),
-                            serde_json::json!({
-                                "path": path.display().to_string(),
-                                "sha256": sha,
-                            }),
-                        )
-                    })
-                    .collect::<serde_json::Map<String, serde_json::Value>>(),
-            }),
+    let listed = prebuilt
+        .iter()
+        .map(|(alias, dir)| (alias, dir, Arch::X86_64))
+        .chain(
+            prebuilt_aarch64
+                .iter()
+                .map(|(alias, dir)| (alias, dir, Arch::Aarch64)),
         );
+    for (alias, dir, arch) in listed {
+        let validated = validate_prebuilt_dir_for_arch(dir, expected_commit, glibc_floor, arch)
+            .map_err(|e| format!("prebuilt binaries for '{alias}': {e}"))?;
+        let mut entry = serde_json::json!({
+            "dir": dir.display().to_string(),
+            "source_commit": validated.source_commit,
+            "sha256": validated.sha256,
+            "glibc_max": validated.glibc_max.as_ref().map(ToString::to_string),
+            "lab_tools": validated
+                .lab_tools
+                .iter()
+                .map(|(name, (path, sha))| {
+                    (
+                        name.clone(),
+                        serde_json::json!({
+                            "path": path.display().to_string(),
+                            "sha256": sha,
+                        }),
+                    )
+                })
+                .collect::<serde_json::Map<String, serde_json::Value>>(),
+        });
+        if arch == Arch::Aarch64 {
+            entry
+                .as_object_mut()
+                .expect("json! object")
+                .insert("arch".to_owned(), serde_json::json!("aarch64"));
+        }
+        nodes.insert(alias.clone(), entry);
         manifest.insert(alias.clone(), validated.binaries);
     }
     let provenance = serde_json::json!({
@@ -1287,7 +1461,9 @@ pub fn prepare_prebuilt_node_binaries(
     // make the earlier evidence describe binaries that no longer exist.
     if path.is_file() {
         let existing = read_provenance(&path)?;
-        if provenance_sums(&existing)? != provenance_sums(&provenance)? {
+        if provenance_sums(&existing)? != provenance_sums(&provenance)?
+            || provenance_archs(&existing)? != provenance_archs(&provenance)?
+        {
             return Err(format!(
                 "{} already records different prebuilt binaries for this report dir; \
                  start a fresh report dir to change them",
@@ -1335,6 +1511,33 @@ fn provenance_sums(
             )
             .map_err(|e| format!("prebuilt provenance sha256 for '{alias}': {e}"))?;
             Ok((alias.clone(), sums))
+        })
+        .collect()
+}
+
+/// alias -> recorded architecture (None for entries that carry no "arch"
+/// field: every x86_64 entry, and every entry written before the aarch64 flag
+/// existed) from a provenance document. Compared alongside
+/// [`provenance_sums`] on resume so a silently flipped architecture — the same
+/// alias resuming with its other list's directory — can never read as "the
+/// same binaries".
+fn provenance_archs(
+    value: &serde_json::Value,
+) -> Result<std::collections::BTreeMap<String, Option<String>>, String> {
+    let nodes = value
+        .get("nodes")
+        .and_then(serde_json::Value::as_object)
+        .ok_or_else(|| "prebuilt provenance has no nodes object".to_owned())?;
+    nodes
+        .iter()
+        .map(|(alias, entry)| {
+            Ok((
+                alias.clone(),
+                entry
+                    .get("arch")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned),
+            ))
         })
         .collect()
 }
@@ -2965,5 +3168,311 @@ mod tests {
             read_prebuilt_lab_tool(empty.path(), "lab-exit-1", NETNS_PROBE_BINARY_NAME).unwrap(),
             None
         );
+    }
+
+    /// An aarch64 counterpart of [`synth_elf`]: dynamic, aarch64 machine,
+    /// aarch64 glibc interpreter, verneed names `GLIBC_<v>`.
+    fn synth_elf_aarch64(tag: &str, glibc: &[&str]) -> Vec<u8> {
+        let names: Vec<String> = glibc.iter().map(|v| format!("GLIBC_{v}")).collect();
+        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        let mut sp = spec(&refs);
+        sp.machine = 0xB7;
+        sp.interp = Some(AARCH64_GLIBC_INTERPRETER.to_vec());
+        sp.tag = tag.to_owned();
+        elf(&sp)
+    }
+
+    /// A valid aarch64 prebuilt dir: same three binaries, same glibc ceiling.
+    fn valid_prebuilt_dir_aarch64(dir: &Path) {
+        for name in NODE_BINARY_NAMES {
+            std::fs::write(
+                dir.join(name),
+                synth_elf_aarch64(name, &["2.2.5", "2.34", "2.17"]),
+            )
+            .unwrap();
+        }
+        write_descriptor(dir, COMMIT);
+    }
+
+    #[test]
+    fn aarch64_prebuilt_dir_happy_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        valid_prebuilt_dir_aarch64(tmp.path());
+        let v = validate_prebuilt_dir_for_arch(tmp.path(), COMMIT, "2.39", Arch::Aarch64).unwrap();
+        assert_eq!(v.binaries.len(), 3);
+        assert_eq!(v.source_commit, COMMIT);
+        assert_eq!(v.glibc_max.as_ref().unwrap().to_string(), "2.34");
+        for name in NODE_BINARY_NAMES {
+            let bytes = std::fs::read(tmp.path().join(name)).unwrap();
+            assert_eq!(v.sha256[*name], crate::vm_lab::sha256_hex_bytes(&bytes));
+        }
+
+        // A wrong loader inside an aarch64 dir is refused (the x86_64 loader
+        // pinned on an aarch64 machine cannot run). The ELF keeps the aarch64
+        // machine so the interpreter check is what fires.
+        let bad = tempfile::tempdir().unwrap();
+        let mut wrong_interp = spec(&["GLIBC_2.17"]);
+        wrong_interp.machine = 0xB7;
+        wrong_interp.interp = Some(GOOD_INTERP.to_vec());
+        for name in NODE_BINARY_NAMES {
+            std::fs::write(bad.path().join(name), elf(&wrong_interp)).unwrap();
+        }
+        write_descriptor(bad.path(), COMMIT);
+        let err = validate_prebuilt_dir_for_arch(bad.path(), COMMIT, "2.39", Arch::Aarch64)
+            .expect_err("an x86_64 loader cannot satisfy an aarch64 dir");
+        assert!(err.contains("interpreter"), "{err}");
+    }
+
+    #[test]
+    fn aarch64_binaries_refused_by_x86_validator_and_vice_versa() {
+        let arm = tempfile::tempdir().unwrap();
+        valid_prebuilt_dir_aarch64(arm.path());
+        let err = validate_prebuilt_dir_for_arch(arm.path(), COMMIT, "2.39", Arch::X86_64)
+            .expect_err("aarch64 ELFs must fail the x86_64 validator");
+        assert!(err.contains("e_machine"), "{err}");
+        assert!(err.contains("0xb7"), "{err}");
+        assert!(err.contains("0x3e"), "{err}");
+        // ... and the legacy wrapper (the flag-less path) refuses too.
+        assert!(validate_prebuilt_dir(arm.path(), COMMIT, "2.39").is_err());
+
+        let x86 = tempfile::tempdir().unwrap();
+        valid_prebuilt_dir(x86.path());
+        let err = validate_prebuilt_dir_for_arch(x86.path(), COMMIT, "2.39", Arch::Aarch64)
+            .expect_err("x86_64 ELFs must fail the aarch64 validator");
+        assert!(err.contains("e_machine"), "{err}");
+        assert!(err.contains("0x3e"), "{err}");
+        assert!(err.contains("0xb7"), "{err}");
+    }
+
+    #[test]
+    fn require_prebuilt_arch_for_matches_each_list() {
+        // The aarch64 list accepts both probed spellings of aarch64.
+        require_prebuilt_arch_for("n", "aarch64\n", Arch::Aarch64).unwrap();
+        require_prebuilt_arch_for("n", "arm64", Arch::Aarch64).unwrap();
+        // Cross-arch probes refuse with the same wording, naming the arch.
+        let err = require_prebuilt_arch_for("n", "aarch64", Arch::X86_64).unwrap_err();
+        assert_eq!(
+            err,
+            "prebuilt binaries for 'n': node reports arch 'aarch64' but prebuilt binaries are \
+             x86_64 only"
+        );
+        let err = require_prebuilt_arch_for("n", "x86_64", Arch::Aarch64).unwrap_err();
+        assert_eq!(
+            err,
+            "prebuilt binaries for 'n': node reports arch 'x86_64' but prebuilt binaries are \
+             aarch64 only"
+        );
+        // Unknown tokens are still refused for either expectation.
+        assert!(require_prebuilt_arch_for("n", "riscv64", Arch::X86_64).is_err());
+        assert!(require_prebuilt_arch_for("n", "riscv64", Arch::Aarch64).is_err());
+        // The legacy wrapper keeps its exact x86_64 wording.
+        let err = require_prebuilt_arch("n", "aarch64").unwrap_err();
+        assert!(err.contains("x86_64 only"), "{err}");
+    }
+
+    #[test]
+    fn aarch64_targets_check_names_its_flag() {
+        let nodes = vec![
+            ("arm-1".to_owned(), VmGuestPlatform::Linux),
+            ("mac-1".to_owned(), VmGuestPlatform::Macos),
+        ];
+        let arm = vec![("arm-1".to_owned(), PathBuf::from("/p"))];
+        check_prebuilt_targets_for(
+            &arm,
+            &nodes,
+            "--prebuilt-node-binaries-aarch64",
+            Arch::Aarch64,
+        )
+        .unwrap();
+        let err = check_prebuilt_targets_for(
+            &[("ghost".to_owned(), PathBuf::from("/p"))],
+            &nodes,
+            "--prebuilt-node-binaries-aarch64",
+            Arch::Aarch64,
+        )
+        .unwrap_err();
+        assert!(
+            err.starts_with("--prebuilt-node-binaries-aarch64 alias 'ghost'"),
+            "{err}"
+        );
+        let err = check_prebuilt_targets_for(
+            &[("mac-1".to_owned(), PathBuf::from("/p"))],
+            &nodes,
+            "--prebuilt-node-binaries-aarch64",
+            Arch::Aarch64,
+        )
+        .unwrap_err();
+        assert!(err.contains("Linux aarch64 only"), "{err}");
+    }
+
+    #[test]
+    fn check_prebuilt_flags_for_arch_refuses_cross_list_alias_and_aarch64_dups() {
+        let x86 = vec![("a".to_owned(), PathBuf::from("/x"))];
+        let arm = vec![("b".to_owned(), PathBuf::from("/a"))];
+        // Disjoint lists are accepted.
+        check_prebuilt_flags_for_arch(None, &x86, &arm, None, false).unwrap();
+        // Floor with only an aarch64 alias is fine (the union is non-empty).
+        check_prebuilt_flags_for_arch(None, &[], &arm, Some("2.35"), false).unwrap();
+        // Floor with neither list is still refused.
+        let err = check_prebuilt_flags_for_arch(None, &[], &[], Some("2.39"), false).unwrap_err();
+        assert!(err.contains("requires"), "{err}");
+        // Cross-list alias: refused, each alias ships exactly one arch.
+        let err = check_prebuilt_flags_for_arch(
+            None,
+            &x86,
+            &[("a".to_owned(), PathBuf::from("/a"))],
+            None,
+            false,
+        )
+        .unwrap_err();
+        assert!(
+            err.contains(
+                "listed with both --prebuilt-node-binaries and \
+                          --prebuilt-node-binaries-aarch64"
+            ),
+            "{err}"
+        );
+        // Duplicate within the aarch64 list.
+        let dup_arm = vec![
+            ("b".to_owned(), PathBuf::from("/a")),
+            ("b".to_owned(), PathBuf::from("/c")),
+        ];
+        let err = check_prebuilt_flags_for_arch(None, &[], &dup_arm, None, false).unwrap_err();
+        assert!(
+            err.contains("--prebuilt-node-binaries-aarch64 lists alias 'b' more than once"),
+            "{err}"
+        );
+        // The exclusions hold for the union too.
+        let err = check_prebuilt_flags_for_arch(Some("host-cross-binary"), &x86, &arm, None, false)
+            .unwrap_err();
+        assert!(err.contains("mutually exclusive"), "{err}");
+        let err = check_prebuilt_flags_for_arch(None, &[], &arm, None, true).unwrap_err();
+        assert!(err.contains("--allow-dirty"), "{err}");
+    }
+
+    #[test]
+    fn mixed_run_prepares_each_arch_its_own_set() {
+        let x86 = tempfile::tempdir().unwrap();
+        valid_prebuilt_dir(x86.path());
+        let arm = tempfile::tempdir().unwrap();
+        valid_prebuilt_dir_aarch64(arm.path());
+        let report = tempfile::tempdir().unwrap();
+        let count = prepare_prebuilt_node_binaries_for_archs(
+            report.path(),
+            &[("x86-1".to_owned(), x86.path().to_path_buf())],
+            &[("arm-1".to_owned(), arm.path().to_path_buf())],
+            COMMIT,
+            "2.39",
+        )
+        .unwrap();
+        assert_eq!(count, 2);
+        // The manifest points each alias into its own directory.
+        let manifest: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(report.path().join(HOST_CROSS_MANIFEST_FILENAME)).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            manifest["x86-1"][0]
+                .as_str()
+                .unwrap()
+                .starts_with(x86.path().to_str().unwrap()),
+            "{manifest}"
+        );
+        assert!(
+            manifest["arm-1"][0]
+                .as_str()
+                .unwrap()
+                .starts_with(arm.path().to_str().unwrap()),
+            "{manifest}"
+        );
+        // Provenance: the aarch64 alias is labelled, the x86_64 one is not.
+        let provenance: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(report.path().join(PREBUILT_PROVENANCE_RELATIVE_PATH))
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(provenance["nodes"]["arm-1"]["arch"], "aarch64");
+        assert!(provenance["nodes"]["x86-1"].get("arch").is_none());
+        assert_eq!(
+            provenance["nodes"]["arm-1"]["sha256"]
+                .as_object()
+                .unwrap()
+                .len(),
+            3
+        );
+        assert_eq!(
+            provenance["nodes"]["x86-1"]["sha256"]
+                .as_object()
+                .unwrap()
+                .len(),
+            3
+        );
+
+        // A resume with the same sets is accepted...
+        prepare_prebuilt_node_binaries_for_archs(
+            report.path(),
+            &[("x86-1".to_owned(), x86.path().to_path_buf())],
+            &[("arm-1".to_owned(), arm.path().to_path_buf())],
+            COMMIT,
+            "2.39",
+        )
+        .unwrap();
+        // ...a provenance whose arch labelling was altered (sums untouched)
+        // is not: the resume guard compares archs as well as sums.
+        let prov_path = report.path().join(PREBUILT_PROVENANCE_RELATIVE_PATH);
+        let mut tampered: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&prov_path).unwrap()).unwrap();
+        tampered["nodes"]["arm-1"]
+            .as_object_mut()
+            .unwrap()
+            .remove("arch");
+        std::fs::write(&prov_path, tampered.to_string()).unwrap();
+        let err = prepare_prebuilt_node_binaries_for_archs(
+            report.path(),
+            &[("x86-1".to_owned(), x86.path().to_path_buf())],
+            &[("arm-1".to_owned(), arm.path().to_path_buf())],
+            COMMIT,
+            "2.39",
+        )
+        .expect_err("an altered arch labelling must not pass the resume guard");
+        assert!(err.contains("different prebuilt binaries"), "{err}");
+        // Cross-list alias is refused here too.
+        let err = prepare_prebuilt_node_binaries_for_archs(
+            report.path(),
+            &[("dup".to_owned(), x86.path().to_path_buf())],
+            &[("dup".to_owned(), arm.path().to_path_buf())],
+            COMMIT,
+            "2.39",
+        )
+        .expect_err("an alias in both lists must be refused at prepare time");
+        assert!(err.contains("exactly one architecture"), "{err}");
+    }
+
+    #[test]
+    fn aarch64_hash_mismatch_refused() {
+        let arm = tempfile::tempdir().unwrap();
+        valid_prebuilt_dir_aarch64(arm.path());
+        std::fs::write(
+            arm.path().join("rustynetd"),
+            synth_elf_aarch64("rebuilt", &["2.17"]),
+        )
+        .unwrap();
+        let err = validate_prebuilt_dir_for_arch(arm.path(), COMMIT, "2.39", Arch::Aarch64)
+            .expect_err("a tampered aarch64 binary must be refused");
+        assert!(err.contains("does not match"), "{err}");
+    }
+
+    #[test]
+    fn provenance_archs_reads_field() {
+        let with = serde_json::json!({"nodes": {
+            "a": {"arch": "aarch64"},
+            "b": {"sha256": {}},
+        }});
+        let archs = provenance_archs(&with).unwrap();
+        assert_eq!(archs.get("a").map(Option::as_deref), Some(Some("aarch64")));
+        assert_eq!(archs.get("b").map(Option::as_deref), Some(None));
+        let err = provenance_archs(&serde_json::json!({}))
+            .expect_err("provenance without a nodes object is malformed");
+        assert!(err.contains("no nodes object"), "{err}");
     }
 }

@@ -167,11 +167,18 @@ fi
 printf '%s\n' "${verify_output}"
 
 if [[ "${#require_artifacts[@]}" -gt 0 ]]; then
-  probe_output="$( "${VERIFY_CLI}" "${probe_args[@]}" 2>&1 || true )"
+  # D5 (owner answer 7): `|| true` after a verifier is a failed verification. Use the
+  # same explicit set +e/set -e window as the real verify above: the probe's
+  # exit status is deliberately ignored (the case below judges its output),
+  # but errexit must not fire on the assignment while the output is captured.
+  set +e
+  probe_output="$( "${VERIFY_CLI}" "${probe_args[@]}" 2>&1 )"
+  probe_rc=$?
+  set -e
   case "${probe_output}" in
     *"required artifact '__rustynet_require_artifact_probe__' is not listed in the signed manifest"*) ;;
     *)
-      printf 'Verify-RustyNetRelease: capability-probe output: %s\n' "${probe_output}" >&2
+      printf 'Verify-RustyNetRelease: capability-probe output (rc=%s): %s\n' "${probe_rc}" "${probe_output}" >&2
       die "verifier CLI does not enforce --require-artifact (behavioural probe expected the unlisted-artifact refusal); it cannot bind artifacts by name (AQ-11 F3/N-B). Upgrade the out-of-band verifier: ${VERIFY_CLI}"
       ;;
   esac

@@ -15909,12 +15909,23 @@ fn select_windows_default_egress_interface(
 
 #[cfg(target_os = "linux")]
 fn detect_default_egress_interface(_tunnel_alias: &str) -> Result<String, String> {
-    detect_route_interface("ip", &["-o", "route", "show", "to", "default"])
+    // RN-20 follow-up: `ip` used to be spawned by bare name, a `PATH` lookup
+    // an unprivileged user can shadow; resolve through the shared validated
+    // candidate table instead.
+    let ip = crate::privileged_helper::PrivilegedCommandProgram::Ip
+        .resolve_binary()
+        .map_err(|err| format!("resolve ip for egress detection failed: {err}"))?;
+    detect_route_interface(&ip, &["-o", "route", "show", "to", "default"])
 }
 
 #[cfg(target_os = "macos")]
 fn detect_default_egress_interface(_tunnel_alias: &str) -> Result<String, String> {
-    detect_route_interface("route", &["-n", "get", "default"])
+    // RN-20 follow-up: same PATH-hijack class as the Linux arm; `route` is
+    // resolved through the validated candidate table, never `$PATH`.
+    let route = crate::privileged_helper::PrivilegedCommandProgram::Route
+        .resolve_binary()
+        .map_err(|err| format!("resolve route for egress detection failed: {err}"))?;
+    detect_route_interface(&route, &["-n", "get", "default"])
 }
 
 #[cfg(windows)]
@@ -15941,22 +15952,30 @@ fn detect_default_egress_interface(_tunnel_alias: &str) -> Result<String, String
 
 // Route-table parsing for egress auto-detect is only used by the Linux/macOS
 // `detect_default_egress_interface` implementations; Windows enumerates adapters
-// natively and never reaches this path.
+// natively and never reaches this path. `program` arrives already resolved and
+// validated (RN-20 follow-up): this executor accepts absolute validated paths
+// only, so a caller regressing to a bare name fails closed before any spawn.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn detect_route_interface(program: &str, args: &[&str]) -> Result<String, String> {
+fn detect_route_interface(program: &std::path::Path, args: &[&str]) -> Result<String, String> {
+    let program_display = program.display().to_string();
+    if !program.is_absolute() {
+        return Err(format!(
+            "{program_display} for egress detection must be an absolute validated path"
+        ));
+    }
     let output = Command::new(program)
         .args(args)
         .output()
-        .map_err(|err| format!("spawn {program} for egress detection failed: {err}"))?;
+        .map_err(|err| format!("spawn {program_display} for egress detection failed: {err}"))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
         return Err(format!(
-            "{program} egress detection exited unsuccessfully: status={} stderr={stderr}",
+            "{program_display} egress detection exited unsuccessfully: status={} stderr={stderr}",
             output.status
         ));
     }
     let stdout = String::from_utf8(output.stdout)
-        .map_err(|_| format!("{program} egress detection returned non-utf8 output"))?;
+        .map_err(|_| format!("{program_display} egress detection returned non-utf8 output"))?;
     parse_first_route_interface(stdout.as_str())
         .ok_or_else(|| "unable to detect default egress interface from route output".to_owned())
 }
@@ -17256,6 +17275,7 @@ fn persist_trust_watermark(
     path: &Path,
     watermark: TrustWatermark,
 ) -> Result<(), TrustBootstrapError> {
+    let mut attempt = rustynet_control::durable_rewrite::Attempt::begin(path);
     if let Some(parent) = path.parent() {
         // The parent may be shared with the other trust artifacts (on macOS
         // trust/ also holds the evidence and the verifier key), so an
@@ -17327,6 +17347,9 @@ fn persist_trust_watermark(
             )
         })?)
     );
+    if attempt.unchanged(payload.as_bytes()) {
+        return Ok(());
+    }
     let temp_path = path.with_extension(format!(
         "tmp.{}.{}",
         std::process::id(),
@@ -17349,7 +17372,7 @@ fn persist_trust_watermark(
         let _ = fs::remove_file(&temp_path);
         return Err(TrustBootstrapError::Io(format!("write_temp: {err}")));
     }
-    if let Err(err) = temp.sync_all() {
+    if let Err(err) = crate::durable_sync::sync(&temp, crate::durable_sync::SyncOf::TempFile) {
         let _ = fs::remove_file(&temp_path);
         return Err(TrustBootstrapError::Io(format!("sync_temp: {err}")));
     }
@@ -17368,10 +17391,10 @@ fn persist_trust_watermark(
         let parent_dir = fs::File::open(parent).map_err(|err| {
             TrustBootstrapError::Io(format!("open_parent_dir({}): {}", parent.display(), err))
         })?;
-        parent_dir
-            .sync_all()
+        crate::durable_sync::sync(&parent_dir, crate::durable_sync::SyncOf::ParentDir)
             .map_err(|err| TrustBootstrapError::Io(format!("sync_parent_dir: {err}")))?;
     }
+    attempt.durable(payload.as_bytes());
     Ok(())
 }
 
@@ -17963,6 +17986,7 @@ fn persist_auto_tunnel_watermark(
     path: &Path,
     watermark: AutoTunnelWatermark,
 ) -> Result<(), AutoTunnelBootstrapError> {
+    let mut attempt = rustynet_control::durable_rewrite::Attempt::begin(path);
     if let Some(parent) = path.parent() {
         // The one parent-directory rule (shared with the trust watermark and
         // the control-plane writers): an existing parent is verified, never
@@ -17982,6 +18006,9 @@ fn persist_auto_tunnel_watermark(
         "version=2\ngenerated_at_unix={}\nnonce={}\npayload_digest_sha256={}\n",
         watermark.generated_at_unix, watermark.nonce, payload_digest
     );
+    if attempt.unchanged(payload.as_bytes()) {
+        return Ok(());
+    }
     let temp_path = path.with_extension(format!(
         "tmp.{}.{}",
         std::process::id(),
@@ -18004,7 +18031,7 @@ fn persist_auto_tunnel_watermark(
         let _ = fs::remove_file(&temp_path);
         return Err(AutoTunnelBootstrapError::Io(err.to_string()));
     }
-    if let Err(err) = temp.sync_all() {
+    if let Err(err) = crate::durable_sync::sync(&temp, crate::durable_sync::SyncOf::TempFile) {
         let _ = fs::remove_file(&temp_path);
         return Err(AutoTunnelBootstrapError::Io(err.to_string()));
     }
@@ -18016,10 +18043,10 @@ fn persist_auto_tunnel_watermark(
     if let Some(parent) = path.parent() {
         let parent_dir =
             fs::File::open(parent).map_err(|err| AutoTunnelBootstrapError::Io(err.to_string()))?;
-        parent_dir
-            .sync_all()
+        crate::durable_sync::sync(&parent_dir, crate::durable_sync::SyncOf::ParentDir)
             .map_err(|err| AutoTunnelBootstrapError::Io(err.to_string()))?;
     }
+    attempt.durable(payload.as_bytes());
     Ok(())
 }
 
@@ -18197,6 +18224,7 @@ fn persist_dns_zone_watermark(
     path: &Path,
     watermark: DnsZoneWatermark,
 ) -> Result<(), DnsZoneBootstrapError> {
+    let mut attempt = rustynet_control::durable_rewrite::Attempt::begin(path);
     if let Some(parent) = path.parent() {
         // The one parent-directory rule (shared with the trust watermark and
         // the control-plane writers): an existing parent is verified, never
@@ -18210,6 +18238,9 @@ fn persist_dns_zone_watermark(
         watermark.nonce,
         encode_hex(&watermark.payload_digest)
     );
+    if attempt.unchanged(payload.as_bytes()) {
+        return Ok(());
+    }
     let temp_path = path.with_extension(format!(
         "tmp.{}.{}",
         std::process::id(),
@@ -18232,7 +18263,7 @@ fn persist_dns_zone_watermark(
         let _ = fs::remove_file(&temp_path);
         return Err(DnsZoneBootstrapError::Io(err.to_string()));
     }
-    if let Err(err) = temp.sync_all() {
+    if let Err(err) = crate::durable_sync::sync(&temp, crate::durable_sync::SyncOf::TempFile) {
         let _ = fs::remove_file(&temp_path);
         return Err(DnsZoneBootstrapError::Io(err.to_string()));
     }
@@ -18244,10 +18275,10 @@ fn persist_dns_zone_watermark(
     if let Some(parent) = path.parent() {
         let parent_dir =
             fs::File::open(parent).map_err(|err| DnsZoneBootstrapError::Io(err.to_string()))?;
-        parent_dir
-            .sync_all()
+        crate::durable_sync::sync(&parent_dir, crate::durable_sync::SyncOf::ParentDir)
             .map_err(|err| DnsZoneBootstrapError::Io(err.to_string()))?;
     }
+    attempt.durable(payload.as_bytes());
     Ok(())
 }
 
@@ -19676,6 +19707,7 @@ fn persist_traversal_watermark(
     path: &Path,
     watermark: TraversalWatermark,
 ) -> Result<(), TraversalBootstrapError> {
+    let mut attempt = rustynet_control::durable_rewrite::Attempt::begin(path);
     if let Some(parent) = path.parent() {
         // The one parent-directory rule (shared with the trust watermark and
         // the control-plane writers): an existing parent is verified, never
@@ -19695,6 +19727,9 @@ fn persist_traversal_watermark(
         "version=2\ngenerated_at_unix={}\nnonce={}\npayload_digest_sha256={}\n",
         watermark.generated_at_unix, watermark.nonce, payload_digest
     );
+    if attempt.unchanged(payload.as_bytes()) {
+        return Ok(());
+    }
     let temp_path = path.with_extension(format!(
         "tmp.{}.{}",
         std::process::id(),
@@ -19717,7 +19752,7 @@ fn persist_traversal_watermark(
         let _ = fs::remove_file(&temp_path);
         return Err(TraversalBootstrapError::Io(err.to_string()));
     }
-    if let Err(err) = temp.sync_all() {
+    if let Err(err) = crate::durable_sync::sync(&temp, crate::durable_sync::SyncOf::TempFile) {
         let _ = fs::remove_file(&temp_path);
         return Err(TraversalBootstrapError::Io(err.to_string()));
     }
@@ -19729,10 +19764,10 @@ fn persist_traversal_watermark(
     if let Some(parent) = path.parent() {
         let parent_dir =
             fs::File::open(parent).map_err(|err| TraversalBootstrapError::Io(err.to_string()))?;
-        parent_dir
-            .sync_all()
+        crate::durable_sync::sync(&parent_dir, crate::durable_sync::SyncOf::ParentDir)
             .map_err(|err| TraversalBootstrapError::Io(err.to_string()))?;
     }
+    attempt.durable(payload.as_bytes());
     Ok(())
 }
 
@@ -29371,6 +29406,95 @@ mod tests {
         );
     }
 
+    /// RN-20 follow-up (qwen4 review MEDIUM-1): the Linux/macOS
+    /// egress-interface detector used to spawn `ip`/`route` by bare name via
+    /// `Command::new` with a VARIABLE argument, invisible to every
+    /// bare-literal grep. Both arms must resolve through the shared validated
+    /// candidate table, no caller may hand a bare name to the shared
+    /// executor, and the executor must refuse a non-absolute program before
+    /// any spawn. Comments and whitespace do not count.
+    #[test]
+    fn egress_interface_detector_resolves_programs_instead_of_path_names() {
+        let crate_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let source = std::fs::read_to_string(crate_root.join("src/daemon.rs"))
+            .expect("daemon.rs should be readable");
+        let compact = |body: &str| -> String {
+            body.lines()
+                .filter(|line| !line.trim_start().starts_with("//"))
+                .flat_map(str::split_whitespace)
+                .collect()
+        };
+        let whole = compact(&source);
+        let ip_resolve = ["PrivilegedCommandProgram::Ip", ".resolve_binary()"].concat();
+        let route_resolve = ["PrivilegedCommandProgram::Route", ".resolve_binary()"].concat();
+        assert!(
+            whole.contains(ip_resolve.as_str()),
+            "the Linux egress detector must resolve ip through the validated \
+             candidate table, never a bare name"
+        );
+        assert!(
+            whole.contains(route_resolve.as_str()),
+            "the macOS egress detector must resolve route through the \
+             validated candidate table, never a bare name"
+        );
+        // Resolution failure must stay loud: swallowing it (unwrap_or_default,
+        // .ok(), ...) would spawn an empty or bare path. Both arms must map
+        // the resolver error into a reported failure.
+        let resolve_map_err = [".resolve_binary()", ".map_err(|err|"].concat();
+        assert_eq!(
+            whole.matches(resolve_map_err.as_str()).count(),
+            2,
+            "both egress arms must report resolution failure, not swallow it"
+        );
+        // Per-arm scoping (X53(b) lesson): a cross-wired arm (Linux running
+        // route, macOS running ip) would still contain both resolvers in the
+        // file, so each arm body is pinned to its own program.
+        let marker = "\nfn detect_default_egress_interface(";
+        let first = source
+            .find(marker)
+            .expect("the Linux egress arm must exist");
+        let second = source[first + 1..]
+            .find(marker)
+            .expect("the macOS egress arm must exist")
+            + first
+            + 1;
+        let linux_arm = compact(&source[first..second]);
+        let macos_arm = compact(&source[second..]);
+        assert!(
+            linux_arm.contains(ip_resolve.as_str()) && !linux_arm.contains(route_resolve.as_str()),
+            "the Linux arm must resolve exactly Ip: {linux_arm}"
+        );
+        assert!(
+            macos_arm.contains(route_resolve.as_str()) && !macos_arm.contains(ip_resolve.as_str()),
+            "the macOS arm must resolve exactly Route: {macos_arm}"
+        );
+        let bare_ip_caller = ["detect_route_interface(\"ip\"", ","].concat();
+        let bare_route_caller = ["detect_route_interface(\"route\"", ","].concat();
+        assert!(
+            !whole.contains(bare_ip_caller.as_str()) && !whole.contains(bare_route_caller.as_str()),
+            "no caller may hand a bare program name to the egress route executor"
+        );
+        // The executor itself must not regress to a bare-name spawn either.
+        let bare_ip_spawn = ["Command::new(\"i", "p\")"].concat();
+        let bare_route_spawn = ["Command::new(\"ro", "ute\")"].concat();
+        let production = source
+            .split("\n#[cfg(all(test, not(windows)))]\nmod tests {")
+            .next()
+            .unwrap_or_default();
+        let production_compact = compact(production);
+        assert!(
+            !production_compact.contains(bare_ip_spawn.as_str())
+                && !production_compact.contains(bare_route_spawn.as_str()),
+            "the egress executor must never spawn a bare ip/route name"
+        );
+        let refuse = ["mustbeanabsolute", "validatedpath"].concat();
+        assert!(
+            whole.contains(refuse.as_str()),
+            "the shared egress executor must refuse non-absolute programs \
+             before spawning"
+        );
+    }
+
     /// The resolver the four modules now share answers with an absolute path
     /// or says which tool it could not find; it never falls back to a bare
     /// name.
@@ -29382,6 +29506,26 @@ mod tests {
                 Ok(path) => assert!(path.is_absolute(), "{program}: {}", path.display()),
                 Err(err) => assert!(err.contains(program.as_str()), "{program}: {err}"),
             }
+        }
+    }
+
+    /// RN-20 follow-up (item 5): the executor's absolute-path guard is
+    /// exercised, not only pinned as source text. A bare or relative program
+    /// must be refused BEFORE any spawn, whatever the host has on `PATH`.
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn egress_route_executor_refuses_a_non_absolute_program_before_spawning() {
+        for program in ["ip", "./ip", "../usr/bin/ip", "usr/bin/ip", ""] {
+            let err = super::detect_route_interface(
+                std::path::Path::new(program),
+                &["-o", "route", "show", "to", "default"],
+            )
+            .expect_err("a non-absolute program must be refused before any spawn");
+            assert_eq!(
+                err,
+                format!("{program} for egress detection must be an absolute validated path"),
+                "the guard must refuse {program:?} with its own verdict"
+            );
         }
     }
 
@@ -49901,6 +50045,400 @@ mod tests {
         assert_eq!(
             super::DEFAULT_RELAY_FLEET_WATERMARK_PATH,
             "/var/lib/rustynet/rustynetd.relay-fleet.watermark"
+        );
+    }
+
+    #[cfg(unix)]
+    fn watermark_file_identity(path: &std::path::Path) -> (u64, u64) {
+        use std::os::unix::fs::MetadataExt;
+        let metadata = std::fs::symlink_metadata(path).expect("stat watermark");
+        (metadata.dev(), metadata.ino())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn trust_watermark_with_unchanged_bytes_is_not_rewritten() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("trust.watermark");
+        let watermark = TrustWatermark {
+            updated_at_unix: 5,
+            nonce: 6,
+            payload_digest: Some([0x11u8; 32]),
+        };
+        persist_trust_watermark(&path, watermark).expect("first persist");
+        let before = watermark_file_identity(&path);
+        let first = std::fs::read_to_string(&path).expect("read watermark");
+        persist_trust_watermark(&path, watermark).expect("second persist");
+        assert_eq!(
+            watermark_file_identity(&path),
+            before,
+            "an identical trust watermark must not be fsynced again"
+        );
+        let changed = TrustWatermark {
+            updated_at_unix: 9,
+            nonce: 6,
+            payload_digest: Some([0x11u8; 32]),
+        };
+        persist_trust_watermark(&path, changed).expect("third persist");
+        assert_ne!(
+            watermark_file_identity(&path),
+            before,
+            "changed trust watermark bytes must be rewritten through a new file"
+        );
+        assert_ne!(
+            std::fs::read_to_string(&path).expect("read watermark"),
+            first
+        );
+        assert_eq!(
+            load_trust_watermark(&path)
+                .expect("watermark should load")
+                .expect("watermark should exist"),
+            changed
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn trust_watermark_symlink_at_destination_is_replaced_by_a_regular_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("trust.watermark");
+        let watermark = TrustWatermark {
+            updated_at_unix: 5,
+            nonce: 6,
+            payload_digest: Some([0x11u8; 32]),
+        };
+        persist_trust_watermark(&path, watermark).expect("first persist");
+        let elsewhere = dir.path().join("moved.watermark");
+        std::fs::rename(&path, &elsewhere).expect("move the watermark aside");
+        std::os::unix::fs::symlink(&elsewhere, &path).expect("symlink");
+        persist_trust_watermark(&path, watermark).expect("persist over a symlink");
+        let metadata = std::fs::symlink_metadata(&path).expect("stat watermark");
+        assert!(
+            metadata.is_file(),
+            "the destination must end up a regular file, never a symlink"
+        );
+        assert_ne!(
+            watermark_file_identity(&path),
+            watermark_file_identity(&elsewhere)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn trust_watermark_with_loose_mode_is_rewritten_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("trust.watermark");
+        let watermark = TrustWatermark {
+            updated_at_unix: 5,
+            nonce: 6,
+            payload_digest: Some([0x11u8; 32]),
+        };
+        persist_trust_watermark(&path, watermark).expect("first persist");
+        let before = watermark_file_identity(&path);
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644))
+            .expect("loosen the mode");
+        persist_trust_watermark(&path, watermark).expect("second persist");
+        assert_ne!(
+            watermark_file_identity(&path),
+            before,
+            "a watermark that is not 0600 must be rewritten"
+        );
+        let mode = std::fs::metadata(&path)
+            .expect("stat watermark")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn trust_watermark_unchanged_bytes_keep_rejecting_shared_parent() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let parent = dir.path().join("state");
+        std::fs::create_dir_all(&parent).expect("create parent");
+        let path = parent.join("trust.watermark");
+        let watermark = TrustWatermark {
+            updated_at_unix: 5,
+            nonce: 6,
+            payload_digest: Some([0x11u8; 32]),
+        };
+        persist_trust_watermark(&path, watermark).expect("first persist");
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o770))
+            .expect("make the parent group-writable");
+        assert!(
+            persist_trust_watermark(&path, watermark).is_err(),
+            "the parent-directory check must still refuse before unchanged bytes are skipped"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn auto_tunnel_watermark_with_unchanged_bytes_is_not_rewritten() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("auto-tunnel.watermark");
+        let watermark = super::AutoTunnelWatermark {
+            generated_at_unix: 5,
+            nonce: 6,
+            payload_digest: Some([0x21u8; 32]),
+        };
+        persist_auto_tunnel_watermark(&path, watermark).expect("first persist");
+        let before = watermark_file_identity(&path);
+        let first = std::fs::read_to_string(&path).expect("read watermark");
+        persist_auto_tunnel_watermark(&path, watermark).expect("second persist");
+        assert_eq!(
+            watermark_file_identity(&path),
+            before,
+            "an identical auto-tunnel watermark must not be fsynced again"
+        );
+        persist_auto_tunnel_watermark(
+            &path,
+            super::AutoTunnelWatermark {
+                generated_at_unix: 9,
+                nonce: 6,
+                payload_digest: Some([0x21u8; 32]),
+            },
+        )
+        .expect("third persist");
+        assert_ne!(
+            watermark_file_identity(&path),
+            before,
+            "changed auto-tunnel watermark bytes must be rewritten through a new file"
+        );
+        let third = std::fs::read_to_string(&path).expect("read watermark");
+        assert_ne!(third, first);
+        assert!(third.contains("generated_at_unix=9\n"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dns_zone_watermark_with_unchanged_bytes_is_not_rewritten() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("dns-zone.watermark");
+        let watermark = rustynet_dns_zone::DnsZoneWatermark {
+            version: 2,
+            generated_at_unix: 5,
+            nonce: 6,
+            payload_digest: [0x31u8; 32],
+        };
+        super::persist_dns_zone_watermark(&path, watermark).expect("first persist");
+        let before = watermark_file_identity(&path);
+        let first = std::fs::read_to_string(&path).expect("read watermark");
+        super::persist_dns_zone_watermark(&path, watermark).expect("second persist");
+        assert_eq!(
+            watermark_file_identity(&path),
+            before,
+            "an identical DNS-zone watermark must not be fsynced again"
+        );
+        super::persist_dns_zone_watermark(
+            &path,
+            rustynet_dns_zone::DnsZoneWatermark {
+                version: 2,
+                generated_at_unix: 9,
+                nonce: 6,
+                payload_digest: [0x31u8; 32],
+            },
+        )
+        .expect("third persist");
+        assert_ne!(
+            watermark_file_identity(&path),
+            before,
+            "changed DNS-zone watermark bytes must be rewritten through a new file"
+        );
+        let third = std::fs::read_to_string(&path).expect("read watermark");
+        assert_ne!(third, first);
+        assert!(third.contains("generated_at_unix=9\n"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn traversal_watermark_with_unchanged_bytes_is_not_rewritten() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("traversal.watermark");
+        let watermark = super::TraversalWatermark {
+            generated_at_unix: 5,
+            nonce: 6,
+            payload_digest: Some([0x41u8; 32]),
+        };
+        persist_traversal_watermark(&path, watermark).expect("first persist");
+        let before = watermark_file_identity(&path);
+        let first = std::fs::read_to_string(&path).expect("read watermark");
+        persist_traversal_watermark(&path, watermark).expect("second persist");
+        assert_eq!(
+            watermark_file_identity(&path),
+            before,
+            "an identical traversal watermark must not be fsynced again"
+        );
+        persist_traversal_watermark(
+            &path,
+            super::TraversalWatermark {
+                generated_at_unix: 9,
+                nonce: 6,
+                payload_digest: Some([0x41u8; 32]),
+            },
+        )
+        .expect("third persist");
+        assert_ne!(
+            watermark_file_identity(&path),
+            before,
+            "changed traversal watermark bytes must be rewritten through a new file"
+        );
+        let third = std::fs::read_to_string(&path).expect("read watermark");
+        assert_ne!(third, first);
+        assert!(third.contains("generated_at_unix=9\n"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn trust_watermark_skip_rule_holds_after_every_outcome() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("trust.watermark");
+        let first = TrustWatermark {
+            updated_at_unix: 5,
+            nonce: 6,
+            payload_digest: Some([0x11u8; 32]),
+        };
+        let second = TrustWatermark {
+            updated_at_unix: 9,
+            nonce: 6,
+            payload_digest: Some([0x11u8; 32]),
+        };
+        let write = |bytes_a: bool| {
+            persist_trust_watermark(&path, if bytes_a { first } else { second })
+                .map_err(|err| format!("{err:?}"))
+        };
+        crate::durable_sync::seam::assert_skip_protocol(&[path.clone()], 1, &write);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn auto_tunnel_watermark_skip_rule_holds_after_every_outcome() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("auto-tunnel.watermark");
+        let first = super::AutoTunnelWatermark {
+            generated_at_unix: 5,
+            nonce: 6,
+            payload_digest: Some([0x21u8; 32]),
+        };
+        let second = super::AutoTunnelWatermark {
+            generated_at_unix: 9,
+            nonce: 6,
+            payload_digest: Some([0x21u8; 32]),
+        };
+        let write = |bytes_a: bool| {
+            persist_auto_tunnel_watermark(&path, if bytes_a { first } else { second })
+                .map_err(|err| format!("{err:?}"))
+        };
+        crate::durable_sync::seam::assert_skip_protocol(&[path.clone()], 1, &write);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dns_zone_watermark_skip_rule_holds_after_every_outcome() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("dns-zone.watermark");
+        let first = rustynet_dns_zone::DnsZoneWatermark {
+            version: 2,
+            generated_at_unix: 5,
+            nonce: 6,
+            payload_digest: [0x31u8; 32],
+        };
+        let second = rustynet_dns_zone::DnsZoneWatermark {
+            version: 2,
+            generated_at_unix: 9,
+            nonce: 6,
+            payload_digest: [0x31u8; 32],
+        };
+        let write = |bytes_a: bool| {
+            super::persist_dns_zone_watermark(&path, if bytes_a { first } else { second })
+                .map_err(|err| format!("{err:?}"))
+        };
+        crate::durable_sync::seam::assert_skip_protocol(&[path.clone()], 1, &write);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn traversal_watermark_skip_rule_holds_after_every_outcome() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("traversal.watermark");
+        let first = super::TraversalWatermark {
+            generated_at_unix: 5,
+            nonce: 6,
+            payload_digest: Some([0x41u8; 32]),
+        };
+        let second = super::TraversalWatermark {
+            generated_at_unix: 9,
+            nonce: 6,
+            payload_digest: Some([0x41u8; 32]),
+        };
+        let write = |bytes_a: bool| {
+            persist_traversal_watermark(&path, if bytes_a { first } else { second })
+                .map_err(|err| format!("{err:?}"))
+        };
+        crate::durable_sync::seam::assert_skip_protocol(&[path.clone()], 1, &write);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn trust_watermark_refused_parent_forgets_the_durable_write() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("trust.watermark");
+        let watermark = TrustWatermark {
+            updated_at_unix: 5,
+            nonce: 6,
+            payload_digest: Some([0x11u8; 32]),
+        };
+        let _armed = crate::durable_sync::seam::arm(None, None);
+        persist_trust_watermark(&path, watermark).expect("first persist");
+        assert_eq!(crate::durable_sync::seam::counts(), (1, 1));
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o770))
+            .expect("loosen the parent");
+        assert!(
+            persist_trust_watermark(&path, watermark).is_err(),
+            "a group-writable parent must be refused"
+        );
+        assert_eq!(crate::durable_sync::seam::counts(), (1, 1));
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))
+            .expect("restore the parent");
+        persist_trust_watermark(&path, watermark).expect("persist after the refusal");
+        assert_eq!(
+            crate::durable_sync::seam::counts(),
+            (2, 2),
+            "a refused call must forget the durable write, so the next identical call is a full write"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn auto_tunnel_watermark_refused_parent_forgets_the_durable_write() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("auto-tunnel.watermark");
+        let watermark = super::AutoTunnelWatermark {
+            generated_at_unix: 5,
+            nonce: 6,
+            payload_digest: Some([0x21u8; 32]),
+        };
+        let _armed = crate::durable_sync::seam::arm(None, None);
+        persist_auto_tunnel_watermark(&path, watermark).expect("first persist");
+        assert_eq!(crate::durable_sync::seam::counts(), (1, 1));
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o777))
+            .expect("loosen the parent");
+        assert!(
+            persist_auto_tunnel_watermark(&path, watermark).is_err(),
+            "a world-writable parent must be refused"
+        );
+        assert_eq!(crate::durable_sync::seam::counts(), (1, 1));
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))
+            .expect("restore the parent");
+        persist_auto_tunnel_watermark(&path, watermark).expect("persist after the refusal");
+        assert_eq!(
+            crate::durable_sync::seam::counts(),
+            (2, 2),
+            "a refused call must forget the durable write, so the next identical call is a full write"
         );
     }
 }

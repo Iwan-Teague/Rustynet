@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+#![recursion_limit = "512"]
 // Track B Phase 28 transition: this binary still drives the deprecated
 // `capture_root` shim (mirroring the daemon-fault template). Phase 29
 // rewrites every chaos bin onto the new `RemoteShellHost` trait. Allow
@@ -41,9 +42,10 @@ const DEFAULT_RECOVERY_DEADLINE_SECS: u64 = 90;
 const MAX_RECOVERY_DEADLINE_SECS: u64 = 90;
 const DEFAULT_CRASH_ITERATIONS: u64 = 12;
 const MAX_CRASH_ITERATIONS: u64 = 50;
-// The watermark store keys persistence per bundle type (fetcher.rs). The
-// assignment line is the release-blocking one: a torn bundle apply must
-// never roll this number backward.
+// Vestigial bundle-type label: the remote script still assigns
+// `watermark_key`, but the daemon's version=2 watermark file has NO
+// per-bundle-type key. read_watermark validates the four-key F1 format
+// (version / generated_at_unix / nonce / payload_digest_sha256) instead.
 const WATERMARK_BUNDLE_TYPE: &str = "assignment";
 
 fn crash_recovery_stages() -> Vec<ChaosStage> {
@@ -438,8 +440,9 @@ fn render_remote_crash_script(config: &Config) -> String {
     let boundary = shell_quote(config.boundary.as_str());
 
     // The remote helper emits `key=value` lines parsed by
-    // CrashStageObservation::parse. read_watermark prints the numeric
-    // assignment watermark (or `absent`) for the well-known bundle key;
+    // CrashStageObservation::parse. read_watermark prints the daemon's
+    // (generated_at_unix, nonce) pair as `<gen>:<nonce>`, or `absent` /
+    // `unreadable` for the strict four-key version=2 watermark file (F1);
     // classify_bundle classifies the bundle file as absent|empty|present;
     // bundle_parse_ok proves it still parses as a signed bundle (a torn
     // write would leave a half-line that fails the `version=1` + trailing
@@ -475,12 +478,47 @@ systemctl is-active --quiet "$service" || {{ printf 'baseline_service_active=fal
 test -S "$socket_path" || {{ printf 'baseline_socket_present=false\n'; exit 1; }}
 
 read_watermark() {{
-  if [ -f "$watermark_path" ]; then
-    value="$(awk -F= -v k="$watermark_key" '$1==k {{ print $2; found=1 }} END {{ if (!found) print "absent" }}' "$watermark_path" 2>/dev/null || true)"
-    case "$value" in ''|*[!0-9]*) printf 'absent' ;; *) printf '%s' "$value" ;; esac
-  else
+  if [ ! -e "$watermark_path" ]; then
     printf 'absent'
+    return 0
   fi
+  wm_lines="$(wc -l < "$watermark_path" 2>/dev/null | tr -d '[:space:]')" || wm_lines=""
+  if [ "$wm_lines" != "4" ]; then
+    printf 'unreadable'
+    return 0
+  fi
+  wm_pair="$(awk '
+    BEGIN {{ bad = 0; n = 0; cr = sprintf("%c", 13) }}
+    {{
+      n++
+      if (index($0, cr) > 0) bad = 1
+      eq = index($0, "=")
+      if (eq == 0) {{ bad = 1; next }}
+      key = substr($0, 1, eq - 1)
+      val = substr($0, eq + 1)
+      if (key in seen) bad = 1
+      seen[key] = 1
+      if (key == "version") {{
+        if (val != "2") bad = 1
+      }} else if (key == "generated_at_unix" || key == "nonce") {{
+        if (val !~ /^[0-9][0-9]*$/ || length(val) > 20) bad = 1
+        pair[key] = val
+      }} else if (key == "payload_digest_sha256") {{
+        if (val !~ /^[0-9a-fA-F][0-9a-fA-F]*$/ || length(val) != 64) bad = 1
+      }} else {{
+        bad = 1
+      }}
+    }}
+    END {{
+      if (bad || n != 4) {{ print "unreadable"; exit }}
+      if (!("version" in seen) || !("generated_at_unix" in seen) || !("nonce" in seen) || !("payload_digest_sha256" in seen)) {{ print "unreadable"; exit }}
+      print pair["generated_at_unix"] ":" pair["nonce"]
+    }}
+  ' "$watermark_path" 2>/dev/null)" || wm_pair=""
+  case "$wm_pair" in
+    *:*) printf '%s' "$wm_pair" ;;
+    *) printf 'unreadable' ;;
+  esac
 }}
 
 classify_bundle() {{
@@ -530,9 +568,20 @@ keystore_empty_files() {{
 }}
 
 watermark_before="$(read_watermark)"
+case "$watermark_before" in
+  *:*)
+    watermark_gen_before="${{watermark_before%%:*}}"
+    watermark_nonce_before="${{watermark_before##*:}}"
+    ;;
+  *)
+    watermark_gen_before="$watermark_before"
+    watermark_nonce_before="$watermark_before"
+    ;;
+esac
 bundle_before="$(classify_bundle)"
 printf 'persistence_boundary=%s\n' "$boundary"
-printf 'watermark_before=%s\n' "$watermark_before"
+printf 'watermark_before=%s\n' "$watermark_gen_before"
+printf 'watermark_nonce_before=%s\n' "$watermark_nonce_before"
 printf 'bundle_before=%s\n' "$bundle_before"
 
 start_unix="$(date +%s)"
@@ -544,6 +593,8 @@ printf 'crash_iterations=%s\n' "$iterations"
 i=0
 killed=0
 resets=0
+reload_ok=0
+hup_kicks=0
 while [ "$i" -lt "$iterations" ]; do
   # The unit carries StartLimitBurst=5/60s (pinned by service_hardening);
   # a tight kill loop trips systemd's rate limiter, which would otherwise
@@ -553,12 +604,19 @@ while [ "$i" -lt "$iterations" ]; do
   systemctl start "$service" >/dev/null 2>&1 || true
   # Best-effort kick to drive a fresh trust-state apply; ignore failure so
   # the loop still SIGKILLs even if reload is unsupported.
-  systemctl reload "$service" >/dev/null 2>&1 || systemctl kill -s HUP "$service" >/dev/null 2>&1 || true
+  if systemctl reload "$service" >/dev/null 2>&1; then
+    reload_ok="$(( reload_ok + 1 ))"
+  else
+    systemctl kill -s HUP "$service" >/dev/null 2>&1 || true
+    hup_kicks="$(( hup_kicks + 1 ))"
+  fi
   systemctl kill -s KILL "$service" >/dev/null 2>&1 || true
   killed="$(( killed + 1 ))"
   i="$(( i + 1 ))"
 done
 printf 'observed_kill_count=%s\n' "$killed"
+printf 'reload_kick_ok=%s\n' "$reload_ok"
+printf 'hup_fallback_kicks=%s\n' "$hup_kicks"
 
 # Restart and wait for atomic recovery within the deadline (clear the
 # start-limit state left by the final kill first, same rationale as above).
@@ -577,6 +635,16 @@ done
 measured_recovery_secs="$(( $(date +%s) - start_unix ))"
 
 watermark_after="$(read_watermark)"
+case "$watermark_after" in
+  *:*)
+    watermark_gen_after="${{watermark_after%%:*}}"
+    watermark_nonce_after="${{watermark_after##*:}}"
+    ;;
+  *)
+    watermark_gen_after="$watermark_after"
+    watermark_nonce_after="$watermark_after"
+    ;;
+esac
 bundle_after="$(classify_bundle)"
 bundle_parse_after="$(bundle_parse_ok)"
 keystore_empty_after="$(keystore_empty_files)"
@@ -757,7 +825,8 @@ fi
 printf 'mesh_poll_secs=%s\n' "$mesh_poll_secs"
 printf 'recovered=%s\n' "$recovered"
 printf 'measured_recovery_secs=%s\n' "$measured_recovery_secs"
-printf 'watermark_after=%s\n' "$watermark_after"
+printf 'watermark_after=%s\n' "$watermark_gen_after"
+printf 'watermark_nonce_after=%s\n' "$watermark_nonce_after"
 printf 'bundle_after=%s\n' "$bundle_after"
 printf 'bundle_parse_after=%s\n' "$bundle_parse_after"
 printf 'keystore_empty_files_after=%s\n' "$keystore_empty_after"
@@ -771,12 +840,15 @@ printf 'poll_now_unix=%s\n' "$poll_now_unix"
 }
 
 /// On-disk watermark value observed before/after the crash loop. `absent`
-/// (no watermark file / no assignment line yet) is a legitimate atomic
-/// pre-write state and is treated as the additive identity (0) for the
-/// regression check.
+/// (no watermark file) and `unreadable` (the file exists but is not a
+/// strict daemon-format watermark) are NOT evidence: the stage verdict
+/// requires an observable Value/Value pair (N23 A1, fail closed).
+/// `as_u64` still maps non-values to 0 for the legacy gen-only detector,
+/// but no verdict may rely on that collapse.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum WatermarkSample {
     Absent,
+    Unreadable,
     Value(u64),
 }
 
@@ -784,6 +856,7 @@ impl WatermarkSample {
     fn parse(raw: &str) -> Result<Self, String> {
         match raw.trim() {
             "absent" => Ok(WatermarkSample::Absent),
+            "unreadable" => Ok(WatermarkSample::Unreadable),
             other => other
                 .parse::<u64>()
                 .map(WatermarkSample::Value)
@@ -794,6 +867,7 @@ impl WatermarkSample {
     fn as_u64(self) -> u64 {
         match self {
             WatermarkSample::Absent => 0,
+            WatermarkSample::Unreadable => 0,
             WatermarkSample::Value(value) => value,
         }
     }
@@ -839,6 +913,81 @@ fn watermark_regressed(before: WatermarkSample, after: WatermarkSample) -> bool 
     after.as_u64() < before.as_u64()
 }
 
+/// TRUE only when all four samples are real `Value`s: the daemon's
+/// (generated_at_unix, nonce) pair is observable on BOTH sides of the
+/// crash loop. `absent`/`unreadable` on either side means the
+/// replay-watermark claim is NOT proven (N23 A1, fail closed).
+fn watermark_observable(
+    before_gen: WatermarkSample,
+    before_nonce: WatermarkSample,
+    after_gen: WatermarkSample,
+    after_nonce: WatermarkSample,
+) -> bool {
+    matches!(
+        (before_gen, before_nonce, after_gen, after_nonce),
+        (
+            WatermarkSample::Value(_),
+            WatermarkSample::Value(_),
+            WatermarkSample::Value(_),
+            WatermarkSample::Value(_)
+        )
+    )
+}
+
+/// Pair-wise regression detector over the daemon's lexicographic
+/// (generated_at_unix, nonce) ordering (F1). True iff the after pair is
+/// strictly LOWER; a real before pair and a non-value after pair
+/// (absent/unreadable) is a regression too. When the before pair is not
+/// all values this returns false and [`watermark_observable`] decides.
+fn watermark_pair_regressed(
+    before_gen: WatermarkSample,
+    before_nonce: WatermarkSample,
+    after_gen: WatermarkSample,
+    after_nonce: WatermarkSample,
+) -> bool {
+    match (before_gen, before_nonce) {
+        (WatermarkSample::Value(bg), WatermarkSample::Value(bn)) => {
+            match (after_gen, after_nonce) {
+                (WatermarkSample::Value(ag), WatermarkSample::Value(an)) => (ag, an) < (bg, bn),
+                _ => true,
+            }
+        }
+        _ => false,
+    }
+}
+
+/// Self-explaining observability state for the report row (N23 A1.5):
+/// the FIRST unobservable side wins, before checked first, `absent`
+/// before `unreadable`. All-values => `observable`.
+fn watermark_state_label(
+    before_gen: WatermarkSample,
+    before_nonce: WatermarkSample,
+    after_gen: WatermarkSample,
+    after_nonce: WatermarkSample,
+) -> &'static str {
+    let before_ok = matches!(before_gen, WatermarkSample::Value(_))
+        && matches!(before_nonce, WatermarkSample::Value(_));
+    if !before_ok {
+        if matches!(before_gen, WatermarkSample::Absent)
+            || matches!(before_nonce, WatermarkSample::Absent)
+        {
+            return "absent_before";
+        }
+        return "unreadable_before";
+    }
+    let after_ok = matches!(after_gen, WatermarkSample::Value(_))
+        && matches!(after_nonce, WatermarkSample::Value(_));
+    if !after_ok {
+        if matches!(after_gen, WatermarkSample::Absent)
+            || matches!(after_nonce, WatermarkSample::Absent)
+        {
+            return "absent_after";
+        }
+        return "unreadable_after";
+    }
+    "observable"
+}
+
 /// PURE EVALUATOR (2/3): atomic-state verdict. The on-disk trust state is
 /// atomic old-or-new iff:
 ///   * the watermark did NOT regress, AND
@@ -856,6 +1005,12 @@ fn atomic_state_verdict(
     bundle_parse_ok: bool,
     keystore_empty_files: u64,
 ) -> bool {
+    // N23 A1: absent/unreadable on either side is not evidence (fail closed).
+    if !matches!(watermark_before, WatermarkSample::Value(_))
+        || !matches!(watermark_after, WatermarkSample::Value(_))
+    {
+        return false;
+    }
     if watermark_regressed(watermark_before, watermark_after) {
         return false;
     }
@@ -1107,7 +1262,15 @@ struct CrashStageObservation {
     recovered: bool,
     measured_recovery_secs: u64,
     watermark_before: WatermarkSample,
+    watermark_nonce_before: WatermarkSample,
     watermark_after: WatermarkSample,
+    watermark_nonce_after: WatermarkSample,
+    /// Iterations where `systemctl reload` succeeded. Evidence only,
+    /// never a verdict input (the unit declares no ExecReload, F3).
+    reload_kick_ok: u64,
+    /// Iterations where reload failed and the HUP fallback ran.
+    /// Evidence only, never a verdict input.
+    hup_fallback_kicks: u64,
     bundle_before: BundleState,
     bundle_after: BundleState,
     bundle_parse_ok: bool,
@@ -1188,7 +1351,19 @@ impl CrashStageObservation {
             recovered: parse_bool("recovered")?,
             measured_recovery_secs: parse_u64("measured_recovery_secs")?,
             watermark_before: WatermarkSample::parse(&parse_str("watermark_before")?)?,
+            // Script and bin ship together: the nonce half of the pair is
+            // hard-required (N23 A1; a missing line fails the parse).
+            watermark_nonce_before: WatermarkSample::parse(&parse_str("watermark_nonce_before")?)?,
             watermark_after: WatermarkSample::parse(&parse_str("watermark_after")?)?,
+            watermark_nonce_after: WatermarkSample::parse(&parse_str("watermark_nonce_after")?)?,
+            // Evidence-only counters: default 0 when an old remote output
+            // lacks them; no verdict reads them.
+            reload_kick_ok: value("reload_kick_ok")
+                .and_then(|raw| raw.parse::<u64>().ok())
+                .unwrap_or(0),
+            hup_fallback_kicks: value("hup_fallback_kicks")
+                .and_then(|raw| raw.parse::<u64>().ok())
+                .unwrap_or(0),
             bundle_before: BundleState::parse(&parse_str("bundle_before")?)?,
             bundle_after: BundleState::parse(&parse_str("bundle_after")?)?,
             bundle_parse_ok: parse_bool("bundle_parse_after")?,
@@ -1257,6 +1432,18 @@ impl CrashStageObservation {
             && self.observed_kill_count >= 1
             && self.recovered
             && self.measured_recovery_secs <= deadline_secs
+            && watermark_observable(
+                self.watermark_before,
+                self.watermark_nonce_before,
+                self.watermark_after,
+                self.watermark_nonce_after,
+            )
+            && !watermark_pair_regressed(
+                self.watermark_before,
+                self.watermark_nonce_before,
+                self.watermark_after,
+                self.watermark_nonce_after,
+            )
             && atomic_state_verdict(
                 self.watermark_before,
                 self.watermark_after,
@@ -1270,8 +1457,24 @@ impl CrashStageObservation {
 
 fn render_live_report(config: &Config, observation: &CrashStageObservation) -> Value {
     let implemented_index = config.boundary.stage_index();
-    let watermark_regressed_flag =
-        watermark_regressed(observation.watermark_before, observation.watermark_after);
+    let watermark_regressed_flag = watermark_pair_regressed(
+        observation.watermark_before,
+        observation.watermark_nonce_before,
+        observation.watermark_after,
+        observation.watermark_nonce_after,
+    );
+    let watermark_observable_flag = watermark_observable(
+        observation.watermark_before,
+        observation.watermark_nonce_before,
+        observation.watermark_after,
+        observation.watermark_nonce_after,
+    );
+    let watermark_state = watermark_state_label(
+        observation.watermark_before,
+        observation.watermark_nonce_before,
+        observation.watermark_after,
+        observation.watermark_nonce_after,
+    );
     let implemented_status = if observation.passed(config.recovery_deadline_secs) {
         "pass"
     } else {
@@ -1297,8 +1500,16 @@ fn render_live_report(config: &Config, observation: &CrashStageObservation) -> V
                     "teardown_registered_before_fault": observation.teardown_registered_before_fault,
                     "recovered": observation.recovered,
                     "watermark_before": watermark_sample_json(observation.watermark_before),
+                    "watermark_nonce_before": watermark_sample_json(observation.watermark_nonce_before),
                     "watermark_after": watermark_sample_json(observation.watermark_after),
+                    "watermark_nonce_after": watermark_sample_json(observation.watermark_nonce_after),
+                    "watermark_observable": watermark_observable_flag,
+                    "watermark_state": watermark_state,
                     "watermark_regressed": watermark_regressed_flag,
+                    "reload_kick_ok": observation.reload_kick_ok,
+                    "hup_fallback_kicks": observation.hup_fallback_kicks,
+                    "mid_write_kill_witnessed": false,
+                    "evidence_limits": "kill loop is timed, not synchronised to a trust-state write; the unit declares no ExecReload and rustynetd installs no SIGHUP handler, so the reload kick fails and the HUP fallback may terminate the daemon before the KILL; mid-write kill is not witnessed",
                     "bundle_before": observation.bundle_before.as_str(),
                     "bundle_after": observation.bundle_after.as_str(),
                     "bundle_parse_ok": observation.bundle_parse_ok,
@@ -1369,6 +1580,7 @@ fn render_live_report(config: &Config, observation: &CrashStageObservation) -> V
             "requires_plaintext_leak_capture_for_live_faults": false,
             "production_state_mutation": true,
             "teardown_registered_before_fault": observation.teardown_registered_before_fault,
+            "watermark_observable": watermark_observable_flag,
             "watermark_regressed": watermark_regressed_flag,
             "torn_bundle_rejected": observation.bundle_after != BundleState::Empty
                 && (observation.bundle_after != BundleState::Present || observation.bundle_parse_ok),
@@ -1419,6 +1631,7 @@ fn wg_peers_evidence_json(observation: &CrashStageObservation) -> Value {
 fn watermark_sample_json(sample: WatermarkSample) -> Value {
     match sample {
         WatermarkSample::Absent => json!("absent"),
+        WatermarkSample::Unreadable => json!("unreadable"),
         WatermarkSample::Value(value) => json!(value),
     }
 }
@@ -1638,9 +1851,33 @@ mod tests {
 
     #[test]
     fn atomic_state_verdict_accepts_absent_bundle_pre_write() {
+        // N23 A1: the watermark pair must be observable (Value/Value); an
+        // Absent BUNDLE is still a valid pre-write atomic state.
         assert!(atomic_state_verdict(
+            WatermarkSample::Value(200),
+            WatermarkSample::Value(200),
+            BundleState::Absent,
+            true,
+            0
+        ));
+        // Absent/Absent and Unreadable watermarks are REJECTED (fail closed).
+        assert!(!atomic_state_verdict(
             WatermarkSample::Absent,
             WatermarkSample::Absent,
+            BundleState::Absent,
+            true,
+            0
+        ));
+        assert!(!atomic_state_verdict(
+            WatermarkSample::Unreadable,
+            WatermarkSample::Value(200),
+            BundleState::Absent,
+            true,
+            0
+        ));
+        assert!(!atomic_state_verdict(
+            WatermarkSample::Value(200),
+            WatermarkSample::Unreadable,
             BundleState::Absent,
             true,
             0
@@ -2020,6 +2257,7 @@ mod tests {
             "teardown_registered_before_fault=true",
             "persistence_boundary=bundle-write",
             "watermark_before=200",
+            "watermark_nonce_before=7",
             "bundle_before=present",
             "fault_signal=KILL",
             "crash_iterations=12",
@@ -2029,6 +2267,7 @@ mod tests {
             "recovered=true",
             "measured_recovery_secs=7",
             "watermark_after=201",
+            "watermark_nonce_after=7",
             "bundle_after=present",
             "bundle_parse_after=true",
             "keystore_empty_files_after=0",
@@ -2397,6 +2636,15 @@ mod tests {
             /// Render, rewrite (system sbin PATH prefix and the absolute rustynet path
             /// only), run under `sh`, return stdout and the stub call log.
             fn run(&self, wg_interface: &str, deadline_secs: u64) -> (String, Vec<String>) {
+                self.run_iterations(wg_interface, deadline_secs, 1)
+            }
+
+            fn run_iterations(
+                &self,
+                wg_interface: &str,
+                deadline_secs: u64,
+                iterations: u64,
+            ) -> (String, Vec<String>) {
                 let args = [
                     "--dry-run".to_owned(),
                     "--socket-path".to_owned(),
@@ -2414,7 +2662,7 @@ mod tests {
                     "--recovery-deadline-secs".to_owned(),
                     deadline_secs.to_string(),
                     "--crash-iterations".to_owned(),
-                    "1".to_owned(),
+                    iterations.to_string(),
                 ];
                 let config = Config::parse(args).expect("config");
                 let script = render_remote_crash_script(&config);
@@ -2585,6 +2833,307 @@ mod tests {
             );
             assert_eq!(after[2], "systemctl reset-failed rustynetd.service");
             assert_eq!(after[3], "systemctl start rustynetd.service");
+        }
+
+        /// K1: the reader understands the REAL daemon watermark format (F1).
+        // Mutation caught: the old `assignment`-key reader (always `absent`).
+        #[test]
+        fn executed_reads_the_real_daemon_format() {
+            let sandbox = Sandbox::new("wm-format");
+            sandbox.file(
+                "watermark",
+                &format!(
+                    "version=2\ngenerated_at_unix=1790995300\nnonce=7\npayload_digest_sha256={HEX32}{HEX32}\n"
+                ),
+            );
+            sandbox.file("converged", "");
+            let (stdout, _calls) = sandbox.run("lo", 3);
+            let observation = CrashStageObservation::parse(&stdout).expect("parse real output");
+            assert_eq!(
+                observation.watermark_before,
+                WatermarkSample::Value(1790995300)
+            );
+            assert_eq!(
+                observation.watermark_after,
+                WatermarkSample::Value(1790995300)
+            );
+            assert_eq!(
+                observation.watermark_nonce_before,
+                WatermarkSample::Value(7)
+            );
+            assert_eq!(observation.watermark_nonce_after, WatermarkSample::Value(7));
+            assert!(observation.passed(90), "{stdout}");
+        }
+
+        /// K2: every non-strict shape reports `unreadable`; a missing path
+        /// reports `absent`. Each fails the stage closed.
+        // Mutation caught: a lenient awk / first-match-wins reader.
+        #[test]
+        fn executed_unreadable_shapes_report_unreadable() {
+            let digest64 = format!("{HEX32}{HEX32}");
+            let good = format!(
+                "version=2\ngenerated_at_unix=200\nnonce=7\npayload_digest_sha256={digest64}\n"
+            );
+            for (name, contents) in [
+                ("legacy-assignment-key", "assignment=5\n".to_owned()),
+                ("version-1", good.replace("version=2", "version=1")),
+                (
+                    "duplicate-nonce",
+                    good.replace("nonce=7", "nonce=7\nnonce=8"),
+                ),
+                ("unknown-extra-key", format!("{good}extra=1\n")),
+                (
+                    "missing-digest",
+                    good.replace(&format!("payload_digest_sha256={digest64}\n"), ""),
+                ),
+                ("digest-63", good.replace(&digest64, &digest64[..63])),
+                (
+                    "digest-65",
+                    good.replace(&digest64, &format!("{digest64}a")),
+                ),
+                ("non-hex-digest", good.replace(&digest64, &"g".repeat(64))),
+                ("crlf", good.replace('\n', "\r\n")),
+                ("empty-file", String::new()),
+                ("blank-line-inside", good.replace("nonce=7", "\nnonce=7")),
+                ("non-digit-nonce", good.replace("nonce=7", "nonce=7x")),
+                (
+                    "nonce-21-digits",
+                    good.replace("nonce=7", "nonce=123456789012345678901"),
+                ),
+            ] {
+                let sandbox = Sandbox::new(&format!("wm-bad-{name}"));
+                sandbox.file("watermark", &contents);
+                sandbox.file("converged", "");
+                let (stdout, _calls) = sandbox.run("lo", 1);
+                let observation = CrashStageObservation::parse(&stdout)
+                    .unwrap_or_else(|err| panic!("{name}: parse real output: {err}\n{stdout}"));
+                assert_eq!(
+                    observation.watermark_before,
+                    WatermarkSample::Unreadable,
+                    "{name}"
+                );
+                assert_eq!(
+                    observation.watermark_nonce_before,
+                    WatermarkSample::Unreadable,
+                    "{name}"
+                );
+                assert!(
+                    !observation.passed(90),
+                    "{name}: unreadable must fail closed"
+                );
+            }
+            let sandbox = Sandbox::new("wm-absent");
+            sandbox.file("converged", "");
+            let (stdout, _calls) = sandbox.run("lo", 1);
+            let observation = CrashStageObservation::parse(&stdout).expect("parse real output");
+            assert_eq!(observation.watermark_before, WatermarkSample::Absent);
+            assert_eq!(observation.watermark_nonce_before, WatermarkSample::Absent);
+            assert!(!observation.passed(90));
+        }
+
+        /// K3: a kill-time rewrite to a LOWER pair fails the stage through the
+        /// real script; an equal/higher pair passes the watermark part.
+        // Mutation caught: comparing generated_at_unix only (same-second
+        // nonce rollback would pass).
+        #[test]
+        fn executed_regression_through_the_real_script_fails_the_stage() {
+            let digest64 = format!("{HEX32}{HEX32}");
+            let initial = format!(
+                "version=2\ngenerated_at_unix=200\nnonce=7\npayload_digest_sha256={digest64}\n"
+            );
+            let config = parse(&["--dry-run"]).expect("dry-run config");
+            for (name, generation, nonce, regressed) in [
+                ("lower-gen", 199u64, 7u64, true),
+                ("same-gen-lower-nonce", 200, 6, true),
+                ("equal-pair", 200, 7, false),
+                ("higher-gen", 201, 0, false),
+            ] {
+                let sandbox = Sandbox::new(&format!("wm-regress-{name}"));
+                sandbox.file("watermark", &initial);
+                sandbox.file("converged", "");
+                sandbox.stub(
+                    "systemctl",
+                    &format!(
+                        "echo \"systemctl $*\" >> \"$STUB_DIR/calls.log\"\nif [ \"$1\" = kill ]; then\n  printf 'version=2\\ngenerated_at_unix={generation}\\nnonce={nonce}\\npayload_digest_sha256={digest64}\\n' > \"$STUB_DIR/watermark\"\nfi\nexit 0\n"
+                    ),
+                );
+                let (stdout, _calls) = sandbox.run("lo", 3);
+                let observation = CrashStageObservation::parse(&stdout).expect("parse real output");
+                assert_eq!(
+                    observation.watermark_before,
+                    WatermarkSample::Value(200),
+                    "{name}"
+                );
+                assert_eq!(
+                    observation.watermark_nonce_before,
+                    WatermarkSample::Value(7),
+                    "{name}"
+                );
+                assert_eq!(
+                    observation.watermark_after,
+                    WatermarkSample::Value(generation),
+                    "{name}"
+                );
+                assert_eq!(
+                    observation.watermark_nonce_after,
+                    WatermarkSample::Value(nonce),
+                    "{name}"
+                );
+                assert_eq!(observation.passed(90), !regressed, "{name}");
+                let report = render_live_report(&config, &observation);
+                assert_eq!(
+                    report["stages"][2]["watermark_regressed"], regressed,
+                    "{name}"
+                );
+                assert_eq!(
+                    report["security_invariants"]["watermark_regressed"], regressed,
+                    "{name}"
+                );
+            }
+        }
+
+        /// K4: the counters distinguish a successful reload from the HUP
+        /// fallback, cross-checked against the stub call log.
+        // Mutation caught: counters hardwired to zero (or counting the wrong
+        // branch).
+        #[test]
+        fn executed_kick_counters_distinguish_reload_from_hup() {
+            for (name, reload_exit, expect_ok, expect_hup) in
+                [("reload-fails", 1, 0u64, 1u64), ("reload-ok", 0, 1, 0)]
+            {
+                let sandbox = Sandbox::new(&format!("wm-kick-{name}"));
+                sandbox.file("converged", "");
+                sandbox.stub(
+                    "systemctl",
+                    &format!(
+                        "echo \"systemctl $*\" >> \"$STUB_DIR/calls.log\"\nif [ \"$1\" = reload ]; then exit {reload_exit}; fi\nexit 0\n"
+                    ),
+                );
+                let (stdout, calls) = sandbox.run("lo", 3);
+                let observation = CrashStageObservation::parse(&stdout).expect("parse real output");
+                assert_eq!(observation.reload_kick_ok, expect_ok, "{name}");
+                assert_eq!(observation.hup_fallback_kicks, expect_hup, "{name}");
+                let hup_calls = calls
+                    .iter()
+                    .filter(|call| call.starts_with("systemctl kill -s HUP"))
+                    .count();
+                assert_eq!(
+                    u64::try_from(hup_calls).expect("hup call count fits u64"),
+                    expect_hup,
+                    "{name}"
+                );
+            }
+        }
+
+        /// T7: input shapes that exactly ONE strictness layer rejects, run
+        /// through the real script (a positive control first). A text pin
+        /// cannot isolate these; only execution can.
+        // Mutation caught: the `wc -l` = 4 gate dropped, the digits regex
+        // allowing an empty value (`*` for `+`), or `-f` instead of `-e`
+        // (a directory would then read `absent`, not `unreadable`).
+        #[test]
+        fn executed_reader_shapes_that_only_one_layer_rejects() {
+            let digest64 = format!("{HEX32}{HEX32}");
+            let good = format!(
+                "version=2\ngenerated_at_unix=200\nnonce=7\npayload_digest_sha256={digest64}\n"
+            );
+            let sandbox = Sandbox::new("wm-layer-good");
+            sandbox.file("watermark", &good);
+            sandbox.file("converged", "");
+            let (stdout, _calls) = sandbox.run("lo", 1);
+            let observation = CrashStageObservation::parse(&stdout).expect("parse real output");
+            assert_eq!(observation.watermark_before, WatermarkSample::Value(200));
+            assert_eq!(
+                observation.watermark_nonce_before,
+                WatermarkSample::Value(7)
+            );
+
+            for (name, contents) in [
+                ("no-final-newline", good.trim_end_matches('\n').to_owned()),
+                ("empty-nonce", good.replace("nonce=7", "nonce=")),
+                (
+                    "empty-gen",
+                    good.replace("generated_at_unix=200", "generated_at_unix="),
+                ),
+            ] {
+                let sandbox = Sandbox::new(&format!("wm-layer-{name}"));
+                sandbox.file("watermark", &contents);
+                sandbox.file("converged", "");
+                let (stdout, _calls) = sandbox.run("lo", 1);
+                let observation = CrashStageObservation::parse(&stdout)
+                    .unwrap_or_else(|err| panic!("{name}: parse real output: {err}\n{stdout}"));
+                assert_eq!(
+                    observation.watermark_before,
+                    WatermarkSample::Unreadable,
+                    "{name}"
+                );
+                assert_eq!(
+                    observation.watermark_nonce_before,
+                    WatermarkSample::Unreadable,
+                    "{name}"
+                );
+                assert_eq!(
+                    observation.watermark_after,
+                    WatermarkSample::Unreadable,
+                    "{name}"
+                );
+                assert_eq!(
+                    observation.watermark_nonce_after,
+                    WatermarkSample::Unreadable,
+                    "{name}"
+                );
+                assert!(!observation.passed(90), "{name}");
+            }
+
+            let sandbox = Sandbox::new("wm-layer-directory");
+            std::fs::create_dir(sandbox.dir.join("watermark")).expect("watermark directory");
+            sandbox.file("converged", "");
+            let (stdout, _calls) = sandbox.run("lo", 1);
+            let observation = CrashStageObservation::parse(&stdout).expect("parse real output");
+            assert_eq!(observation.watermark_before, WatermarkSample::Unreadable);
+            assert_eq!(
+                observation.watermark_nonce_before,
+                WatermarkSample::Unreadable
+            );
+            assert_eq!(observation.watermark_after, WatermarkSample::Unreadable);
+            assert_eq!(
+                observation.watermark_nonce_after,
+                WatermarkSample::Unreadable
+            );
+            assert!(!observation.passed(90));
+            let config = parse(&["--dry-run"]).expect("dry-run config");
+            let report = render_live_report(&config, &observation);
+            assert_eq!(report["stages"][2]["watermark_state"], "unreadable_before");
+        }
+
+        /// T8: the reload/HUP kick counters ACCUMULATE over several
+        /// iterations, cross-checked against the stub call log. One
+        /// iteration (the old K4) cannot tell `+=` from `=`.
+        // Mutation caught: a counter reset instead of accumulated each
+        // iteration (`=` for `+=`), or the reload/HUP counters swapped.
+        #[test]
+        fn executed_kick_counters_accumulate_over_iterations() {
+            let sandbox = Sandbox::new("wm-kick-accumulate");
+            sandbox.file("converged", "");
+            sandbox.stub(
+                "systemctl",
+                "echo \"systemctl $*\" >> \"$STUB_DIR/calls.log\"\nif [ \"$1\" = reload ]; then\n  n=$(cat \"$STUB_DIR/reload_n\" 2>/dev/null || echo 0)\n  n=$((n + 1))\n  echo \"$n\" > \"$STUB_DIR/reload_n\"\n  if [ \"$n\" = 2 ] || [ \"$n\" = 4 ]; then exit 1; fi\nfi\nexit 0\n",
+            );
+            let (stdout, calls) = sandbox.run_iterations("lo", 3, 5);
+            let observation = CrashStageObservation::parse(&stdout).expect("parse real output");
+            assert_eq!(observation.observed_kill_count, 5);
+            assert_eq!(observation.reload_kick_ok, 3);
+            assert_eq!(observation.hup_fallback_kicks, 2);
+            let hup_calls = calls
+                .iter()
+                .filter(|call| call.starts_with("systemctl kill -s HUP"))
+                .count();
+            let kill_calls = calls
+                .iter()
+                .filter(|call| call.starts_with("systemctl kill -s KILL"))
+                .count();
+            assert_eq!(hup_calls, 2, "{calls:?}");
+            assert_eq!(kill_calls, 5, "{calls:?}");
         }
 
         /// The converged path, executed: nothing is captured and neither
@@ -3669,5 +4218,492 @@ mod tests {
             report["security_invariants"]["wg_all_peers_rekeyed_since_recovery"],
             false
         );
+    }
+
+    // ----- N23 A1 WITNESSES: observable, non-regressing watermark pair -----
+
+    #[test]
+    fn absent_before_is_not_proven() {
+        // Mutation caught: Absent collapsing to 0 and passing vacuously.
+        let output = passing_output()
+            .replace("watermark_before=200", "watermark_before=absent")
+            .replace("watermark_nonce_before=7", "watermark_nonce_before=absent");
+        let observation = CrashStageObservation::parse(&output).expect("parse");
+        assert!(!atomic_state_verdict(
+            observation.watermark_before,
+            observation.watermark_after,
+            observation.bundle_after,
+            observation.bundle_parse_ok,
+            observation.keystore_empty_files,
+        ));
+        assert!(!observation.passed(90));
+        let config = parse(&["--dry-run"]).expect("config");
+        let report = render_live_report(&config, &observation);
+        assert_eq!(report["stages"][2]["watermark_observable"], false);
+        assert_eq!(report["stages"][2]["watermark_state"], "absent_before");
+        assert_eq!(report["stages"][2]["status"], "fail");
+    }
+
+    #[test]
+    fn unreadable_before_or_after_fails() {
+        // Mutation caught: treating `unreadable` as 0 / as absent-acceptable.
+        let config = parse(&["--dry-run"]).expect("config");
+        let before = passing_output()
+            .replace("watermark_before=200", "watermark_before=unreadable")
+            .replace(
+                "watermark_nonce_before=7",
+                "watermark_nonce_before=unreadable",
+            );
+        let observation = CrashStageObservation::parse(&before).expect("parse");
+        assert!(!observation.passed(90));
+        let report = render_live_report(&config, &observation);
+        assert_eq!(report["stages"][2]["watermark_state"], "unreadable_before");
+        assert_eq!(report["stages"][2]["watermark_observable"], false);
+        let after = passing_output()
+            .replace("watermark_after=201", "watermark_after=unreadable")
+            .replace(
+                "watermark_nonce_after=7",
+                "watermark_nonce_after=unreadable",
+            );
+        let observation = CrashStageObservation::parse(&after).expect("parse");
+        assert!(!observation.passed(90));
+        let report = render_live_report(&config, &observation);
+        assert_eq!(report["stages"][2]["watermark_state"], "unreadable_after");
+        assert!(!atomic_state_verdict(
+            WatermarkSample::Unreadable,
+            WatermarkSample::Value(201),
+            BundleState::Present,
+            true,
+            0,
+        ));
+        assert!(!atomic_state_verdict(
+            WatermarkSample::Value(200),
+            WatermarkSample::Unreadable,
+            BundleState::Present,
+            true,
+            0,
+        ));
+    }
+
+    #[test]
+    fn same_second_lower_nonce_is_a_regression() {
+        // Mutation caught: comparing generated_at_unix only.
+        assert!(watermark_pair_regressed(
+            WatermarkSample::Value(200),
+            WatermarkSample::Value(7),
+            WatermarkSample::Value(200),
+            WatermarkSample::Value(6),
+        ));
+        assert!(!watermark_pair_regressed(
+            WatermarkSample::Value(200),
+            WatermarkSample::Value(7),
+            WatermarkSample::Value(200),
+            WatermarkSample::Value(7),
+        ));
+        assert!(!watermark_pair_regressed(
+            WatermarkSample::Value(200),
+            WatermarkSample::Value(7),
+            WatermarkSample::Value(200),
+            WatermarkSample::Value(8),
+        ));
+        // gen dominates nonce.
+        assert!(watermark_pair_regressed(
+            WatermarkSample::Value(200),
+            WatermarkSample::Value(7),
+            WatermarkSample::Value(199),
+            WatermarkSample::Value(99),
+        ));
+        assert!(!watermark_pair_regressed(
+            WatermarkSample::Value(200),
+            WatermarkSample::Value(7),
+            WatermarkSample::Value(201),
+            WatermarkSample::Value(0),
+        ));
+        // before value, after non-value: regression.
+        assert!(watermark_pair_regressed(
+            WatermarkSample::Value(200),
+            WatermarkSample::Value(7),
+            WatermarkSample::Absent,
+            WatermarkSample::Absent,
+        ));
+        assert!(watermark_pair_regressed(
+            WatermarkSample::Value(200),
+            WatermarkSample::Value(7),
+            WatermarkSample::Unreadable,
+            WatermarkSample::Unreadable,
+        ));
+        // before non-value: observability decides, not this fn.
+        assert!(!watermark_pair_regressed(
+            WatermarkSample::Absent,
+            WatermarkSample::Absent,
+            WatermarkSample::Value(200),
+            WatermarkSample::Value(7),
+        ));
+    }
+
+    #[test]
+    fn pair_hold_and_advance_pass() {
+        // Mutation caught: rejecting a hold or an advance as a regression.
+        let hold = passing_output().replace("watermark_after=201", "watermark_after=200");
+        let observation = CrashStageObservation::parse(&hold).expect("parse");
+        assert!(watermark_observable(
+            observation.watermark_before,
+            observation.watermark_nonce_before,
+            observation.watermark_after,
+            observation.watermark_nonce_after,
+        ));
+        assert!(!watermark_pair_regressed(
+            observation.watermark_before,
+            observation.watermark_nonce_before,
+            observation.watermark_after,
+            observation.watermark_nonce_after,
+        ));
+        assert!(observation.passed(90));
+        let advance = CrashStageObservation::parse(&passing_output()).expect("parse");
+        assert!(advance.passed(90));
+        assert!(watermark_observable(
+            advance.watermark_before,
+            advance.watermark_nonce_before,
+            advance.watermark_after,
+            advance.watermark_nonce_after,
+        ));
+    }
+
+    #[test]
+    fn sample_parse_accepts_unreadable() {
+        // Mutation caught: parse rejecting the new `unreadable` token.
+        assert_eq!(
+            WatermarkSample::parse("unreadable").expect("unreadable parses"),
+            WatermarkSample::Unreadable
+        );
+        assert_eq!(
+            WatermarkSample::parse("absent").expect("absent parses"),
+            WatermarkSample::Absent
+        );
+        assert_eq!(
+            WatermarkSample::parse("42").expect("value parses"),
+            WatermarkSample::Value(42)
+        );
+        assert!(WatermarkSample::parse("garbage").is_err());
+    }
+
+    #[test]
+    fn observation_requires_the_nonce_lines() {
+        // Mutation caught: nonce lines optional (silent gen-only fallback).
+        for key in ["watermark_nonce_before=7\n", "watermark_nonce_after=7\n"] {
+            let output = passing_output().replace(key, "");
+            let err =
+                CrashStageObservation::parse(&output).expect_err("missing nonce line must error");
+            assert!(err.contains("watermark_nonce"), "{err}");
+        }
+    }
+
+    #[test]
+    fn daemon_watermark_format_pin() {
+        // Mutation caught: the daemon changes the watermark format and the
+        // harness silently goes blind again (F2).
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../rustynetd/src/daemon.rs");
+        let source = std::fs::read_to_string(path)
+            .unwrap_or_else(|err| panic!("read daemon watermark source {path}: {err}"));
+        let writer_header = "fn persist_auto_tunnel_watermark(";
+        assert_eq!(
+            source.matches(writer_header).count(),
+            1,
+            "the assignment watermark writer must be a single fn in daemon.rs"
+        );
+        let writer_start = source.find(writer_header).expect("writer header present");
+        let writer_end = source[writer_start..]
+            .find("\nfn ")
+            .map(|offset| writer_start + offset)
+            .expect("a following top-level fn must bound the writer slice (no file-end fallback)");
+        let writer = &source[writer_start..writer_end];
+        assert_eq!(
+            writer
+                .matches(r"version=2\ngenerated_at_unix={}\nnonce={}\npayload_digest_sha256={}\n")
+                .count(),
+            1,
+            "the F1 payload literal also occurs in persist_dns_zone_watermark and persist_traversal_watermark, so the old whole-file contains check was vacuous: pin the format inside the assignment writer only"
+        );
+        let reader_header = "fn load_auto_tunnel_watermark(";
+        assert_eq!(
+            source.matches(reader_header).count(),
+            1,
+            "the assignment watermark reader must be a single fn in daemon.rs"
+        );
+        let reader_start = source.find(reader_header).expect("reader header present");
+        let reader_end = source[reader_start..]
+            .find("\nfn ")
+            .map(|offset| reader_start + offset)
+            .expect("a following top-level fn must bound the reader slice (no file-end fallback)");
+        let reader = &source[reader_start..reader_end];
+        for key in [
+            "version",
+            "generated_at_unix",
+            "nonce",
+            "payload_digest_sha256",
+        ] {
+            let arm = format!("\"{key}\" =>");
+            assert_eq!(
+                reader.matches(arm.as_str()).count(),
+                1,
+                "the daemon reader must keep exactly one match arm for {key}"
+            );
+        }
+        let script = render_remote_crash_script(&parse(&["--dry-run"]).expect("dry-run config"));
+        let shell_start = script
+            .find("read_watermark() {")
+            .expect("the rendered script must define read_watermark");
+        let shell_end = script[shell_start..]
+            .find("classify_bundle() {")
+            .map(|offset| shell_start + offset)
+            .expect("classify_bundle must follow read_watermark in the rendered script");
+        let shell_reader = &script[shell_start..shell_end];
+        for key in [
+            "version",
+            "generated_at_unix",
+            "nonce",
+            "payload_digest_sha256",
+        ] {
+            let needle = format!("key == \"{key}\"");
+            assert!(
+                shell_reader.contains(needle.as_str()),
+                "the shell reader and the daemon must agree on the key name {key}"
+            );
+        }
+        assert!(
+            source.contains(&format!("\"{DEFAULT_WATERMARK_PATH}\";")),
+            "the harness default watermark path must equal the daemon's DEFAULT_AUTO_TUNNEL_WATERMARK_PATH"
+        );
+    }
+
+    #[test]
+    fn report_marks_mid_write_kill_as_not_witnessed() {
+        // Mutation caught: claiming a mid-write kill was witnessed, or
+        // dropping the evidence counters / limits from the report.
+        let config = parse(&["--dry-run"]).expect("config");
+        let observation = CrashStageObservation::parse(&passing_output()).expect("parse");
+        let report = render_live_report(&config, &observation);
+        let stage = &report["stages"][2];
+        assert_eq!(stage["mid_write_kill_witnessed"], false);
+        assert_eq!(stage["reload_kick_ok"], 0);
+        assert_eq!(stage["hup_fallback_kicks"], 0);
+        assert!(
+            stage["evidence_limits"]
+                .as_str()
+                .expect("evidence limits")
+                .contains("no ExecReload")
+        );
+        assert!(observation.passed(90));
+        // Evidence counters flow into the report but never feed the verdict.
+        let with_counters = format!(
+            "{}\nreload_kick_ok=3\nhup_fallback_kicks=9",
+            passing_output()
+        );
+        let observation = CrashStageObservation::parse(&with_counters).expect("parse");
+        assert!(observation.passed(90), "counters are evidence only");
+        let report = render_live_report(&config, &observation);
+        assert_eq!(report["stages"][2]["reload_kick_ok"], 3);
+        assert_eq!(report["stages"][2]["hup_fallback_kicks"], 9);
+        assert_eq!(report["stages"][2]["mid_write_kill_witnessed"], false);
+    }
+
+    #[test]
+    fn observability_needs_every_one_of_the_four_samples() {
+        // Mutation caught: observability that ignores the nonce samples
+        // (gen=Value with a non-value nonce used to pass).
+        use WatermarkSample::{Absent, Unreadable, Value};
+        let good = [Value(200), Value(7), Value(201), Value(7)];
+        assert!(watermark_observable(good[0], good[1], good[2], good[3]));
+        for (pos, _) in good.iter().enumerate() {
+            for bad in [Absent, Unreadable] {
+                let mut mutated = good;
+                mutated[pos] = bad;
+                assert!(
+                    !watermark_observable(mutated[0], mutated[1], mutated[2], mutated[3]),
+                    "position {pos} set to {bad:?} must not be observable"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_non_value_after_sample_is_a_regression_and_a_non_value_before_is_not() {
+        // Mutation caught: watermark_pair_regressed ignoring a non-value
+        // after-nonce (only the after-gen was checked).
+        use WatermarkSample::{Absent, Unreadable, Value};
+        for (after_gen, after_nonce) in [
+            (Value(201), Absent),
+            (Value(201), Unreadable),
+            (Absent, Value(7)),
+            (Unreadable, Value(7)),
+        ] {
+            assert!(
+                watermark_pair_regressed(Value(200), Value(7), after_gen, after_nonce),
+                "a non-value after sample ({after_gen:?}, {after_nonce:?}) is a regression"
+            );
+        }
+        assert!(!watermark_pair_regressed(
+            Value(200),
+            Absent,
+            Value(1),
+            Value(1)
+        ));
+    }
+
+    #[test]
+    fn watermark_state_label_has_five_exact_values_and_the_documented_precedence() {
+        // Mutation caught: a wrong `absent_after` string, the Absent-before-
+        // Unreadable precedence swapped, or the before/after sides swapped.
+        use WatermarkSample::{Absent, Unreadable, Value};
+        let cases = [
+            (Value(1), Value(1), Value(1), Value(1), "observable"),
+            (Unreadable, Value(1), Absent, Absent, "unreadable_before"),
+            (Absent, Unreadable, Value(1), Value(1), "absent_before"),
+            (Unreadable, Absent, Value(1), Value(1), "absent_before"),
+            (Value(1), Absent, Value(1), Value(1), "absent_before"),
+            (
+                Value(1),
+                Unreadable,
+                Value(1),
+                Value(1),
+                "unreadable_before",
+            ),
+            (
+                Unreadable,
+                Unreadable,
+                Value(1),
+                Value(1),
+                "unreadable_before",
+            ),
+            (Value(1), Value(1), Absent, Absent, "absent_after"),
+            (Value(1), Value(1), Absent, Unreadable, "absent_after"),
+            (Value(1), Value(1), Unreadable, Absent, "absent_after"),
+            (Value(1), Value(1), Value(1), Absent, "absent_after"),
+            (Value(1), Value(1), Value(1), Unreadable, "unreadable_after"),
+            (
+                Value(1),
+                Value(1),
+                Unreadable,
+                Unreadable,
+                "unreadable_after",
+            ),
+        ];
+        for (bg, bn, ag, an, expected) in cases {
+            assert_eq!(
+                watermark_state_label(bg, bn, ag, an),
+                expected,
+                "({bg:?}, {bn:?}, {ag:?}, {an:?})"
+            );
+        }
+    }
+
+    #[test]
+    fn report_and_verdict_see_nonce_only_loss() {
+        // Mutation caught: watermark_observable or the state label ignoring
+        // the nonce samples; a wrong `absent_after` label through the report.
+        let config = parse(&["--dry-run"]).expect("config");
+        for (token, expected_state) in [
+            ("absent", "absent_before"),
+            ("unreadable", "unreadable_before"),
+        ] {
+            let output = passing_output().replace(
+                "watermark_nonce_before=7",
+                &format!("watermark_nonce_before={token}"),
+            );
+            let observation = CrashStageObservation::parse(&output).expect("parse");
+            assert!(!observation.passed(90), "{token}");
+            let report = render_live_report(&config, &observation);
+            assert_eq!(
+                report["stages"][2]["watermark_state"], expected_state,
+                "{token}"
+            );
+            assert_eq!(
+                report["stages"][2]["watermark_observable"], false,
+                "{token}"
+            );
+            assert_eq!(report["stages"][2]["watermark_regressed"], false, "{token}");
+            assert_eq!(report["stages"][2]["status"], "fail", "{token}");
+        }
+        let both_after = passing_output()
+            .replace("watermark_after=201", "watermark_after=absent")
+            .replace("watermark_nonce_after=7", "watermark_nonce_after=absent");
+        let observation = CrashStageObservation::parse(&both_after).expect("parse");
+        assert!(!observation.passed(90));
+        let report = render_live_report(&config, &observation);
+        assert_eq!(report["stages"][2]["watermark_state"], "absent_after");
+        assert_eq!(report["stages"][2]["watermark_observable"], false);
+        assert_eq!(report["stages"][2]["watermark_regressed"], true);
+        assert_eq!(report["security_invariants"]["watermark_observable"], false);
+        let nonce_after_only =
+            passing_output().replace("watermark_nonce_after=7", "watermark_nonce_after=absent");
+        let observation = CrashStageObservation::parse(&nonce_after_only).expect("parse");
+        assert!(!observation.passed(90));
+        let report = render_live_report(&config, &observation);
+        assert_eq!(report["stages"][2]["watermark_state"], "absent_after");
+        assert_eq!(report["stages"][2]["watermark_regressed"], true);
+    }
+
+    #[test]
+    fn u64_overflow_is_a_parse_error_not_a_row() {
+        // Mutation caught: a lenient/saturating sample parser (the shell
+        // accepts up to 20 digits, so this is the Rust side of fail-closed).
+        assert_eq!(
+            WatermarkSample::parse("18446744073709551615").expect("u64::MAX parses"),
+            WatermarkSample::Value(u64::MAX)
+        );
+        assert!(WatermarkSample::parse("18446744073709551616").is_err());
+        let output = passing_output().replace(
+            "watermark_nonce_before=7",
+            "watermark_nonce_before=18446744073709551616",
+        );
+        assert!(CrashStageObservation::parse(&output).is_err());
+    }
+
+    #[test]
+    fn remote_script_reader_keeps_every_strictness_layer() {
+        // Mutation caught: removing one strictness layer. A TEXT pin because
+        // n != 4, duplicate key, CR, unknown key and required keys are each
+        // masked by another layer, so no input can isolate them (FACTS C).
+        let script = render_remote_crash_script(&parse(&["--dry-run"]).expect("dry-run config"));
+        let start = script
+            .find("read_watermark() {")
+            .expect("read_watermark must be defined");
+        let end = script[start..]
+            .find("classify_bundle() {")
+            .map(|offset| start + offset)
+            .expect("classify_bundle must follow read_watermark");
+        let collapsed = script[start..end]
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        for (token, layer) in [
+            (
+                "[ ! -e \"$watermark_path\" ]",
+                "-e not -f: a directory is unreadable",
+            ),
+            ("wc -l < \"$watermark_path\"", "newline count via wc -l"),
+            ("[ \"$wm_lines\" != \"4\" ]", "newline-count gate"),
+            ("index($0, cr) > 0", "CR check"),
+            ("if (eq == 0) { bad = 1; next }", "no = separator"),
+            ("if (key in seen) bad = 1", "duplicate key"),
+            ("seen[key] = 1", "duplicate key tracking"),
+            ("if (val != \"2\") bad = 1", "version must be 2"),
+            (
+                "val !~ /^[0-9][0-9]*$/ || length(val) > 20",
+                "digits only, 1..20",
+            ),
+            (
+                "val !~ /^[0-9a-fA-F][0-9a-fA-F]*$/ || length(val) != 64",
+                "digest 64 hex",
+            ),
+            ("} else { bad = 1 }", "unknown key"),
+            ("if (bad || n != 4)", "line count n != 4"),
+            (
+                "!(\"version\" in seen) || !(\"generated_at_unix\" in seen) || !(\"nonce\" in seen) || !(\"payload_digest_sha256\" in seen)",
+                "required keys",
+            ),
+        ] {
+            assert!(collapsed.contains(token), "strictness layer lost: {layer}");
+        }
     }
 }

@@ -22,6 +22,8 @@ mod live_lab_stage_triage;
 mod llm_cli;
 #[cfg(feature = "vm-lab")]
 mod ops_cross_network_preflight;
+#[cfg(test)]
+mod sysinfo_reach_audit;
 // Stays compiled without `vm-lab`: `ops_phase9`'s phase10 readiness
 // verifier calls its cross-network validators (gating would silently weaken
 // a release-readiness check). Its lab-facing `OpsCommand` surface IS gated,
@@ -46,6 +48,7 @@ mod ops_install_systemd;
 mod ops_install_systemd_exit;
 mod ops_install_systemd_relay;
 mod ops_install_systemd_service;
+mod root_exec;
 // Shared parsers (see crate::live_lab_extract). This binary only reaches them
 // through the vm-lab ops dispatch, so the declaration is gated to match; the
 // library keeps an UN-gated copy so the always-built live_* test bins can use it.
@@ -82,6 +85,23 @@ mod security_audit_catalog;
 // build, exactly like `security_audit_catalog` above.
 #[cfg_attr(not(feature = "vm-lab"), allow(dead_code))]
 mod text_truncate;
+// CS4 (N12): the traversal stage reads the module's aggregate-key const, so
+// the module must exist in this crate root too — the binary compiles its own
+// module tree (the established pattern for this crate; see `vm_lab` below).
+// In the NON-TEST binary build its functions are dead here: the stage reads
+// only the const, and the live exposure binary uses the library copy. That
+// is an expectation, not a blanket allowance: it is scoped to the non-test
+// build (the test build compiles this module with full lint strength) and
+// it fails the `-D warnings` gate the day the module stops being dead.
+#[cfg(feature = "vm-lab")]
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the stage reads only EXPECTED_SET_AGGREGATE_KEY; the live exposure binary uses the library copy"
+    )
+)]
+mod ops_control_surface_expected_set;
 #[cfg(feature = "vm-lab")]
 mod vm_lab;
 // QH-74: the ONE runtime workspace-root derivation (see the module docs and
@@ -4643,6 +4663,42 @@ fn parse_ops_command(args: &[String]) -> Result<OpsCommand, String> {
             let inventory_opt = parser.optional_path("--inventory");
             workspace_root::init_workspace_root(inventory_opt.as_deref())?;
             let inventory_path = inventory_opt.unwrap_or_else(vm_lab::default_inventory_path);
+            // Both prebuilt lists are parsed before the config literal so the
+            // flag-level checks can see them together: the glibc floor and the
+            // source-mode/dirty-tree exclusions cover the union, and an alias
+            // listed in both architecture lists is refused here (each alias
+            // ships exactly one architecture).
+            let prebuilt_node_binaries = {
+                let raw = collect_repeated_option_values(&args[1..], "--prebuilt-node-binaries");
+                let mut out = Vec::with_capacity(raw.len());
+                for s in raw {
+                    out.push(
+                        vm_lab::orchestrator::stage::host_cross_build::parse_prebuilt_node_binaries_arg(&s)?,
+                    );
+                }
+                out
+            };
+            let prebuilt_node_binaries_aarch64 = {
+                let raw =
+                    collect_repeated_option_values(&args[1..], "--prebuilt-node-binaries-aarch64");
+                let mut out = Vec::with_capacity(raw.len());
+                for s in raw {
+                    out.push(
+                        vm_lab::orchestrator::stage::host_cross_build::parse_prebuilt_node_binaries_arg_for(
+                            &s,
+                            "--prebuilt-node-binaries-aarch64",
+                        )?,
+                    );
+                }
+                out
+            };
+            vm_lab::orchestrator::stage::host_cross_build::check_prebuilt_flags_for_arch(
+                parser.value("--source-mode").as_deref(),
+                &prebuilt_node_binaries,
+                &prebuilt_node_binaries_aarch64,
+                parser.value("--prebuilt-glibc-floor").as_deref(),
+                parser.has_flag("--allow-dirty"),
+            )?;
             Ok(OpsCommand::VmLabOrchestrateLiveLab {
                 config: Box::new(vm_lab::VmLabOrchestrateLiveLabConfig {
                     inventory_path,
@@ -4775,23 +4831,8 @@ fn parse_ops_command(args: &[String]) -> Result<OpsCommand, String> {
                         let raw = collect_repeated_option_values(&args[1..], "--skip-stage");
                         vm_lab::parse_skip_stages(&raw)?
                     },
-                    prebuilt_node_binaries: {
-                        let raw =
-                            collect_repeated_option_values(&args[1..], "--prebuilt-node-binaries");
-                        let mut out = Vec::with_capacity(raw.len());
-                        for s in raw {
-                            out.push(
-                                vm_lab::orchestrator::stage::host_cross_build::parse_prebuilt_node_binaries_arg(&s)?,
-                            );
-                        }
-                        vm_lab::orchestrator::stage::host_cross_build::check_prebuilt_flags(
-                            parser.value("--source-mode").as_deref(),
-                            &out,
-                            parser.value("--prebuilt-glibc-floor").as_deref(),
-                            parser.has_flag("--allow-dirty"),
-                        )?;
-                        out
-                    },
+                    prebuilt_node_binaries,
+                    prebuilt_node_binaries_aarch64,
                     prebuilt_glibc_floor: parser.value("--prebuilt-glibc-floor"),
                 }),
             })
@@ -14608,7 +14649,15 @@ fn remove_socket_if_present(path: &Path, label: &str) -> Result<bool, String> {
 }
 
 fn run_command_capture(program: &str, args: &[&str]) -> Result<std::process::Output, String> {
-    Command::new(program)
+    // RN-20 / owner decision D4(e): the programs of the reviewed root table go
+    // through the validated resolver (absolute path, pinned PATH); every other
+    // name keeps the PATH lookup it always had (macOS tools, lab probes).
+    let mut command = if crate::root_exec::candidates(program).is_some() {
+        crate::root_exec::command(program)?
+    } else {
+        Command::new(program)
+    };
+    command
         .args(args)
         .output()
         .map_err(|err| format!("invoke {} {} failed: {err}", program, args.join(" ")))
@@ -15568,7 +15617,7 @@ fn managed_dns_resolver_server_arg(addr: SocketAddr) -> Result<String, String> {
 }
 
 fn ensure_systemd_resolved_active() -> Result<(), String> {
-    let output = Command::new("systemctl")
+    let output = crate::root_exec::command("systemctl")?
         .arg("is-active")
         .arg("--quiet")
         .arg("systemd-resolved.service")
@@ -15749,7 +15798,7 @@ fn capture_managed_dns_failure_diagnostics(interface: &str) -> String {
 }
 
 fn run_resolvectl_action(args: &[&str]) -> Result<(), String> {
-    let output = Command::new("resolvectl")
+    let output = crate::root_exec::command("resolvectl")?
         .args(args)
         .output()
         .map_err(|err| format!("invoke resolvectl {} failed: {err}", args.join(" ")))?;
@@ -16188,7 +16237,7 @@ fn provision_linux_tunnel_passphrase_credential_blob(
     }
 
     let credential_name = format!("{}{}", "wg", "_key_passphrase");
-    let status = Command::new("systemd-creds")
+    let status = crate::root_exec::command("systemd-creds")?
         .arg("encrypt")
         .arg(format!("--name={credential_name}"))
         .arg(passphrase_source_path.as_os_str())
@@ -16221,7 +16270,7 @@ fn provision_linux_tunnel_passphrase_credential_blob(
 }
 
 fn disable_assignment_refresh_timer() -> Result<(), String> {
-    let status = Command::new("systemctl")
+    let status = crate::root_exec::command("systemctl")?
         .arg("disable")
         .arg("--now")
         .arg("rustynetd-assignment-refresh.timer")
@@ -16493,7 +16542,7 @@ fn assignment_refresh_available_ops(env_path: &Path) -> Result<bool, String> {
     // healthy node (live_lan_toggle_validation, run livelab-1787769995).
     // The other systemctl probes in this file use non-paging verbs
     // (is-active/is-enabled/start/stop/disable) and are unaffected.
-    let status = Command::new("systemctl")
+    let status = crate::root_exec::command("systemctl")?
         .arg("cat")
         .arg("--no-pager")
         .arg("rustynetd-assignment-refresh.service")
@@ -16809,7 +16858,7 @@ fn daemon_runtime_ready_from_status_text(status_text: &str) -> bool {
 }
 
 fn run_systemctl_action(action: &str, unit: &str) -> Result<(), String> {
-    let status = Command::new("systemctl")
+    let status = crate::root_exec::command("systemctl")?
         .arg(action)
         .arg(unit)
         .stdout(Stdio::null())
@@ -17022,7 +17071,7 @@ fn ensure_signing_passphrase_material_linux(
         return Err(err);
     }
 
-    let encrypt_status = Command::new("systemd-creds")
+    let encrypt_status = crate::root_exec::command("systemd-creds")?
         .arg("encrypt")
         .arg("--name=signing_key_passphrase")
         .arg(tmp_passphrase.as_os_str())
@@ -17114,7 +17163,7 @@ fn materialize_signing_passphrase_linux(
     })?;
     let temp_dir = create_secure_temp_directory(parent, "signing-passphrase.decrypt.")?;
     let temp_output = temp_dir.join("passphrase");
-    let decrypt_status = Command::new("systemd-creds")
+    let decrypt_status = crate::root_exec::command("systemd-creds")?
         .arg("decrypt")
         .arg("--name=signing_key_passphrase")
         .arg(config.signing_credential_blob_path.as_os_str())
@@ -17566,7 +17615,7 @@ fn apply_lan_blackhole_routes(
 ) -> Result<(), String> {
     for cidr in lan_routes {
         let is_ipv6 = cidr.contains(':');
-        let mut command = Command::new("ip");
+        let mut command = crate::root_exec::command("ip")?;
         if is_ipv6 {
             command.arg("-6");
         } else {
@@ -22998,9 +23047,10 @@ fn help_text() -> String {
         "  ops vm-lab-remove-substrate-transit  (idempotently remove /etc/rustynet/lab/substrate-transit)",
         "  ops vm-lab-write-live-lab-profile [--inventory <path>] --output <path> --ssh-identity-file <path> [--ssh-known-hosts-file <path>] (--exit-vm <alias>|--exit-target <user@host>) (--client-vm <alias>|--client-target <user@host>) [--entry-vm <alias>|--entry-target <user@host>] [--aux-vm <alias>|--aux-target <user@host>] [--extra-vm <alias>|--extra-target <user@host>] [--fifth-client-vm <alias>|--fifth-client-target <user@host>] [--linux-blind-exit-vm <alias>] [--require-same-network] [--ssh-allow-cidrs <cidrs>] [--network-id <id>] [--traversal-ttl-secs <secs>] [--cross-network-substrate <netns|vxlan|slirp>] [--cross-network-nat-profiles <csv>] [--cross-network-required-nat-profiles <csv>] [--cross-network-impairment-profile <profile>] [--backend <mode>] [--source-mode <mode>] [--repo-ref <ref>] [--report-dir <path>]",
         "  ops vm-lab-setup-live-lab [--inventory <path>] [--profile <path>] [--profile-output <path>] --report-dir <path> --ssh-identity-file <path> [--known-hosts-file <path>] [--exit-vm <alias>] [--client-vm <alias>] [--entry-vm <alias>] [--aux-vm <alias>] [--extra-vm <alias>] [--fifth-client-vm <alias>] [--linux-blind-exit-vm <alias>] [--require-same-network] [--source-mode <mode>] [--repo-ref <ref>] [--resume-from <stage>] [--rerun-stage <stage>] [--max-parallel-node-workers <n>] [--timeout-secs <secs>] [--stage-timeout-secs <secs>] [--dry-run]",
-        "  ops vm-lab-orchestrate-live-lab [--inventory <path>] [--profile <path>] [--profile-output <path>] [--network-profile <id>] --report-dir <path> --ssh-identity-file <path> [--known-hosts-file <path>] [--exit-vm <alias>] [--client-vm <alias>] [--entry-vm <alias>] [--aux-vm <alias>] [--extra-vm <alias>] [--fifth-client-vm <alias>] [--node <alias>:<role>]... [--setup-only] [--run-only] [--ssh-allow-cidrs <cidr[,cidr...]>] [--require-same-network] [--source-mode <local-head|working-tree>] [--repo-ref <ref>] [--rebuild-nodes <alias[,alias]>] [--max-parallel-node-workers <n>] [--skip-gates] [--skip-soak] [--skip-cross-network] [--cross-network-substrate <netns|vxlan|slirp>] [--cross-network-nat-profiles <csv>] [--cross-network-required-nat-profiles <csv>] [--cross-network-impairment-profile <profile>] [--skip-linux-live-suite] [--resume-from <stage>] [--rerun-stage <stage>] [--skip-stage <stage>]... [--utm-documents-root <path>] [--utmctl-path <path>] [--ssh-port <port>] [--discovery-timeout-secs <secs>] [--wait-ready-timeout-secs <secs>] [--timeout-secs <secs>] [--stage-timeout-secs <secs>] [--collect-artifacts-on-failure] [--skip-diagnose-on-failure] [--stop-after-ready] [--trust-inventory-ready] [--dry-run] [--validate-linux-daemon-state] [--windows-vm <alias>] [--windows-only] [--no-fail-on-authenticode] [--macos-vm <alias>] [--topology-profile <path>] [--exit-platform <linux|macos|windows>] [--relay-platform <linux|macos|windows>] [--anchor-platform <linux|macos|windows>] [--admin-platform <linux|macos|windows>] [--blind-exit-platform <linux|macos|windows>] [--lab-stun-servers <ip:port[,ip:port...]>] [--linux-backend <linux-wireguard|linux-wireguard-userspace-shared>] [--lab-throwaway-release-manifest] [--prebuilt-node-binaries <alias>=<abs-dir>]... [--prebuilt-glibc-floor <ver>]",
+        "  ops vm-lab-orchestrate-live-lab [--inventory <path>] [--profile <path>] [--profile-output <path>] [--network-profile <id>] --report-dir <path> --ssh-identity-file <path> [--known-hosts-file <path>] [--exit-vm <alias>] [--client-vm <alias>] [--entry-vm <alias>] [--aux-vm <alias>] [--extra-vm <alias>] [--fifth-client-vm <alias>] [--node <alias>:<role>]... [--setup-only] [--run-only] [--ssh-allow-cidrs <cidr[,cidr...]>] [--require-same-network] [--source-mode <local-head|working-tree>] [--repo-ref <ref>] [--rebuild-nodes <alias[,alias]>] [--max-parallel-node-workers <n>] [--skip-gates] [--skip-soak] [--skip-cross-network] [--cross-network-substrate <netns|vxlan|slirp>] [--cross-network-nat-profiles <csv>] [--cross-network-required-nat-profiles <csv>] [--cross-network-impairment-profile <profile>] [--skip-linux-live-suite] [--resume-from <stage>] [--rerun-stage <stage>] [--skip-stage <stage>]... [--utm-documents-root <path>] [--utmctl-path <path>] [--ssh-port <port>] [--discovery-timeout-secs <secs>] [--wait-ready-timeout-secs <secs>] [--timeout-secs <secs>] [--stage-timeout-secs <secs>] [--collect-artifacts-on-failure] [--skip-diagnose-on-failure] [--stop-after-ready] [--trust-inventory-ready] [--dry-run] [--validate-linux-daemon-state] [--windows-vm <alias>] [--windows-only] [--no-fail-on-authenticode] [--macos-vm <alias>] [--topology-profile <path>] [--exit-platform <linux|macos|windows>] [--relay-platform <linux|macos|windows>] [--anchor-platform <linux|macos|windows>] [--admin-platform <linux|macos|windows>] [--blind-exit-platform <linux|macos|windows>] [--lab-stun-servers <ip:port[,ip:port...]>] [--linux-backend <linux-wireguard|linux-wireguard-userspace-shared>] [--lab-throwaway-release-manifest] [--prebuilt-node-binaries <alias>=<abs-dir>]... [--prebuilt-node-binaries-aarch64 <alias>=<abs-dir>]... [--prebuilt-glibc-floor <ver>]",
         "      --skip-stage: RUNTIME omission of a planned stage in a FULL run (repeatable, CSV allowed). The named stage stays in the resolved plan and is recorded as a blocking not_run row with reason 'omitted by --skip-stage'; its dependents cascade-skip, the run verdict fails closed and the report can never claim a full-suite pass. Names are validated exactly against the Rust-native stage list (unknown names, case variants, empty entries and duplicates are hard errors before anything runs); always-run teardown stages cannot be skipped. Mutually exclusive with --setup-only/--run-only/--resume-from/--rerun-stage.",
         "      --prebuilt-node-binaries: <abs-dir> holds rustynetd, rustynet-cli, rustynet-relay (flat, x86_64 Linux, owned by you and not group/world-writable) and PREBUILT.json (scripts/lab/make_prebuilt_manifest.sh); PREBUILT.json's commit and sha256 are SELF-DECLARED by whoever wrote it (checked for consistency, label == HEAD and host->node transfer integrity, not that the build came from that commit); only the listed --node aliases skip the guest build, every other node still builds on its guest; excludes --source-mode host-cross-binary and --allow-dirty; --prebuilt-glibc-floor defaults to 2.39.",
+        "      --prebuilt-node-binaries-aarch64: the aarch64 counterpart of --prebuilt-node-binaries — the dir must hold aarch64 Linux ELF binaries (e_machine 0xb7, loader /lib/ld-linux-aarch64.so.1) for an aarch64 --node alias (the node's probed uname -m must agree); every other check is identical; an alias may appear in at most ONE of the two lists.",
         "      --ssh-allow-cidrs: REQUIRED when a selected node declares an inventory dataplane_endpoint (e.g. a cloud node managed over the tailnet): pass the orchestrator host's tailnet /32 plus the guests' management CIDR, because the /24 auto-derive is refused for such a node. --trust-inventory-ready: a controller-less SSH-only node (no start controller) is reported unready (not-reported-by-discovery) and cannot be restarted, so pass this flag to skip the restart and let bootstrap/live SSH decide.",
         "  ops vm-lab-overnight --ssh-identity-file <path> [--inventory <path>] [--known-hosts-file <path>] [--branch-prefix <name>] [--backlog <path>] [--max-duration-secs <secs>] [--max-attempts-per-cell <n>] [--rotation <breadth-first|deep-first>] [--auto-merge-safe-cells] [--agent-cmd <path>] [--agent-timeout-secs <secs>] [--seed-status <os:role=status,...>] [--dry-run]",
         "  ops vm-lab-validate-windows-security --inventory <path> --windows-vm <alias> --ssh-identity-file <path> [--known-hosts-file <path>] [--ssh-port <port>] [--utm-documents-root <path>] [--utmctl-path <path>] --report-dir <path> [--dry-run] [--skip-access-bootstrap] [--skip-install] [--no-fail-on-authenticode] [--distribute-windows-membership-bundle <path>] [--distribute-windows-assignment-bundle <path>] [--distribute-windows-traversal-bundle <path>] [--distribute-windows-dns-zone-bundle <path>]",
@@ -31210,9 +31260,81 @@ mod tests {
 
     #[cfg(feature = "vm-lab")]
     #[test]
+    fn parse_orchestrate_prebuilt_node_binaries_aarch64() {
+        // Absent by default; parsed and repeatable when given.
+        let none = format!("{:?}", parse_command(&orchestrate_args_with(&[])));
+        assert!(
+            none.contains("prebuilt_node_binaries_aarch64: []"),
+            "{none}"
+        );
+        let two = format!(
+            "{:?}",
+            parse_command(&orchestrate_args_with(&[
+                "--prebuilt-node-binaries-aarch64",
+                "arm-1=/opt/pb/arm",
+                "--prebuilt-node-binaries-aarch64",
+                "arm-2=/opt/pb/arm2",
+            ]))
+        );
+        assert!(two.contains("\"arm-1\", \"/opt/pb/arm\""), "{two}");
+        assert!(two.contains("\"arm-2\", \"/opt/pb/arm2\""), "{two}");
+
+        let usage_error = |extra: &[&str]| match parse_command(&orchestrate_args_with(extra)) {
+            CliCommand::UsageError(message) => message,
+            other => panic!("expected a usage error, got {other:?}"),
+        };
+        // The same alias in both lists is refused.
+        let msg = usage_error(&[
+            "--prebuilt-node-binaries",
+            "a=/x",
+            "--prebuilt-node-binaries-aarch64",
+            "a=/y",
+        ]);
+        assert!(msg.contains("listed with both"), "{msg}");
+        // A duplicate within the aarch64 list is refused.
+        let msg = usage_error(&[
+            "--prebuilt-node-binaries-aarch64",
+            "a=/x",
+            "--prebuilt-node-binaries-aarch64",
+            "a=/y",
+        ]);
+        assert!(
+            msg.contains("--prebuilt-node-binaries-aarch64 lists alias 'a' more than once"),
+            "{msg}"
+        );
+        // Malformed and relative values name the new flag.
+        let msg = usage_error(&["--prebuilt-node-binaries-aarch64", "arm-1"]);
+        assert!(
+            msg.contains("invalid --prebuilt-node-binaries-aarch64 value"),
+            "{msg}"
+        );
+        assert!(
+            usage_error(&["--prebuilt-node-binaries-aarch64", "arm-1=rel/dir"])
+                .contains("--prebuilt-node-binaries-aarch64")
+        );
+        // A floor over only the aarch64 list is accepted.
+        let ok = format!(
+            "{:?}",
+            parse_command(&orchestrate_args_with(&[
+                "--prebuilt-node-binaries-aarch64",
+                "arm-1=/opt/pb/arm",
+                "--prebuilt-glibc-floor",
+                "2.35",
+            ]))
+        );
+        assert!(ok.contains("prebuilt_glibc_floor: Some(\"2.35\")"), "{ok}");
+    }
+
+    #[cfg(feature = "vm-lab")]
+    #[test]
     fn help_text_documents_prebuilt_node_binaries() {
         let help = help_text();
         assert!(help.contains("[--prebuilt-node-binaries <alias>=<abs-dir>]..."));
+        assert!(
+            help.contains("[--prebuilt-node-binaries-aarch64 <alias>=<abs-dir>]..."),
+            "{help}"
+        );
+        assert!(help.contains("aarch64"), "{help}");
         assert!(help.contains("[--prebuilt-glibc-floor <ver>]"));
         // The "only listed aliases skip the guest build" contract is stated.
         assert!(help.contains("every other node still builds on its guest"));

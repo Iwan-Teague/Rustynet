@@ -758,6 +758,26 @@ fn stop_capture(child: &mut std::process::Child) -> String {
     tcpdump_stderr
 }
 
+/// RN-20: resolve `tcpdump` to a validated absolute binary instead of a bare
+/// `PATH` lookup. Hardcoded candidates mirror the system install locations;
+/// every candidate passes the shared root-owned/non-writable/ancestor gauntlet
+/// in `crate::binary_validation` before anything spawns.
+#[cfg(target_os = "linux")]
+fn resolve_tcpdump_binary() -> Result<std::path::PathBuf, String> {
+    crate::binary_validation::resolve_first_valid_candidate(
+        "tcpdump",
+        &["/usr/bin/tcpdump", "/usr/sbin/tcpdump"],
+    )
+}
+
+/// RN-20: resolve `ping` the same way as [`resolve_tcpdump_binary`]. Both
+/// candidates handle usrmerge layouts (`/bin` -> `/usr/bin`); the resolver
+/// skips absent candidates before validating.
+#[cfg(target_os = "linux")]
+fn resolve_ping_binary() -> Result<std::path::PathBuf, String> {
+    crate::binary_validation::resolve_first_valid_candidate("ping", &["/usr/bin/ping", "/bin/ping"])
+}
+
 /// Run an outbound IPv6 probe to `target` while capturing the egress
 /// interface. Argv-only; no shell construction. The outcome counts as
 /// attempted only when the capture tcpdump spawned AND stayed up AND the ping
@@ -787,7 +807,17 @@ fn run_ipv6_egress_probe_with_capture(egress_iface: &str, target: &str) -> Ipv6P
     let filter = "ip6 and not src net fe80::/10 and not dst net fe80::/10 and not dst net ff00::/8";
     // stderr is piped (not discarded) so a capture that dies can say why;
     // tcpdump writes two short lines there, far below any pipe buffer.
-    let spawn = Command::new("tcpdump")
+    let tcpdump = match resolve_tcpdump_binary() {
+        Ok(path) => path,
+        Err(err) => {
+            return Ipv6ProbeOutcome::not_attempted(
+                ProbeNotAttempted::TcpdumpSpawnFailed,
+                &err,
+                false,
+            );
+        }
+    };
+    let spawn = Command::new(&tcpdump)
         .args([
             "-n",
             "-i",
@@ -829,14 +859,20 @@ fn run_ipv6_egress_probe_with_capture(egress_iface: &str, target: &str) -> Ipv6P
     }
     // Real outbound IPv6 probe. `ping -6` egresses native IPv6 if the host
     // has a global v6 route; the killswitch must drop it. `Ok(_)` means the
-    // probe tooling executed (attempted), regardless of reachability.
-    let ping_status = Command::new("ping")
-        .args(["-6", "-c", "2", "-W", "2", target])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status();
-    let ping_spawned = ping_status.is_ok();
-    let reached = ping_status.map(|status| status.success()).unwrap_or(false);
+    // probe tooling executed (attempted), regardless of reachability. A
+    // resolution failure counts as not-spawned, exactly like a spawn failure.
+    let ping_status = resolve_ping_binary().ok().map(|ping| {
+        Command::new(&ping)
+            .args(["-6", "-c", "2", "-W", "2", target])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+    });
+    let ping_spawned = matches!(&ping_status, Some(Ok(_)));
+    let reached = matches!(
+        &ping_status,
+        Some(Ok(status)) if status.success()
+    );
     sleep(Duration::from_millis(IPV6_EGRESS_CAPTURE_SECS * 1000 - 800));
     // IPV-05: a capture that never ran must not read as "zero leaked packets".
     // tcpdump still running at this point is the only evidence it was capturing;
@@ -845,10 +881,17 @@ fn run_ipv6_egress_probe_with_capture(egress_iface: &str, target: &str) -> Ipv6P
     let exited_early = !matches!(child.try_wait(), Ok(None));
     let tcpdump_stderr = stop_capture(&mut child);
     let pcap_present = pcap_path.exists();
-    let read_back = Command::new("tcpdump")
-        .args(["-n", "-r", pcap_str.as_str()])
-        .output()
+    // The read-back resolves `tcpdump` again: a resolution failure here is
+    // `None`, which `trusted_capture_text` already treats as untrusted, the
+    // same as an unreadable pcap.
+    let read_back = resolve_tcpdump_binary()
         .ok()
+        .and_then(|tcpdump| {
+            Command::new(&tcpdump)
+                .args(["-n", "-r", pcap_str.as_str()])
+                .output()
+                .ok()
+        })
         .map(|out| {
             (
                 out.status.success(),
@@ -917,6 +960,115 @@ fn run_ipv6_egress_probe_with_capture(_egress_iface: &str, _target: &str) -> Ipv
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // RN-20 source audit: the production half must never spawn a bare
+    // `tcpdump`/`ping` program name (a PATH lookup an unprivileged user can
+    // shadow); every spawn resolves through the shared validation gauntlet
+    // first, with absolute hardcoded candidates.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn ipv6_egress_probe_spawns_only_resolved_absolute_binaries() {
+        let source = include_str!("linux_ipv6_leak.rs");
+        let production = source
+            .split("#[cfg(test)]\nmod tests {")
+            .next()
+            .unwrap_or_default();
+        let bare_tcpdump = ["Command::new(", "\"tcpdump\")"].concat();
+        let bare_ping = ["Command::new(", "\"ping\")"].concat();
+        assert!(
+            !production.contains(&bare_tcpdump),
+            "the egress probe must never spawn a PATH-resolved tcpdump (RN-20)"
+        );
+        assert!(
+            !production.contains(&bare_ping),
+            "the egress probe must never spawn a PATH-resolved ping (RN-20)"
+        );
+        assert!(
+            production.matches("resolve_tcpdump_binary()").count() == 3,
+            "tcpdump must be resolved exactly at its definition, the capture \
+             spawn and the pcap read-back (no cross-wired resolver)"
+        );
+        assert!(
+            production.matches("resolve_ping_binary()").count() == 2,
+            "ping must be resolved exactly at its definition and the ping \
+             spawn (no cross-wired resolver)"
+        );
+        assert!(
+            production.contains("resolve_ping_binary()"),
+            "the ping probe must resolve through the validated candidate list"
+        );
+        // RN-20 follow-up (qwen4 review LOW-MEDIUM-4): positively pin the
+        // spawn variables. A mutant that resolves correctly but then spawns a
+        // bare name held in a VARIABLE (no bare-literal match, so the audits
+        // above stay green) must fail these counts: tcpdump spawns exactly
+        // twice (capture + pcap read-back), ping exactly once.
+        assert_eq!(
+            production.matches("Command::new(&tcpdump)").count(),
+            2,
+            "capture and read-back must both spawn the validated tcpdump \
+             variable (no cross-wired or bare-name spawn)"
+        );
+        assert_eq!(
+            production.matches("Command::new(&ping)").count(),
+            1,
+            "the egress probe must spawn the validated ping variable exactly once"
+        );
+        for candidate in [
+            "/usr/bin/tcpdump",
+            "/usr/sbin/tcpdump",
+            "/usr/bin/ping",
+            "/bin/ping",
+        ] {
+            assert!(
+                production.contains(&format!("\"{candidate}\"")),
+                "resolver candidate table must keep the pinned absolute path {candidate}"
+            );
+        }
+    }
+
+    // RN-20 behaviour: the tcpdump/ping resolvers are label-correct, list
+    // every candidate when they fail closed, and resolve to the validated
+    // absolute canonical path where the tools exist.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn egress_probe_resolvers_are_label_correct_and_absolute_or_fail_closed() {
+        match super::resolve_ping_binary() {
+            Ok(path) => {
+                assert!(path.is_absolute(), "resolved ping must be absolute");
+                assert!(
+                    path.file_name().is_some_and(|name| name == "ping"),
+                    "resolved file name must stay ping, got: {}",
+                    path.display()
+                );
+            }
+            Err(err) => {
+                assert!(
+                    err.contains("ping binary not found among candidates"),
+                    "failure must name the label, got: {err}"
+                );
+                assert!(
+                    err.contains("/usr/bin/ping") && err.contains("/bin/ping"),
+                    "failure must list every candidate, got: {err}"
+                );
+            }
+        }
+        match super::resolve_tcpdump_binary() {
+            Ok(path) => {
+                assert!(path.is_absolute(), "resolved tcpdump must be absolute");
+                assert!(
+                    path.file_name().is_some_and(|name| name == "tcpdump"),
+                    "resolved file name must stay tcpdump, got: {}",
+                    path.display()
+                );
+            }
+            Err(err) => {
+                assert!(
+                    err.contains("tcpdump binary not found among candidates"),
+                    "failure must name the label, got: {err}"
+                );
+            }
+        }
+    }
 
     const INET_KILLSWITCH_WITH_TERMINAL_DROP: &str = r#"table inet rustynet_g1 {
     chain killswitch {

@@ -83,8 +83,21 @@ const CONTROL_SURFACE_EXPOSURE_CHECKS: &[CheckMetadataEntry] = &[
         key: "rustynet_udp_loopback_only",
         metadata: CheckMetadata {
             severity: "high",
-            title: "Managed DNS listener exposed beyond loopback",
-            rationale: "The authoritative resolver must remain loopback-only or peers may query or abuse managed DNS directly.",
+            title: "Unexpected rustynetd UDP listener (legacy DNS-only definition)",
+            rationale: "Legacy check: rejects any rustynetd UDP listener other than the managed-DNS bind. Predates the userspace WireGuard backend, whose data-plane and gossip sockets it therefore rejects on every healthy userspace node; the cross_network_traversal_adversarial stage now gates on the CS4 exact expected-listener-set instead. Still enforced by the security-audit workflows, which judge nodes with this legacy definition.",
+        },
+    },
+    // N12: metadata for the aggregate the CS4 expected-listener-set report
+    // exposes (ops_control_surface_expected_set::EXPECTED_SET_AGGREGATE_KEY).
+    // Additive only: `validation_check_metadata` looks entries up by key, and
+    // the shipped report still carries exactly the five keys above, so the
+    // shipped entries are unchanged.
+    CheckMetadataEntry {
+        key: "expected_listener_set_all_hosts",
+        metadata: CheckMetadata {
+            severity: "critical",
+            title: "Rustynetd listener set drifted from the per-node expected set",
+            rationale: "The CS4 expected-listener-set check demands the EXACT set of rustynetd listeners per node: the managed-DNS bind exactly once; on the userspace WireGuard backend exactly one UDP socket bound to the wildcard address on the port PINNED by RUSTYNET_WG_LISTEN_PORT in the root-owned /etc/default/rustynetd (never the daemon's self-report); exactly one gossip bind at the same-session rustynet0 IPv4 on port 51821 iff gossip is active; exactly tcp 127.0.0.1:51822 on nodes whose signed record holds anchor.bundle_pull; and NOTHING else. A missing, duplicate, wildcard or wrongly bound product socket, any unexpected listener, an unknown backend, or unparsable evidence fails closed.",
         },
     },
     CheckMetadataEntry {
@@ -2323,5 +2336,32 @@ mod tests {
             offenders.is_empty(),
             "removed dataplane types re-defined in rustynetd: {offenders:#?}"
         );
+    }
+
+    /// The traversal stage gates on check KEYS it reads out of the reports.
+    /// Each must resolve to catalog metadata: a key nothing else knows passes
+    /// silently today (the lookup is by key, and a missing key in a report
+    /// reads as "fail", which is safe but hides the drift). The CS4 aggregate
+    /// is a critical finding, like the shipped listener checks.
+    #[cfg(feature = "vm-lab")]
+    #[test]
+    fn every_check_the_traversal_stage_gates_on_has_catalog_metadata() {
+        use crate::vm_lab::orchestrator::stage::cross_network::scenario::traversal_adversarial::{
+            CONTROL_SURFACE_EXPECTED_SET_CHECKS, CONTROL_SURFACE_SHIPPED_CHECKS,
+        };
+        let spec = validation_spec_by_key("control_surface_exposure")
+            .expect("control-surface exposure validation spec");
+        for key in CONTROL_SURFACE_SHIPPED_CHECKS
+            .iter()
+            .copied()
+            .chain(CONTROL_SURFACE_EXPECTED_SET_CHECKS.iter().copied())
+        {
+            let metadata = validation_check_metadata(spec, key).unwrap_or_else(|| {
+                panic!("the stage gates on {key} but the catalog has no entry for it")
+            });
+            if key == crate::ops_control_surface_expected_set::EXPECTED_SET_AGGREGATE_KEY {
+                assert_eq!(metadata.severity, "critical", "catalog severity for {key}");
+            }
+        }
     }
 }
