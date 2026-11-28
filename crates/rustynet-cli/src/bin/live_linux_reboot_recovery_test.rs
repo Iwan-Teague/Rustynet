@@ -77,6 +77,7 @@ fn run() -> Result<(), String> {
         root_dir.join("artifacts/live_lab/live_linux_reboot_recovery_report.json");
     let mut log_path = root_dir.join("artifacts/live_lab/live_linux_reboot_recovery.log");
     let mut defer_post_reboot_refresh = false;
+    let mut two_hop_mode = TwoHopMode::Inferred;
 
     let mut idx = 0usize;
     while idx < args.len() {
@@ -135,6 +136,10 @@ fn run() -> Result<(), String> {
             }
             "--defer-post-reboot-refresh" => {
                 defer_post_reboot_refresh = true;
+            }
+            "--two-hop" => {
+                idx += 1;
+                two_hop_mode = TwoHopMode::parse(&req(&args, idx, "--two-hop")?)?;
             }
             "-h" | "--help" => {
                 print_usage();
@@ -204,6 +209,7 @@ fn run() -> Result<(), String> {
         second_client_node_id,
         ssh_allow_cidrs,
     );
+    two_hop_mode.check_against(two_hop.is_complete())?;
 
     for target in [&exit_host, &client_host] {
         ctx.push_sudo_password(target)?;
@@ -216,6 +222,9 @@ fn run() -> Result<(), String> {
         // for "no refresh infrastructure on the node".
         observations.push_str("post_reboot_refresh_mode=deferred_to_stage\n");
     }
+    // The caller's declared expectation, so the report says WHY a two-hop
+    // check reads `not_applicable` or was required.
+    observations.push_str(&format!("two_hop_expectation={}\n", two_hop_mode.as_str()));
 
     // ── Pre-reboot boot IDs ───────────────────────────────────────────────────
     logger.line("[reboot-recovery] capturing pre-reboot boot IDs")?;
@@ -248,6 +257,7 @@ fn run() -> Result<(), String> {
     let post_exit_twohop = if exit_returned {
         run_two_hop_subcheck(
             &two_hop,
+            two_hop_mode,
             "post-exit-reboot two-hop",
             &report_path,
             &log_path,
@@ -291,6 +301,7 @@ fn run() -> Result<(), String> {
     let post_client_twohop = if client_returned {
         run_two_hop_subcheck(
             &two_hop,
+            two_hop_mode,
             "post-client-reboot two-hop",
             &report_path,
             &log_path,
@@ -421,6 +432,10 @@ enum CheckResult {
     Pass,
     Fail,
     Skipped,
+    /// The check does not apply to this topology and the CALLER said so
+    /// (`--two-hop not-applicable`). Distinct from `Skipped`, which only says
+    /// the check did not run.
+    NotApplicable,
 }
 
 impl CheckResult {
@@ -429,6 +444,80 @@ impl CheckResult {
             Self::Pass => "pass",
             Self::Fail => "fail",
             Self::Skipped => "skipped",
+            Self::NotApplicable => "not_applicable",
+        }
+    }
+}
+
+/// What the caller expects of the nested two-hop sub-checks (`--two-hop`).
+///
+/// Without the flag the binary INFERS: an incomplete two-hop topology (no
+/// `--entry-host` / `--second-client-host` ...) reads `skipped`. The
+/// orchestrator stage never passed those arguments, so on every live run both
+/// sub-checks were `skipped` and the stage still passed (owner checklist C2);
+/// nothing told "this topology has no entry hop" apart from "the caller forgot
+/// to pass it". The stage now states which it is:
+///
+/// * `required`: the topology has an entry hop and a second client. The
+///   arguments must be complete (a usage error otherwise, before any guest is
+///   rebooted) and the sub-checks then report `pass` or `fail`, never
+///   `skipped`.
+/// * `not-applicable`: the topology has no entry hop or no second client. The
+///   sub-checks are not run and report the typed `not_applicable`. Passing
+///   two-hop arguments together with it is a contradiction and is refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TwoHopMode {
+    Inferred,
+    Required,
+    NotApplicable,
+}
+
+impl TwoHopMode {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Inferred => "inferred",
+            Self::Required => "required",
+            Self::NotApplicable => "not_applicable",
+        }
+    }
+
+    fn parse(value: &str) -> Result<Self, String> {
+        match value {
+            "required" => Ok(Self::Required),
+            "not-applicable" => Ok(Self::NotApplicable),
+            other => Err(format!(
+                "invalid --two-hop: {other} (expected one of: required, not-applicable)"
+            )),
+        }
+    }
+
+    /// Refuse a mode that contradicts the arguments, before any side effect.
+    fn check_against(self, topology_complete: bool) -> Result<(), String> {
+        match (self, topology_complete) {
+            (Self::Required, false) => Err(
+                "--two-hop required needs the complete two-hop topology: --entry-host, \
+                 --entry-node-id, --second-client-host and --second-client-node-id"
+                    .to_owned(),
+            ),
+            (Self::NotApplicable, true) => Err(
+                "--two-hop not-applicable contradicts the complete two-hop topology that was \
+                 passed; pass --two-hop required or drop the entry/second-client arguments"
+                    .to_owned(),
+            ),
+            _ => Ok(()),
+        }
+    }
+
+    /// The sub-check result decided WITHOUT running anything, or `None` when
+    /// the sub-check must run. Pure so every combination is unit-tested.
+    fn decided_without_running(self, topology_complete: bool) -> Option<CheckResult> {
+        match (self, topology_complete) {
+            (Self::NotApplicable, _) => Some(CheckResult::NotApplicable),
+            (Self::Inferred, false) => Some(CheckResult::Skipped),
+            // `check_against` refuses this pair up front; if it is ever
+            // reached, an expected sub-check that cannot run is a failure.
+            (Self::Required, false) => Some(CheckResult::Fail),
+            (Self::Required | Self::Inferred, true) => None,
         }
     }
 }
@@ -574,16 +663,23 @@ fn force_local_assignment_refresh(
 
 fn run_two_hop_subcheck(
     topology: &TwoHopTopology,
+    mode: TwoHopMode,
     label: &str,
     report_path: &std::path::Path,
     log_path: &std::path::Path,
     logger: &Logger,
 ) -> Result<CheckResult, String> {
-    if !topology.is_complete() {
-        logger.line(format!(
-            "[reboot-recovery] {label} skipped: incomplete two-hop topology"
-        ))?;
-        return Ok(CheckResult::Skipped);
+    if let Some(decided) = mode.decided_without_running(topology.is_complete()) {
+        let why = match decided {
+            CheckResult::NotApplicable => {
+                "not applicable: the caller declared that this topology has no entry hop and \
+                 second client"
+            }
+            CheckResult::Fail => "failed: two-hop is required but its topology is incomplete",
+            _ => "skipped: incomplete two-hop topology",
+        };
+        logger.line(format!("[reboot-recovery] {label} {why}"))?;
+        return Ok(decided);
     }
 
     let stem = sanitize_label(label);
@@ -654,6 +750,9 @@ fn stronger_check(base: &str, measured: CheckResult) -> CheckResult {
             "fail" => CheckResult::Fail,
             _ => CheckResult::Skipped,
         },
+        // A declared not-applicable is never upgraded by the handshake proxy:
+        // the caller said there is no two-hop path to prove.
+        CheckResult::NotApplicable => CheckResult::NotApplicable,
     }
 }
 
@@ -734,6 +833,7 @@ const USAGE: &str = "usage: live_linux_reboot_recovery_test \
         [--known-hosts <path>] \
         [--ssh-allow-cidrs <cidrs>] \
         [--defer-post-reboot-refresh] \
+        [--two-hop <required|not-applicable>] \
         [--report-path <path>] \
         [--log-path <path>]";
 
@@ -743,7 +843,9 @@ fn print_usage() {
 
 #[cfg(test)]
 mod tests {
-    use super::{CheckResult, USAGE, deferred_refresh_outcome, is_new_boot};
+    use super::{
+        CheckResult, TwoHopMode, USAGE, deferred_refresh_outcome, is_new_boot, stronger_check,
+    };
 
     /// The production half of this file (everything above the test module).
     /// The source pins below read it because the binary needs live guests.
@@ -786,6 +888,114 @@ mod tests {
             None,
             "flag absent (every plain lab): nothing is deferred, the binary \
              probes for the refresh infrastructure and runs the refresh itself"
+        );
+    }
+
+    /// C2: the nested two-hop sub-check is `skipped` only when nobody said what
+    /// to expect. A declared expectation is typed: `required` runs (or fails),
+    /// `not-applicable` reports `not_applicable`. MUTANT: map NotApplicable to
+    /// `Skipped`, or let `Required` with an incomplete topology skip, and this
+    /// test fails.
+    #[test]
+    fn a_declared_two_hop_expectation_is_never_reported_as_skipped() {
+        // not-applicable: decided without running, typed, whatever the args.
+        assert_eq!(
+            TwoHopMode::NotApplicable.decided_without_running(false),
+            Some(CheckResult::NotApplicable)
+        );
+        assert_eq!(CheckResult::NotApplicable.as_str(), "not_applicable");
+        // required + complete topology: the sub-check must RUN.
+        assert_eq!(TwoHopMode::Required.decided_without_running(true), None);
+        // required + incomplete topology: never a skip.
+        assert_eq!(
+            TwoHopMode::Required.decided_without_running(false),
+            Some(CheckResult::Fail)
+        );
+        // no flag (standalone use): the old inference is unchanged.
+        assert_eq!(
+            TwoHopMode::Inferred.decided_without_running(false),
+            Some(CheckResult::Skipped)
+        );
+        assert_eq!(TwoHopMode::Inferred.decided_without_running(true), None);
+    }
+
+    #[test]
+    fn a_two_hop_mode_that_contradicts_the_arguments_is_refused_up_front() {
+        let err = TwoHopMode::Required
+            .check_against(false)
+            .expect_err("required without the topology is a usage error");
+        assert!(err.contains("--entry-host"), "{err}");
+        let err = TwoHopMode::NotApplicable
+            .check_against(true)
+            .expect_err("not-applicable with a complete topology is a contradiction");
+        assert!(err.contains("contradicts"), "{err}");
+        for (mode, complete) in [
+            (TwoHopMode::Required, true),
+            (TwoHopMode::NotApplicable, false),
+            (TwoHopMode::Inferred, true),
+            (TwoHopMode::Inferred, false),
+        ] {
+            assert!(mode.check_against(complete).is_ok(), "{mode:?} {complete}");
+        }
+        assert_eq!(TwoHopMode::parse("required"), Ok(TwoHopMode::Required));
+        assert_eq!(
+            TwoHopMode::parse("not-applicable"),
+            Ok(TwoHopMode::NotApplicable)
+        );
+        for bad in ["", "skipped", "not_applicable", "REQUIRED", "inferred"] {
+            assert!(TwoHopMode::parse(bad).is_err(), "{bad:?}");
+        }
+        assert!(
+            USAGE.contains("[--two-hop <required|not-applicable>]"),
+            "{USAGE}"
+        );
+    }
+
+    /// The handshake proxy may upgrade an inferred skip (unchanged), but never
+    /// a declared not-applicable, and never overrides a measured result.
+    #[test]
+    fn the_handshake_proxy_never_upgrades_a_declared_not_applicable() {
+        assert_eq!(
+            stronger_check("pass", CheckResult::NotApplicable),
+            CheckResult::NotApplicable
+        );
+        assert_eq!(
+            stronger_check("pass", CheckResult::Skipped),
+            CheckResult::Pass
+        );
+        assert_eq!(stronger_check("pass", CheckResult::Fail), CheckResult::Fail);
+        assert_eq!(
+            stronger_check("skipped", CheckResult::Pass),
+            CheckResult::Pass
+        );
+    }
+
+    /// Source pins on plumbing a unit test cannot reach (live guests): the
+    /// flag is parsed into the mode, the mode is validated before any reboot,
+    /// and BOTH sub-check call sites receive it.
+    #[test]
+    fn the_two_hop_mode_reaches_both_sub_checks_and_is_validated_before_any_reboot() {
+        let source = production_source();
+        assert!(
+            source.contains("two_hop_mode = TwoHopMode::parse(&req(&args, idx, \"--two-hop\")?)?;"),
+            "the flag must set the mode"
+        );
+        let validate = source
+            .find("two_hop_mode.check_against(two_hop.is_complete())?;")
+            .expect("the mode is validated against the topology");
+        let first_reboot = source
+            .find("&[\"systemctl\", \"reboot\"]")
+            .expect("the binary reboots a guest");
+        assert!(
+            validate < first_reboot,
+            "validation must precede the first reboot"
+        );
+        assert_eq!(
+            source
+                .matches("            &two_hop,\n            two_hop_mode,\n")
+                .count(),
+            2,
+            "both the post-exit and the post-client sub-check take the mode"
         );
     }
 

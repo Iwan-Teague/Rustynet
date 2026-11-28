@@ -11,7 +11,7 @@
     )
 )]
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
@@ -262,6 +262,22 @@ pub struct GenerateCrossNetworkRemoteExitReportConfig {
     pub check_overrides: Vec<String>,
     pub path_status_line: Option<String>,
     pub path_evidence_report: Option<PathBuf>,
+    /// The relay/entry node's own `rustynet status` line, verbatim
+    /// (katana-xnet-1280 follow-up). Recorded additively as the report's
+    /// `entry_status` object — raw line plus its parsed `key=value` fields —
+    /// and never consulted by any verdict or schema gate.
+    pub entry_status_line: Option<String>,
+    /// Why the entry status line is absent (review note L2): set when the
+    /// scenario failed before the steady-state capture, so the report's
+    /// `entry_status` block records `captured: false` with the reason instead
+    /// of vanishing. Additive only — never consulted by any verdict or
+    /// schema gate.
+    pub entry_status_uncaptured_reason: Option<String>,
+    /// Best-effort capture notes (review note M5): recorded when an additive
+    /// evidence artifact could not be written, so the gap itself reaches the
+    /// report as an `evidence_notes` array. Never consulted by any verdict
+    /// or schema gate; omitted while empty.
+    pub evidence_notes: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -395,6 +411,90 @@ fn non_empty_option(value: Option<String>) -> Option<String> {
             Some(trimmed.to_owned())
         }
     })
+}
+
+/// One token of a daemon status line is a field boundary only when the whole
+/// token looks like `key=` for a plausible lowercase key; anything else is
+/// part of the value the previous key opened.
+fn is_entry_status_key(token: &str) -> bool {
+    let Some((key, _)) = token.split_once('=') else {
+        return false;
+    };
+    let mut chars = key.chars();
+    matches!(chars.next(), Some(first) if first.is_ascii_lowercase())
+        && chars.all(|rest| rest.is_ascii_lowercase() || rest.is_ascii_digit() || rest == '_')
+        && !key.is_empty()
+}
+
+/// The parsed `key=value` fields of an entry status line, plus the keys that
+/// appeared more than once (review note L1: a duplicated key used to be
+/// resolved last-wins silently — the daemon never emits duplicate keys, so
+/// seeing one is itself evidence worth carrying verbatim).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct EntryStatusFields {
+    /// First occurrence wins; keys keep line order (BTreeMap sorts, so field
+    /// order in the report is alphabetical as before).
+    pub fields: BTreeMap<String, String>,
+    /// Each key that occurred more than once, once, in first-duplicate
+    /// order. The values after the first are NOT reported field-wise (the
+    /// raw line already carries them verbatim).
+    pub duplicate_keys: Vec<String>,
+}
+
+/// Parse an entry node's `rustynet status` line into its `key=value` fields
+/// (katana-xnet-1280 follow-up). Status values may contain spaces, so a
+/// value runs from its `key=` until the next `key=` boundary; unknown or
+/// multi-word tokens never abort the walk. The FIRST occurrence of a key
+/// wins and later repeats are recorded in `duplicate_keys` — never silently
+/// overwritten. Total: a truncated or foreign line yields whatever fields
+/// are visible, never an error — the evidence is additive and must not be
+/// able to fail the report.
+fn parse_entry_status_line(status_line: &str) -> EntryStatusFields {
+    // First occurrence wins (review note L1); a key that closes when its
+    // value is already present is recorded as a duplicate, once.
+    fn close_key(
+        fields: &mut BTreeMap<String, String>,
+        duplicate_keys: &mut Vec<String>,
+        key: &str,
+        value: &str,
+    ) {
+        if fields.contains_key(key) {
+            if !duplicate_keys.iter().any(|recorded| recorded == key) {
+                duplicate_keys.push(key.to_owned());
+            }
+        } else {
+            fields.insert(key.to_owned(), value.to_owned());
+        }
+    }
+
+    let mut fields = BTreeMap::new();
+    let mut duplicate_keys: Vec<String> = Vec::new();
+    let mut current_key: Option<String> = None;
+    let mut current_value = String::new();
+    for token in status_line.trim().split(' ') {
+        if token.is_empty() {
+            continue;
+        }
+        if is_entry_status_key(token) {
+            if let Some(key) = current_key.take() {
+                close_key(&mut fields, &mut duplicate_keys, &key, &current_value);
+            }
+            let (key, first) = token.split_once('=').unwrap_or((token, ""));
+            current_key = Some(key.to_owned());
+            current_value.clear();
+            current_value.push_str(first);
+        } else if current_key.is_some() {
+            current_value.push(' ');
+            current_value.push_str(token);
+        }
+    }
+    if let Some(key) = current_key.take() {
+        close_key(&mut fields, &mut duplicate_keys, &key, &current_value);
+    }
+    EntryStatusFields {
+        fields,
+        duplicate_keys,
+    }
 }
 
 fn collect_existing_artifacts(paths: &[PathBuf]) -> Vec<String> {
@@ -2695,6 +2795,52 @@ pub fn execute_ops_generate_cross_network_remote_exit_report(
             object.insert("path_evidence".to_owned(), path_evidence);
         }
     }
+    // katana-xnet-1280 follow-up: carry the entry node's own status line as
+    // additive report evidence (raw line plus parsed key=value fields).
+    // Additive only — no verdict, gate or schema check reads it, and an
+    // absent or unparsable line simply omits the block.
+    if let Some(line) = non_empty_option(config.entry_status_line) {
+        let parsed = parse_entry_status_line(line.as_str());
+        let mut entry_status = serde_json::json!({
+            "raw": line,
+            "fields": parsed.fields,
+        });
+        // Review note L1: a duplicated key is itself evidence — the daemon
+        // never emits one, so carry the repeats (the raw line already holds
+        // their values verbatim) instead of resolving them silently.
+        if !parsed.duplicate_keys.is_empty() {
+            if let Some(entry_object) = entry_status.as_object_mut() {
+                entry_object.insert(
+                    "duplicate_keys".to_owned(),
+                    serde_json::json!(parsed.duplicate_keys),
+                );
+            }
+        }
+        if let Some(object) = payload.as_object_mut() {
+            object.insert("entry_status".to_owned(), entry_status);
+        }
+    } else if let Some(reason) = non_empty_option(config.entry_status_uncaptured_reason.clone()) {
+        // Review note L2: when the scenario fails before the steady-state
+        // capture, the report must say so explicitly instead of leaving the
+        // block's absence ambiguous.
+        if let Some(object) = payload.as_object_mut() {
+            object.insert(
+                "entry_status".to_owned(),
+                serde_json::json!({
+                    "captured": false,
+                    "reason": reason,
+                }),
+            );
+        }
+    }
+    if !config.evidence_notes.is_empty() {
+        if let Some(object) = payload.as_object_mut() {
+            object.insert(
+                "evidence_notes".to_owned(),
+                serde_json::json!(config.evidence_notes),
+            );
+        }
+    }
     if status == CHECK_FAIL {
         let failure_summary = if config.failure_summary.trim().is_empty() {
             format!("{title} is not implemented yet")
@@ -3462,6 +3608,9 @@ mod tests {
             check_overrides: Vec::new(),
             path_status_line: None,
             path_evidence_report: Some(child_report_path),
+            entry_status_line: None,
+            entry_status_uncaptured_reason: None,
+            evidence_notes: Vec::new(),
         };
 
         execute_ops_generate_cross_network_remote_exit_report(config)
@@ -3535,6 +3684,9 @@ mod tests {
             ],
             path_status_line: None,
             path_evidence_report: Some(child_report_path),
+            entry_status_line: None,
+            entry_status_uncaptured_reason: None,
+            evidence_notes: Vec::new(),
         };
 
         let err = execute_ops_generate_cross_network_remote_exit_report(config)
@@ -3542,6 +3694,328 @@ mod tests {
         assert!(
             err.contains("report is missing path_evidence"),
             "expected inherited path evidence failure, got: {err}"
+        );
+    }
+
+    /// Verbatim `rustynet status` line from the katana-xnet-1280 entry node
+    /// (`cross_network_failback_roaming.log` line 400): the stage passed while
+    /// the entry was already FailClosed/Permanent, which is exactly the
+    /// evidence this report field exists to carry.
+    const KATANA_XNET_1280_ENTRY_STATUS_LINE: &str = "node_id=katana-entry-1-bootstrap node_role=admin state=FailClosed generation=2 exit_node=katana-exit-1-bootstrap selected_exit_peer_endpoint=none selected_exit_peer_endpoint_error=peer_is_not_managed_by_phase10 managed_peer_endpoints=none managed_peer_endpoints_error=none serving_exit_node=false lan_access=off restricted_safe_mode=true restriction_mode=Permanent bootstrap_error=reconcile failure threshold exceeded: 54 reconcile_attempts=655 reconcile_failures=54 last_reconcile_unix=1794137386 last_reconcile_error=reconcile dataplane apply failed: system error: route apply failed: route interface resolution failed for 198.18.10.4: non-unicast route: local 198.18.10.4 dev lo table local src 198.18.10.4 uid 0      cache <local> encrypted_key_store=true auto_tunnel_enforce=true path_mode=fail_closed path_reason=fail_closed path_programmed_mode=fail_closed path_programmed_reason=fail_closed path_live_proven=false path_programmed_peer_count=0 path_live_peer_count=0 path_programmed_direct_peers=0 path_programmed_relay_peers=0 path_live_direct_peers=0 path_live_relay_peers=0 path_latest_live_handshake_unix=none relay_session_configured=false relay_session_state=disabled relay_session_established_peers=0 relay_session_expired_peers=0 relay_session_next_expiry_unix=none transport_socket_identity_state=authoritative_backend_shared_transport transport_socket_identity_error=none transport_socket_identity_label=wireguard-linux-userspace-shared-authoritative-transport transport_socket_identity_local_addr=0.0.0.0:51820 dns_zone_state=invalid dns_zone_record_count=0 dns_zone_error=dns_zone_bundle_is_stale traversal_authority=enforced_v1 traversal_peer_count=2 traversal_probe_max_candidates=8 traversal_probe_max_pairs=24 traversal_probe_rounds=3 traversal_probe_round_spacing_ms=80 traversal_probe_relay_switch_after_failures=3 traversal_probe_handshake_freshness_secs=30 traversal_probe_reprobe_interval_secs=30 traversal_probe_result=none traversal_probe_reason=none traversal_probe_attempts=0 traversal_probe_endpoint=none traversal_probe_latest_handshake_unix=none traversal_probe_next_reprobe_unix=none traversal_probe_peer_count=0 traversal_probe_direct_peers=0 traversal_probe_relay_peers=0 traversal_preexpiry_refresh_events=0 traversal_last_preexpiry_refresh_unix=none traversal_stale_rejections=0 traversal_replay_rejections=0 traversal_future_dated_rejections=0 traversal_endpoint_change_events=1 traversal_endpoint_fingerprint=e2c19c8665b1317432a0d163193e391061a9dc536b698718fcad4e7780b8036c traversal_alarm_state=ok traversal_alarm_reason=none dns_alarm_state=error dns_alarm_reason=dns_zone_bundle_is_stale dns_preexpiry_refresh_events=6 dns_last_preexpiry_refresh_unix=1794136934 dns_stale_rejections=16 dns_replay_rejections=0 dns_future_dated_rejections=0 stun_candidate_local_addrs=none stun_transport_port_binding=none auto_port_forward_exit=false port_forward_external_port=none port_forward_error=none last_assignment=1794137292:1794137292612091510 membership_epoch=4 membership_active_nodes=4 dns_scoped_apply_degraded=false local_wg_public_key=CNPoX0V1b5edTC/FoRfhXTC/7gFD02jWPGWCF5OKfR8= gossip_state=active gossip_accepted_total=32 gossip_minted_total=25 gossip_push_failures_total=0 gossip_recv_errors_total=0 gossip_rejected_total=12 gossip_reject_reasons=unknown_source=12 gossip_peers_registered=2 gossip_local_epoch=4 gossip_identity_mismatch=false gossip_transport_error=none substrate_transit=lab-active overlay=rustynet-vx0 underlay=ens3 peers=3";
+
+    #[test]
+    fn parse_entry_status_line_reads_the_katana_xnet_1280_line_field_for_field() {
+        let parsed = parse_entry_status_line(KATANA_XNET_1280_ENTRY_STATUS_LINE);
+        assert!(
+            parsed.duplicate_keys.is_empty(),
+            "the real xnet-1280 line has no duplicated keys: {:?}",
+            parsed.duplicate_keys
+        );
+        let fields = parsed.fields;
+        assert_eq!(
+            fields.get("node_id").map(String::as_str),
+            Some("katana-entry-1-bootstrap")
+        );
+        assert_eq!(fields.get("state").map(String::as_str), Some("FailClosed"));
+        assert_eq!(
+            fields.get("restricted_safe_mode").map(String::as_str),
+            Some("true")
+        );
+        assert_eq!(
+            fields.get("restriction_mode").map(String::as_str),
+            Some("Permanent")
+        );
+        assert_eq!(
+            fields.get("last_reconcile_unix").map(String::as_str),
+            Some("1794137386")
+        );
+        let reconcile_error = fields
+            .get("last_reconcile_error")
+            .map(String::as_str)
+            .expect("last_reconcile_error should parse");
+        assert!(
+            reconcile_error.starts_with("reconcile dataplane apply failed:"),
+            "unexpected last_reconcile_error head: {reconcile_error}"
+        );
+        assert!(
+            reconcile_error.ends_with("cache <local>"),
+            "multi-word value must run to the next key boundary, got tail: {reconcile_error}"
+        );
+        assert_eq!(
+            fields.get("encrypted_key_store").map(String::as_str),
+            Some("true")
+        );
+        assert_eq!(
+            fields.get("path_mode").map(String::as_str),
+            Some("fail_closed")
+        );
+        assert_eq!(
+            fields.get("traversal_alarm_state").map(String::as_str),
+            Some("ok")
+        );
+        assert_eq!(
+            fields.get("dns_alarm_state").map(String::as_str),
+            Some("error")
+        );
+        assert_eq!(fields.get("peers").map(String::as_str), Some("3"));
+    }
+
+    #[test]
+    fn parse_entry_status_line_records_duplicate_keys_first_wins() {
+        // Review note L1: the daemon never emits a duplicated key, so seeing
+        // one is evidence — the FIRST occurrence wins and the repeat is
+        // recorded once, never silently overwritten.
+        let parsed = parse_entry_status_line("state=ok state=bad peers=3 peers=4");
+        assert_eq!(parsed.fields.get("state").map(String::as_str), Some("ok"));
+        assert_eq!(parsed.fields.get("peers").map(String::as_str), Some("3"));
+        assert_eq!(
+            parsed.duplicate_keys,
+            vec!["state".to_owned(), "peers".to_owned()],
+            "duplicates recorded once, in first-duplicate order"
+        );
+
+        let clean = parse_entry_status_line("state=ok peers=3");
+        assert!(clean.duplicate_keys.is_empty());
+    }
+
+    #[test]
+    fn parse_entry_status_line_is_total_on_truncated_and_foreign_lines() {
+        // Keyless tokens after an open key are that key's value (values may
+        // contain spaces), so trailing junk attaches to `state` instead of
+        // fabricating fields or aborting.
+        let fields = parse_entry_status_line("state=FailClosed dangling no-equals 9.9.9.9").fields;
+        assert_eq!(
+            fields.get("state").map(String::as_str),
+            Some("FailClosed dangling no-equals 9.9.9.9")
+        );
+        assert_eq!(fields.len(), 1, "keyless tokens must not fabricate fields");
+
+        assert!(
+            parse_entry_status_line("   ").fields.is_empty(),
+            "blank lines parse to no fields"
+        );
+        assert!(
+            parse_entry_status_line("no keys at all").fields.is_empty(),
+            "foreign lines parse to no fields"
+        );
+        let underscore_noise = parse_entry_status_line("state=ok _hidden=1").fields;
+        assert_eq!(
+            underscore_noise.get("state").map(String::as_str),
+            Some("ok _hidden=1"),
+            "underscore-led keys are not field boundaries"
+        );
+        assert_eq!(underscore_noise.len(), 1);
+        assert!(
+            parse_entry_status_line("State=ok").fields.is_empty(),
+            "uppercase-led keys are not status fields"
+        );
+
+        // A value that itself contains `key=` shaped text (gossip reject
+        // reasons) stays attached to its opening key; the boundary is the
+        // FIRST plausible key of the token run, so nested `a=b` text splits
+        // the value — acceptable lossiness, never an error.
+        let nested =
+            parse_entry_status_line("gossip_reject_reasons=unknown_source=12 state=ok").fields;
+        assert_eq!(
+            nested.get("gossip_reject_reasons").map(String::as_str),
+            Some("unknown_source=12")
+        );
+        assert_eq!(nested.get("state").map(String::as_str), Some("ok"));
+    }
+
+    #[test]
+    fn generated_report_carries_the_entry_status_block_verbatim() {
+        let temp_dir = TempDir::create().expect("temp dir");
+        let spec = report_spec_by_suite("cross_network_remote_exit_dns").expect("dns spec exists");
+        let report_path = temp_dir.path().join(spec.filename);
+        let source_path = temp_dir.path().join("source.json");
+        let log_path = temp_dir.path().join("parent.log");
+        fs::write(&source_path, "{}").expect("write source artifact");
+        fs::write(&log_path, "log\n").expect("write log artifact");
+        let config = GenerateCrossNetworkRemoteExitReportConfig {
+            suite: "cross_network_remote_exit_dns".to_owned(),
+            report_path: report_path.clone(),
+            log_path,
+            status: CHECK_FAIL.to_owned(),
+            failure_summary: "entry FailClosed while the stage still passed".to_owned(),
+            environment: "unit_test".to_owned(),
+            implementation_state: "live_measured_validator".to_owned(),
+            source_artifacts: vec![source_path],
+            log_artifacts: Vec::new(),
+            client_host: Some("client-host".to_owned()),
+            exit_host: Some("exit-host".to_owned()),
+            relay_host: None,
+            probe_host: None,
+            client_network_id: Some("client-net".to_owned()),
+            exit_network_id: Some("exit-net".to_owned()),
+            relay_network_id: None,
+            nat_profile: "baseline_lan".to_owned(),
+            impairment_profile: "none".to_owned(),
+            check_overrides: Vec::new(),
+            path_status_line: None,
+            path_evidence_report: None,
+            entry_status_line: Some(
+                "state=FailClosed restriction_mode=Permanent path_mode=fail_closed state=FailClosed"
+                    .to_owned(),
+            ),
+            entry_status_uncaptured_reason: None,
+            evidence_notes: vec![
+                "entry-posture evidence write failed at relay_stage_enforced: disk full"
+                    .to_owned(),
+            ],
+        };
+
+        execute_ops_generate_cross_network_remote_exit_report(config)
+            .expect("fail report with entry status should be written");
+
+        let payload = parse_report_payload(report_path.as_path()).expect("parse generated report");
+        let entry_status = payload
+            .get("entry_status")
+            .and_then(Value::as_object)
+            .expect("entry_status block should be present");
+        assert_eq!(
+            entry_status.get("raw").and_then(Value::as_str),
+            Some(
+                "state=FailClosed restriction_mode=Permanent path_mode=fail_closed state=FailClosed",
+            )
+        );
+        let fields = entry_status
+            .get("fields")
+            .and_then(Value::as_object)
+            .expect("entry_status.fields should be present");
+        assert_eq!(
+            fields.get("restriction_mode").and_then(Value::as_str),
+            Some("Permanent")
+        );
+        assert_eq!(
+            fields.get("path_mode").and_then(Value::as_str),
+            Some("fail_closed")
+        );
+        // Review note L1: the trailing duplicate is recorded, not silently
+        // resolved; the first occurrence already carries the fields above.
+        assert_eq!(
+            entry_status.get("duplicate_keys").and_then(Value::as_array),
+            Some(&vec![Value::String("state".to_owned())])
+        );
+        // Review note M5: a best-effort capture that could not write its
+        // artifact surfaces as an `evidence_notes` array, never silently.
+        assert_eq!(
+            payload.get("evidence_notes").and_then(Value::as_array),
+            Some(&vec![Value::String(
+                "entry-posture evidence write failed at relay_stage_enforced: disk full".to_owned()
+            )])
+        );
+    }
+
+    #[test]
+    fn generated_report_omits_the_entry_status_block_when_the_line_is_absent_or_blank() {
+        for (label, entry_status_line) in [("absent", None), ("blank", Some("   ".to_owned()))] {
+            let temp_dir = TempDir::create().expect("temp dir");
+            let spec =
+                report_spec_by_suite("cross_network_remote_exit_dns").expect("dns spec exists");
+            let report_path = temp_dir.path().join(spec.filename);
+            let source_path = temp_dir.path().join("source.json");
+            let log_path = temp_dir.path().join("parent.log");
+            fs::write(&source_path, "{}").expect("write source artifact");
+            fs::write(&log_path, "log\n").expect("write log artifact");
+            let config = GenerateCrossNetworkRemoteExitReportConfig {
+                suite: "cross_network_remote_exit_dns".to_owned(),
+                report_path: report_path.clone(),
+                log_path,
+                status: CHECK_FAIL.to_owned(),
+                failure_summary: "direct child failed before live path proof".to_owned(),
+                environment: "unit_test".to_owned(),
+                implementation_state: "live_measured_validator".to_owned(),
+                source_artifacts: vec![source_path],
+                log_artifacts: Vec::new(),
+                client_host: Some("client-host".to_owned()),
+                exit_host: Some("exit-host".to_owned()),
+                relay_host: None,
+                probe_host: None,
+                client_network_id: Some("client-net".to_owned()),
+                exit_network_id: Some("exit-net".to_owned()),
+                relay_network_id: None,
+                nat_profile: "baseline_lan".to_owned(),
+                impairment_profile: "none".to_owned(),
+                check_overrides: Vec::new(),
+                path_status_line: None,
+                path_evidence_report: None,
+                entry_status_line,
+                entry_status_uncaptured_reason: None,
+                evidence_notes: Vec::new(),
+            };
+
+            execute_ops_generate_cross_network_remote_exit_report(config)
+                .expect("fail report should still be written");
+
+            let payload =
+                parse_report_payload(report_path.as_path()).expect("parse generated report");
+            assert!(
+                payload.get("entry_status").is_none(),
+                "{label}: entry_status block must be omitted"
+            );
+        }
+    }
+
+    #[test]
+    fn generated_report_records_an_uncaptured_entry_status_with_its_reason() {
+        // Review note L2: a scenario that fails before the steady-state
+        // capture leaves an explicit `captured: false` block with the
+        // reason, not an ambiguous absence.
+        let temp_dir = TempDir::create().expect("temp dir");
+        let spec = report_spec_by_suite("cross_network_remote_exit_dns").expect("dns spec exists");
+        let report_path = temp_dir.path().join(spec.filename);
+        let log_path = temp_dir.path().join("parent.log");
+        let source_path = temp_dir.path().join("source.json");
+        fs::write(&source_path, "{}").expect("write source artifact");
+        fs::write(&log_path, "log\n").expect("write log artifact");
+        let config = GenerateCrossNetworkRemoteExitReportConfig {
+            suite: "cross_network_remote_exit_dns".to_owned(),
+            report_path: report_path.clone(),
+            log_path,
+            status: CHECK_FAIL.to_owned(),
+            failure_summary: "relay bootstrap failed, refusing to roam off it".to_owned(),
+            environment: "unit_test".to_owned(),
+            implementation_state: "live_measured_validator".to_owned(),
+            source_artifacts: vec![source_path],
+            log_artifacts: Vec::new(),
+            client_host: Some("client-host".to_owned()),
+            exit_host: Some("exit-host".to_owned()),
+            relay_host: Some("relay-host".to_owned()),
+            probe_host: None,
+            client_network_id: Some("client-net".to_owned()),
+            exit_network_id: Some("exit-net".to_owned()),
+            relay_network_id: Some("net-relay".to_owned()),
+            nat_profile: "baseline_lan".to_owned(),
+            impairment_profile: "none".to_owned(),
+            check_overrides: Vec::new(),
+            path_status_line: None,
+            path_evidence_report: None,
+            entry_status_line: None,
+            entry_status_uncaptured_reason: Some(
+                "entry status was not captured: the scenario failed before the steady-state capture"
+                    .to_owned(),
+            ),
+            evidence_notes: Vec::new(),
+        };
+
+        execute_ops_generate_cross_network_remote_exit_report(config)
+            .expect("fail report should still be written");
+
+        let payload = parse_report_payload(report_path.as_path()).expect("parse generated report");
+        let entry_status = payload
+            .get("entry_status")
+            .and_then(Value::as_object)
+            .expect("entry_status block must be present");
+        assert_eq!(
+            entry_status.get("captured").and_then(Value::as_bool),
+            Some(false)
+        );
+        assert_eq!(
+            entry_status.get("reason").and_then(Value::as_str),
+            Some(
+                "entry status was not captured: the scenario failed before the steady-state capture"
+            )
         );
     }
 

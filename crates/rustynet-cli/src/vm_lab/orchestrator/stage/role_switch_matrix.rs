@@ -117,6 +117,7 @@ mod tests {
     #[test]
     fn empty_assignments_is_skipped_never_passed() {
         let mut ctx = OrchestrationContext {
+            role_rewrites: std::collections::BTreeMap::new(),
             assignments: vec![],
             adapters: HashMap::new(),
             source_archive: None,

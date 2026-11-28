@@ -1305,30 +1305,13 @@ pub(crate) fn execute_rust_native_orchestration(
         ));
     }
 
-    let passed = results
-        .iter()
-        .filter(|(_, o)| matches!(o, StageOutcome::Passed))
-        .count();
-    let failed = results
-        .iter()
-        .filter(|(_, o)| matches!(o, StageOutcome::Failed(_)))
-        .count();
-    let skipped = results
-        .iter()
-        .filter(|(_, o)| {
-            matches!(
-                o,
-                StageOutcome::Skipped(..) | StageOutcome::NotRun | StageOutcome::Reused { .. }
-            )
-        })
-        .count();
-
     eprintln!(
-        "rust orchestrator: {} node(s), {} stage(s); passed={passed} failed={failed} \
-         skipped={skipped}; parity_input: {}",
-        ctx.assignments.len(),
-        results.len(),
-        report_dir.join("parity_input.json").display()
+        "{}",
+        rust_native_result_line(
+            ctx.assignments.len(),
+            &results,
+            report_dir.join("parity_input.json").as_path(),
+        )
     );
 
     // RNQ-05: finalize this run's evidence as ONE transaction owned by
@@ -1390,6 +1373,28 @@ pub(crate) fn execute_rust_native_orchestration(
                 Vec::new(),
             )
         },
+    )
+}
+
+/// The run's one-line result, the line every outside reader judges a run by
+/// (`rust orchestrator: N node(s), M stage(s); passed= failed= skipped=
+/// blocked= not_proven=; parity_input: <path>`). A pure function so its exact
+/// shape is unit-tested: the counts come from [`RunTally`], which puts every
+/// outcome in exactly one bucket, so a `NotProven` stage can no longer be
+/// missing from a line that says `failed=0`.
+fn rust_native_result_line(
+    node_count: usize,
+    results: &[(
+        orchestrator::stage::StageId,
+        orchestrator::error::StageOutcome,
+    )],
+    parity_input: &Path,
+) -> String {
+    format!(
+        "rust orchestrator: {node_count} node(s), {} stage(s); {}; parity_input: {}",
+        results.len(),
+        orchestrator::evidence::RunTally::of(results).result_tokens(),
+        parity_input.display()
     )
 }
 
@@ -1845,6 +1850,94 @@ mod tests {
             alias: alias.to_string(),
             role,
         }
+    }
+
+    /// The result line is what the fleet keeper and launch gate judge a run
+    /// by. Every outcome lands in exactly one of passed/failed/skipped/
+    /// not_proven, cascade skips are also counted as `blocked`, and the three
+    /// long-standing keys keep their position. MUTANT: drop `not_proven` from
+    /// the line (the old shape) and this test fails.
+    #[test]
+    fn result_line_counts_not_proven_and_blocked_stages() {
+        use orchestrator::error::{ReasonCode, StageOutcome};
+        use orchestrator::stage::StageId;
+        let results = vec![
+            (StageId::Preflight, StageOutcome::Passed),
+            (
+                StageId::ExitDnsFailclosedValidation,
+                StageOutcome::Failed("leak".to_owned()),
+            ),
+            (
+                StageId::ExitNatLifecycleValidation,
+                StageOutcome::blocked_by_dependency("exit_dns_failclosed_validation"),
+            ),
+            (
+                StageId::AnchorValidation,
+                StageOutcome::Skipped(
+                    "no node in this topology is assigned the anchor role".to_owned(),
+                ),
+            ),
+            (StageId::LiveTwoHopValidation, StageOutcome::NotRun),
+            (
+                StageId::LiveLanToggleValidation,
+                StageOutcome::NotProven {
+                    reason: ReasonCode::MissingWitness,
+                    detail: "report absent".to_owned(),
+                },
+            ),
+        ];
+        let line = rust_native_result_line(3, &results, Path::new("/r/parity_input.json"));
+        assert_eq!(
+            line,
+            "rust orchestrator: 3 node(s), 6 stage(s); passed=1 failed=1 skipped=3 blocked=1 \
+             not_proven=1; parity_input: /r/parity_input.json"
+        );
+        let tally = orchestrator::evidence::RunTally::of(&results);
+        assert_eq!(
+            tally.passed + tally.failed + tally.skipped + tally.not_proven,
+            results.len(),
+            "every outcome is in exactly one bucket"
+        );
+        assert_eq!(tally.overall_status(), "fail");
+
+        // A run with an unproven stage and nothing `Failed` is not clean.
+        let only_unproven = vec![
+            (StageId::Preflight, StageOutcome::Passed),
+            (
+                StageId::LiveLanToggleValidation,
+                StageOutcome::NotProven {
+                    reason: ReasonCode::StaleEvidence,
+                    detail: String::new(),
+                },
+            ),
+        ];
+        let line = rust_native_result_line(1, &only_unproven, Path::new("/p"));
+        assert!(
+            line.contains("failed=0 skipped=0 blocked=0 not_proven=1"),
+            "{line}"
+        );
+        assert_eq!(
+            orchestrator::evidence::RunTally::of(&only_unproven).overall_status(),
+            "fail"
+        );
+        // The honest PASS path is intact: all passed is `pass`, a topology
+        // skip alone is `partial`, never `fail`.
+        let clean = vec![(StageId::Preflight, StageOutcome::Passed)];
+        assert_eq!(
+            orchestrator::evidence::RunTally::of(&clean).overall_status(),
+            "pass"
+        );
+        let with_skip = vec![
+            (StageId::Preflight, StageOutcome::Passed),
+            (
+                StageId::AnchorValidation,
+                StageOutcome::Skipped("no anchor".to_owned()),
+            ),
+        ];
+        assert_eq!(
+            orchestrator::evidence::RunTally::of(&with_skip).overall_status(),
+            "partial"
+        );
     }
 
     #[test]

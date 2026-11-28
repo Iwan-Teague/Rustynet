@@ -416,6 +416,7 @@ mod tests {
         writeln!(f, "placeholder").unwrap();
         let archive = SourceArchive::from_existing(f.path().to_path_buf()).unwrap();
         let ctx = OrchestrationContext {
+            role_rewrites: std::collections::BTreeMap::new(),
             assignments: vec![],
             adapters: HashMap::new(),
             source_archive: Some(archive),
@@ -489,6 +490,7 @@ mod tests {
     /// the stage actually executes and the provenance artifact is inspectable.
     fn make_empty_ctx(report_dir: &Path) -> OrchestrationContext {
         OrchestrationContext {
+            role_rewrites: std::collections::BTreeMap::new(),
             assignments: vec![],
             adapters: HashMap::new(),
             source_archive: None,

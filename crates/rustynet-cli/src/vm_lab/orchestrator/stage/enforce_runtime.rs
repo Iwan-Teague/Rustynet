@@ -153,6 +153,7 @@ mod tests {
     /// the guard to `return StageOutcome::Passed`.
     fn empty_assignments_fails_closed() {
         let mut ctx = OrchestrationContext {
+            role_rewrites: std::collections::BTreeMap::new(),
             assignments: vec![],
             adapters: HashMap::new(),
             source_archive: None,

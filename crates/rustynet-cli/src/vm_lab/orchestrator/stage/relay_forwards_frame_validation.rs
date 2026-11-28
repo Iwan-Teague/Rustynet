@@ -669,6 +669,7 @@ mod tests {
 
     fn empty_ctx() -> OrchestrationContext {
         OrchestrationContext {
+            role_rewrites: std::collections::BTreeMap::new(),
             assignments: vec![],
             adapters: HashMap::new(),
             source_archive: None,

@@ -143,6 +143,7 @@ mod tests {
 
     fn empty_ctx() -> OrchestrationContext {
         OrchestrationContext {
+            role_rewrites: std::collections::BTreeMap::new(),
             report_dir: std::env::temp_dir(),
             network_id: "test-net".to_owned(),
             assignments: vec![],

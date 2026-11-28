@@ -2031,13 +2031,7 @@ pub fn persist_membership_watermark(
     watermark: &MembershipWatermark,
 ) -> Result<(), String> {
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|err| err.to_string())?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(parent, fs::Permissions::from_mode(0o700))
-                .map_err(|err| err.to_string())?;
-        }
+        prepare_membership_parent_dir(parent).map_err(|err| err.to_string())?;
     }
     let payload = format!(
         "version=1\nepoch={}\nstate_root={}\n",
@@ -2877,6 +2871,52 @@ fn parse_membership_update_payload(
     })
 }
 
+/// Make sure the parent directory of a membership artifact exists, without
+/// taking access away from whoever already shares it.
+///
+/// A MISSING parent is created private (0700), as before. An EXISTING parent
+/// is usually the daemon's state directory, shared between the daemon (which
+/// runs unprivileged) and root-run tooling. Both writers in this file used to
+/// force every parent to 0700 on every write. When root tooling ran
+/// (`ops init-membership` sets the directory to root:<daemon group> 0750 by
+/// design, so the daemon keeps group access), that chmod removed the group's
+/// search bit, and the running daemon lost every path under the directory:
+/// `stat(.../rustynetd.trust.watermark): Permission denied`, seen in 887 of
+/// 1105 lab exit diagnostics, within three seconds of the `membership_init`
+/// stage in 886 of them, until a later stage re-owned the directory.
+///
+/// So an existing parent is tightened only for the thing the chmod was there
+/// to prevent: a parent that is writable by group or other (anyone in that
+/// set could replace a membership file) is still forced to 0700. A parent
+/// with no group/other write bit is left exactly as it is. Nothing is ever
+/// widened. This is the rule the daemon already follows for its trust
+/// watermark ("an existing directory is only verified, never chmodded").
+///
+/// The mode that is judged is the mode of the directory the path RESOLVES to
+/// (`fs::metadata`, which follows a symlink), because that is also what
+/// `create_dir_all` and `set_permissions` act on. A state directory that is a
+/// symlink to another volume is therefore treated exactly like a plain one.
+fn prepare_membership_parent_dir(parent: &Path) -> std::io::Result<()> {
+    let existing = match fs::metadata(parent) {
+        Ok(metadata) => Some(metadata),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(err) => return Err(err),
+    };
+    if existing.is_none() {
+        fs::create_dir_all(parent)?;
+    }
+    #[cfg(unix)]
+    {
+        let writable_by_group_or_other = existing
+            .as_ref()
+            .is_some_and(|metadata| metadata.mode() & 0o022 != 0);
+        if existing.is_none() || writable_by_group_or_other {
+            fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
+        }
+    }
+    Ok(())
+}
+
 fn atomic_write(path: &Path, body: &[u8], _mode: u32) -> Result<(), MembershipError> {
     if let Some(parent) = path.parent() {
         if parent.exists() {
@@ -2889,12 +2929,8 @@ fn atomic_write(path: &Path, body: &[u8], _mode: u32) -> Result<(), MembershipEr
                 )));
             }
         }
-        fs::create_dir_all(parent).map_err(|err| MembershipError::Io(err.to_string()))?;
-        #[cfg(unix)]
-        {
-            fs::set_permissions(parent, fs::Permissions::from_mode(0o700))
-                .map_err(|err| MembershipError::Io(err.to_string()))?;
-        }
+        prepare_membership_parent_dir(parent)
+            .map_err(|err| MembershipError::Io(err.to_string()))?;
     }
     // Capture the existing file's owner before replacing it so we can
     // restore ownership after the atomic rename.  When root-run tooling
@@ -8241,6 +8277,86 @@ mod tests {
         std::fs::write(&path, "version=1\nepoch=7\nstate_root=\n").expect("write watermark");
         let err = load_membership_watermark(&path).expect_err("empty state_root must be rejected");
         assert!(err.contains("empty"), "unexpected error: {err}");
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    /// The lab EACCES, reduced: root tooling leaves the daemon's state directory
+    /// at 0750 so the daemon's group can still traverse it; a membership write
+    /// must not turn that into 0700. MUTANT: chmod every existing parent to
+    /// 0700 again and the first two assertions fail.
+    #[cfg(unix)]
+    #[test]
+    fn a_membership_write_leaves_an_existing_parents_group_access_alone() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode_of = |dir: &std::path::Path| {
+            std::fs::metadata(dir).expect("stat").permissions().mode() & 0o7777
+        };
+        let temp_dir = watermark_test_dir("parent-mode");
+        let watermark = MembershipWatermark {
+            epoch: 1,
+            state_root: "root".to_owned(),
+        };
+
+        // Existing parent, readable and searchable by the group, not writable.
+        let shared = temp_dir.join("shared");
+        std::fs::create_dir_all(&shared).expect("mkdir");
+        std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o750))
+            .expect("chmod 0750");
+        persist_membership_watermark(&shared.join("membership.watermark"), &watermark)
+            .expect("persist watermark");
+        assert_eq!(
+            mode_of(&shared),
+            0o750,
+            "the watermark writer must not chmod it"
+        );
+        super::atomic_write(&shared.join("membership.snapshot"), b"body", 0o600)
+            .expect("atomic write");
+        assert_eq!(
+            mode_of(&shared),
+            0o750,
+            "the snapshot writer must not chmod it"
+        );
+        // A stricter existing mode is not widened either.
+        std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o700))
+            .expect("chmod 0700");
+        super::atomic_write(&shared.join("membership.snapshot"), b"body2", 0o600)
+            .expect("atomic write");
+        assert_eq!(mode_of(&shared), 0o700);
+
+        // What the chmod was for is kept: a parent that group or other can
+        // WRITE to is still forced private.
+        for writable in [0o770, 0o777, 0o702] {
+            let open = temp_dir.join(format!("open-{writable:o}"));
+            std::fs::create_dir_all(&open).expect("mkdir");
+            std::fs::set_permissions(&open, std::fs::Permissions::from_mode(writable))
+                .expect("chmod writable");
+            persist_membership_watermark(&open.join("membership.watermark"), &watermark)
+                .expect("persist watermark");
+            assert_eq!(mode_of(&open), 0o700, "mode {writable:o} must be tightened");
+        }
+
+        // A parent reached through a symlink is judged by the directory it
+        // points at, not by the link's own mode bits (0777 on Linux).
+        let real = temp_dir.join("real");
+        std::fs::create_dir_all(&real).expect("mkdir");
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o750))
+            .expect("chmod 0750");
+        let link = temp_dir.join("link");
+        std::os::unix::fs::symlink(&real, &link).expect("symlink");
+        persist_membership_watermark(&link.join("membership.watermark"), &watermark)
+            .expect("persist watermark through a symlinked parent");
+        assert_eq!(
+            mode_of(&real),
+            0o750,
+            "a symlinked parent keeps its mode too"
+        );
+        assert!(real.join("membership.watermark").exists());
+
+        // A missing parent is created private.
+        let fresh = temp_dir.join("fresh").join("nested");
+        super::atomic_write(&fresh.join("membership.snapshot"), b"body", 0o600)
+            .expect("atomic write");
+        assert_eq!(mode_of(&fresh), 0o700);
         let _ = std::fs::remove_dir_all(&temp_dir);
     }
 

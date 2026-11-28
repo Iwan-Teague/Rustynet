@@ -390,6 +390,7 @@ mod tests {
         use crate::vm_lab::orchestrator::role_assignment::NodeRoleAssignment;
         use std::collections::HashMap;
         let mut ctx = OrchestrationContext {
+            role_rewrites: std::collections::BTreeMap::new(),
             assignments: vec![NodeRoleAssignment {
                 alias: "exit-1".to_owned(),
                 role: NodeRole::Exit,

@@ -955,6 +955,11 @@ impl RelayClient {
     }
 
     #[cfg(test)]
+    pub fn scripted_establishments_remaining_for_test(&self) -> usize {
+        self.scripted_establishments.len()
+    }
+
+    #[cfg(test)]
     pub fn set_bound_for_test(&mut self, value: bool) {
         self.bound_override = value;
     }

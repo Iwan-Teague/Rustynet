@@ -823,6 +823,36 @@ pub trait DataplaneSystem {
         false
     }
     fn rollback_dns_protection(&mut self) -> Result<(), SystemError>;
+    /// Install (or atomically replace) the generation-INDEPENDENT origin DNS
+    /// floor and require the effective ruleset to be exactly the reviewed
+    /// floor (`linux_protected_dns_floor`, ki-0001 floor-first slice 2).
+    ///
+    /// The floor drops every locally generated UDP/TCP 53/853 packet except
+    /// the reviewed loopback resolver endpoints. It is what covers the windows
+    /// the generation-scoped controls leave open: before the DNS stage of an
+    /// apply (the killswitch runs before `backend.start`, DNS protection only
+    /// after routes and NAT), during rollback and generation switches, and for
+    /// DNS flows that were established before protection existed.
+    ///
+    /// Lifetime contract: the controller installs it before the killswitch and
+    /// before `backend.start`, and it is NEVER removed by rollback,
+    /// `force_fail_closed`, generation pruning, a failed apply or shutdown.
+    /// Only [`Self::remove_protected_dns_floor`] removes it.
+    ///
+    /// No default on purpose, for the reason `flush_nat_conntrack` has none: a
+    /// default would be a silent no-op, and the `RuntimeSystem` wrapper would
+    /// compile without forwarding to the Linux system. A platform with no such
+    /// floor says so explicitly in its impl.
+    fn install_protected_dns_floor(&mut self) -> Result<(), SystemError>;
+    /// Require the installed floor to still be exactly the reviewed floor. An
+    /// absent or altered floor is an error (fail closed), never "not
+    /// applicable".
+    fn assert_protected_dns_floor(&mut self) -> Result<(), SystemError>;
+    /// Remove the floor. ONLY for a successful, intentional transition to
+    /// unprotected operation (`protected_dns = false`): after the protected
+    /// controls of the previous generation were withdrawn AND every stage of
+    /// the unprotected generation applied.
+    fn remove_protected_dns_floor(&mut self) -> Result<(), SystemError>;
     fn hard_disable_ipv6_egress(&mut self) -> Result<(), SystemError>;
     fn rollback_ipv6_egress(&mut self) -> Result<(), SystemError> {
         Ok(())
@@ -1309,6 +1339,18 @@ impl DataplaneSystem for DryRunSystem {
         Ok(())
     }
 
+    fn install_protected_dns_floor(&mut self) -> Result<(), SystemError> {
+        self.step("install_protected_dns_floor")
+    }
+
+    fn assert_protected_dns_floor(&mut self) -> Result<(), SystemError> {
+        self.step("assert_protected_dns_floor")
+    }
+
+    fn remove_protected_dns_floor(&mut self) -> Result<(), SystemError> {
+        self.step("remove_protected_dns_floor")
+    }
+
     fn dns_protected(&self) -> bool {
         self.dns_protected
     }
@@ -1707,6 +1749,26 @@ impl LinuxCommandSystem {
 
     fn run_allow_failure(&self, program: PrivilegedCommandProgram, args: &[&str]) {
         let _ = self.run_capture(program, args);
+    }
+
+    /// Run one protected-DNS floor operation through the privileged helper's
+    /// fixed-selector builtin. The helper renders the reviewed batch and
+    /// verifies the effective listing itself; this side sends one selector
+    /// and treats any failure as a DNS-protection failure (fail closed).
+    fn run_protected_dns_floor(
+        &self,
+        op: crate::linux_protected_dns_floor::FloorOp,
+    ) -> Result<(), SystemError> {
+        self.run(
+            PrivilegedCommandProgram::ProtectedDnsFloor,
+            &[op.selector()],
+        )
+        .map_err(|err| {
+            SystemError::DnsApplyFailed(format!(
+                "protected DNS floor {} failed: {err}",
+                op.selector()
+            ))
+        })
     }
 
     fn run_capture(
@@ -4850,6 +4912,18 @@ impl DataplaneSystem for LinuxCommandSystem {
         Ok(())
     }
 
+    fn install_protected_dns_floor(&mut self) -> Result<(), SystemError> {
+        self.run_protected_dns_floor(crate::linux_protected_dns_floor::FloorOp::Install)
+    }
+
+    fn assert_protected_dns_floor(&mut self) -> Result<(), SystemError> {
+        self.run_protected_dns_floor(crate::linux_protected_dns_floor::FloorOp::Verify)
+    }
+
+    fn remove_protected_dns_floor(&mut self) -> Result<(), SystemError> {
+        self.run_protected_dns_floor(crate::linux_protected_dns_floor::FloorOp::Remove)
+    }
+
     fn hard_disable_ipv6_egress(&mut self) -> Result<(), SystemError> {
         // IPV-06: capture the operator's baseline ONCE. This runs on every
         // generation apply, and the second pass reads the `1` that the first
@@ -6779,6 +6853,23 @@ impl DataplaneSystem for MacosCommandSystem {
             .map_err(|err| SystemError::RollbackFailed(err.to_string()))
     }
 
+    // The origin DNS floor is a Linux nftables control. On macOS the DNS-block
+    // floor is part of the FullyProtected posture itself: the pf killswitch
+    // spec latches it under the DNS pins (`apply_dns_protection_for_posture`,
+    // test `macos_killswitch_spec_latches_dns_floor_while_fully_protected`),
+    // so there is no separate generation-independent table to manage here.
+    fn install_protected_dns_floor(&mut self) -> Result<(), SystemError> {
+        Ok(())
+    }
+
+    fn assert_protected_dns_floor(&mut self) -> Result<(), SystemError> {
+        Ok(())
+    }
+
+    fn remove_protected_dns_floor(&mut self) -> Result<(), SystemError> {
+        Ok(())
+    }
+
     fn hard_disable_ipv6_egress(&mut self) -> Result<(), SystemError> {
         self.ipv6_blocked = true;
         self.apply_pf_rules(false)
@@ -8188,6 +8279,22 @@ impl DataplaneSystem for WindowsCommandSystem {
         Ok(())
     }
 
+    // The origin DNS floor is a Linux nftables control. Windows blocks
+    // off-tunnel DNS with its own firewall rules inside `apply_dns_protection`
+    // (verified by `assert_dns_protection`); it has no generation-independent
+    // nft table to install, verify or remove.
+    fn install_protected_dns_floor(&mut self) -> Result<(), SystemError> {
+        Ok(())
+    }
+
+    fn assert_protected_dns_floor(&mut self) -> Result<(), SystemError> {
+        Ok(())
+    }
+
+    fn remove_protected_dns_floor(&mut self) -> Result<(), SystemError> {
+        Ok(())
+    }
+
     fn hard_disable_ipv6_egress(&mut self) -> Result<(), SystemError> {
         self.run_netsh_success(&windows_ipv6_egress_disable_args(
             self.egress_interface.as_str(),
@@ -8665,6 +8772,33 @@ impl DataplaneSystem for RuntimeSystem {
         }
     }
 
+    fn install_protected_dns_floor(&mut self) -> Result<(), SystemError> {
+        match self {
+            RuntimeSystem::DryRun(system) => system.install_protected_dns_floor(),
+            RuntimeSystem::Linux(system) => system.install_protected_dns_floor(),
+            RuntimeSystem::Macos(system) => system.install_protected_dns_floor(),
+            RuntimeSystem::Windows(system) => system.install_protected_dns_floor(),
+        }
+    }
+
+    fn assert_protected_dns_floor(&mut self) -> Result<(), SystemError> {
+        match self {
+            RuntimeSystem::DryRun(system) => system.assert_protected_dns_floor(),
+            RuntimeSystem::Linux(system) => system.assert_protected_dns_floor(),
+            RuntimeSystem::Macos(system) => system.assert_protected_dns_floor(),
+            RuntimeSystem::Windows(system) => system.assert_protected_dns_floor(),
+        }
+    }
+
+    fn remove_protected_dns_floor(&mut self) -> Result<(), SystemError> {
+        match self {
+            RuntimeSystem::DryRun(system) => system.remove_protected_dns_floor(),
+            RuntimeSystem::Linux(system) => system.remove_protected_dns_floor(),
+            RuntimeSystem::Macos(system) => system.remove_protected_dns_floor(),
+            RuntimeSystem::Windows(system) => system.remove_protected_dns_floor(),
+        }
+    }
+
     fn hard_disable_ipv6_egress(&mut self) -> Result<(), SystemError> {
         match self {
             RuntimeSystem::DryRun(system) => system.hard_disable_ipv6_egress(),
@@ -8955,6 +9089,26 @@ impl<B: TunnelBackend, S: DataplaneSystem> Phase10Controller<B, S> {
         self.system.set_relay_forwarding(relay_with_upstream);
         self.system
             .set_full_tunnel_engaged(options.exit_mode == ExitMode::FullTunnel);
+        // ki-0001 floor-first slice 2: the origin DNS floor goes in FIRST,
+        // ahead of the killswitch and of `backend.start`, so there is no
+        // moment in which a tunnel, a protected route or exit NAT exists
+        // while locally generated DNS can still leave for a non-loopback
+        // resolver. DNS protection proper is applied much later (after routes
+        // and NAT), and it is generation-scoped: it is rolled back on a failed
+        // apply and re-created on every generation. The floor is neither. It
+        // is deliberately NOT recorded as a `StageMarker`: nothing in
+        // `rollback_generation_best_effort`, `force_fail_closed` or `shutdown`
+        // may remove it, and a marker is exactly how a stage gets unwound.
+        // An unprotected generation (`protected_dns = false`) installs none
+        // and removes a previous one once all of its stages have applied
+        // (below, after `apply_generation_stages`).
+        if options.protected_dns
+            && let Err(err) = self.system.install_protected_dns_floor()
+        {
+            // A node that cannot hold the floor must not come up protected.
+            self.force_fail_closed("protected_dns_floor_install_failed")?;
+            return Err(err.into());
+        }
         if let Err(err) = self.system.apply_firewall_killswitch() {
             // Pre-start killswitch application failed: fail closed FIRST (and
             // propagate if even that fails), then surface the original error.
@@ -9083,6 +9237,35 @@ impl<B: TunnelBackend, S: DataplaneSystem> Phase10Controller<B, S> {
             }
             fail_closed_result?;
             return Err(err);
+        }
+
+        // The ONE place the origin DNS floor is removed: every stage of a
+        // generation with `protected_dns = false` has just applied (an
+        // intentional transition to unprotected operation;
+        // `validate_apply_options` refuses that together with full tunnel).
+        // It is here, after `apply_generation_stages`, and not with the other
+        // withdrawals in `rollback_obsolete_controls`, because those run
+        // BEFORE the new generation's stages: an unprotected generation that
+        // then failed would have gone fail-closed with the floor already
+        // gone. Unconditional on the previous stages: a floor left by an
+        // earlier daemon instance has no marker in this one, and the removal
+        // batch is idempotent. A floor that cannot be removed fails the apply
+        // closed like any other stage (the node must not report an
+        // unprotected generation as applied while its DNS is still dropped).
+        if !options.protected_dns
+            && let Err(err) = self.system.remove_protected_dns_floor()
+        {
+            log::warn!("phase10 could not remove the origin DNS floor; failing closed: {err}");
+            self.current_serve_exit_node = false;
+            let rollback_result =
+                self.rollback_generation_best_effort(applied_stages, RollbackIntent::FailClosed);
+            let fail_closed_result = self.force_fail_closed("protected_dns_floor_remove_failed");
+            if let Err(rollback_err) = rollback_result {
+                let _ = fail_closed_result;
+                return Err(rollback_err);
+            }
+            fail_closed_result?;
+            return Err(err.into());
         }
 
         // QH-47: invalidate conntrack for a real NAT transition, and ONLY for a
@@ -9255,6 +9438,10 @@ impl<B: TunnelBackend, S: DataplaneSystem> Phase10Controller<B, S> {
         }
 
         if options.protected_dns {
+            // The floor installed before backend start must still be exactly
+            // the reviewed floor when this generation's DNS controls go in on
+            // top of it (it may have been altered by another tool since).
+            self.system.assert_protected_dns_floor()?;
             // M2: the posture is DECIDED from the generation's exit posture
             // (never inferred from observed state), then applied for that
             // posture. Exit-serving / full-tunnel nodes get the full
@@ -10460,6 +10647,13 @@ fn resolve_binary_path_for_program(
         // to `conntrack` outside the builtin's argv construction (QH-47).
         PrivilegedCommandProgram::LinuxConntrackFlush => Err(SystemError::PrerequisiteCheckFailed(
             "linux-conntrack-flush is an in-helper builtin and has no daemon-resolved binary"
+                .to_owned(),
+        )),
+        // The floor builtin drives `nft`, but the HELPER resolves and invokes
+        // it with a batch it rendered itself; the daemon must never open a
+        // second path to nft for the floor table.
+        PrivilegedCommandProgram::ProtectedDnsFloor => Err(SystemError::PrerequisiteCheckFailed(
+            "protected-dns-floor is an in-helper builtin and has no daemon-resolved binary"
                 .to_owned(),
         )),
         PrivilegedCommandProgram::TerminateWireguardGo => {
@@ -18879,6 +19073,319 @@ Persistent Routes:
             controller.state(),
             DataplaneState::DataplaneApplied,
             "state must stay at the prior value when force_fail_closed fails"
+        );
+    }
+
+    // ── ki-0001 floor-first slice 2: origin DNS floor wiring ──────────────────
+
+    fn floor_test_controller(
+        system: DryRunSystem,
+    ) -> Phase10Controller<RecordingBackend, DryRunSystem> {
+        Phase10Controller::new(
+            RecordingBackend::default(),
+            system,
+            allow_shared_exit_policy(),
+            TrustPolicy::default(),
+        )
+    }
+
+    fn floor_test_apply(
+        controller: &mut Phase10Controller<RecordingBackend, DryRunSystem>,
+        options: ApplyOptions,
+    ) -> Result<(), Phase10Error> {
+        controller.apply_dataplane_generation(
+            trust_ok(),
+            test_runtime_context(),
+            vec![sample_peer("node-b")],
+            vec![Route {
+                destination_cidr: "100.100.20.0/24".to_owned(),
+                via_node: NodeId::new("node-b").expect("node should parse"),
+                kind: RouteKind::Mesh,
+            }],
+            options,
+        )
+    }
+
+    fn op_index(ops: &[String], op: &str) -> usize {
+        ops.iter()
+            .position(|candidate| candidate == op)
+            .unwrap_or_else(|| panic!("`{op}` must be recorded; ops={ops:?}"))
+    }
+
+    /// The floor goes in before the killswitch (and so before backend start
+    /// and every route/NAT/DNS stage), and is verified again when the
+    /// generation's own DNS controls are applied. MUTANT: move the install
+    /// after `apply_firewall_killswitch`, or drop it, and this test fails.
+    #[test]
+    fn a_protected_apply_installs_the_dns_floor_first_and_asserts_it_at_the_dns_stage() {
+        let mut controller = floor_test_controller(DryRunSystem::default());
+        floor_test_apply(&mut controller, ApplyOptions::default())
+            .expect("a protected apply should succeed");
+        let ops = &controller.system.operations;
+        let install = op_index(ops, "install_protected_dns_floor");
+        let killswitch = op_index(ops, "apply_firewall_killswitch");
+        let assert_floor = op_index(ops, "assert_protected_dns_floor");
+        let dns = op_index(ops, "apply_dns_protection");
+        assert!(
+            install < killswitch,
+            "the floor must be installed before the killswitch; ops={ops:?}"
+        );
+        for later in ["apply_routes", "apply_tunnel_interface_admit"] {
+            assert!(
+                install < op_index(ops, later),
+                "the floor must precede {later}; ops={ops:?}"
+            );
+        }
+        assert!(
+            assert_floor < dns,
+            "the floor is re-verified before this generation's DNS controls; ops={ops:?}"
+        );
+        assert!(
+            !ops.iter().any(|op| op == "remove_protected_dns_floor"),
+            "a protected apply never removes the floor; ops={ops:?}"
+        );
+    }
+
+    /// A node that cannot hold the floor does not come up: the apply fails
+    /// closed before the killswitch, the backend or any route is touched.
+    #[test]
+    fn a_floor_that_cannot_be_installed_fails_the_apply_closed_before_anything_else() {
+        let mut controller =
+            floor_test_controller(DryRunSystem::default().fail_on("install_protected_dns_floor"));
+        floor_test_apply(&mut controller, ApplyOptions::default())
+            .expect_err("an uninstallable floor must fail the apply");
+        assert_eq!(controller.state(), DataplaneState::FailClosed);
+        let ops = &controller.system.operations;
+        op_index(ops, "block_all_egress");
+        for never in [
+            "apply_firewall_killswitch",
+            "apply_routes",
+            "apply_dns_protection",
+            "apply_nat_forwarding",
+        ] {
+            assert!(
+                !ops.iter().any(|op| op == never),
+                "{never} must not run without the floor; ops={ops:?}"
+            );
+        }
+    }
+
+    /// A floor that is no longer the reviewed floor at the DNS stage fails the
+    /// apply; it is not skipped and DNS protection is not applied over it.
+    #[test]
+    fn an_altered_floor_at_the_dns_stage_fails_the_apply() {
+        let mut controller =
+            floor_test_controller(DryRunSystem::default().fail_on("assert_protected_dns_floor"));
+        floor_test_apply(&mut controller, ApplyOptions::default())
+            .expect_err("an altered floor must fail the apply");
+        let ops = &controller.system.operations;
+        assert!(
+            !ops.iter().any(|op| op == "apply_dns_protection"),
+            "DNS protection must not be applied over an unverified floor; ops={ops:?}"
+        );
+        assert!(
+            !ops.iter().any(|op| op == "remove_protected_dns_floor"),
+            "a failed apply never removes the floor; ops={ops:?}"
+        );
+    }
+
+    /// The lifetime contract: a failed apply with its rollback, an explicit
+    /// `force_fail_closed`, a later protected apply and a clean shutdown all
+    /// leave the floor in place. MUTANT: remove the floor in
+    /// `rollback_generation_best_effort`, `force_fail_closed` or `shutdown`
+    /// and this test fails.
+    #[test]
+    fn the_dns_floor_survives_rollback_force_fail_closed_reapply_and_shutdown() {
+        // A DNS-stage failure unwinds the generation.
+        let mut failing =
+            floor_test_controller(DryRunSystem::default().fail_on("apply_dns_protection"));
+        floor_test_apply(&mut failing, ApplyOptions::default())
+            .expect_err("the armed DNS stage must fail the apply");
+        op_index(&failing.system.operations, "install_protected_dns_floor");
+        assert!(
+            !failing
+                .system
+                .operations
+                .iter()
+                .any(|op| op == "remove_protected_dns_floor"),
+            "rollback must not remove the floor; ops={:?}",
+            failing.system.operations
+        );
+
+        let mut controller = floor_test_controller(DryRunSystem::default());
+        floor_test_apply(&mut controller, ApplyOptions::default()).expect("first apply");
+        controller
+            .force_fail_closed("test_force_fail_closed")
+            .expect("force_fail_closed");
+        floor_test_apply(&mut controller, ApplyOptions::default()).expect("recovery apply");
+        controller.shutdown().expect("clean shutdown");
+        let ops = &controller.system.operations;
+        assert_eq!(
+            ops.iter()
+                .filter(|op| *op == "install_protected_dns_floor")
+                .count(),
+            2,
+            "every protected apply (re)installs the floor; ops={ops:?}"
+        );
+        assert!(
+            !ops.iter().any(|op| op == "remove_protected_dns_floor"),
+            "force_fail_closed, a re-apply and shutdown never remove the floor; ops={ops:?}"
+        );
+    }
+
+    /// The one removal: a generation with `protected_dns = false` installs no
+    /// floor and removes a previous one, after the previous generation's DNS
+    /// protection was withdrawn and after its own stages applied.
+    #[test]
+    fn only_the_intentional_unprotected_transition_removes_the_dns_floor() {
+        let mut controller = floor_test_controller(DryRunSystem::default());
+        floor_test_apply(&mut controller, ApplyOptions::default()).expect("protected apply");
+        let before = controller.system.operations.len();
+        floor_test_apply(
+            &mut controller,
+            ApplyOptions {
+                protected_dns: false,
+                ..ApplyOptions::default()
+            },
+        )
+        .expect("the unprotected generation should apply");
+        let ops = &controller.system.operations[before..];
+        assert!(
+            !ops.iter().any(|op| op == "install_protected_dns_floor"),
+            "an unprotected generation installs no floor; ops={ops:?}"
+        );
+        let rollback_dns = op_index(ops, "rollback_dns_protection");
+        let remove = op_index(ops, "remove_protected_dns_floor");
+        assert!(
+            rollback_dns < remove,
+            "the floor goes last, after DNS protection is withdrawn; ops={ops:?}"
+        );
+        // ...and after the unprotected generation's own stages: the routes of
+        // the new generation are in before the floor goes.
+        let routes = op_index(ops, "apply_routes");
+        assert!(
+            routes < remove,
+            "the floor is removed only once the new generation applied; ops={ops:?}"
+        );
+        assert_eq!(
+            ops.iter()
+                .filter(|op| *op == "remove_protected_dns_floor")
+                .count(),
+            1
+        );
+
+        // A fresh process that starts unprotected still clears a floor left by
+        // an earlier instance (there is no marker for it in this process).
+        let mut fresh = floor_test_controller(DryRunSystem::default());
+        floor_test_apply(
+            &mut fresh,
+            ApplyOptions {
+                protected_dns: false,
+                ..ApplyOptions::default()
+            },
+        )
+        .expect("unprotected apply on a fresh controller");
+        op_index(&fresh.system.operations, "remove_protected_dns_floor");
+    }
+
+    /// An unprotected generation that FAILS keeps the floor: the node goes
+    /// fail-closed with the floor still in place. MUTANT: remove the floor in
+    /// `rollback_obsolete_controls` again (before the new generation's stages)
+    /// and the floor is gone by the time the stage fails.
+    #[test]
+    fn an_unprotected_generation_that_fails_does_not_remove_the_dns_floor() {
+        let mut controller = floor_test_controller(DryRunSystem::default().fail_on("apply_routes"));
+        // The protected generation fails at the same stage; what matters here
+        // is only that the floor is in and stays in.
+        let _ = floor_test_apply(&mut controller, ApplyOptions::default());
+        op_index(&controller.system.operations, "install_protected_dns_floor");
+        let before = controller.system.operations.len();
+        floor_test_apply(
+            &mut controller,
+            ApplyOptions {
+                protected_dns: false,
+                ..ApplyOptions::default()
+            },
+        )
+        .expect_err("the unprotected generation fails at its routes stage");
+        let ops = &controller.system.operations[before..];
+        assert!(
+            !ops.iter().any(|op| op == "remove_protected_dns_floor"),
+            "a failed unprotected generation must leave the floor; ops={ops:?}"
+        );
+        assert_eq!(controller.state(), DataplaneState::FailClosed);
+
+        // A floor that cannot be removed fails the apply closed.
+        let mut stuck =
+            floor_test_controller(DryRunSystem::default().fail_on("remove_protected_dns_floor"));
+        floor_test_apply(
+            &mut stuck,
+            ApplyOptions {
+                protected_dns: false,
+                ..ApplyOptions::default()
+            },
+        )
+        .expect_err("a floor that cannot be removed is an apply failure");
+        assert_eq!(stuck.state(), DataplaneState::FailClosed);
+    }
+
+    /// Source pins for what the DryRun trace cannot see: the install precedes
+    /// `backend.start` (backend calls are not system ops), the controller has
+    /// exactly one removal call site, it is in the apply after
+    /// `apply_generation_stages` and not in any rollback, and the Linux system
+    /// reaches the floor only through the helper builtin.
+    #[test]
+    fn the_dns_floor_precedes_backend_start_and_has_one_removal_site() {
+        let source = include_str!("phase10.rs");
+        let code = &source[..source.find("\nmod tests {").unwrap_or(source.len())];
+        let install_at = code
+            .find("self.system.install_protected_dns_floor()")
+            .expect("the controller installs the floor");
+        let killswitch_at = code
+            .find("self.system.apply_firewall_killswitch()")
+            .expect("the controller applies the killswitch");
+        let start_at = code
+            .find("self.backend.start(context)")
+            .expect("the controller starts the backend");
+        assert!(install_at < killswitch_at && killswitch_at < start_at);
+        assert_eq!(
+            code.matches("self.system.install_protected_dns_floor()")
+                .count(),
+            1
+        );
+        assert_eq!(
+            code.matches("self.system.remove_protected_dns_floor()")
+                .count(),
+            1,
+            "exactly one controller call site removes the floor"
+        );
+        let remove_at = code
+            .find("self.system.remove_protected_dns_floor()")
+            .expect("removal site");
+        let stages_at = code
+            .find("let result = self.apply_generation_stages(")
+            .expect("the apply runs the generation stages");
+        let commit_at = code
+            .find("self.active_stages = applied_stages;")
+            .expect("the apply commits its stages");
+        assert!(
+            stages_at < remove_at && remove_at < commit_at,
+            "the removal is in the apply, after the new generation's stages and before the commit"
+        );
+        let gate = &code[remove_at.saturating_sub(80)..remove_at];
+        assert!(
+            gate.contains("if !options.protected_dns\n"),
+            "the removal is gated on the unprotected option: {gate}"
+        );
+        // Linux: the floor is driven only by the fixed-selector helper builtin.
+        assert!(code.contains(
+            "PrivilegedCommandProgram::ProtectedDnsFloor,\n            &[op.selector()],"
+        ));
+        assert_eq!(
+            code.matches("PrivilegedCommandProgram::ProtectedDnsFloor,\n            &[")
+                .count(),
+            1,
+            "one call site, and it passes only the selector"
         );
     }
 

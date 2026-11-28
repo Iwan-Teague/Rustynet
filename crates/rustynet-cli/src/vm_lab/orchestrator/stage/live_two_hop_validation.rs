@@ -359,6 +359,7 @@ mod tests {
         // before any adapter/ssh resolution. Regression for the live-lab false
         // failure "no node with role label 'entry' in assignments".
         let mut ctx = OrchestrationContext {
+            role_rewrites: std::collections::BTreeMap::new(),
             assignments: vec![
                 NodeRoleAssignment {
                     alias: "exit-1".to_owned(),

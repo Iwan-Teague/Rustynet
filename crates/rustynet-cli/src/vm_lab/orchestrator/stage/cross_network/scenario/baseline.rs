@@ -185,6 +185,11 @@ pub fn compose(
             .path_evidence_report
             .as_deref()
             .map(std::path::PathBuf::from),
+        // Baseline scenarios capture no entry posture today; the field rides
+        // on the outcome so a future capture wires through unchanged.
+        entry_status_line: outcome.entry_status_line.clone(),
+        entry_status_uncaptured_reason: outcome.entry_status_uncaptured_reason.clone(),
+        evidence_notes: outcome.evidence_notes.clone(),
     };
     during(phase, host.write_report(config))?;
     Ok(BaselineResult { outcome })

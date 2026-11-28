@@ -99,9 +99,13 @@ const DEFAULT_TOLERATED_SKEW_SECS: u64 = 30;
 /// stage. Must exceed the accepted clock-skew tolerance.
 const DEFAULT_EXCESS_SKEW_SECS: u64 = 24 * 60 * 60;
 
-/// Which declared stage this invocation injects. The orchestrator selects one
-/// stage per live run (mirroring `--fault-mode` in the daemon-fault template);
-/// the other two stay `skipped` in the report. Defaults to `JumpForward`.
+/// Which declared stage one injection drives. `--stage <name>` selects a
+/// single stage (the other two then stay `skipped` in the report); `--stage
+/// all` runs the three in order in one invocation ([`run_live_clock_sweep`]).
+/// The orchestrator's `chaos_clock_attack` stage passes `--stage all`: with no
+/// `--stage` it used to get `JumpForward` only, so the backward-jump (rollback)
+/// and slow-drift (skew tolerance) defences were implemented, unit-tested and
+/// never once exercised on a live daemon. Defaults to `JumpForward`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum ClockStage {
     #[default]
@@ -109,6 +113,14 @@ enum ClockStage {
     JumpBackward,
     SlowDrift,
 }
+
+/// Every stage, in the order a sweep runs them. Forward first (the stage with
+/// live history), then the two that roll the daemon clock behind real time.
+const ALL_CLOCK_STAGES: [ClockStage; 3] = [
+    ClockStage::JumpForward,
+    ClockStage::JumpBackward,
+    ClockStage::SlowDrift,
+];
 
 impl ClockStage {
     /// Index into [`clock_attack_stages`] for this stage.
@@ -132,13 +144,13 @@ fn clock_attack_stages() -> Vec<ChaosStage> {
         ChaosStage {
             name: "chaos_clock_jump_backward_past_replay_window",
             fault: "jump clock backward beyond replay watermark window",
-            pass_criterion: "future-dated bundles are rejected (primary), stale state is rejected, and the replay watermark holds post-recovery",
+            pass_criterion: "the daemon rejects state dated ahead of its clock and the membership epoch has not regressed after recovery. If it refuses to start under the backward clock: every startup-failure line it wrote under the fault names future-dating and it still does not answer when judged (a refused start for any other reason, or one nobody can read, is a failure). If it runs under the backward clock: its future-dated rejection counters and its stale/replay rejection counters must both rise; this stage presents no superseded bundle, so that form cannot pass today. The replay watermark is exercised only as epoch non-regression after recovery",
             recovery_deadline_secs: 180,
         },
         ChaosStage {
             name: "chaos_clock_skew_slow_drift",
             fault: "slowly drift clock past accepted skew",
-            pass_criterion: "within-window drift is tolerated; out-of-window drift fails closed",
+            pass_criterion: "a restart under a clock offset inside the accepted skew is tolerated; a restart under an offset outside it fails closed (the daemon runs and its rejection counters rise, or it refuses to start and every startup-failure line names staleness); the membership epoch has not regressed after recovery. The offset is applied at a restart: a clock that drifts under a running daemon is not exercised",
             recovery_deadline_secs: 900,
         },
     ]
@@ -157,6 +169,9 @@ struct Config {
     service_name: String,
     faketime_lib: String,
     stage: ClockStage,
+    /// `--stage all`: run every stage of [`ALL_CLOCK_STAGES`] in order and
+    /// write one merged report. `stage` is then set per injection.
+    all_stages: bool,
     forward_jump_secs: u64,
     backward_jump_secs: u64,
     tolerated_skew_secs: u64,
@@ -182,6 +197,7 @@ impl Config {
             service_name: DEFAULT_SERVICE_NAME.to_owned(),
             faketime_lib: DEFAULT_FAKETIME_LIB.to_owned(),
             stage: ClockStage::default(),
+            all_stages: false,
             forward_jump_secs: DEFAULT_FORWARD_JUMP_SECS,
             backward_jump_secs: DEFAULT_BACKWARD_JUMP_SECS,
             tolerated_skew_secs: DEFAULT_TOLERATED_SKEW_SECS,
@@ -241,7 +257,13 @@ impl Config {
                 }
                 "--stage" => {
                     idx += 1;
-                    config.stage = parse_stage(&required_value(&args, idx, "--stage")?)?;
+                    let value = required_value(&args, idx, "--stage")?;
+                    if value == STAGE_SELECTION_ALL {
+                        config.all_stages = true;
+                    } else {
+                        config.all_stages = false;
+                        config.stage = parse_stage(&value)?;
+                    }
                 }
                 "--forward-jump-secs" => {
                     idx += 1;
@@ -357,7 +379,11 @@ fn run() -> Result<(), String> {
 
     let mut logger = Logger::new(&config.log_path)?;
     logger.line("[chaos-clock-attack] starting live per-process clock-attack injection")?;
-    let report = run_live_clock_attack(&config, &mut logger)?;
+    let report = if config.all_stages {
+        run_live_clock_sweep(&config, &mut logger)?
+    } else {
+        run_live_clock_attack(&config, &mut logger)?
+    };
     write_file(
         &config.report_path,
         &serde_json::to_string_pretty(&report)
@@ -408,6 +434,164 @@ fn run_live_clock_attack(config: &Config, logger: &mut Logger) -> Result<Value, 
 
     let observation = ClockStageObservation::parse(&output)?;
     Ok(render_live_report(config, &observation))
+}
+
+/// `--stage all`: inject every stage of [`ALL_CLOCK_STAGES`] in order and merge
+/// the three single-stage reports into one ([`merge_sweep_reports`]).
+///
+/// A stage that cannot be driven at all (SSH, sudo or the baseline daemon
+/// socket fails before the injection) does not abort the sweep with no report:
+/// the error becomes that stage's `fail` entry, and every stage after it is
+/// recorded `fail` with a summary saying it was never run, because the host is
+/// no longer in a known state. Evidence from the stages that did run is kept,
+/// and nothing is recorded as passed or skipped that was not observed.
+fn run_live_clock_sweep(config: &Config, logger: &mut Logger) -> Result<Value, String> {
+    let mut results: Vec<(ClockStage, Result<Value, String>)> = Vec::new();
+    let mut host_unusable: Option<String> = None;
+    for stage in ALL_CLOCK_STAGES {
+        if let Some(earlier) = host_unusable.as_deref() {
+            results.push((
+                stage,
+                Err(format!(
+                    "not run: an earlier clock stage could not be driven, so the host state is \
+                     unknown ({earlier})"
+                )),
+            ));
+            continue;
+        }
+        let stage_config = Config {
+            stage,
+            ..config.clone()
+        };
+        let result = run_live_clock_attack(&stage_config, logger);
+        if let Err(err) = &result {
+            logger.line(
+                format!("[chaos-clock-attack] stage {stage:?} could not be driven: {err}").as_str(),
+            )?;
+            host_unusable = Some(err.clone());
+        }
+        results.push((stage, result));
+    }
+    Ok(merge_sweep_reports(config, &results))
+}
+
+/// Merge the single-stage reports of a sweep into one report of the usual
+/// shape. Pure so the verdict rules are unit-tested:
+///
+/// * each stage's entry is the EXECUTED entry of its own single-stage report
+///   (never the `skipped` placeholder another stage's report carries for it);
+///   a stage that returned an error is a `fail` entry carrying the error;
+/// * `overall_status` is `pass` only when all three entries are `pass`;
+/// * it is `skipped` only when all three are a declared precondition skip
+///   (each report carries a non-empty top-level `skip_reason`, e.g.
+///   libfaketime absent): nothing ran on the host for any stage;
+/// * anything else, including a mix of passes and skips, is `fail`. A sweep
+///   that proved one defence and silently did not exercise another is not a
+///   pass and is not a clean skip.
+fn merge_sweep_reports(config: &Config, results: &[(ClockStage, Result<Value, String>)]) -> Value {
+    let catalogue = clock_attack_stages();
+    let mut entries: Vec<Value> = Vec::new();
+    let mut skip_reasons: Vec<String> = Vec::new();
+    let mut invariants_hold = [true; 3];
+    const INVARIANT_KEYS: [&str; 3] = [
+        "teardown_registered_before_fault",
+        "faketime_lib_present",
+        "recovered_within_deadline",
+    ];
+    for (stage, result) in results {
+        let index = stage.stage_index();
+        let declared = catalogue.get(index);
+        match result {
+            Ok(report) => {
+                let entry = report
+                    .get("stages")
+                    .and_then(|stages| stages.get(index))
+                    .cloned()
+                    .unwrap_or_else(|| {
+                        json!({
+                            "name": declared.map(|stage| stage.name),
+                            "status": "fail",
+                            "summary": "the stage report carried no entry for the stage it ran",
+                        })
+                    });
+                if let Some(reason) = report
+                    .get("skip_reason")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|reason| !reason.is_empty())
+                {
+                    skip_reasons.push(reason.to_owned());
+                }
+                for (slot, key) in invariants_hold.iter_mut().zip(INVARIANT_KEYS) {
+                    *slot &= report
+                        .get("security_invariants")
+                        .and_then(|invariants| invariants.get(key))
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                }
+                entries.push(entry);
+            }
+            Err(err) => {
+                invariants_hold = [false; 3];
+                entries.push(json!({
+                    "name": declared.map(|stage| stage.name),
+                    "status": "fail",
+                    "fault": declared.map(|stage| stage.fault),
+                    "pass_criterion": declared.map(|stage| stage.pass_criterion),
+                    "plaintext_leak_check": "not-run",
+                    "summary": err,
+                }));
+            }
+        }
+    }
+    let status_of = |entry: &Value| {
+        entry
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned()
+    };
+    let complete = entries.len() == ALL_CLOCK_STAGES.len();
+    let all_pass = complete && entries.iter().all(|entry| status_of(entry) == "pass");
+    let all_precondition_skipped = complete
+        && entries.iter().all(|entry| status_of(entry) == "skipped")
+        && skip_reasons.len() == entries.len();
+    let (overall_status, skip_reason) = if all_pass {
+        ("pass", None)
+    } else if all_precondition_skipped {
+        ("skipped", skip_reasons.first().cloned())
+    } else {
+        ("fail", None)
+    };
+    let executed = entries
+        .iter()
+        .filter(|entry| matches!(status_of(entry).as_str(), "pass" | "fail"))
+        .count();
+    json!({
+        "schema_version": 1,
+        "suite": "rustynet-live-lab-chaos",
+        "category": CATEGORY,
+        "overall_status": overall_status,
+        "skip_reason": skip_reason,
+        "summary": "per-process clock-attack sweep (forward jump, backward jump, slow drift) injected via libfaketime against the live daemon",
+        "dry_run": false,
+        "generated_at_unix": unix_now(),
+        "git_commit": config.git_commit,
+        "stage_selection": STAGE_SELECTION_ALL,
+        "implemented_stage_count": executed,
+        "remaining_stage_count": ALL_CLOCK_STAGES.len().saturating_sub(executed),
+        "stages": entries,
+        "security_invariants": {
+            "requires_explicit_enable_chaos_suite": true,
+            "requires_teardown_registration_before_injection": true,
+            "requires_plaintext_leak_capture_for_live_faults": false,
+            "production_state_mutation": false,
+            "per_process_clock_only": true,
+            "teardown_registered_before_fault": invariants_hold[0],
+            "faketime_lib_present": invariants_hold[1],
+            "recovered_within_deadline": invariants_hold[2],
+        }
+    })
 }
 
 /// Build the `FAKETIME` value for a relative jump. libfaketime accepts a signed
@@ -552,6 +736,10 @@ printf 'baseline_dns_future_rej=%s\n' "$baseline_dns_future_rej"
 printf 'baseline_dns_stale_rej=%s\n' "$baseline_dns_stale_rej"
 printf 'baseline_replay_rej=%s\n' "$baseline_replay_rej"
 install_faketime() {{
+  # One second of separation from whatever the unit logged before this
+  # fault, then stamp the evidence window (see fault_since_unix).
+  sleep 1
+  fault_since_unix="$(date +%s)"
   mkdir -p "$drop_in_dir"
   {{
     printf '[Service]\n'
@@ -581,8 +769,10 @@ install_faketime() {{
   started_probe_rc=0
   timeout {probe_timeout} env RUSTYNET_DAEMON_SOCKET="$socket_path" {remote_rustynet_bin} status 2>"$status_diag_file" >/dev/null || started_probe_rc=$?
   if [ "$started_probe_rc" -eq 0 ]; then
+    started_under_fault=true
     printf 'daemon_started_under_fault=true\n'
   else
+    started_under_fault=false
     printf 'daemon_started_under_fault=false\n'
   fi
   printf 'started_diag=rc=%s stderr=%s\n' "$started_probe_rc" "$(tr '\n' '|' <"$status_diag_file" | cut -c1-300)"
@@ -633,6 +823,90 @@ staleness_named() {{
     *"stale"*|*"expired"*|*"max_age"*|*"max-age"*) return 0 ;;
     *) return 1 ;;
   esac
+}}
+# Real-clock instant at which the CURRENT fault was installed (set by
+# install_faketime). journald stamps entries with its own clock -- the
+# injected clock exists inside the rustynetd process only -- so "the unit's
+# journal since this instant" is what the daemon said under this fault and
+# nothing from before it.
+fault_since_unix=""
+# install_faketime's finding for the fault it installed LAST, as a shell
+# variable: the slow-drift stage installs two faults, and the report parser
+# reads only the first printed line of a key.
+started_under_fault=""
+# The daemon's own startup-failure lines since the fault was installed.
+# rustynetd's main prints ONE `rustynetd startup failed...: <error>` line
+# and exits. Message text only, ALL of them ("every line" below means every
+# line; the unit's start limit keeps the number small). Empty when there is
+# none or the journal cannot be read.
+startup_failure_lines() {{
+  [ -n "$fault_since_unix" ] || return 0
+  journalctl -u "$service" --since "@$fault_since_unix" --no-pager -o cat 2>/dev/null \
+    | grep -F 'rustynetd startup failed' || true
+}}
+# Which freshness class does ONE startup-failure line name? The vocabulary
+# is EXACTLY the Display text of the daemon's bootstrap errors (rustynetd
+# daemon.rs: Trust/AutoTunnel/Traversal/DnsZone BootstrapError) and nothing
+# wider. Dated ahead of the daemon's clock: "<artifact> is future dated"
+# and, for trust evidence, "trust evidence timestamp exceeds allowable clock
+# skew". Too old: "<artifact> is stale". A startup failure that merely
+# mentions an age, an expiry or a max_age setting names neither.
+refusal_line_class() {{
+  case "$1" in
+    *"is future dated"*|*"timestamp exceeds allowable clock skew"*) printf 'future' ;;
+    *"is stale"*) printf 'stale' ;;
+    *) printf 'other' ;;
+  esac
+}}
+# Witness for a start the daemon REFUSED under the fault ($1 = stale |
+# future): there must be at least one startup-failure line, every one must
+# name the wanted class, and the daemon must STILL not answer a status
+# round trip when this is judged (an earlier refusal followed by a start
+# that succeeded under the fault is not a refusal). Sets
+# refusal_named=true|false and prints the counts and the first line of each
+# kind as evidence. A refused start that nobody can explain (no line, an
+# unreadable journal) or that names something else is NOT a freshness
+# refusal: the flag stays false and the last lines the unit logged under
+# the fault are printed instead.
+judge_startup_refusal() {{
+  rf_want="$1"
+  refusal_named=false
+  rf_total=0
+  rf_named=0
+  rf_first_named=""
+  rf_first_other=""
+  rf_lines="$(startup_failure_lines)"
+  while IFS= read -r rf_line; do
+    [ -n "$rf_line" ] || continue
+    rf_total=$((rf_total + 1))
+    if [ "$(refusal_line_class "$rf_line")" = "$rf_want" ]; then
+      rf_named=$((rf_named + 1))
+      [ -n "$rf_first_named" ] || rf_first_named="$rf_line"
+    else
+      [ -n "$rf_first_other" ] || rf_first_other="$rf_line"
+    fi
+  done <<RF_LINES_EOF
+$rf_lines
+RF_LINES_EOF
+  rf_answers=false
+  if daemon_answers_status; then
+    rf_answers=true
+  fi
+  if [ "$rf_named" -ge 1 ] && [ "$rf_named" -eq "$rf_total" ] && [ "$rf_answers" = false ]; then
+    refusal_named=true
+  fi
+  printf 'fault_daemon_answers_when_judged=%s\n' "$rf_answers"
+  printf 'fault_startup_failure_lines=%s\n' "$rf_total"
+  printf 'fault_startup_failure_lines_named=%s\n' "$rf_named"
+  if [ -n "$rf_first_named" ]; then
+    printf 'fault_refusal_line=%s\n' "$(printf '%s' "$rf_first_named" | tr -d '\r' | cut -c1-300)"
+  fi
+  if [ -n "$rf_first_other" ]; then
+    printf 'fault_refusal_other_line=%s\n' "$(printf '%s' "$rf_first_other" | tr -d '\r' | cut -c1-300)"
+  fi
+  if [ "$refusal_named" = false ]; then
+    printf 'fault_journal_tail=%s\n' "$(journalctl -u "$service" --since "@$fault_since_unix" --no-pager -o cat 2>/dev/null | tail -n 12 | cut -c1-200 | tr '\n' '|' | cut -c1-1500)"
+  fi
 }}
 wait_recovered() {{
   # start_unix is set by the CALLER at the true fault-clear instant —
@@ -731,21 +1005,31 @@ full_status="$(timeout {probe_timeout} env RUSTYNET_DAEMON_SOCKET="$socket_path"
 printf 'rc=%s stderr=%s\n' "$bootstrap_probe_rc" "$(tr '\n' '|' <"$status_diag_file" | cut -c1-300)" > "$status_diag_file"
 printf 'bootstrap_status_diag=%s\n' "$(cat "$status_diag_file")"
 bootstrap_error_names_staleness=false
-case "$full_status" in *"is stale"*|*"expired"*) bootstrap_error_names_staleness=true ;; esac
-# When the daemon refused to start under the fault the status IPC is EMPTY
-# and the case above saw no text at all: the flag would stay false purely
-# from absence of evidence (katana-xnet-1068: bootstrap_status_diag
-# rc=70 stderr= empty for the whole window). Consult the unit itself
-# (StatusText + journal via refusal_text) and re-derive the flag from that
-# text. fault_refusal_text is report-only evidence; the FLAG is printed
+# Only an ANSWERED status is the daemon's status line. A failed probe leaves
+# the CLI's own error text on stdout (`error [70]: daemon unreachable: ...`),
+# which is not the daemon speaking and must not be searched for a staleness
+# word.
+if [ "$bootstrap_probe_rc" -eq 0 ]; then
+  case "$full_status" in *"is stale"*|*"expired"*) bootstrap_error_names_staleness=true ;; esac
+fi
+# When the daemon refused to start under the fault no status can be
+# sampled: the flag would stay false purely from absence of evidence
+# (katana-xnet-1068: bootstrap_status_diag rc=70 for the whole window).
+# The test for that used to be an EMPTY status text, which a refused start
+# never produces (the CLI prints its error on stdout), so the unit was never
+# consulted (lenovo-lab-972: rc=70, flag false, no refusal text captured).
+# The test is now the probe's exit status, and the witness is the daemon's
+# own startup-failure line (judge_startup_refusal): it must NAME staleness.
+# fault_refusal_text stays as report-only evidence; the FLAG is printed
 # ONCE, after recovery, so the parser sees a single line.
-if [ "$bootstrap_error_names_staleness" = false ] && [ -z "$full_status" ]; then
+if [ "$bootstrap_error_names_staleness" = false ] && [ "$bootstrap_probe_rc" -ne 0 ]; then
   fault_refusal_text="$(refusal_text)"
-  if staleness_named "$fault_refusal_text"; then
-    bootstrap_error_names_staleness=true
-  fi
   if [ -n "$fault_refusal_text" ]; then
     printf 'fault_refusal_text=%s\n' "$fault_refusal_text"
+  fi
+  judge_startup_refusal stale
+  if [ "$refusal_named" = true ]; then
+    bootstrap_error_names_staleness=true
   fi
 fi
 snapshot_refused=false
@@ -877,6 +1161,19 @@ if [ "$post_stale_rej" -gt "$baseline_stale_rej" ] || [ "$post_replay_rej" -gt "
 else
   printf 'stale_state_rejected=false\n'
 fi
+# Refused-start form. A daemon that will not start under the backward clock
+# has no counters to sample (the status IPC is down), so the two lines above
+# read false from absence of evidence (lenovo-lab-972: started_diag rc=70,
+# every counter 0). The witness is then the daemon's own startup-failure
+# line, which must NAME future-dating. Any other reason for not starting
+# says nothing about freshness and stays a failure. `none` = the daemon
+# started, so this form does not apply.
+refusal_names_future_dating=none
+if [ "$started_under_fault" = false ]; then
+  judge_startup_refusal future
+  refusal_names_future_dating="$refusal_named"
+fi
+printf 'refusal_names_future_dating=%s\n' "$refusal_names_future_dating"
 # t0 = the true fault-clear instant (see the jump-forward hoist; the
 # measured window must exclude the remove_faketime restart latency).
 start_unix="$(date +%s)"
@@ -922,6 +1219,8 @@ fi
 printf 'tolerated_future_rej=%s\n' "$tol_future_rej"
 # Leg 2: out of accepted skew -- must fail closed.
 install_faketime {secondary_spec_q}
+excess_started="$started_under_fault"
+printf 'excess_daemon_started=%s\n' "$excess_started"
 sleep 20
 excess_future_rej="$(status_field traversal_future_dated_rejections)"
 case "$excess_future_rej" in ''|*[!0-9]*) excess_future_rej=0 ;; esac
@@ -929,25 +1228,71 @@ excess_stale_rej="$(status_field traversal_stale_rejections)"
 case "$excess_stale_rej" in ''|*[!0-9]*) excess_stale_rej=0 ;; esac
 printf 'excess_future_rej=%s\n' "$excess_future_rej"
 printf 'excess_stale_rej=%s\n' "$excess_stale_rej"
-if [ "$excess_future_rej" -gt "$tol_future_rej" ] || [ "$excess_stale_rej" -gt "$baseline_stale_rej" ]; then
-  printf 'out_of_window_failed_closed=true\n'
+out_of_window_failed_closed=false
+if [ "$excess_started" = true ]; then
+  # Started form: the daemon runs under the out-of-window clock, so its own
+  # rejection counters are the witness.
+  if [ "$excess_future_rej" -gt "$tol_future_rej" ] || [ "$excess_stale_rej" -gt "$baseline_stale_rej" ]; then
+    out_of_window_failed_closed=true
+  fi
 else
-  printf 'out_of_window_failed_closed=false\n'
+  # Refused-start form: no counter can be sampled (lenovo-lab-972:
+  # started_diag rc=70, counters read 0, so this was `false` from absence of
+  # evidence). The clock is AHEAD of the signed state, so the daemon's own
+  # startup-failure line must NAME staleness; any other reason for not
+  # starting is not a freshness refusal.
+  judge_startup_refusal stale
+  if [ "$refusal_named" = true ]; then
+    out_of_window_failed_closed=true
+  fi
 fi
+printf 'out_of_window_failed_closed=%s\n' "$out_of_window_failed_closed"
+# The epoch under the fault is a datum only when the daemon answered; a
+# refused start has none (it is `none`, never 0: the old `0` made the
+# comparison below read "regressed" for a daemon that was simply down).
 post_epoch="$(status_field membership_epoch)"
-case "$post_epoch" in ''|*[!0-9]*) post_epoch=0 ;; esac
+case "$post_epoch" in ''|*[!0-9]*) post_epoch=none ;; esac
 printf 'post_epoch=%s\n' "$post_epoch"
-printf 'status_diag=%s\n' "$(cat "$status_diag_file" 2>/dev/null || true)"
-if [ "$post_epoch" -ge "$baseline_epoch" ]; then
-  printf 'epoch_not_regressed=true\n'
-else
-  printf 'epoch_not_regressed=false\n'
-fi
 # t0 = the true fault-clear instant (see the jump-forward hoist; the
 # measured window must exclude the remove_faketime restart latency).
 start_unix="$(date +%s)"
 remove_faketime
 wait_recovered
+# Epoch non-regression is judged POST-RECOVERY against the real-clock
+# baseline, as in the two jump stages: poll until the daemon reports a
+# numeric epoch or the deadline. A non-numeric recovered epoch or an
+# unverifiable baseline is a FAIL, never coerced to 0. An epoch the daemon
+# DID report under the out-of-window clock must not be older either.
+recovered_epoch=none
+sample_end_unix="$((start_unix + deadline))"
+while :; do
+  recovered_epoch="$(status_field membership_epoch)"
+  case "$recovered_epoch" in ''|*[!0-9]*) recovered_epoch=none ;; esac
+  [ "$recovered_epoch" != none ] && break
+  [ "$(date +%s)" -ge "$sample_end_unix" ] && break
+  sleep 2
+done
+printf 'status_diag=%s\n' "$(cat "$status_diag_file" 2>/dev/null || true)"
+printf 'recovered_epoch=%s\n' "$recovered_epoch"
+epoch_not_regressed=false
+case "$recovered_epoch" in
+  ''|*[!0-9]*|none) : ;;
+  *)
+    case "$baseline_epoch" in
+      ''|*[!0-9]*) : ;;   # unverifiable baseline must FAIL, never degrade to 0
+      *)
+        if [ "$recovered_epoch" -ge "$baseline_epoch" ]; then
+          epoch_not_regressed=true
+          case "$post_epoch" in
+            none) : ;;
+            *) [ "$post_epoch" -ge "$baseline_epoch" ] || epoch_not_regressed=false ;;
+          esac
+        fi
+        ;;
+    esac
+    ;;
+esac
+printf 'epoch_not_regressed=%s\n' "$epoch_not_regressed"
 "#
             )
         }
@@ -1036,6 +1381,24 @@ struct ClockStageObservation {
     /// recovery (recovered=false): the same channel, re-deriving the flag
     /// the same way when it never got evidence. Never a verdict input.
     deadline_refusal_text: Option<String>,
+    /// Backward leg, refused-start form (lenovo-lab-972: the daemon would
+    /// not start under the backward clock, so no rejection counter could be
+    /// sampled): did EVERY startup-failure line the daemon wrote under the
+    /// fault name future-dating, with at least one such line? `None` when
+    /// the daemon started (the form does not apply) or the line is absent.
+    refusal_names_future_dating: Option<bool>,
+    /// REPORT-ONLY evidence behind a refused-start judgement
+    /// (`judge_startup_refusal`): how many startup-failure lines the daemon
+    /// wrote under the fault, how many named the wanted freshness class,
+    /// the first line of each kind, and (when the judgement was `false`)
+    /// the last lines the unit logged under the fault. Never verdict
+    /// inputs: the verdict reads the flag the script derived from them.
+    fault_daemon_answers_when_judged: Option<bool>,
+    fault_startup_failure_lines: Option<u64>,
+    fault_startup_failure_lines_named: Option<u64>,
+    fault_refusal_line: Option<String>,
+    fault_refusal_other_line: Option<String>,
+    fault_journal_tail: Option<String>,
 }
 
 impl ClockStageObservation {
@@ -1126,6 +1489,13 @@ impl ClockStageObservation {
             recovery_wait_expired: opt_bool("recovery_wait_expired")?,
             fault_refusal_text: opt_string("fault_refusal_text"),
             deadline_refusal_text: opt_string("deadline_refusal_text"),
+            refusal_names_future_dating: opt_bool("refusal_names_future_dating")?,
+            fault_daemon_answers_when_judged: opt_bool("fault_daemon_answers_when_judged")?,
+            fault_startup_failure_lines: opt_u64("fault_startup_failure_lines")?,
+            fault_startup_failure_lines_named: opt_u64("fault_startup_failure_lines_named")?,
+            fault_refusal_line: opt_string("fault_refusal_line"),
+            fault_refusal_other_line: opt_string("fault_refusal_other_line"),
+            fault_journal_tail: opt_string("fault_journal_tail"),
         })
     }
 
@@ -1167,15 +1537,30 @@ impl ClockStageObservation {
     }
 
     /// `chaos_clock_jump_backward_past_replay_window` verdict (rollback
-    /// defense). Future-dated rejection is the primary assertion (a backward
-    /// clock sits BEHIND the on-disk artifacts, so FutureDated fires
-    /// correctly); stale-state rejection stays as the secondary gate and the
-    /// replay watermark is compared POST-RECOVERY.
+    /// defense). A backward clock sits BEHIND the on-disk artifacts, so the
+    /// daemon must reject them as future-dated, and the replay watermark is
+    /// compared POST-RECOVERY. Two forms, chosen by what the daemon did:
+    ///
+    /// * it RAN under the backward clock: its own counters are the witness,
+    ///   exactly as before (future-dated rejections rose, stale/replay
+    ///   rejections rose);
+    /// * it REFUSED to start (lenovo-lab-972; the forward leg has had a
+    ///   refused-start form since 2026-09-10): there are no counters, so the
+    ///   witness is the daemon's own startup-failure text, and every such
+    ///   line must name future-dating. An unexplained refusal is a failure.
+    ///
+    /// An unknown started state is a failure.
     fn passed_jump_backward(&self, deadline_secs: u64) -> bool {
         self.common_ok(deadline_secs)
-            && self.future_dated_rejected == Some(true)
             && self.epoch_not_regressed == Some(true)
-            && self.stale_state_rejected == Some(true)
+            && match self.daemon_started_under_fault {
+                Some(true) => {
+                    self.future_dated_rejected == Some(true)
+                        && self.stale_state_rejected == Some(true)
+                }
+                Some(false) => self.refusal_names_future_dating == Some(true),
+                None => false,
+            }
     }
 
     /// `chaos_clock_skew_slow_drift` verdict (skew tolerance).
@@ -1245,6 +1630,13 @@ fn render_live_report(config: &Config, observation: &ClockStageObservation) -> V
                     "recovery_wait_expired": observation.recovery_wait_expired,
                     "fault_refusal_text": observation.fault_refusal_text,
                     "deadline_refusal_text": observation.deadline_refusal_text,
+                    "refusal_names_future_dating": observation.refusal_names_future_dating,
+                    "fault_daemon_answers_when_judged": observation.fault_daemon_answers_when_judged,
+                    "fault_startup_failure_lines": observation.fault_startup_failure_lines,
+                    "fault_startup_failure_lines_named": observation.fault_startup_failure_lines_named,
+                    "fault_refusal_line": observation.fault_refusal_line,
+                    "fault_refusal_other_line": observation.fault_refusal_other_line,
+                    "fault_journal_tail": observation.fault_journal_tail,
                 })
             } else {
                 json!({
@@ -1319,6 +1711,9 @@ fn required_path<'a>(value: Option<&'a Path>, flag: &str) -> Result<&'a Path, St
 /// Map the `--stage` argument onto [`ClockStage`], rejecting any unknown value
 /// so a typo can never silently fall back to a different stage. Accepts both
 /// the short alias and the canonical stage name.
+/// The `--stage` value that selects the whole sweep.
+const STAGE_SELECTION_ALL: &str = "all";
+
 fn parse_stage(value: &str) -> Result<ClockStage, String> {
     match value {
         "jump-forward" | "chaos_clock_jump_forward_past_max_age" => Ok(ClockStage::JumpForward),
@@ -1327,14 +1722,14 @@ fn parse_stage(value: &str) -> Result<ClockStage, String> {
         }
         "slow-drift" | "chaos_clock_skew_slow_drift" => Ok(ClockStage::SlowDrift),
         other => Err(format!(
-            "invalid --stage: {other} (expected one of: jump-forward, jump-backward, slow-drift)"
+            "invalid --stage: {other} (expected one of: all, jump-forward, jump-backward, slow-drift)"
         )),
     }
 }
 
 fn print_usage() {
     eprintln!(
-        "usage: {CATEGORY} [--dry-run] [--target-host <user@host>] [--ssh-identity-file <path>] [--known-hosts-file <path>] [--socket-path <path>] [--service-name <name>] [--faketime-lib <path>] [--stage <jump-forward|jump-backward|slow-drift>] [--forward-jump-secs <secs>] [--backward-jump-secs <secs>] [--tolerated-skew-secs <secs>] [--excess-skew-secs <secs>] [--recovery-deadline-secs <secs>] [--report-path <path>] [--log-path <path>] [--git-commit <sha>]"
+        "usage: {CATEGORY} [--dry-run] [--target-host <user@host>] [--ssh-identity-file <path>] [--known-hosts-file <path>] [--socket-path <path>] [--service-name <name>] [--faketime-lib <path>] [--stage <all|jump-forward|jump-backward|slow-drift>] [--forward-jump-secs <secs>] [--backward-jump-secs <secs>] [--tolerated-skew-secs <secs>] [--excess-skew-secs <secs>] [--recovery-deadline-secs <secs>] [--report-path <path>] [--log-path <path>] [--git-commit <sha>]"
     );
 }
 
@@ -1551,6 +1946,173 @@ mod tests {
         assert_eq!(
             parse_stage("chaos_clock_skew_slow_drift").unwrap(),
             ClockStage::SlowDrift
+        );
+    }
+
+    // --- `--stage all` sweep (C1: the orchestrator used to get jump-forward only) ---
+
+    fn stage_report(stage: ClockStage, status: &str, skip_reason: Option<&str>) -> Value {
+        let mut config = parse(&["--dry-run"]).expect("config");
+        config.stage = stage;
+        let observation = ClockStageObservation {
+            teardown_registered_before_fault: true,
+            faketime_lib_present: skip_reason.is_none(),
+            precondition_skip: skip_reason.map(str::to_owned),
+            recovered: true,
+            measured_recovery_secs: Some(20),
+            ..ClockStageObservation::default()
+        };
+        let mut report = render_live_report(&config, &observation);
+        // Force the executed entry and verdict so the merge rules are tested
+        // independently of the per-stage evaluators (which have their own tests).
+        let index = stage.stage_index();
+        report["stages"][index]["status"] = json!(status);
+        report["overall_status"] = json!(status);
+        report
+    }
+
+    fn sweep(statuses: [&str; 3]) -> Vec<(ClockStage, Result<Value, String>)> {
+        ALL_CLOCK_STAGES
+            .into_iter()
+            .zip(statuses)
+            .map(|(stage, status)| (stage, Ok(stage_report(stage, status, None))))
+            .collect()
+    }
+
+    #[test]
+    fn stage_all_selects_the_sweep_and_a_named_stage_selects_one() {
+        let all = parse(&["--dry-run", "--stage", "all"]).expect("--stage all parses");
+        assert!(all.all_stages);
+        let one = parse(&["--dry-run", "--stage", "slow-drift"]).expect("single stage parses");
+        assert!(!one.all_stages);
+        assert_eq!(one.stage, ClockStage::SlowDrift);
+        // No `--stage` keeps the single jump-forward default for standalone use.
+        let default = parse(&["--dry-run"]).expect("default parses");
+        assert!(!default.all_stages);
+        assert_eq!(default.stage, ClockStage::JumpForward);
+        // The last `--stage` wins in both directions.
+        let later_single =
+            parse(&["--dry-run", "--stage", "all", "--stage", "jump-backward"]).expect("parses");
+        assert!(!later_single.all_stages);
+        assert_eq!(later_single.stage, ClockStage::JumpBackward);
+        // `all` is not a stage name `parse_stage` accepts by itself.
+        assert!(parse_stage("all").is_err());
+        assert!(parse(&["--dry-run", "--stage", "ALL"]).is_err());
+    }
+
+    #[test]
+    fn sweep_passes_only_when_all_three_stages_passed_and_none_is_a_placeholder() {
+        let config = parse(&["--dry-run", "--stage", "all"]).expect("config");
+        let merged = merge_sweep_reports(&config, &sweep(["pass", "pass", "pass"]));
+        assert_eq!(merged["overall_status"], "pass");
+        let stages = merged["stages"].as_array().expect("stages");
+        assert_eq!(stages.len(), 3);
+        let names: Vec<&str> = stages
+            .iter()
+            .map(|stage| stage["name"].as_str().unwrap_or_default())
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "chaos_clock_jump_forward_past_max_age",
+                "chaos_clock_jump_backward_past_replay_window",
+                "chaos_clock_skew_slow_drift"
+            ]
+        );
+        for stage in stages {
+            assert_eq!(stage["status"], "pass", "{stage}");
+            // The executed entry, not the "not selected" placeholder.
+            assert!(stage.get("teardown_registered_before_fault").is_some());
+            assert_ne!(
+                stage["summary"],
+                "not selected in this clock-attack live slice"
+            );
+        }
+        assert_eq!(merged["implemented_stage_count"], 3);
+        assert_eq!(merged["remaining_stage_count"], 0);
+        assert_eq!(
+            merged["security_invariants"]["teardown_registered_before_fault"],
+            true
+        );
+    }
+
+    #[test]
+    fn sweep_fails_when_any_stage_fails_or_is_skipped_alone() {
+        let config = parse(&["--dry-run", "--stage", "all"]).expect("config");
+        for statuses in [
+            ["pass", "fail", "pass"],
+            ["fail", "pass", "pass"],
+            ["pass", "pass", "fail"],
+            // a pass next to an unexercised stage is NOT a pass and not a skip
+            ["pass", "skipped", "pass"],
+            ["pass", "pass", "skipped"],
+            ["skipped", "skipped", "pass"],
+        ] {
+            let merged = merge_sweep_reports(&config, &sweep(statuses));
+            assert_eq!(merged["overall_status"], "fail", "{statuses:?}");
+            assert!(merged["skip_reason"].is_null(), "{statuses:?}");
+        }
+        // Three `skipped` entries WITHOUT a declared precondition reason are
+        // not a precondition skip either.
+        let merged = merge_sweep_reports(&config, &sweep(["skipped", "skipped", "skipped"]));
+        assert_eq!(merged["overall_status"], "fail");
+        // A short result list (a stage missing entirely) can never pass.
+        let mut short = sweep(["pass", "pass", "pass"]);
+        short.pop();
+        assert_eq!(
+            merge_sweep_reports(&config, &short)["overall_status"],
+            "fail"
+        );
+    }
+
+    #[test]
+    fn sweep_is_a_precondition_skip_only_when_every_stage_declared_one() {
+        let config = parse(&["--dry-run", "--stage", "all"]).expect("config");
+        let reason = "libfaketime object not found on the guest";
+        let all_skipped: Vec<(ClockStage, Result<Value, String>)> = ALL_CLOCK_STAGES
+            .into_iter()
+            .map(|stage| (stage, Ok(stage_report(stage, "skipped", Some(reason)))))
+            .collect();
+        let merged = merge_sweep_reports(&config, &all_skipped);
+        assert_eq!(merged["overall_status"], "skipped");
+        assert_eq!(merged["skip_reason"], reason);
+        assert_eq!(merged["implemented_stage_count"], 0);
+        assert_eq!(merged["remaining_stage_count"], 3);
+    }
+
+    #[test]
+    fn sweep_records_an_undrivable_stage_as_fail_with_its_error() {
+        let config = parse(&["--dry-run", "--stage", "all"]).expect("config");
+        let results = vec![
+            (
+                ClockStage::JumpForward,
+                Ok(stage_report(ClockStage::JumpForward, "pass", None)),
+            ),
+            (
+                ClockStage::JumpBackward,
+                Err("daemon socket never appeared".to_owned()),
+            ),
+            (
+                ClockStage::SlowDrift,
+                Err("not run: an earlier clock stage could not be driven".to_owned()),
+            ),
+        ];
+        let merged = merge_sweep_reports(&config, &results);
+        assert_eq!(merged["overall_status"], "fail");
+        assert_eq!(merged["stages"][0]["status"], "pass");
+        assert_eq!(merged["stages"][1]["status"], "fail");
+        assert_eq!(
+            merged["stages"][1]["name"],
+            "chaos_clock_jump_backward_past_replay_window"
+        );
+        assert_eq!(
+            merged["stages"][1]["summary"],
+            "daemon socket never appeared"
+        );
+        assert_eq!(merged["stages"][2]["status"], "fail");
+        assert_eq!(
+            merged["security_invariants"]["recovered_within_deadline"],
+            false
         );
     }
 
@@ -2020,9 +2582,11 @@ mod tests {
          teardown_registered_before_fault=true\n\
          faketime_lib_present=true\n\
          baseline_epoch=9\n\
+         daemon_started_under_fault=true\n\
          post_epoch=none\n\
          future_dated_rejected=true\n\
          stale_state_rejected=true\n\
+         refusal_names_future_dating=none\n\
          measured_recovery_secs=20\n\
          recovered=true\n\
          recovered_epoch=9\n\
@@ -2660,5 +3224,405 @@ mod tests {
         assert_eq!(plain_stage["recovery_wait_expired"], false);
         assert!(plain_stage["fault_refusal_text"].is_null());
         assert!(plain_stage["deadline_refusal_text"].is_null());
+    }
+
+    // --- lenovo-lab-972: the daemon REFUSES to start under the backward
+    // jump and under the out-of-window offset, so no counter can be read ---
+
+    /// The backward leg exactly as lenovo-lab-972 printed it, plus the new
+    /// refused-start witness lines.
+    fn backward_refused_output(named: &str) -> String {
+        format!(
+            "stage=chaos_clock_jump_backward_past_replay_window\n\
+             teardown_registered_before_fault=true\n\
+             faketime_lib_present=true\n\
+             baseline_epoch=2\n\
+             daemon_started_under_fault=false\n\
+             post_epoch=\n\
+             future_dated_rejected=false\n\
+             stale_state_rejected=false\n\
+             fault_startup_failure_lines=3\n\
+             fault_startup_failure_lines_named=3\n\
+             fault_refusal_line=rustynetd startup failed: invalid config: trust preflight failed: trust evidence timestamp exceeds allowable clock skew\n\
+             refusal_names_future_dating={named}\n\
+             measured_recovery_secs=5\n\
+             recovered=true\n\
+             recovered_epoch=2\n\
+             epoch_not_regressed=true\n"
+        )
+    }
+
+    #[test]
+    fn jump_backward_refused_start_passes_only_on_a_named_future_dating_refusal() {
+        let named = ClockStageObservation::parse(&backward_refused_output("true")).expect("parse");
+        assert_eq!(named.daemon_started_under_fault, Some(false));
+        assert_eq!(named.refusal_names_future_dating, Some(true));
+        assert!(
+            named.passed(ClockStage::JumpBackward, 180),
+            "a refused start whose every startup-failure line names future-dating is the \
+             fail-closed outcome the stage is after"
+        );
+        // lenovo-lab-972 as it was: refused, nobody read why. Still a failure.
+        let unnamed =
+            ClockStageObservation::parse(&backward_refused_output("false")).expect("parse");
+        assert!(
+            !unnamed.passed(ClockStage::JumpBackward, 180),
+            "a refused start that does not name future-dating proves nothing about freshness"
+        );
+        // The flag missing altogether (an older script, a truncated capture).
+        let absent =
+            backward_refused_output("true").replace("refusal_names_future_dating=true\n", "");
+        let absent = ClockStageObservation::parse(&absent).expect("parse");
+        assert!(!absent.passed(ClockStage::JumpBackward, 180));
+    }
+
+    #[test]
+    fn jump_backward_refused_start_still_needs_recovery_and_the_epoch() {
+        let regressed = backward_refused_output("true")
+            .replace("epoch_not_regressed=true", "epoch_not_regressed=false");
+        let regressed = ClockStageObservation::parse(&regressed).expect("parse");
+        assert!(!regressed.passed(ClockStage::JumpBackward, 180));
+        let down = backward_refused_output("true").replace("recovered=true", "recovered=false");
+        let down = ClockStageObservation::parse(&down).expect("parse");
+        assert!(!down.passed(ClockStage::JumpBackward, 180));
+    }
+
+    #[test]
+    fn jump_backward_started_form_is_not_satisfied_by_a_refusal_flag() {
+        // The daemon RAN under the backward clock: its counters are the
+        // witness and a stray refusal flag cannot stand in for them.
+        let output = backward_pass_output()
+            .replace("future_dated_rejected=true", "future_dated_rejected=false")
+            .replace(
+                "refusal_names_future_dating=none",
+                "refusal_names_future_dating=true",
+            );
+        let observation = ClockStageObservation::parse(&output).expect("parse");
+        assert_eq!(observation.daemon_started_under_fault, Some(true));
+        assert!(!observation.passed(ClockStage::JumpBackward, 180));
+    }
+
+    #[test]
+    fn jump_backward_fails_when_the_started_state_is_unknown() {
+        let output = backward_pass_output().replace("daemon_started_under_fault=true\n", "");
+        let observation = ClockStageObservation::parse(&output).expect("parse");
+        assert_eq!(observation.daemon_started_under_fault, None);
+        assert!(!observation.passed(ClockStage::JumpBackward, 180));
+    }
+
+    #[test]
+    fn live_report_carries_the_refused_start_evidence() {
+        let config =
+            parse(&["--dry-run", "--stage", "jump-backward"]).expect("config should parse");
+        let observation =
+            ClockStageObservation::parse(&backward_refused_output("true")).expect("parse");
+        let report = render_live_report(&config, &observation);
+        let stage = &report["stages"][1];
+        assert_eq!(stage["status"], "pass");
+        assert_eq!(stage["refusal_names_future_dating"], true);
+        assert_eq!(stage["fault_startup_failure_lines"], 3);
+        assert_eq!(stage["fault_startup_failure_lines_named"], 3);
+        assert!(
+            stage["fault_refusal_line"]
+                .as_str()
+                .is_some_and(|line| line.contains("exceeds allowable clock skew")),
+            "the report must carry the daemon's own words: {stage}"
+        );
+        assert!(stage["fault_journal_tail"].is_null());
+    }
+
+    /// Run the RENDERED refused-start judge (`startup_failure_lines`,
+    /// `refusal_line_class`, `judge_startup_refusal`) under /bin/sh against a
+    /// canned unit journal. `journalctl` is a shell function that prints the
+    /// canned file, so the real pipeline (grep for the banner, the per-line
+    /// classification, the counts) runs unchanged.
+    fn judge_refusal(want: &str, journal: &str) -> String {
+        judge_refusal_with_daemon(want, journal, false)
+    }
+
+    /// As [`judge_refusal`]; `daemon_answers` is what the status round trip
+    /// made at judgement time reports.
+    fn judge_refusal_with_daemon(want: &str, journal: &str, daemon_answers: bool) -> String {
+        let config = parse(&["--dry-run"]).expect("config should parse");
+        let script = render_remote_clock_script(&config);
+        let start = script
+            .find("startup_failure_lines() {")
+            .expect("startup_failure_lines fn");
+        let judge = script
+            .find("judge_startup_refusal() {")
+            .expect("judge_startup_refusal fn");
+        let end = script[judge..].find("\n}\n").expect("judge fn end") + judge + 3;
+        static SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "rn-clock-refusal-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let journal_path = dir.join("journal.txt");
+        std::fs::write(&journal_path, journal).expect("write journal");
+        let harness = format!(
+            "set -eu\nservice=rustynetd.service\nfault_since_unix=1700000000\n\
+             journalctl() {{ cat \"$RN_FAKE_JOURNAL\"; }}\n\
+             daemon_answers_status() {{ [ \"${{RN_FAKE_DAEMON_ANSWERS:-no}}\" = yes ]; }}\n{}\njudge_startup_refusal \"$1\"\n\
+             printf 'refusal_named=%s\\n' \"$refusal_named\"\n",
+            &script[start..end]
+        );
+        let path = dir.join("judge.sh");
+        std::fs::write(&path, harness).expect("write harness");
+        let output = std::process::Command::new("/bin/sh")
+            .arg(&path)
+            .arg(want)
+            .env("RN_FAKE_JOURNAL", &journal_path)
+            .env(
+                "RN_FAKE_DAEMON_ANSWERS",
+                if daemon_answers { "yes" } else { "no" },
+            )
+            .output()
+            .expect("run harness");
+        assert!(
+            output.status.success(),
+            "harness exited {:?}: {}",
+            output.status.code(),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    }
+
+    const TRUST_FUTURE: &str = "rustynetd startup failed: invalid config: trust preflight failed: trust evidence timestamp exceeds allowable clock skew";
+    const TRUST_STALE: &str =
+        "rustynetd startup failed: invalid config: trust preflight failed: trust evidence is stale";
+
+    #[test]
+    fn refused_start_judge_accepts_only_startup_failures_that_all_name_the_class() {
+        // The daemon's own words for trust evidence dated ahead of its clock
+        // (TrustBootstrapError::FutureDated), repeated by systemd's restarts,
+        // between unit lines that are not startup failures.
+        let journal = format!(
+            "Stopping rustynetd.service\n{TRUST_FUTURE}\nrustynetd.service: Main process exited, code=exited, status=65/DATAERR\n{TRUST_FUTURE}\n{TRUST_FUTURE}\n"
+        );
+        let out = judge_refusal("future", &journal);
+        assert!(out.contains("refusal_named=true\n"), "{out}");
+        assert!(out.contains("fault_startup_failure_lines=3\n"), "{out}");
+        assert!(
+            out.contains("fault_startup_failure_lines_named=3\n"),
+            "{out}"
+        );
+        assert!(
+            out.contains(&format!("fault_refusal_line={TRUST_FUTURE}\n")),
+            "{out}"
+        );
+        assert!(!out.contains("fault_journal_tail="), "{out}");
+
+        // The other bootstrap errors' wording for the same class.
+        for line in [
+            "rustynetd startup failed: invalid config: auto tunnel preflight failed: auto-tunnel bundle is future dated",
+            "rustynetd startup failed [65]: dns zone preflight failed: dns zone bundle is future dated",
+        ] {
+            let out = judge_refusal("future", &format!("{line}\n"));
+            assert!(out.contains("refusal_named=true\n"), "{line}: {out}");
+        }
+
+        // Staleness, for the out-of-window leg of the drift stage.
+        let out = judge_refusal("stale", &format!("{TRUST_STALE}\n"));
+        assert!(out.contains("refusal_named=true\n"), "{out}");
+    }
+
+    #[test]
+    fn refused_start_judge_rejects_an_unexplained_or_differently_explained_refusal() {
+        // No startup-failure line at all: the daemon did not say why. A
+        // staleness word on a line that is NOT a startup failure (a warning
+        // of the instance that was running before the fault) does not count.
+        let out = judge_refusal(
+            "future",
+            "Stopping rustynetd.service\nwarning: dns zone bundle is future dated\nStarted rustynetd.service\n",
+        );
+        assert!(out.contains("refusal_named=false\n"), "{out}");
+        assert!(out.contains("fault_startup_failure_lines=0\n"), "{out}");
+        assert!(
+            out.contains("fault_journal_tail=Stopping rustynetd.service|"),
+            "an unexplained refusal must carry what the unit did log: {out}"
+        );
+
+        // An empty or unreadable journal.
+        let out = judge_refusal("future", "");
+        assert!(out.contains("refusal_named=false\n"), "{out}");
+
+        // The wrong class: a staleness refusal is not a future-dating one,
+        // and the other way round.
+        let out = judge_refusal("future", &format!("{TRUST_STALE}\n"));
+        assert!(out.contains("refusal_named=false\n"), "{out}");
+        assert!(
+            out.contains(&format!("fault_refusal_other_line={TRUST_STALE}\n")),
+            "{out}"
+        );
+        let out = judge_refusal("stale", &format!("{TRUST_FUTURE}\n"));
+        assert!(out.contains("refusal_named=false\n"), "{out}");
+
+        // A reason that names neither class.
+        let out = judge_refusal(
+            "future",
+            "rustynetd startup failed: invalid config: trust evidence signature verification failed\n",
+        );
+        assert!(out.contains("refusal_named=false\n"), "{out}");
+
+        // Words ABOUT age or expiry are not the daemon's freshness verdicts
+        // (review 2026-11-12: a wider word list let an unrelated startup
+        // failure mentioning `max_age` count as a staleness refusal).
+        for line in [
+            "rustynetd startup failed: invalid config: traversal_max_age_secs must be positive",
+            "rustynetd startup failed: invalid config: enrollment token expired",
+            "rustynetd startup failed: invalid config: max-age header rejected",
+            "rustynetd startup failed: invalid config: stale lock file removed, then: permission denied",
+            "rustynetd startup failed: invalid config: future-dated nonce cache entry dropped",
+        ] {
+            for want in ["stale", "future"] {
+                let out = judge_refusal(want, &format!("{line}\n"));
+                assert!(
+                    out.contains("refusal_named=false\n"),
+                    "{want} must not be read into: {line}\n{out}"
+                );
+            }
+        }
+
+        // The refusal no longer stands: the lines are there, but the daemon
+        // answers a status round trip when judged (a later start succeeded
+        // under the fault). That is not a refused start.
+        let out = judge_refusal_with_daemon("future", &format!("{TRUST_FUTURE}\n"), true);
+        assert!(out.contains("refusal_named=false\n"), "{out}");
+        assert!(
+            out.contains("fault_daemon_answers_when_judged=true\n"),
+            "{out}"
+        );
+        let out = judge_refusal_with_daemon("future", &format!("{TRUST_FUTURE}\n"), false);
+        assert!(out.contains("refusal_named=true\n"), "{out}");
+        assert!(
+            out.contains("fault_daemon_answers_when_judged=false\n"),
+            "{out}"
+        );
+
+        // Mixed: one attempt named future-dating, another died of something
+        // else. Not every line names the class, so the refusal is not proven.
+        let out = judge_refusal(
+            "future",
+            &format!(
+                "{TRUST_FUTURE}\nrustynetd startup failed: state: gossip watermark preflight failed: io\n"
+            ),
+        );
+        assert!(out.contains("refusal_named=false\n"), "{out}");
+        assert!(out.contains("fault_startup_failure_lines=2\n"), "{out}");
+        assert!(
+            out.contains("fault_startup_failure_lines_named=1\n"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn remote_script_judges_a_refused_start_in_every_stage_that_can_meet_one() {
+        let render = |args: &[&str]| {
+            let script = render_remote_clock_script(&parse(args).expect("config should parse"));
+            let body_at = script.find("printf 'fault_spec=").expect("stage body");
+            (script[..body_at].to_owned(), script[body_at..].to_owned())
+        };
+        let (preamble, forward) = render(&["--dry-run"]);
+        // The evidence window opens BEFORE the restart that applies the fault.
+        let install = &preamble[preamble.find("install_faketime() {").expect("install fn")..];
+        let install = &install[..install.find("\n}\n").expect("install fn end")];
+        assert!(
+            install
+                .find("fault_since_unix=\"$(date +%s)\"")
+                .expect("window stamp")
+                < install
+                    .find("systemctl restart \"$service\"")
+                    .expect("restart"),
+            "the journal window must be stamped before the faulted restart:\n{install}"
+        );
+        assert!(
+            install.contains("started_under_fault=true")
+                && install.contains("started_under_fault=false"),
+            "install_faketime must leave its finding in a shell variable:\n{install}"
+        );
+
+        // Forward: the unit is consulted when the status probe FAILED. The old
+        // test was an empty status text, which a refused start never produces
+        // (the CLI prints `error [70]: daemon unreachable` on stdout), so the
+        // refusal was never read (lenovo-lab-972).
+        assert!(
+            forward.contains(
+                "if [ \"$bootstrap_error_names_staleness\" = false ] && [ \"$bootstrap_probe_rc\" -ne 0 ]; then"
+            ),
+            "{forward}"
+        );
+        assert!(!forward.contains("[ -z \"$full_status\" ]"), "{forward}");
+        assert!(forward.contains("judge_startup_refusal stale"), "{forward}");
+        assert!(
+            forward
+                .contains("if [ \"$bootstrap_probe_rc\" -eq 0 ]; then\n  case \"$full_status\" in"),
+            "the CLI's own error text must not be searched for a staleness word:\n{forward}"
+        );
+
+        let (_, backward) = render(&["--dry-run", "--stage", "jump-backward"]);
+        let judge = backward
+            .find("judge_startup_refusal future")
+            .expect("the backward leg must judge a refused start");
+        assert!(
+            backward[..judge].contains("if [ \"$started_under_fault\" = false ]; then"),
+            "{backward}"
+        );
+        assert!(
+            judge < backward.find("\nremove_faketime\n").expect("fault removal"),
+            "the refusal must be read while the fault is still installed:\n{backward}"
+        );
+        assert_eq!(
+            backward
+                .matches("printf 'refusal_names_future_dating=%s\\n'")
+                .count(),
+            1,
+            "{backward}"
+        );
+
+        let (_, drift) = render(&[
+            "--dry-run",
+            "--stage",
+            "slow-drift",
+            "--tolerated-skew-secs",
+            "30",
+            "--excess-skew-secs",
+            "86400",
+        ]);
+        let judge = drift
+            .find("judge_startup_refusal stale")
+            .expect("the out-of-window leg must judge a refused start");
+        assert!(
+            judge
+                > drift
+                    .find("install_faketime '+86400s'")
+                    .expect("excess leg")
+                && judge < drift.find("\nremove_faketime\n").expect("fault removal"),
+            "{drift}"
+        );
+        // A daemon that is down has NO epoch; it must never read as epoch 0
+        // (which made every refused start look like a regression), and the
+        // comparison is made after recovery.
+        assert!(
+            drift.contains("case \"$post_epoch\" in ''|*[!0-9]*) post_epoch=none ;; esac"),
+            "{drift}"
+        );
+        assert!(!drift.contains("post_epoch=0"), "{drift}");
+        assert!(
+            drift
+                .find("printf 'epoch_not_regressed=%s\\n'")
+                .expect("epoch verdict")
+                > drift.find("\nwait_recovered\n").expect("recovery wait"),
+            "the drift epoch comparison must be made post-recovery:\n{drift}"
+        );
+        assert_eq!(
+            drift
+                .matches("printf 'out_of_window_failed_closed=")
+                .count(),
+            1,
+            "the flag must print once:\n{drift}"
+        );
     }
 }

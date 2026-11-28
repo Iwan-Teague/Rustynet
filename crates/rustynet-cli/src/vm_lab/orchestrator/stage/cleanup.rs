@@ -129,6 +129,7 @@ mod tests {
 
     fn ctx_with_assignment(alias: &str) -> OrchestrationContext {
         OrchestrationContext {
+            role_rewrites: std::collections::BTreeMap::new(),
             assignments: vec![NodeRoleAssignment {
                 alias: alias.to_owned(),
                 role: NodeRole::Client,
@@ -182,6 +183,7 @@ mod tests {
     #[test]
     fn empty_assignments_passes() {
         let mut ctx = OrchestrationContext {
+            role_rewrites: std::collections::BTreeMap::new(),
             assignments: vec![],
             adapters: HashMap::new(),
             source_archive: None,

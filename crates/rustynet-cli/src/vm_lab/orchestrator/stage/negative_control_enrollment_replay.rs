@@ -64,6 +64,7 @@ use crate::vm_lab::orchestrator::error::StageOutcome;
 use crate::vm_lab::orchestrator::remote_shell::RemoteShellHost;
 use crate::vm_lab::orchestrator::role_assignment::NodeRoleAssignment;
 use crate::vm_lab::orchestrator::stage::{OrchestrationStage, StageFanout, StageId};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -97,9 +98,11 @@ impl OrchestrationStage for NegativeControlEnrollmentTokenReplayStage {
         // Topology gaps are named, never absorbed (tough-policy rule 4): the
         // control needs (a) a Linux guest to host the listener and (b) an
         // `aux` enrollee role, exactly like `live_enrollment_restart_…`.
-        if let Some(reason) = enrollment_replay::precondition_gap(&ctx.assignments, &|alias| {
-            ctx.adapters.get(alias).map(|a| a.platform())
-        }) {
+        if let Some(reason) =
+            enrollment_replay::precondition_gap(&ctx.assignments, &ctx.role_rewrites, &|alias| {
+                ctx.adapters.get(alias).map(|a| a.platform())
+            })
+        {
             return StageOutcome::Skipped(reason);
         }
         let target =
@@ -119,7 +122,8 @@ impl OrchestrationStage for NegativeControlEnrollmentTokenReplayStage {
         // (CollectPubkeys mesh IP, then the endpoint's host part) — never a
         // daemon status field.
         let enrollee_alias =
-            enrollment_replay::select_aux_alias(&ctx.assignments).unwrap_or_default();
+            enrollment_replay::select_aux_alias(&ctx.assignments, &ctx.role_rewrites)
+                .unwrap_or_default();
         let enrollee_host = ctx
             .mesh_ips
             .get(enrollee_alias.as_str())
@@ -219,8 +223,13 @@ pub(crate) mod enrollment_replay {
     /// Named topology gaps (rule 4): the control needs a Linux guest AND an
     /// `aux` enrollee role. `Some(reason)` ⇒ the stage MUST report
     /// `Skipped(reason)`; `None` ⇒ the topology can host the attack.
+    /// `role_rewrites` is the original-role record the LAN-toggle stage
+    /// writes when it promotes the aux node to `blind_exit` (katana-1287/
+    /// 1288): the enrollee slot is still the promoted node, so a promotion
+    /// must not read as a missing role.
     pub(crate) fn precondition_gap(
         assignments: &[NodeRoleAssignment],
+        role_rewrites: &BTreeMap<String, String>,
         platform_of: &dyn Fn(&str) -> Option<VmGuestPlatform>,
     ) -> Option<String> {
         if !assignments
@@ -233,10 +242,11 @@ pub(crate) mod enrollment_replay {
                     .to_owned(),
             );
         }
-        if select_aux_alias(assignments).is_none() {
+        if select_aux_alias(assignments, role_rewrites).is_none() {
             return Some(
-                "no node in this topology is assigned the aux role; the enrollment-replay \
-                 control needs an enrollee"
+                "no node in this topology is assigned the aux role (and none was promoted \
+                 away from it by the lan-toggle stage); the enrollment-replay control \
+                 needs an enrollee"
                     .to_owned(),
             );
         }
@@ -246,12 +256,15 @@ pub(crate) mod enrollment_replay {
     /// The `aux`-role alias (the enrollee slot the token is minted FOR). The
     /// enrollee's daemon is never contacted — the key material is a throwaway
     /// minted host-side — but the role's presence is the topology's
-    /// declaration that an enrollee slot exists.
-    pub(crate) fn select_aux_alias(assignments: &[NodeRoleAssignment]) -> Option<String> {
-        assignments
-            .iter()
-            .find(|a| a.role.as_str() == "aux")
-            .map(|a| a.alias.clone())
+    /// declaration that an enrollee slot exists. Resolved through the
+    /// shared original-role resolver so the LAN-toggle promotion
+    /// (aux -> blind_exit in `ctx.assignments`) does not hide the node.
+    pub(crate) fn select_aux_alias(
+        assignments: &[NodeRoleAssignment],
+        role_rewrites: &BTreeMap<String, String>,
+    ) -> Option<String> {
+        crate::vm_lab::orchestrator::context::resolve_role_alias(assignments, role_rewrites, "aux")
+            .ok()
     }
 
     /// Pick the node hosting the anchor enrollment listener: a **Linux** node
@@ -1729,19 +1742,73 @@ exit 0
                 assignment("m", NodeRole::Exit),
                 assignment("m-aux", NodeRole::Aux),
             ];
-            let gap = precondition_gap(&mac_only, &linux).expect("no-linux gap");
+            let gap = precondition_gap(&mac_only, &BTreeMap::new(), &linux).expect("no-linux gap");
             assert!(gap.contains("no Linux node"), "{gap}");
             // Linux but no aux role.
             let no_aux = vec![assignment("exit-1", NodeRole::Exit)];
-            let gap = precondition_gap(&no_aux, &linux).expect("no-aux gap");
+            let gap = precondition_gap(&no_aux, &BTreeMap::new(), &linux).expect("no-aux gap");
             assert!(gap.contains("aux role"), "{gap}");
             // Both present.
             let full = vec![
                 assignment("exit-1", NodeRole::Exit),
                 assignment("aux-1", NodeRole::Aux),
             ];
-            assert!(precondition_gap(&full, &linux).is_none());
-            assert_eq!(select_aux_alias(&full).as_deref(), Some("aux-1"));
+            assert!(precondition_gap(&full, &BTreeMap::new(), &linux).is_none());
+            assert_eq!(
+                select_aux_alias(&full, &BTreeMap::new()).as_deref(),
+                Some("aux-1")
+            );
+        }
+
+        /// katana-1287/1288 (C3): the lan-toggle stage promotes the aux node
+        /// to `blind_exit` and records the ORIGINAL role. The enrollee slot
+        /// is still that node, so the gap check must not fire and the alias
+        /// must resolve — this is the replay control running instead of
+        /// skipping in every lan-toggle-first run.
+        #[test]
+        fn the_promoted_aux_still_satisfies_the_enrollee_slot() {
+            use crate::vm_lab::orchestrator::role::NodeRole;
+            fn assignment(alias: &str, role: NodeRole) -> NodeRoleAssignment {
+                NodeRoleAssignment {
+                    alias: alias.to_owned(),
+                    role,
+                }
+            }
+            let linux = |_alias: &str| -> Option<VmGuestPlatform> { Some(VmGuestPlatform::Linux) };
+            let promoted = vec![
+                assignment("exit-1", NodeRole::Exit),
+                assignment("aux-1", NodeRole::BlindExit),
+            ];
+            let mut rewrites = BTreeMap::new();
+            rewrites.insert("aux-1".to_owned(), "aux".to_owned());
+            assert!(
+                precondition_gap(&promoted, &rewrites, &linux).is_none(),
+                "a promoted-but-recorded aux must not read as a missing enrollee"
+            );
+            assert_eq!(
+                select_aux_alias(&promoted, &rewrites).as_deref(),
+                Some("aux-1")
+            );
+        }
+
+        /// The honest-skip twin: an aux alias in the rewrite record whose
+        /// node is gone from the assignments resolves nothing, so the gap is
+        /// still reported (never a silent pass-through).
+        #[test]
+        fn a_rewrite_for_a_node_no_longer_in_the_topology_is_not_an_enrollee() {
+            use crate::vm_lab::orchestrator::role::NodeRole;
+            fn assignment(alias: &str, role: NodeRole) -> NodeRoleAssignment {
+                NodeRoleAssignment {
+                    alias: alias.to_owned(),
+                    role,
+                }
+            }
+            let linux = |_alias: &str| -> Option<VmGuestPlatform> { Some(VmGuestPlatform::Linux) };
+            let topology = vec![assignment("exit-1", NodeRole::Exit)];
+            let mut rewrites = BTreeMap::new();
+            rewrites.insert("aux-1".to_owned(), "aux".to_owned());
+            let gap = precondition_gap(&topology, &rewrites, &linux).expect("no-aux gap");
+            assert!(gap.contains("aux role"), "{gap}");
         }
 
         #[test]

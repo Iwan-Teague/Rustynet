@@ -689,6 +689,7 @@ if [ "${VERIFY_ONLY:-0}" != "1" ]; then
       build-essential \
       nftables wireguard-tools iproute2 \
       tar gzip tcpdump iputils-ping dnsutils \
+      conntrack \
       libssl-dev libsqlite3-dev ca-certificates \
       >"$install_log" 2>&1 || rc=$?
     if [ "$rc" -ne 0 ]; then
@@ -719,6 +720,7 @@ if [ "${VERIFY_ONLY:-0}" != "1" ]; then
       gcc gcc-c++ \
       nftables wireguard-tools iproute \
       tar gzip tcpdump iputils bind-utils \
+      conntrack-tools \
       openssl-devel sqlite-devel ca-certificates \
       >"$install_log" 2>&1 || rc=$?
     if [ "$rc" -ne 0 ]; then
@@ -741,6 +743,7 @@ if [ "${VERIFY_ONLY:-0}" != "1" ]; then
       gcc gcc-c++ \
       nftables wireguard-tools iproute2 \
       tar gzip tcpdump iputils bind-utils \
+      conntrack-tools \
       libopenssl-devel sqlite3-devel ca-certificates \
       >"$install_log" 2>&1 || rc=$?
     if [ "$rc" -ne 0 ]; then
@@ -758,6 +761,7 @@ if [ "${VERIFY_ONLY:-0}" != "1" ]; then
       base-devel clang llvm \
       nftables wireguard-tools iproute2 \
       curl tar gzip tcpdump iputils bind \
+      conntrack-tools \
       openssl sqlite ca-certificates \
       >"$install_log" 2>&1 || rc=$?
     if [ "$rc" -ne 0 ]; then
@@ -807,7 +811,7 @@ export PATH="$HOME/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:
 
 echo "--- rn_bootstrap prerequisite check (its list, its PATH) ---"
 missing=0
-for cmd in curl git make pkg-config clang nft wg rustup tar gzip tcpdump ping ip tc dig; do
+for cmd in curl git make pkg-config clang nft conntrack wg rustup tar gzip tcpdump ping ip tc dig; do
   if command -v "$cmd" >/dev/null 2>&1; then printf "  %-12s ok\n" "$cmd"
   else printf "  %-12s MISSING\n" "$cmd"; missing=1; fi
 done
@@ -3119,6 +3123,44 @@ echo "LAUNCHED launch_id=launch-1-2 pid=$PID log=$LOG"
             script.contains(" ping ip tc dig; do"),
             "dig must be in the command verification loop, or a failed install \
              is not detected until the stage that needs it"
+        );
+    }
+
+    /// conntrack is installed AND verified on every package family. The lab
+    /// cleanup flushes the guest's connection-tracking table between runs
+    /// (guests are not rebooted); without the tool every run logged
+    /// "conntrack: command not found" and both cleanup stages still passed.
+    /// Verification is what turns a missing tool into a provisioning failure
+    /// instead of a line in a cleanup log. Each install command is sliced out
+    /// (a comment that names the package must not satisfy the check).
+    #[test]
+    fn the_guest_toolchain_installs_and_verifies_conntrack_on_every_package_family() {
+        let script = render_guest_toolchain_script("1.88.0")
+            .expect("the toolchain script should render for a valid channel");
+        let script = script.as_str();
+        for (invocation, package) in [
+            ("apt-get install", "conntrack \\"),
+            ("\"$PKG\" install", "conntrack-tools \\"),
+            ("zypper --non-interactive install", "conntrack-tools \\"),
+            ("pacman -Sy", "conntrack-tools \\"),
+        ] {
+            let start = script
+                .find(invocation)
+                .unwrap_or_else(|| panic!("no `{invocation}` command in the toolchain script"));
+            let end = start
+                + script[start..]
+                    .find("2>&1 || rc=$?")
+                    .expect("the install command must terminate at its rc capture");
+            let install_cmd = &script[start..end];
+            assert!(
+                install_cmd.contains(package),
+                "`{invocation}` must install `{package}`; command was: {install_cmd}"
+            );
+        }
+        assert!(
+            script.contains(" clang nft conntrack wg "),
+            "conntrack must be in the command verification loop, or a guest without \
+             it provisions clean and every cleanup silently skips the flush"
         );
     }
 

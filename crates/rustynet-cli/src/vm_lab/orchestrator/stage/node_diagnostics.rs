@@ -952,6 +952,7 @@ pub(crate) mod test_support {
             map.insert(adapter.alias.clone(), Box::new(adapter));
         }
         OrchestrationContext {
+            role_rewrites: std::collections::BTreeMap::new(),
             assignments,
             adapters: map,
             source_archive: None,

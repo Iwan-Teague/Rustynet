@@ -234,6 +234,7 @@ mod tests {
         // legitimately carry no blind_exit forward chain. Regression for the
         // live-lab false failure unmasked once exit_demotion started passing.
         let mut ctx = OrchestrationContext {
+            role_rewrites: std::collections::BTreeMap::new(),
             assignments: vec![
                 NodeRoleAssignment {
                     alias: "exit-1".to_owned(),

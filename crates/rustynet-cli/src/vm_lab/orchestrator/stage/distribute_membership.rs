@@ -290,6 +290,7 @@ mod tests {
 
     fn ctx_for(report_dir: &std::path::Path, fail_distribution: bool) -> OrchestrationContext {
         let mut ctx = OrchestrationContext {
+            role_rewrites: std::collections::BTreeMap::new(),
             assignments: vec![
                 NodeRoleAssignment {
                     alias: "exit-1".to_owned(),
@@ -341,6 +342,7 @@ mod tests {
     #[test]
     fn no_snapshot_fails() {
         let mut ctx = OrchestrationContext {
+            role_rewrites: std::collections::BTreeMap::new(),
             assignments: vec![],
             adapters: HashMap::new(),
             source_archive: None,
@@ -379,6 +381,7 @@ mod tests {
     /// empty-non-exit guard (the stage passes with zero distributions).
     fn no_non_exit_nodes_fails_closed() {
         let mut ctx = OrchestrationContext {
+            role_rewrites: std::collections::BTreeMap::new(),
             assignments: vec![NodeRoleAssignment {
                 alias: "exit-1".to_owned(),
                 role: NodeRole::Exit,

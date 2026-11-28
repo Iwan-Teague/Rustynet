@@ -211,6 +211,18 @@ impl LiveLanToggleValidationStage {
                     &blind_exit_params.alias,
                 ) {
                     Ok(previous_role) => {
+                        // Original-role record (katana-1287/1288): stages
+                        // that run AFTER this one resolve their aux/extra
+                        // slot through ctx.resolve_role_alias, which consults
+                        // this record — otherwise the promotion (correct for
+                        // this stage, xnet-186) hides the node from them and
+                        // the enrollment-replay control and the extended
+                        // soak skip as if the topology lacked the role. A
+                        // no-op reconcile (the snapshot already carried
+                        // blind_exit) registers nothing.
+                        if previous_role != PROMOTED_BLIND_EXIT_ROLE {
+                            ctx.record_role_rewrite(&blind_exit_params.alias, &previous_role);
+                        }
                         // Best-effort pointer line; the reconcile itself
                         // already succeeded.
                         let _ = append_stage_evidence_line(
@@ -1264,6 +1276,41 @@ mod tests {
         assert!(
             err_arm < passed,
             "a failed reconcile must fail the stage ({err_arm}) before Passed ({passed})"
+        );
+    }
+
+    /// katana-1287/1288 (C3): the promotion must be RECORDED as an
+    /// original-role rewrite so stages after this one still resolve the aux
+    /// slot (`ctx.resolve_role_alias`). A later edit that drops the record
+    /// (or records the no-op reconcile's `blind_exit` "previous" role,
+    /// shadowing nothing) would keep every other test green while the
+    /// enrollment-replay control and the extended soak silently skip again,
+    /// so pin the guarded call inside execute's Ok arm.
+    #[test]
+    fn execute_records_the_pre_promotion_role_for_later_stages() {
+        let source = crate::vm_lab::implementation_source_slice(include_str!(
+            "live_lan_toggle_validation.rs"
+        ))
+        .expect("live_lan_toggle_validation.rs implementation slice must parse");
+        let execute_start = source
+            .find("fn execute(&self, ctx: &mut OrchestrationContext) -> StageOutcome {")
+            .expect("execute() must exist");
+        let execute_body = &source[execute_start..];
+        let reconcile = execute_body
+            .find("reconcile_promoted_role_snapshot(\n                    &mut ctx.assignments")
+            .expect("the snapshot reconcile call must exist");
+        let record = execute_body[reconcile..]
+            .find("if previous_role != PROMOTED_BLIND_EXIT_ROLE {\n                            ctx.record_role_rewrite(&blind_exit_params.alias, &previous_role);\n                        }")
+            .map(|offset| reconcile + offset)
+            .expect(
+                "the guarded record_role_rewrite call must follow the reconcile in execute()",
+            );
+        let passed = execute_body
+            .find("StageOutcome::Passed")
+            .expect("the Passed arm must exist");
+        assert!(
+            record < passed,
+            "the original-role record ({record}) must precede Passed ({passed})"
         );
     }
 

@@ -60,12 +60,12 @@ Primary goal:
 ### 3.2 Mesh Networking
 - Node-to-node encrypted tunnels (WireGuard protocol model preferred).
 - Automatic peer discovery through control plane.
-- NAT traversal using UDP hole punching when possible.
-- Relay fallback when direct P2P cannot be established.
+- NAT traversal using UDP hole punching when possible. On Linux this is provided on the `linux-wireguard-userspace-shared` backend only (owner decision 2026-11-13, TODO L24): on the default `linux-wireguard` backend the tunnel's UDP socket belongs to the OS, the daemon cannot run STUN on it, and the node serves directly reachable peers only.
+- Relay fallback when direct P2P cannot be established. On Linux: `linux-wireguard-userspace-shared` backend only, for the same reason; a `linux-wireguard` node opens no relay session.
 - Keepalive and roaming support (IP changes, Wi-Fi to LTE transitions).
 - Traversal coordination must use signed, short-lived endpoint hints with anti-replay checks (nonce + freshness bounds) before endpoint mutation.
 - Direct and relay path selection must use one deterministic runtime controller (`direct`/`relay` states) with fail-closed outcomes; no parallel legacy/fallback path logic.
-- Relay transport is a first-class production capability for hard NAT cases and must forward ciphertext only.
+- Relay transport is a first-class production capability for hard NAT cases and must forward ciphertext only. A Linux node can use a relay as a client only on the `linux-wireguard-userspace-shared` backend (see the two Linux notes above).
 - Runtime must continuously probe relay-backed sessions and automatically fail back to direct when trusted direct connectivity becomes healthy.
 
 ### 3.3 Exit Nodes
@@ -143,7 +143,7 @@ Primary goal:
     - The blocker itself is UNVERIFIED and should be re-derived before being restated as fact. No armv7 target appears anywhere in `.github/` or `scripts/` (grep for `armv7` returns nothing), so no failing build has ever been recorded in-tree. Note also — this part is reasoned from rustc target data, NOT build-verified, so confirm it rather than quoting it — that `armv7-unknown-linux-gnueabihf` is documented with `max_atomic_width = 64` (LDREXD/STREXD), and `u128`/`i128` compile on 32-bit targets (lowered to compiler-rt calls), so neither item is self-evidently a hard blocker; and 9 of the 12 `rustynet-cli` `AtomicU64` files are `#[cfg(test)]` blocks or `src/bin/` lab harnesses that never ship to a relay node. Action: attempt a real armv7 cross-build and record the actual errors, rather than carrying an inherited assumption.
   - CI coverage and live-lab evidence required before either ARM target can be called supported.
 - Cross-platform role parity (completeness mandate, release-blocking):
-- Every node role and capability (client, admin, anchor, exit, blind_exit, relay, and the service-hosting nas/llm roles) must be operable AND live-lab-proven on Linux, macOS, AND Windows. Linux is the reference and is complete; macOS and Windows must graduate from compatibility-mode client to full per-role support — each role and its platform-native dataplane (kill-switch, NAT/egress, DNS fail-closed, route advertise, signed-state verify, anti-replay) proven live in the UTM lab. No OS may limit which role a node can take. Rustynet is not cross-platform complete until this holds for every role on macOS and Windows. Single source of truth + status matrix + acceptance criteria: `operations/active/CrossPlatformRoleParityPlan_2026-06-21.md`.
+- Every node role and capability (client, admin, anchor, exit, blind_exit, relay, and the service-hosting nas/llm roles) must be operable AND live-lab-proven on Linux, macOS, AND Windows. Linux is the reference and is complete, with one qualifier (owner decision 2026-11-13, TODO L24): NAT traversal and relay sessions are provided on the `linux-wireguard-userspace-shared` backend only, and the default `linux-wireguard` backend serves directly reachable peers only; macOS and Windows must graduate from compatibility-mode client to full per-role support — each role and its platform-native dataplane (kill-switch, NAT/egress, DNS fail-closed, route advertise, signed-state verify, anti-replay) proven live in the UTM lab. No OS may limit which role a node can take. Rustynet is not cross-platform complete until this holds for every role on macOS and Windows. Single source of truth + status matrix + acceptance criteria: `operations/active/CrossPlatformRoleParityPlan_2026-06-21.md`.
 - Setup/runtime host profiling:
 - The startup wizard and runtime bootstrap must detect host OS at launch and enforce a host profile (`linux`, `macos`, or unsupported).
 - Linux profile may provision dataplane/runtime artifacts and privileged integration.

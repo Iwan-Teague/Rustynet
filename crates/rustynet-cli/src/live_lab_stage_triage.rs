@@ -599,6 +599,9 @@ pub fn enforce_launch_gate(
 /// Returns how many stubs were newly written. Existing `stub_id`s are left
 /// alone — including their `patch`, so re-finalizing a run never erases an
 /// agent's recorded attempt.
+///
+/// "Failed" is the run verdict's meaning of the word: a stage whose row is
+/// `fail` or `not_proven` (see [`needs_triage_stub`]).
 pub fn append_stubs_for_failed_stages(
     ledger_path: &Path,
     rows: &[std::collections::BTreeMap<String, String>],
@@ -612,7 +615,9 @@ pub fn append_stubs_for_failed_stages(
     // stage -> accumulated stub, in first-seen order per stage name.
     let mut by_stage: BTreeMap<String, StageTriageRecord> = BTreeMap::new();
     for row in rows {
-        if get(row, "status") != "fail" {
+        // The run-matrix's own failure predicate: `fail` AND `not_proven`
+        // (see `needs_triage_stub`).
+        if !needs_triage_stub(get(row, "status").as_str()) {
             continue;
         }
         let run_id = get(row, "run_id");
@@ -656,6 +661,22 @@ pub fn append_stubs_for_failed_stages(
         }
     }
     Ok(written)
+}
+
+/// True when a stage row's status is one the run verdict counts as a failure,
+/// and therefore one a remedy can be demanded for: `fail`, and `not_proven`
+/// (a blocking non-pass: a missing witness, an unverified fault, a capability
+/// the stage declares and does not have).
+///
+/// This is the run-matrix's own predicate, not a second list. The stub writer
+/// and the prior-attempts reader used the literal `"fail"` instead. A
+/// `not_proven` stage then failed the run, the launch gate (which counts it as
+/// a failure) asked for a recorded remedy, and no remedy could be recorded:
+/// recording needs an unfilled stub `<run_id>::<stage>`, this module is the
+/// only writer of stubs, and it had skipped the row. The gate could not be
+/// satisfied by any tool (second review of the hard-problems series, HIGH-1).
+fn needs_triage_stub(status: &str) -> bool {
+    crate::live_lab_run_matrix::is_failure_status(status)
 }
 
 /// Every record for a stage, oldest first — the read path behind
@@ -704,7 +725,7 @@ pub fn render_prior_attempts_for_failed_stages(
     // exclude this run's own freshly-written stubs from "prior".
     let mut failed_stage_run: BTreeMap<String, String> = BTreeMap::new();
     for row in rows {
-        if get(row, "status") != "fail" {
+        if !needs_triage_stub(get(row, "status").as_str()) {
             continue;
         }
         let stage = get(row, "stage");
@@ -1518,6 +1539,134 @@ mod tests {
             "a filled record from this run is the current attempt, not prior history"
         );
 
+        let _ = fs::remove_file(&path);
+    }
+
+    // ── a `not_proven` stage is a failed stage for the ledger too ──
+    // Second review of the hard-problems series, HIGH-1: the stub writer
+    // skipped every row that was not literally `fail`, so a `not_proven`
+    // stage failed the run and could never be given a remedy.
+
+    #[test]
+    fn a_not_proven_stage_gets_a_triage_stub_like_a_failed_one() {
+        let path = temp_ledger("not_proven_stub");
+        let rows = vec![
+            node_row(
+                "cross_network_traversal_adversarial",
+                "not_proven",
+                "debian",
+            ),
+            node_row(
+                "cross_network_traversal_adversarial",
+                "not_proven",
+                "fedora",
+            ),
+            node_row("traffic_test_matrix", "pass", "debian"),
+        ];
+        let written = append_stubs_for_failed_stages(path.as_path(), &rows).expect("stub");
+        assert_eq!(written, 1, "one not_proven stage = one stub");
+        let loaded = load_ledger(path.as_path()).expect("load");
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].stage, "cross_network_traversal_adversarial");
+        assert_eq!(
+            loaded[0].stub_id,
+            stub_id(
+                "livelab-1784216363-17b11ab",
+                "cross_network_traversal_adversarial"
+            ),
+            "the stub id is the <run_id>::<stage> the remedy recorder looks for"
+        );
+        assert!(loaded[0].is_unfilled(), "a fresh stub awaits its remedy");
+        assert_eq!(loaded[0].os_family, vec!["debian", "fedora"]);
+        // And the remedy can now be recorded against it.
+        fill_patch(
+            path.as_path(),
+            &loaded[0].stub_id,
+            "kernel backend is opaque by design: rerun on the userspace backend",
+        )
+        .expect("a not_proven stage's stub accepts a remedy");
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn only_failure_statuses_open_a_stub() {
+        // The predicate is the run verdict's: fail and not_proven, in the
+        // spellings the run matrix normalises.
+        for status in ["fail", "failed", "error", "not_proven", " Not_Proven "] {
+            assert!(needs_triage_stub(status), "{status:?} is a failure");
+        }
+        for status in [
+            "pass",
+            "skipped",
+            "reused",
+            "blocked",
+            "omitted",
+            "",
+            "not proven",
+            "unknown",
+        ] {
+            assert!(!needs_triage_stub(status), "{status:?} is not a failure");
+        }
+        let path = temp_ledger("only_failures");
+        let rows = vec![
+            node_row("a", "pass", "debian"),
+            node_row("b", "skipped", "debian"),
+            node_row("c", "reused", "debian"),
+            node_row("d", "blocked", "debian"),
+        ];
+        assert_eq!(
+            append_stubs_for_failed_stages(path.as_path(), &rows).expect("none"),
+            0,
+            "no failure, no stub"
+        );
+        assert!(load_ledger(path.as_path()).expect("load").is_empty());
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_stage_that_failed_on_one_node_and_is_not_proven_on_another_is_one_stub() {
+        // `attributable_node_status` writes `not_proven` for a node the
+        // failure summary does not name; the stage still failed once.
+        let path = temp_ledger("mixed_fail_not_proven");
+        let rows = vec![
+            node_row("live_two_hop_validation", "fail", "debian"),
+            node_row("live_two_hop_validation", "not_proven", "rocky"),
+        ];
+        assert_eq!(
+            append_stubs_for_failed_stages(path.as_path(), &rows).expect("stub"),
+            1
+        );
+        let loaded = load_ledger(path.as_path()).expect("load");
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].os_family, vec!["debian", "rocky"]);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn prior_attempts_are_surfaced_for_a_not_proven_stage() {
+        let path = temp_ledger("prior_not_proven");
+        assert!(
+            append_stub(
+                path.as_path(),
+                &record(
+                    "prior-run",
+                    "s",
+                    Some("moved the run to the userspace backend")
+                ),
+            )
+            .expect("append prior")
+        );
+        let block = render_prior_attempts_for_failed_stages(
+            path.as_path(),
+            &[node_row("s", "not_proven", "debian")],
+        )
+        .expect("render ok")
+        .expect("a prior attempt on a not_proven stage must be surfaced");
+        assert!(block.contains("stage `s`"), "{block}");
+        assert!(
+            block.contains("moved the run to the userspace backend"),
+            "{block}"
+        );
         let _ = fs::remove_file(&path);
     }
 }

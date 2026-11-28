@@ -207,6 +207,7 @@ pub fn run(
         baseline::path_arg(&lab.artifact(MONITOR_LOG_FILE)),
     ];
 
+    let mut evidence_notes = Vec::new();
     let mut outcome = match execute(
         host,
         inputs,
@@ -214,12 +215,18 @@ pub fn run(
         options,
         &mut checks,
         &mut path_status_line,
+        &mut evidence_notes,
     ) {
         Ok(()) => ScenarioOutcome::passed(checks),
         Err(summary) => ScenarioOutcome::failed(checks, summary),
     };
     if let Some(line) = path_status_line {
         outcome = outcome.with_path_status_line(line);
+    }
+    // Review note M5: a best-effort capture that could not write its
+    // artifact must still reach the report, on the pass and the fail path.
+    for note in evidence_notes {
+        outcome = outcome.with_evidence_note(note);
     }
     outcome.source_artifacts = source_artifacts;
     outcome.log_artifacts = log_artifacts;
@@ -233,6 +240,7 @@ fn execute(
     options: FailbackRoamingOptions,
     checks: &mut Checks,
     path_status_line: &mut Option<String>,
+    evidence_notes: &mut Vec<String>,
 ) -> Result<(), String> {
     let client = &inputs.client;
     let exit = &inputs.exit;
@@ -316,6 +324,30 @@ fn execute(
     // operator's intent and the client fail-closes on the relayed bundle.
     // Re-issuing before `switch_unix` keeps the SLO measuring the transition,
     // not the issuance.
+    //
+    // katana-xnet-1280 follow-up: snapshot the ENTRY node's posture at the
+    // moment the relay->direct failback is about to begin — the state the
+    // stage log alone could not answer for. Best-effort by contract: the
+    // transport endpoint falls back to the node's underlay address when the
+    // transit alias cannot be read, and the capture itself never fails.
+    // Review note L4: the endpoint's PROVENANCE is part of the evidence —
+    // the transit alias is the authoritative source, the underlay address is
+    // the fallback, and a reader must be able to tell them apart.
+    let (entry_transport_endpoint, entry_transport_endpoint_source) =
+        match provisioning::relay_transport_endpoint(relay.runner) {
+            Ok(endpoint) => (endpoint, "transit_alias"),
+            Err(_) => (relay.address.clone(), "underlay_fallback"),
+        };
+    if let Some(note) = super::capture_entry_posture_evidence(
+        host,
+        lab,
+        relay,
+        &entry_transport_endpoint,
+        entry_transport_endpoint_source,
+        super::ENTRY_POSTURE_CAPTURE_FAILBACK_START,
+    ) {
+        evidence_notes.push(note);
+    }
     reissue_client_for_failback(inputs, relay)?;
 
     let phase = "switching client from relay exit to direct exit";
@@ -1801,6 +1833,296 @@ mod tests {
                 .iter()
                 .any(|c| c.contains("wg show rustynet0 endpoints")),
             "{client_cmds:?}"
+        );
+    }
+
+    // ── the failback snapshots the entry posture before the roam starts ──
+    //
+    // katana-xnet-1280 follow-up: the capture sits between "the relay
+    // baseline passed" and "the client roams", so the only honest pin drives
+    // a relay baseline that genuinely PASSES — the same provision + steady
+    // state surface the relay scenario exercises — and then asserts the
+    // failback_start evidence artifact exists and probed the transit alias.
+
+    fn wg_pub_stdout() -> String {
+        format!("{}=", "A".repeat(43))
+    }
+
+    fn spool_env_stdout() -> String {
+        format!(
+            "Environment={}={}",
+            crate::vm_lab::orchestrator::adapter::linux_relay_tokens::SPOOL_ENV_KEY,
+            crate::vm_lab::orchestrator::adapter::linux_relay_tokens::RELAY_TOKEN_SPOOL_DIR,
+        )
+    }
+
+    fn node_clock_stdout() -> String {
+        "2026-11-08 10:00:00+00:00".to_owned()
+    }
+
+    fn issued_token_listing() -> String {
+        "1794137386-00-00.relay-token\n\
+         1794137386-00-01.relay-token\n\
+         1794137386-01-00.relay-token\n\
+         1794137386-01-01.relay-token\n\
+         1794137386-02-00.relay-token\n\
+         1794137386-02-01.relay-token\n\
+         1794137386-03-00.relay-token\n\
+         1794137386-03-01.relay-token"
+            .to_owned()
+    }
+
+    /// `ip -o -4 addr show` on a relay guest whose transit alias is up: the
+    /// 198.18.10.4/15 benchmark address the transport endpoint must resolve
+    /// to (instead of the 192.168.122.99 underlay fallback).
+    fn addr_show_with_transit_alias() -> String {
+        [
+            "1: lo: <LOOPBACK,UP,LOWER_UP> mtu 65536 qdisc noqueue state UNKNOWN",
+            "    inet 127.0.0.1/8 scope host lo",
+            "2: ens3: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc pfifo_fast state UP",
+            "    inet 192.168.122.99/24 brd 192.168.122.255 scope global ens3",
+            "646: rustynet-vx0: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP",
+            "    inet 172.20.10.4/16 scope global rustynet-vx0",
+            "646: rustynet-vx0: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP",
+            "    inet 198.18.10.4/16 brd 198.18.255.255 scope global secondary rustynet-vx0",
+            "647: rustynet0: <POINTOPOINT,NOARP,UP,LOWER_UP> mtu 1420 qdisc noqueue state UNKNOWN",
+            "    inet 100.95.194.56/32 scope global rustynet0",
+        ]
+        .join("\n")
+    }
+
+    fn relay_pass_client_runner() -> MockLeafRunner {
+        MockLeafRunner {
+            stdout_by_match: vec![
+                (provisioning::WG_PUB_KEY_PATH.to_owned(), wg_pub_stdout()),
+                ("systemctl show".to_owned(), spool_env_stdout()),
+                ("date -u".to_owned(), node_clock_stdout()),
+                ("is-active".to_owned(), "active".to_owned()),
+                (
+                    "rustynet status".to_owned(),
+                    "exit_node=katana-relay-1 state=ExitActive".to_owned(),
+                ),
+                (
+                    "rustynet netcheck".to_owned(),
+                    "path_mode=relay_active path_live_proven=true relay_session_state=live \
+                     traversal_alarm_state=none dns_alarm_state=none traversal_error=none"
+                        .to_owned(),
+                ),
+                (
+                    "route get 1.1.1.1".to_owned(),
+                    "1.1.1.1 via 192.168.64.1 dev rustynet0 src 192.168.64.10".to_owned(),
+                ),
+            ],
+            ..MockLeafRunner::default()
+        }
+    }
+
+    fn relay_pass_exit_runner() -> MockLeafRunner {
+        MockLeafRunner {
+            stdout_by_match: vec![
+                (provisioning::WG_PUB_KEY_PATH.to_owned(), wg_pub_stdout()),
+                ("base64 -w 0".to_owned(), "QUFB".to_owned()),
+                ("systemctl show".to_owned(), spool_env_stdout()),
+                ("ls -1".to_owned(), issued_token_listing()),
+                ("date -u".to_owned(), node_clock_stdout()),
+                ("is-active".to_owned(), "active".to_owned()),
+                (
+                    "rustynet status".to_owned(),
+                    "exit_node=katana-exit-1 state=ExitActive serving_exit_node=true".to_owned(),
+                ),
+            ],
+            ..MockLeafRunner::default()
+        }
+    }
+
+    fn relay_pass_relay_runner() -> MockLeafRunner {
+        MockLeafRunner {
+            stdout_by_match: vec![
+                (provisioning::WG_PUB_KEY_PATH.to_owned(), wg_pub_stdout()),
+                ("addr show".to_owned(), addr_show_with_transit_alias()),
+                (
+                    format!("{}/traversal.pub", provisioning::CONFIG_DIR),
+                    "a".repeat(64),
+                ),
+                ("systemctl show".to_owned(), spool_env_stdout()),
+                ("date -u".to_owned(), node_clock_stdout()),
+                ("is-active".to_owned(), "active".to_owned()),
+                (
+                    "rustynet status".to_owned(),
+                    "exit_node=katana-exit-1 state=ExitActive serving_exit_node=true".to_owned(),
+                ),
+                (
+                    "wg show rustynet0 endpoints".to_owned(),
+                    "clientpubkey\t192.168.64.10:51820\nexitpubkey\t192.168.122.57:51820"
+                        .to_owned(),
+                ),
+            ],
+            ..MockLeafRunner::default()
+        }
+    }
+
+    fn relay_pass_inputs<'a>(
+        client: &'a MockLeafRunner,
+        exit: &'a MockLeafRunner,
+        relay: &'a MockLeafRunner,
+    ) -> ScenarioInputs<'a> {
+        use crate::vm_lab::orchestrator::stage::cross_network::substrate::NatProfileId;
+        ScenarioInputs {
+            client: ScenarioNode::new(client, "katana-client-1", "192.168.64.10"),
+            exit: ScenarioNode::new(exit, "katana-exit-1", "192.168.122.57"),
+            relay: Some(ScenarioNode::new(relay, "katana-relay-1", "192.168.122.99")),
+            probe: None,
+            nat_profile: NatProfileId::parse("baseline_lan").expect("known profile"),
+            impairment_profile: String::new(),
+        }
+    }
+
+    #[test]
+    fn the_failback_snapshots_the_entry_posture_before_the_roam_starts() {
+        use crate::vm_lab::orchestrator::stage::cross_network::scenario::host::CHECK_PASS;
+        use crate::vm_lab::orchestrator::stage::cross_network::scenario::host::recording::HostCall;
+        use crate::vm_lab::orchestrator::stage::cross_network::scenario::{
+            ENTRY_POSTURE_CAPTURE_FAILBACK_START, ENTRY_POSTURE_EVIDENCE_FILE_PREFIX,
+        };
+
+        let mut host = RecordingHost::default();
+        let lab = super::super::node_network_switch::test_support::lab(
+            "/tmp/rustynet-cn3-tests-failback-h1",
+        );
+        let client = relay_pass_client_runner();
+        let exit = relay_pass_exit_runner();
+        let relay = relay_pass_relay_runner();
+        let inputs = relay_pass_inputs(&client, &exit, &relay);
+        // The relay baseline's bypass validator must report PASS so the
+        // baseline passes and execute reaches the capture site.
+        host.report_checks.insert(
+            lab.artifact(super::super::relay_remote_exit::BYPASS_REPORT_FILE),
+            vec![CHECK_PASS.to_owned(); 4],
+        );
+
+        let outcome = run(&host, &inputs, &lab, FailbackRoamingOptions::default());
+        // The baseline passed; later roam steps may legitimately fail against
+        // the mocks. The pin is only that the capture happened.
+        let _ = outcome;
+
+        let captured = host.recorded().into_iter().find_map(|call| match call {
+            HostCall::WriteArtifact { path, contents }
+                if path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .map(|name| {
+                        name.starts_with(ENTRY_POSTURE_EVIDENCE_FILE_PREFIX)
+                            && name.contains(ENTRY_POSTURE_CAPTURE_FAILBACK_START)
+                    })
+                    .unwrap_or(false) =>
+            {
+                Some(contents)
+            }
+            _ => None,
+        });
+        let contents = captured.expect("the failback must snapshot the entry posture");
+        assert!(
+            contents.contains(&format!(
+                "capture_point={ENTRY_POSTURE_CAPTURE_FAILBACK_START}"
+            )),
+            "header must name the capture point:\n{contents}"
+        );
+        // Review note L4: the header must record WHERE the transport
+        // endpoint came from — here, the transit alias.
+        assert!(
+            contents.contains("relay_transport_endpoint_used=198.18.10.4:4500"),
+            "header must record the endpoint used:\n{contents}"
+        );
+        assert!(
+            contents.contains("relay_transport_endpoint_source=transit_alias"),
+            "header must record the endpoint source:\n{contents}"
+        );
+        // The capture resolved the transport endpoint from the relay guest's
+        // transit alias, so its route probe targeted 198.18.10.4 — not the
+        // 192.168.122.99 underlay fallback.
+        let relay_route_probe = relay
+            .recorded()
+            .iter()
+            .map(|call| call.join(" "))
+            .find(|call| call.contains("ip -4 route get 198.18.10.4"))
+            .expect("the capture must route-probe the transit alias endpoint");
+        assert!(
+            relay_route_probe.contains("route get 198.18.10.4"),
+            "{relay_route_probe}"
+        );
+    }
+
+    #[test]
+    fn the_failback_records_when_the_endpoint_fell_back_to_the_underlay() {
+        // Review note L4: when the transit alias cannot be read at failback
+        // time, the capture falls back to the underlay address — and must
+        // SAY so in the header, so a reader never mistakes the fallback for
+        // the authoritative transport endpoint.
+        use crate::vm_lab::orchestrator::stage::cross_network::scenario::host::CHECK_PASS;
+        use crate::vm_lab::orchestrator::stage::cross_network::scenario::host::recording::HostCall;
+        use crate::vm_lab::orchestrator::stage::cross_network::scenario::{
+            ENTRY_POSTURE_CAPTURE_FAILBACK_START, ENTRY_POSTURE_EVIDENCE_FILE_PREFIX,
+        };
+
+        let mut host = RecordingHost::default();
+        let lab = super::super::node_network_switch::test_support::lab(
+            "/tmp/rustynet-cn3-tests-failback-h1b",
+        );
+        let client = relay_pass_client_runner();
+        let exit = relay_pass_exit_runner();
+        let mut relay = relay_pass_relay_runner();
+        // First addr show (the relay baseline's endpoint resolution) sees
+        // the transit alias; every later one (the failback capture) does not.
+        relay.stdout_seq_by_match = vec![(
+            "addr show".to_owned(),
+            vec![
+                addr_show_with_transit_alias(),
+                "1: lo: <LOOPBACK,UP,LOWER_UP> mtu 65536 qdisc noqueue state UNKNOWN\n    inet 127.0.0.1/8 scope host lo\n2: ens3: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc pfifo_fast state UP\n    inet 192.168.122.99/24 brd 192.168.122.255 scope global ens3"
+                    .to_owned(),
+            ],
+        )];
+        let inputs = relay_pass_inputs(&client, &exit, &relay);
+        host.report_checks.insert(
+            lab.artifact(super::super::relay_remote_exit::BYPASS_REPORT_FILE),
+            vec![CHECK_PASS.to_owned(); 4],
+        );
+
+        let outcome = run(&host, &inputs, &lab, FailbackRoamingOptions::default());
+        let _ = outcome;
+
+        let captured = host.recorded().into_iter().find_map(|call| match call {
+            HostCall::WriteArtifact { path, contents }
+                if path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .map(|name| {
+                        name.starts_with(ENTRY_POSTURE_EVIDENCE_FILE_PREFIX)
+                            && name.contains(ENTRY_POSTURE_CAPTURE_FAILBACK_START)
+                    })
+                    .unwrap_or(false) =>
+            {
+                Some(contents)
+            }
+            _ => None,
+        });
+        let contents = captured.expect("the capture must still be written on the fallback path");
+        assert!(
+            contents.contains("relay_transport_endpoint_used=192.168.122.99"),
+            "the underlay fallback endpoint must be recorded:\n{contents}"
+        );
+        assert!(
+            contents.contains("relay_transport_endpoint_source=underlay_fallback"),
+            "the fallback must be named as the source:\n{contents}"
+        );
+        let relay_route_probe = relay
+            .recorded()
+            .iter()
+            .map(|call| call.join(" "))
+            .find(|call| call.contains("ip -4 route get 192.168.122.99"))
+            .expect("the capture must route-probe the underlay fallback");
+        assert!(
+            relay_route_probe.contains("route get 192.168.122.99"),
+            "{relay_route_probe}"
         );
     }
 }

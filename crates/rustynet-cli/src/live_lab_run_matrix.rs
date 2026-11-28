@@ -2727,7 +2727,12 @@ fn earlier_non_empty(a: &str, b: &str) -> String {
 ///
 /// Measured before widening: `not_proven` appears in 0 of 14,695 recorded stage
 /// rows, so no existing verdict changes.
-fn is_failure_status(status: &str) -> bool {
+///
+/// `pub(crate)`: the triage ledger's stub writer and its prior-attempts reader
+/// use this same predicate (`live_lab_stage_triage`). They used the literal
+/// `"fail"`, so a `not_proven` stage failed the run and got no triage stub,
+/// and a remedy the launch gate asks for could never be recorded against it.
+pub(crate) fn is_failure_status(status: &str) -> bool {
     matches!(normalize_status(status), "fail" | "not_proven")
 }
 
@@ -4724,13 +4729,31 @@ mod tests {
                 thread::spawn(move || {
                     let mut values = BTreeMap::new();
                     values.insert("run_id".to_string(), format!("row-{i:02}"));
-                    super::upsert_csv_row(
-                        csv.as_path(),
-                        schema.as_slice(),
-                        &values,
-                        super::LiveLabRunMatrixRowRole::Final,
-                    )
-                    .expect("append under lock");
+                    // The only wall-clock dependency of this test is the
+                    // producer's MAX_WAIT (10 s) lock-acquisition budget:
+                    // on a saturated box a writer can legitimately time out
+                    // acquiring the flock without any serialisation bug.
+                    // Retry ONLY that transient class (bounded), so the
+                    // row-level asserts below keep pinning the real
+                    // property (nothing lost, nothing interleaved) no
+                    // matter how loaded the machine is; any other error is
+                    // still fatal.
+                    let mut attempt = 0;
+                    loop {
+                        match super::upsert_csv_row(
+                            csv.as_path(),
+                            schema.as_slice(),
+                            &values,
+                            super::LiveLabRunMatrixRowRole::Final,
+                        ) {
+                            Ok(_) => break,
+                            Err(err) if err.contains("timed out") && attempt < 5 => {
+                                attempt += 1;
+                                std::thread::sleep(std::time::Duration::from_millis(50));
+                            }
+                            Err(err) => panic!("append under lock failed: {err}"),
+                        }
+                    }
                 })
             })
             .collect();

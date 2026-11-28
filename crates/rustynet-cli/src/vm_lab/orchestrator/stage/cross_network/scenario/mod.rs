@@ -224,11 +224,29 @@ pub struct ScenarioOutcome {
     /// child baseline's evidence is the path evidence; the old shell passed its
     /// direct baseline report this way. `path_status_line`, when set, wins.
     pub path_evidence_report: Option<String>,
+    /// The relay/entry node's own `rustynet status` line, verbatim, captured
+    /// in the scenario's steady state (katana-xnet-1280 follow-up). The shell
+    /// captured this on the entry but never wrote it into the report, so a
+    /// stage that passed while the entry was already FailClosed Permanent
+    /// left no trace of the posture that mattered. Recorded additively as the
+    /// report's `entry_status`; never gates any verdict.
+    pub entry_status_line: Option<String>,
+    /// Why the entry status line is absent (review note L2): set when the
+    /// scenario failed before the steady-state capture could record it, so
+    /// the report's `entry_status` block can say `captured: false` with the
+    /// reason instead of leaving the block's absence ambiguous. Additive
+    /// evidence; never gates a verdict.
+    pub entry_status_uncaptured_reason: Option<String>,
     /// Extra artifact paths the scenario produced, recorded as
     /// `--source-artifact`.
     pub source_artifacts: Vec<String>,
     /// Extra log paths, recorded as `--log-artifact`.
     pub log_artifacts: Vec<String>,
+    /// Best-effort capture notes (review note M5): a scenario records here
+    /// when an additive evidence artifact could not be written, so the gap
+    /// itself reaches the report instead of vanishing into a discarded
+    /// `Result`. Never gates a verdict.
+    pub evidence_notes: Vec<String>,
 }
 
 impl ScenarioOutcome {
@@ -240,8 +258,11 @@ impl ScenarioOutcome {
             checks,
             path_status_line: None,
             path_evidence_report: None,
+            entry_status_line: None,
+            entry_status_uncaptured_reason: None,
             source_artifacts: Vec::new(),
             log_artifacts: Vec::new(),
+            evidence_notes: Vec::new(),
         }
     }
 
@@ -254,8 +275,11 @@ impl ScenarioOutcome {
             checks,
             path_status_line: None,
             path_evidence_report: None,
+            entry_status_line: None,
+            entry_status_uncaptured_reason: None,
             source_artifacts: Vec::new(),
             log_artifacts: Vec::new(),
+            evidence_notes: Vec::new(),
         }
     }
 
@@ -264,8 +288,29 @@ impl ScenarioOutcome {
         self
     }
 
+    /// Record the entry node's verbatim status line (additive evidence; the
+    /// verdict is never consulted or changed).
+    pub fn with_entry_status_line(mut self, line: impl Into<String>) -> Self {
+        self.entry_status_line = Some(line.into());
+        self
+    }
+
     pub fn with_path_evidence_report(mut self, report: impl Into<String>) -> Self {
         self.path_evidence_report = Some(report.into());
+        self
+    }
+
+    /// Record why the entry status line could not be captured (additive
+    /// evidence only; the verdict is never consulted or changed).
+    pub fn with_entry_status_uncaptured_reason(mut self, reason: impl Into<String>) -> Self {
+        self.entry_status_uncaptured_reason = Some(reason.into());
+        self
+    }
+
+    /// Record a best-effort capture note (additive evidence only; the verdict
+    /// is never consulted or changed).
+    pub fn with_evidence_note(mut self, note: impl Into<String>) -> Self {
+        self.evidence_notes.push(note.into());
         self
     }
 
@@ -414,6 +459,865 @@ pub fn capture_root_allow_failure(
     argv: &[&str],
 ) -> Result<String, String> {
     Ok(root_output(runner, argv)?.stdout.trim().to_owned())
+}
+
+// ───────────── entry-posture evidence (katana-xnet-1280 follow-up) ─────────────
+
+/// Byte cap for the filtered journal excerpt in the entry-posture evidence.
+/// The artifact must stay a bounded, greppable snapshot — never a
+/// multi-megabyte journal dump; the full journal lives on the guest.
+pub(crate) const ENTRY_POSTURE_JOURNAL_MAX_BYTES: usize = 8 * 1024;
+
+/// Line cap handed to `journalctl --lines` so the read itself is bounded
+/// (review note L3): the byte cap below only bounds what we KEEP — without a
+/// read bound, a chatty guest could stream megabytes through the capture
+/// before the filter ever sees them.
+pub(crate) const ENTRY_POSTURE_JOURNAL_MAX_LINES: usize = 2000;
+
+/// Journal keywords an entry-posture excerpt keeps: the reconcile loop, the
+/// bypass-route bookkeeping and the kernel route decisions are exactly the
+/// surface a FailClosed entry diagnosis needs (katana-xnet-1280's `ip route
+/// get ... local 198.18.10.4` verdict lived in all three).
+pub(crate) const ENTRY_POSTURE_JOURNAL_KEYWORDS: [&str; 3] = ["reconcile", "bypass", "route"];
+
+/// Artifact basename prefix of the entry-posture evidence snapshots; each
+/// capture point appends its own suffix so the three snapshots never
+/// overwrite each other.
+pub(crate) const ENTRY_POSTURE_EVIDENCE_FILE_PREFIX: &str = "cross_network_entry_posture_evidence_";
+
+/// Capture-point suffixes of the entry-posture evidence snapshots: after the
+/// relay stage's traversal bundles are installed, after the relay stage's
+/// role enforcement, and at the moment the failback/roaming scenario begins
+/// its relay->direct transition.
+pub(crate) const ENTRY_POSTURE_CAPTURE_TRAVERSAL_INSTALLED: &str =
+    "relay_stage_traversal_installed";
+pub(crate) const ENTRY_POSTURE_CAPTURE_ENFORCED: &str = "relay_stage_enforced";
+pub(crate) const ENTRY_POSTURE_CAPTURE_FAILBACK_START: &str = "failback_start";
+
+/// Keep only the reconcile/bypass/route lines of a raw `journalctl` excerpt,
+/// byte-capped, with ASCII control bytes stripped. Pure, so the capture path
+/// can never paste an unbounded, escape-littered or off-topic log into the
+/// stage's evidence directory.
+pub(crate) fn filtered_entry_posture_journal(raw: &str, max_bytes: usize) -> String {
+    filtered_evidence_lines(raw, &ENTRY_POSTURE_JOURNAL_KEYWORDS, max_bytes)
+}
+
+/// Keep the lines of `raw` that contain any of `keywords`, control bytes
+/// stripped, up to `max_bytes`. The one filter every bounded evidence excerpt
+/// in this module goes through.
+pub(crate) fn filtered_evidence_lines(raw: &str, keywords: &[&str], max_bytes: usize) -> String {
+    let mut kept = String::new();
+    for line in raw.lines() {
+        // Strip control bytes BEFORE matching or keeping (review note L3):
+        // ANSI escapes and CR overwrites must not survive into evidence, and
+        // a keyword hidden behind an escape prefix must still be found. Tabs
+        // are kept — they are the journalctl/wg column separator.
+        let cleaned: String = line
+            .chars()
+            .filter(|c| !c.is_ascii_control() || *c == '\t')
+            .collect();
+        if !keywords.iter().any(|keyword| cleaned.contains(keyword)) {
+            continue;
+        }
+        if kept.len() + cleaned.len() + 1 > max_bytes {
+            kept.push_str("...excerpt truncated at the byte cap...\n");
+            return kept;
+        }
+        kept.push_str(&cleaned);
+        kept.push('\n');
+    }
+    kept
+}
+
+/// [`filtered_evidence_lines`] for a LOG: when the kept lines exceed
+/// `max_bytes` the OLDEST are dropped and the newest kept, with a marker line
+/// first. A log excerpt that keeps the head loses exactly the lines written
+/// just before the failure (katana-xnet-1470: the exit daemon's lines after
+/// its last restart were cut off by a head-keeping cap).
+pub(crate) fn filtered_evidence_tail(raw: &str, keywords: &[&str], max_bytes: usize) -> String {
+    const MARKER: &str = "...older lines dropped at the byte cap...\n";
+    let mut kept: Vec<String> = Vec::new();
+    for line in raw.lines() {
+        let cleaned: String = line
+            .chars()
+            .filter(|c| !c.is_ascii_control() || *c == '\t')
+            .collect();
+        if keywords.iter().any(|keyword| cleaned.contains(keyword)) {
+            kept.push(cleaned);
+        }
+    }
+    let total: usize = kept.iter().map(|line| line.len() + 1).sum();
+    if total <= max_bytes {
+        let mut out = String::with_capacity(total);
+        for line in &kept {
+            out.push_str(line);
+            out.push('\n');
+        }
+        return out;
+    }
+    let budget = max_bytes.saturating_sub(MARKER.len());
+    let mut used = 0usize;
+    let mut first_kept = kept.len();
+    for (index, line) in kept.iter().enumerate().rev() {
+        if used + line.len() + 1 > budget {
+            break;
+        }
+        used += line.len() + 1;
+        first_kept = index;
+    }
+    let mut out = String::with_capacity(used + MARKER.len());
+    out.push_str(MARKER);
+    for line in kept.iter().skip(first_kept) {
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
+}
+
+/// How many of the FIRST filtered lines a journal or log excerpt of the
+/// relay-session failure evidence keeps (see [`filtered_evidence_head_and_tail`]).
+pub(crate) const RELAY_SESSION_FAILURE_HEAD_LINES: usize = 60;
+
+/// [`filtered_evidence_tail`] that also keeps the START of the log: when the
+/// kept lines exceed `max_bytes`, the first `head_lines` of them (at most
+/// three quarters of the cap in bytes), then ONE marker line
+/// (`... N lines dropped between the first H and the newest ...`), then the
+/// newest lines that fit in the rest of the cap. When everything fits there is
+/// no marker and nothing is dropped. The output never exceeds `max_bytes`.
+///
+/// katana-xnet-1471: the client's relay/traversal journal was a wall of the
+/// same failure repeated, and the byte cap kept only the newest lines, so the
+/// first lines (the hellos and the first token use, which say WHY) were gone.
+/// `H` is the number of head lines actually kept: 60, or fewer when 60 lines
+/// would take more than three quarters of the cap (lines longer than about
+/// 150 bytes), so the newest lines always keep at least a quarter of it. Same
+/// filter as the tail variant: lines without a keyword are not kept, control
+/// bytes (but tabs) are stripped.
+pub(crate) fn filtered_evidence_head_and_tail(
+    raw: &str,
+    keywords: &[&str],
+    max_bytes: usize,
+    head_lines: usize,
+) -> String {
+    let mut kept: Vec<String> = Vec::new();
+    for line in raw.lines() {
+        let cleaned: String = line
+            .chars()
+            .filter(|c| !c.is_ascii_control() || *c == '\t')
+            .collect();
+        if keywords.iter().any(|keyword| cleaned.contains(keyword)) {
+            kept.push(cleaned);
+        }
+    }
+    let total: usize = kept.iter().map(|line| line.len() + 1).sum();
+    if total <= max_bytes {
+        let mut out = String::with_capacity(total);
+        for line in &kept {
+            out.push_str(line);
+            out.push('\n');
+        }
+        return out;
+    }
+    let marker = |dropped: usize, head: usize| {
+        format!("... {dropped} lines dropped between the first {head} and the newest ...\n")
+    };
+    // The head: the first lines, no more than `head_lines` and no more than
+    // three quarters of the cap (so the newest lines always get room).
+    let head_budget = max_bytes - max_bytes / 4;
+    let mut head_count = 0usize;
+    let mut head_bytes = 0usize;
+    for line in kept.iter().take(head_lines) {
+        if head_bytes + line.len() + 1 > head_budget {
+            break;
+        }
+        head_bytes += line.len() + 1;
+        head_count += 1;
+    }
+    // The tail gets what is left after the head and the longest marker this
+    // excerpt could need (every kept line dropped), so the total stays under
+    // the cap whatever the final count is.
+    let tail_budget = max_bytes.saturating_sub(head_bytes + marker(kept.len(), head_count).len());
+    let mut tail_bytes = 0usize;
+    let mut first_tail = kept.len();
+    for (index, line) in kept.iter().enumerate().skip(head_count).rev() {
+        if tail_bytes + line.len() + 1 > tail_budget {
+            break;
+        }
+        tail_bytes += line.len() + 1;
+        first_tail = index;
+    }
+    let dropped = first_tail - head_count;
+    let mut out = String::with_capacity(max_bytes);
+    for line in kept.iter().take(head_count) {
+        out.push_str(line);
+        out.push('\n');
+    }
+    out.push_str(&marker(dropped, head_count));
+    for line in kept.iter().skip(first_tail) {
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
+}
+
+/// Capture the ENTRY node's posture into a stage artifact — WITHOUT ever
+/// failing or changing the scenario's verdict.
+///
+/// katana-xnet-1280 went FailClosed Permanent on the entry node while the
+/// relay stage itself reported PASS: the stage log alone could not answer
+/// "what did the entry actually believe at that moment". This snapshot,
+/// taken at named capture points, records: the daemon's own `status` line,
+/// the sha256 of the installed assignment/traversal bundles, the
+/// relay-candidate lines of the installed traversal wire, the kernel's route
+/// decision towards the relay transport address, and a bounded
+/// reconcile/bypass/route journal excerpt. Read-only and argv-only
+/// throughout; every probe tolerates failure (`unavailable: …` in the
+/// artifact) and even the artifact write itself is best-effort.
+pub(crate) fn capture_entry_posture_evidence(
+    host: &dyn host::ScenarioHost,
+    lab: &provisioning::LabContext,
+    entry: &ScenarioNode<'_>,
+    relay_transport_endpoint: &str,
+    relay_transport_endpoint_source: &str,
+    capture_point: &str,
+) -> Option<String> {
+    let mut text = String::new();
+    text.push_str(&format!("capture_point={capture_point}\n"));
+    // Review note L4: WHERE the transport endpoint came from is itself
+    // evidence — the failback snapshot falls back to the underlay address
+    // when the transit alias cannot be read, and a reader must be able to
+    // tell the two apart without decoding the route section.
+    text.push_str(&format!(
+        "relay_transport_endpoint_used={relay_transport_endpoint}\n"
+    ));
+    text.push_str(&format!(
+        "relay_transport_endpoint_source={relay_transport_endpoint_source}\n"
+    ));
+    text.push_str(&format!("node_id={}\n\n", entry.node_id));
+    let mut section = |name: &str, outcome: Result<String, String>| {
+        text.push_str(&format!("## {name}\n"));
+        match outcome {
+            Ok(output) if output.is_empty() => text.push_str("(no output)\n"),
+            Ok(output) => {
+                text.push_str(&output);
+                text.push('\n');
+            }
+            Err(err) => text.push_str(&format!("unavailable: {err}\n")),
+        }
+    };
+
+    section(
+        "status",
+        rustynet_capture_allow_failure(entry.runner, &["status"]),
+    );
+    section(
+        "bundle_hashes",
+        capture_root_allow_failure(
+            entry.runner,
+            &[
+                "sha256sum",
+                provisioning::TRAVERSAL_BUNDLE_PATH,
+                provisioning::ASSIGNMENT_BUNDLE_PATH,
+            ],
+        ),
+    );
+    section(
+        "relay_candidate_lines_in_installed_traversal",
+        capture_root_allow_failure(
+            entry.runner,
+            &["grep", "relay", provisioning::TRAVERSAL_BUNDLE_PATH],
+        ),
+    );
+    // The host part of `ip:port`; a spec without the port separator is used
+    // verbatim rather than guessed at.
+    let route_target = relay_transport_endpoint
+        .split_once(':')
+        .map(|(host, _port)| host)
+        .unwrap_or(relay_transport_endpoint);
+    section(
+        "route_get_towards_relay_transport",
+        capture_root_allow_failure(entry.runner, &["ip", "-4", "route", "get", route_target]),
+    );
+    // Bound the READ itself, not just the kept excerpt (review note L3):
+    // `journalctl --lines` keeps a chatty guest from streaming megabytes
+    // through the capture before the filter ever sees them.
+    let journal_line_bound = ENTRY_POSTURE_JOURNAL_MAX_LINES.to_string();
+    let raw_journal = capture_root_allow_failure(
+        entry.runner,
+        &[
+            "journalctl",
+            "-u",
+            "rustynetd",
+            "--since",
+            "10 minutes ago",
+            "--lines",
+            journal_line_bound.as_str(),
+            "--no-pager",
+        ],
+    );
+    section(
+        "journal_recent_reconcile_bypass_route",
+        raw_journal
+            .map(|raw| filtered_entry_posture_journal(&raw, ENTRY_POSTURE_JOURNAL_MAX_BYTES)),
+    );
+
+    let artifact_path = lab.artifact(&format!(
+        "{ENTRY_POSTURE_EVIDENCE_FILE_PREFIX}{capture_point}.txt"
+    ));
+    // Best-effort by contract: a failed write must never fail the scenario,
+    // but it must not vanish either — the caller records the returned note as
+    // additive report evidence so the gap itself is visible in the run's
+    // artifacts (review note M5: the old `let _ =` swallowed it silently).
+    match host.write_artifact(&artifact_path, &text) {
+        Ok(()) => None,
+        Err(err) => Some(format!(
+            "entry-posture evidence write failed at {capture_point}: {err}"
+        )),
+    }
+}
+
+/// Artifact name of the relay-session failure evidence.
+pub(crate) const RELAY_SESSION_FAILURE_EVIDENCE_FILE: &str =
+    "cross_network_relay_session_failure_evidence.txt";
+/// Lines kept from a daemon or relay log in that evidence.
+pub(crate) const RELAY_SESSION_FAILURE_KEYWORDS: [&str; 6] =
+    ["relay", "Relay", "traversal", "restricted", "fail", "error"];
+/// Seconds each read-only probe of that evidence may run on a guest.
+pub(crate) const RELAY_SESSION_FAILURE_PROBE_TIMEOUT_SECS: &str = "20";
+/// Unfiltered journal lines kept per spool holder in that evidence.
+pub(crate) const RELAY_SESSION_FAILURE_JOURNAL_TAIL_LINES: &str = "120";
+/// Byte cap of the relay host's complete ruleset in that evidence.
+pub(crate) const RELAY_SESSION_FAILURE_RULESET_MAX_BYTES: usize = 48 * 1024;
+/// Seconds and packets of the passive header-only packet view per node.
+pub(crate) const RELAY_SESSION_FAILURE_PCAP_SECS: &str = "8";
+pub(crate) const RELAY_SESSION_FAILURE_PCAP_PACKETS: &str = "40";
+/// The routing table the daemon's full-tunnel policy rule looks up (`ip rule
+/// ... lookup 51820`) on a node that has an exit assigned; the relay host is
+/// such a node in the relay stages (it is the client of the final exit).
+pub(crate) const RELAY_SESSION_FAILURE_ROUTE_TABLE: &str = "51820";
+/// Byte cap per excerpt in that evidence.
+pub(crate) const RELAY_SESSION_FAILURE_EXCERPT_MAX_BYTES: usize = 12 * 1024;
+/// The daemon's own log file (the reason `collect_daemon_failure_reason`
+/// reads on the adapter side).
+const DAEMON_LOG_PATH: &str = "/var/lib/rustynet/logs/rustynetd.log";
+
+/// The relay control port of a transport endpoint (`<ip>:<port>`), the
+/// RELAY_SERVICE_BIND_PORT default when the endpoint carries none.
+pub(crate) fn relay_endpoint_port(relay_transport_endpoint: &str) -> &str {
+    relay_transport_endpoint
+        .rsplit_once(':')
+        .map_or("4500", |(_host, port)| port)
+}
+
+/// Where the hello-time packet view is written on each node (see
+/// [`start_relay_hello_view`]); node cleanup removes it.
+pub(crate) const RELAY_HELLO_VIEW_FILE: &str =
+    crate::vm_lab::orchestrator::adapter::linux_relay_tokens::RELAY_HELLO_VIEW_FILE;
+/// Seconds the hello-time packet view runs at most (`timeout`).
+pub(crate) const RELAY_HELLO_VIEW_SECS: &str = "150";
+/// Packets after which the hello-time packet view ends by itself (`-c`).
+pub(crate) const RELAY_HELLO_VIEW_PACKETS: &str = "600";
+/// Lines of the hello-time packet view the failure evidence reads (it then
+/// keeps the newest 12 KiB of them).
+pub(crate) const RELAY_HELLO_VIEW_READ_LINES: &str = "600";
+/// The fixed script [`start_relay_hello_view`] runs. `$0` is the script name;
+/// `$1` the file, `$2` the relay port, `$3` the seconds, `$4` the packet count,
+/// all argv, never interpolated. `umask 077` makes the file root-only; `rm -f`
+/// then `set -C` (noclobber, an exclusive create) means a symlink planted at
+/// that path is replaced, never followed. Without tcpdump the file says so (the
+/// failure evidence then reads that). The capture is the same passive,
+/// header-only one as the failure evidence's own packet view (`-s 42` keeps no
+/// payload byte, `-p` no promiscuous mode, no `-w`, no `-X`), detached
+/// (`nohup`, every descriptor redirected) so the ssh call returns at once, and
+/// bounded in time (`timeout`) and in packets (`-c`).
+pub(crate) const RELAY_HELLO_VIEW_START_SCRIPT: &str = "umask 077; set -C; rm -f -- \"$1\"; if ! command -v tcpdump >/dev/null 2>&1; then echo \"tcpdump is not installed on this node\" > \"$1\"; exit 0; fi; nohup timeout \"$3\" tcpdump -i any -p -nn -q -l -s 42 -c \"$4\" udp port \"$2\" > \"$1\" 2>&1 < /dev/null &";
+/// The fixed script the failure evidence reads that file with: `$1` the file,
+/// `$2` the line count. A file that is not there says so in words (the start
+/// step did not run or failed), which an empty read would not.
+pub(crate) const RELAY_HELLO_VIEW_READ_SCRIPT: &str = "if [ -f \"$1\" ]; then tail -n \"$2\" -- \"$1\"; else echo \"hello-time packet file not present (the start step did not run or failed)\"; fi";
+
+/// Start the bounded, passive, header-only packet view of the relay control
+/// port on one node, in the background, writing [`RELAY_HELLO_VIEW_FILE`].
+///
+/// katana-xnet-1471: the relay hellos happen in the seconds after the enforce
+/// step restarts the daemons, long before any failure evidence is read, and
+/// the later passive packet views saw nothing. This is started BEFORE the
+/// enforce step so the hellos fall inside it; the failure evidence reads the
+/// file. Best-effort by contract: the caller turns an `Err` into a report note
+/// and goes on, it never fails the stage. One ssh call, which returns at once
+/// (the capture is detached); it changes no rule and no route.
+pub(crate) fn start_relay_hello_view(
+    runner: &dyn NetLeafRunner,
+    relay_port: &str,
+) -> Result<(), String> {
+    let started = run_root_allow_failure(
+        runner,
+        &[
+            "sh",
+            "-c",
+            RELAY_HELLO_VIEW_START_SCRIPT,
+            "sh",
+            RELAY_HELLO_VIEW_FILE,
+            relay_port,
+            RELAY_HELLO_VIEW_SECS,
+            RELAY_HELLO_VIEW_PACKETS,
+        ],
+    )?;
+    if started {
+        Ok(())
+    } else {
+        Err("the start command exited with a failure status".to_owned())
+    }
+}
+
+/// Capture WHY a relay stage failed, before the direct baseline is restored
+/// and the daemons are restarted over the evidence. Never fails and never
+/// changes a verdict; read-only and argv-only on every node.
+///
+/// katana-xnet-1463: the exit and the client went fail-closed with "relay
+/// session establishment failed ... no matching preissued relay session
+/// token available". That is the LAST error: the daemon takes a one-use token
+/// from the spool before each hello round trip, so the attempts that failed
+/// for the real reason had already emptied the spool, and the status line
+/// keeps only the most recent error. The stage captured no daemon log and no
+/// relay-service log, so the real reason could not be read. This writes, for
+/// the two spool holders: status, the relay/traversal lines of the daemon
+/// journal and of the daemon's own log, and the spool listing (names only,
+/// never token contents); for the relay node: the relay service's journal,
+/// its UDP listeners, and the lines of the nft ruleset that decide the relay
+/// port.
+///
+/// katana-xnet-1470 additions: log excerpts keep the NEWEST lines under the
+/// byte cap; per holder the unfiltered journal tail, the unit state, the UDP
+/// listeners and a passive header-only packet view of the relay port; for the
+/// relay host its complete ruleset, the conntrack entries of the relay port
+/// and the same packet view. NOT observable without changing a ruleset, and
+/// therefore not captured: a packet dropped INSIDE a netfilter output hook
+/// (it never reaches an interface); the conntrack entry and the absence of
+/// the answer in the relay host's own packet view are the indirect evidence.
+/// The packet view is passive and sequential (holders first, relay last): it
+/// shows only what the nodes happen to send in those seconds.
+///
+/// katana-xnet-1470 diagnosis follow-up: the policy routing of the nodes. On
+/// the exit and the client `ip rule show`; on the relay host `ip rule show`
+/// and the IPv4 routes of table 51820. A node that holds an exit assignment
+/// sends everything that has no bypass route into the tunnel (rule 10000, then
+/// table 51820), and the relay host is such a node. Whether the relay's answer
+/// to a hello left the host on the transit device or went into the tunnel
+/// depends on exactly these rules and routes, and the earlier capture showed
+/// neither. The rules and the table read together answer it indirectly.
+///
+/// katana-xnet-1471 follow-up: the kernel's own answer, asked directly. On the
+/// two spool holders `ip -4 route get <relay control address> ipproto udp
+/// sport 51820 dport <relay port>` (which device a hello to the relay would
+/// leave on) and on the relay host `ip -4 route get <exit transit alias> from
+/// <relay control address> ipproto udp sport <relay port> dport 51820` (which
+/// device the relay's answer to the exit would leave on). The exit's transit
+/// alias (198.18.A.B) is not in the scenario inputs (a scenario node only
+/// knows its management address), so it is READ from the exit's own `ip -o -4
+/// addr show` through the helper that reads the relay's alias; when the exit
+/// does not hold exactly one such address the section says so and no `route
+/// get` runs: an address is never guessed. A failed lookup carries the kernel's
+/// message, because `RTNETLINK answers: Network is unreachable` is an answer
+/// and an empty section would hide it.
+///
+/// katana-xnet-1471 follow-up: the hellos themselves. The relay stage starts a
+/// bounded, passive, header-only packet view on each node before its enforce
+/// step ([`start_relay_hello_view`]); here each node's section
+/// `<label> hello-time packets on the relay control port (headers only)` reads
+/// its newest lines, so the hellos that happened seconds after the daemons
+/// restarted are in the evidence, with the interface and direction of every
+/// packet. Where the view was not started the section says so.
+///
+/// katana-xnet-1471 follow-up: the journal and log excerpts (the daemon's
+/// relay/traversal journal lines, the daemon's own log lines, the relay
+/// service's journal) keep the first 60 lines, a marker with the number of
+/// lines dropped, and the newest lines that fit in the rest of the cap
+/// ([`filtered_evidence_head_and_tail`]); the unfiltered last-lines journal and
+/// every other section keep the newest lines only, as before.
+pub(crate) fn capture_relay_session_failure_evidence(
+    host: &dyn host::ScenarioHost,
+    lab: &provisioning::LabContext,
+    spool_holders: &[(&str, &ScenarioNode<'_>)],
+    relay: &ScenarioNode<'_>,
+    exit: &ScenarioNode<'_>,
+    relay_transport_endpoint: &str,
+) -> Option<String> {
+    let journal_line_bound = ENTRY_POSTURE_JOURNAL_MAX_LINES.to_string();
+    // Every probe runs under `timeout`: this capture sits between a failed
+    // relay bootstrap and the baseline restore, and a guest command that
+    // hangs must not hold the restore back (review finding, round 1 LOW-6).
+    let bounded = |runner: &dyn NetLeafRunner, argv: &[&str]| {
+        let mut bounded_argv: Vec<&str> = vec!["timeout", RELAY_SESSION_FAILURE_PROBE_TIMEOUT_SECS];
+        bounded_argv.extend_from_slice(argv);
+        capture_root_allow_failure(runner, &bounded_argv)
+    };
+    let relay_port = relay_endpoint_port(relay_transport_endpoint);
+    // The relay's control address: the left half of the same endpoint.
+    let relay_ip = relay_transport_endpoint
+        .rsplit_once(':')
+        .map_or(relay_transport_endpoint, |(host, _port)| host);
+    let wireguard_port = WIREGUARD_PORT.to_string();
+    // A `route get` probe: as `bounded`, but a lookup the kernel refuses
+    // (`RTNETLINK answers: ...`, exit status 2) is reported WITH its message
+    // instead of as an empty output, because the refusal is the answer.
+    let route_get = |runner: &dyn NetLeafRunner, argv: &[&str]| -> Result<String, String> {
+        let mut bounded_argv: Vec<&str> = vec!["timeout", RELAY_SESSION_FAILURE_PROBE_TIMEOUT_SECS];
+        bounded_argv.extend_from_slice(argv);
+        let output = root_output(runner, &bounded_argv)?;
+        if output.success {
+            Ok(output.stdout.trim().to_owned())
+        } else {
+            Ok(format!(
+                "route lookup failed: {}",
+                remote_failure_detail(&output)
+            ))
+        }
+    };
+    // Passive packet view of the relay control port: headers only (snap
+    // length 42 = Ethernet + IPv4 + UDP headers, so not one payload byte, and
+    // a session token is payload), no promiscuous mode, at most
+    // RELAY_SESSION_FAILURE_PCAP_PACKETS packets, ended by `timeout`. `-i any`
+    // prints the interface and the direction of every packet, which is what
+    // tells an answer that left the relay host from one that reached the exit.
+    // tcpdump is on the Linux lab guests (the exit-DNS stage runs it); where
+    // it is missing the section reads "unavailable" and nothing else changes.
+    let packet_view = |runner: &dyn NetLeafRunner| {
+        capture_root_allow_failure(
+            runner,
+            &[
+                "timeout",
+                RELAY_SESSION_FAILURE_PCAP_SECS,
+                "tcpdump",
+                "-i",
+                "any",
+                "-p",
+                "-nn",
+                "-q",
+                "-l",
+                "-s",
+                "42",
+                "-c",
+                RELAY_SESSION_FAILURE_PCAP_PACKETS,
+                "udp",
+                "port",
+                relay_port,
+            ],
+        )
+        .map(|raw| filtered_evidence_tail(&raw, &[""], RELAY_SESSION_FAILURE_EXCERPT_MAX_BYTES))
+    };
+    let socket_assignment = format!("RUSTYNET_DAEMON_SOCKET={DAEMON_SOCKET}");
+    let status_argv = [
+        "env",
+        socket_assignment.as_str(),
+        REMOTE_RUSTYNET_BIN,
+        "status",
+    ];
+    let mut text = String::new();
+    text.push_str(&format!(
+        "relay_transport_endpoint={relay_transport_endpoint}\n\n"
+    ));
+    let mut section = |name: String, outcome: Result<String, String>| {
+        text.push_str(&format!("## {name}\n"));
+        match outcome {
+            Ok(output) if output.is_empty() => text.push_str("(no output)\n"),
+            Ok(output) => {
+                text.push_str(&output);
+                text.push('\n');
+            }
+            Err(err) => text.push_str(&format!("unavailable: {err}\n")),
+        }
+    };
+    // The keyword excerpts of a journal or a log keep the FIRST lines too (see
+    // `filtered_evidence_head_and_tail`): the hellos are at the start.
+    let excerpt = |raw: Result<String, String>| {
+        raw.map(|raw| {
+            filtered_evidence_head_and_tail(
+                &raw,
+                &RELAY_SESSION_FAILURE_KEYWORDS,
+                RELAY_SESSION_FAILURE_EXCERPT_MAX_BYTES,
+                RELAY_SESSION_FAILURE_HEAD_LINES,
+            )
+        })
+    };
+    // A short read-only probe output kept to the excerpt byte cap, control
+    // characters removed (the newest lines win if it is over the cap).
+    let capped = |raw: Result<String, String>| {
+        raw.map(|raw| filtered_evidence_tail(&raw, &[""], RELAY_SESSION_FAILURE_EXCERPT_MAX_BYTES))
+    };
+    // What the hello-time packet view (started before the enforce step) saw:
+    // the newest lines of its file, control characters removed. A file that is
+    // not there says so (see RELAY_HELLO_VIEW_READ_SCRIPT).
+    let hello_view = |runner: &dyn NetLeafRunner| {
+        capped(bounded(
+            runner,
+            &[
+                "sh",
+                "-c",
+                RELAY_HELLO_VIEW_READ_SCRIPT,
+                "sh",
+                RELAY_HELLO_VIEW_FILE,
+                RELAY_HELLO_VIEW_READ_LINES,
+            ],
+        ))
+    };
+    for (label, node) in spool_holders {
+        section(
+            format!("{label} ({}) status", node.node_id),
+            bounded(node.runner, &status_argv),
+        );
+        section(
+            format!("{label} daemon journal (relay/traversal lines)"),
+            excerpt(bounded(
+                node.runner,
+                &[
+                    "journalctl",
+                    "-u",
+                    "rustynetd",
+                    "--since",
+                    "10 minutes ago",
+                    "--lines",
+                    journal_line_bound.as_str(),
+                    "--no-pager",
+                ],
+            )),
+        );
+        section(
+            format!("{label} daemon log (relay/traversal lines)"),
+            excerpt(bounded(
+                node.runner,
+                &["tail", "-n", "400", DAEMON_LOG_PATH],
+            )),
+        );
+        // The last lines of the daemon's journal, UNFILTERED: what the daemon
+        // did after its most recent start, whatever the wording
+        // (katana-xnet-1470: the keyword excerpt had nothing after the
+        // restart, and the daemon never opened its socket).
+        section(
+            format!(
+                "{label} daemon journal (last {RELAY_SESSION_FAILURE_JOURNAL_TAIL_LINES} lines, unfiltered)"
+            ),
+            bounded(
+                node.runner,
+                &[
+                    "journalctl",
+                    "-u",
+                    "rustynetd",
+                    "--lines",
+                    RELAY_SESSION_FAILURE_JOURNAL_TAIL_LINES,
+                    "--no-pager",
+                ],
+            )
+            .map(|raw| {
+                filtered_evidence_tail(&raw, &[""], RELAY_SESSION_FAILURE_EXCERPT_MAX_BYTES)
+            }),
+        );
+        section(
+            format!("{label} UDP listeners"),
+            bounded(node.runner, &["ss", "-H", "-ulnp"]),
+        );
+        // Is the daemon running, exited or restarting, and with what result:
+        // a daemon without a socket is one of those three.
+        section(
+            format!("{label} daemon unit state"),
+            bounded(
+                node.runner,
+                &[
+                    "systemctl",
+                    "show",
+                    "rustynetd.service",
+                    "-p",
+                    "ActiveState,SubState,Result,ExecMainCode,ExecMainStatus,NRestarts,ExecMainStartTimestamp",
+                ],
+            ),
+        );
+        // The node's policy rules, read BEFORE the slow passive packet view so
+        // they are the state closest to the failure. Read-only.
+        section(
+            format!("{label} ip rules (policy routing)"),
+            capped(bounded(node.runner, &["ip", "rule", "show"])),
+        );
+        // Which device a hello to the relay leaves on, asked of the kernel
+        // with the daemon's own source port (katana-xnet-1471, hypothesis
+        // H1). Read-only, and before the slow passive packet view.
+        section(
+            format!("{label} route to the relay control address"),
+            capped(route_get(
+                node.runner,
+                &[
+                    "ip",
+                    "-4",
+                    "route",
+                    "get",
+                    relay_ip,
+                    "ipproto",
+                    "udp",
+                    "sport",
+                    wireguard_port.as_str(),
+                    "dport",
+                    relay_port,
+                ],
+            )),
+        );
+        section(
+            format!("{label} hello-time packets on the relay control port (headers only)"),
+            hello_view(node.runner),
+        );
+        section(
+            format!("{label} packets on the relay control port (headers only, passive)"),
+            packet_view(node.runner),
+        );
+        section(
+            format!("{label} relay token spool (names only)"),
+            bounded(
+                node.runner,
+                &[
+                    "ls",
+                    "-1",
+                    "--",
+                    crate::vm_lab::orchestrator::adapter::linux_relay_tokens::RELAY_TOKEN_SPOOL_DIR,
+                ],
+            ),
+        );
+    }
+    section(
+        format!("relay ({}) status", relay.node_id),
+        bounded(relay.runner, &status_argv),
+    );
+    section(
+        "relay service journal".to_owned(),
+        bounded(
+            relay.runner,
+            &[
+                "journalctl",
+                "-u",
+                "rustynet-relay",
+                "--since",
+                "10 minutes ago",
+                "--lines",
+                "200",
+                "--no-pager",
+            ],
+        )
+        .map(|raw| {
+            filtered_evidence_head_and_tail(
+                &raw,
+                &[""],
+                RELAY_SESSION_FAILURE_EXCERPT_MAX_BYTES,
+                RELAY_SESSION_FAILURE_HEAD_LINES,
+            )
+        }),
+    );
+    section(
+        "relay UDP listeners".to_owned(),
+        bounded(relay.runner, &["ss", "-H", "-ulnp"]),
+    );
+    section(
+        "relay nft ruleset (policy, drop and relay-port lines)".to_owned(),
+        bounded(relay.runner, &["nft", "list", "ruleset"]).map(|raw| {
+            filtered_evidence_lines(
+                &raw,
+                &["policy", "drop", "chain ", "table ", relay_port],
+                RELAY_SESSION_FAILURE_EXCERPT_MAX_BYTES,
+            )
+        }),
+    );
+    // The relay host's WHOLE ruleset with counters: the filtered excerpt above
+    // shows the policies and drops but hides the accept rules, and whether the
+    // relay's answer to a hello may leave the host is decided by those
+    // (katana-xnet-1470: challenges were issued to a node that never got them).
+    section(
+        "relay nft ruleset (complete, head kept at the byte cap)".to_owned(),
+        bounded(relay.runner, &["nft", "list", "ruleset"]).map(|raw| {
+            filtered_evidence_lines(&raw, &[""], RELAY_SESSION_FAILURE_RULESET_MAX_BYTES)
+        }),
+    );
+    section(
+        "relay conntrack entries for the relay port".to_owned(),
+        bounded(
+            relay.runner,
+            &[
+                "conntrack",
+                "-L",
+                "-p",
+                "udp",
+                "--orig-port-dst",
+                relay_port,
+            ],
+        ),
+    );
+    // Where the relay host sends a packet that has no bypass route: rule 10000
+    // sends it into table 51820 whose default route is the tunnel, so the
+    // relay's answer to the exit's hello would enter the tunnel instead of
+    // leaving on the transit device (katana-xnet-1470 diagnosis, hypothesis
+    // H1). Read-only, and before the slow passive packet view.
+    section(
+        "relay ip rules (policy routing)".to_owned(),
+        capped(bounded(relay.runner, &["ip", "rule", "show"])),
+    );
+    section(
+        format!("relay routing table {RELAY_SESSION_FAILURE_ROUTE_TABLE} (IPv4)"),
+        capped(bounded(
+            relay.runner,
+            &[
+                "ip",
+                "-4",
+                "route",
+                "show",
+                "table",
+                RELAY_SESSION_FAILURE_ROUTE_TABLE,
+            ],
+        )),
+    );
+    // Which device the relay's answer to the exit's hello leaves on. The exit's
+    // transit alias is read live from the exit (see the doc comment); never
+    // guessed, never parsed from a log line.
+    let exit_alias = bounded(exit.runner, &["ip", "-o", "-4", "addr", "show"])
+        .and_then(|addresses| provisioning::unique_ipv4_in_benchmark_prefix(&addresses));
+    match exit_alias {
+        Ok(alias) => section(
+            "relay route to the exit transit alias".to_owned(),
+            capped(route_get(
+                relay.runner,
+                &[
+                    "ip",
+                    "-4",
+                    "route",
+                    "get",
+                    alias.as_str(),
+                    "from",
+                    relay_ip,
+                    "ipproto",
+                    "udp",
+                    "sport",
+                    relay_port,
+                    "dport",
+                    wireguard_port.as_str(),
+                ],
+            )),
+        ),
+        // The helper words its reason for the relay guest it was written for;
+        // the address read here is the exit's.
+        Err(reason) => section(
+            "relay route to the exit transit alias".to_owned(),
+            Ok(format!("exit transit alias not found: {reason}")),
+        ),
+    }
+    section(
+        "relay hello-time packets on the relay control port (headers only)".to_owned(),
+        hello_view(relay.runner),
+    );
+    section(
+        "relay packets on the relay control port (headers only, passive)".to_owned(),
+        packet_view(relay.runner),
+    );
+    let artifact_path = lab.artifact(RELAY_SESSION_FAILURE_EVIDENCE_FILE);
+    match host.write_artifact(&artifact_path, &text) {
+        Ok(()) => None,
+        Err(err) => Some(format!(
+            "relay-session failure evidence write failed: {err}"
+        )),
+    }
 }
 
 /// Run `argv` as root, discarding stdout, failing closed on a non-zero exit.

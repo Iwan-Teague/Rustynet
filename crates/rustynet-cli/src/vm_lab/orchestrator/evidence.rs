@@ -799,6 +799,82 @@ impl orchestrator::runner::StageObserver for RustNativeStageRecorder<'_> {
     }
 }
 
+/// One run's stage outcomes, each counted in EXACTLY ONE of `passed`, `failed`,
+/// `skipped`, `not_proven` (so the four always sum to the stage count).
+///
+/// The result line and the run summary used to carry `passed/failed/skipped`
+/// only. A `NotProven` stage ("a blocking non-pass that must never be converted
+/// to skip or pass") was in none of the three: a run with unproven stages
+/// printed `failed=0`, and `run_summary.json` said `pass` or `partial`, while
+/// the finalizer correctly refused `run_passed=true`. Every reader that judges
+/// a run by `failed=0` (the fleet keeper's "clean run" count, the launch gate)
+/// was told the run was clean. `blocked` is the cascade share of `skipped`:
+/// stages that were selected and never exercised because a dependency did not
+/// pass, as opposed to stages that are outside this topology.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct RunTally {
+    pub(crate) passed: usize,
+    pub(crate) failed: usize,
+    /// `Skipped` + `NotRun` + `Reused` (the long-standing meaning; unchanged).
+    pub(crate) skipped: usize,
+    /// The subset of `skipped` that is a dependency cascade
+    /// ([`orchestrator::error::StageOutcome::cascade_dependency`]).
+    pub(crate) blocked: usize,
+    pub(crate) not_proven: usize,
+}
+
+impl RunTally {
+    pub(crate) fn of(
+        results: &[(
+            orchestrator::stage::StageId,
+            orchestrator::error::StageOutcome,
+        )],
+    ) -> Self {
+        use orchestrator::error::StageOutcome;
+        let mut tally = RunTally::default();
+        for (_, outcome) in results {
+            // Exhaustive on purpose: a new outcome variant must be given a
+            // bucket here before it can compile.
+            match outcome {
+                StageOutcome::Passed => tally.passed += 1,
+                StageOutcome::Failed(_) => tally.failed += 1,
+                StageOutcome::NotProven { .. } => tally.not_proven += 1,
+                StageOutcome::Skipped(_) => {
+                    tally.skipped += 1;
+                    if outcome.cascade_dependency().is_some() {
+                        tally.blocked += 1;
+                    }
+                }
+                StageOutcome::NotRun | StageOutcome::Reused { .. } => tally.skipped += 1,
+            }
+        }
+        tally
+    }
+
+    /// The `key=value` tokens of the result line and the run note. The first
+    /// three keys and their order are what every existing reader parses;
+    /// `blocked=` and `not_proven=` are appended after them so an older reader
+    /// (which takes the digits after each of the three keys) is unaffected.
+    pub(crate) fn result_tokens(&self) -> String {
+        format!(
+            "passed={} failed={} skipped={} blocked={} not_proven={}",
+            self.passed, self.failed, self.skipped, self.blocked, self.not_proven
+        )
+    }
+
+    /// `fail` when any stage failed OR could not be proven, `partial` when
+    /// nothing failed but something did not run, `pass` otherwise.
+    pub(crate) fn overall_status(&self) -> &'static str {
+        if self.failed > 0 || self.not_proven > 0 {
+            "fail"
+        } else if self.skipped > 0 {
+            "partial"
+        } else {
+            "pass"
+        }
+    }
+}
+
 /// Bucket 2 (evidence parity): write `state/nodes.tsv` + `run_summary.json` +
 /// `run_summary.md` for a Rust `--node` run, reusing the canonical bash-path
 /// writer so both engines produce the SAME evidence shape. Populates `run_note`
@@ -811,9 +887,7 @@ pub(crate) fn write_rust_native_run_summary(
     node_targets: &[(String, String, String, String)],
     node_ids: &std::collections::HashMap<String, String>,
     network_id: &str,
-    passed: usize,
-    failed: usize,
-    skipped: usize,
+    tally: RunTally,
     total_stages: usize,
     started_unix: u64,
     started_utc: &str,
@@ -855,17 +929,11 @@ pub(crate) fn write_rust_native_run_summary(
     }
     fs::write(&nodes_tsv, body).map_err(|err| format!("write nodes.tsv: {err}"))?;
 
-    let overall_status = if failed > 0 {
-        "fail"
-    } else if skipped > 0 {
-        "partial"
-    } else {
-        "pass"
-    };
+    let overall_status = tally.overall_status();
     let run_note = format!(
-        "rust --node orchestration: {} node(s), {total_stages} stage(s); \
-         passed={passed} failed={failed} skipped={skipped}",
-        node_targets.len()
+        "rust --node orchestration: {} node(s), {total_stages} stage(s); {}",
+        node_targets.len(),
+        tally.result_tokens()
     );
     // b119: an operator-thinned run says so in its own summary — the note is
     // read back into the run-matrix row (`read_run_note_from_summary`), so no
@@ -971,9 +1039,17 @@ pub(crate) fn write_rust_native_failure_digest(
             })
         })
         .collect::<Vec<_>>();
+    // `not_proven` is a blocking non-pass: it belongs in the digest's failed
+    // list (same rule as the run matrix's `is_failing_status`), or a run whose
+    // only non-pass is an unproven stage produces a digest that names nothing.
     let failed_stages = stages
         .iter()
-        .filter(|stage| stage.get("status").and_then(Value::as_str) == Some("fail"))
+        .filter(|stage| {
+            matches!(
+                stage.get("status").and_then(Value::as_str),
+                Some("fail" | "not_proven")
+            )
+        })
         .cloned()
         .collect::<Vec<_>>();
     let first_failure = failed_stages.first().cloned().unwrap_or(Value::Null);
@@ -1033,13 +1109,27 @@ pub(crate) fn write_rust_native_failure_digest(
         ));
     }
     lines.extend([String::new(), "## Failure Focus".to_owned(), String::new()]);
-    if let Some(first) = records.iter().find(|record| record.status == "fail") {
+    // The same set as the JSON digest above (`fail` and `not_proven`), through
+    // the run matrix's one predicate. This writer looked for the literal
+    // `fail`, so for a run whose only non-pass was a `not_proven` stage the
+    // Markdown said "no failed stage recorded" next to a JSON digest that
+    // named the stage. The reason follows the JSON too: the stage log for a
+    // `fail`, the recorded reason code and detail for a `not_proven`.
+    if let Some(first) = records
+        .iter()
+        .find(|record| crate::live_lab_run_matrix::is_failure_status(&record.status))
+    {
         lines.push(format!("- first_failed_stage: `{}`", first.name));
+        lines.push(format!("- status: `{}`", first.status));
         lines.push(format!("- severity: `{}`", first.severity));
         lines.push(format!("- rc: `{}`", first.rc));
         lines.push(format!(
             "- likely_reason: {}",
-            extract_iteration_likely_reason(first.log_path.as_path())
+            if first.status == "fail" {
+                extract_iteration_likely_reason(first.log_path.as_path())
+            } else {
+                first.description.clone()
+            }
         ));
         lines.push(format!("- full_log: `{}`", first.log_path.display()));
     } else {
@@ -1284,31 +1374,10 @@ pub(crate) fn finalize_rust_native_run<F>(
 where
     F: FnOnce(Vec<VmLabStageOutcome>) -> Result<String, String>,
 {
-    use orchestrator::error::StageOutcome;
-
     let report_dir = inputs.ctx.report_dir.as_path();
     let mut evidence_errors = std::mem::take(&mut inputs.prior_evidence_errors);
 
-    let passed = inputs
-        .results
-        .iter()
-        .filter(|(_, o)| matches!(o, StageOutcome::Passed))
-        .count();
-    let failed = inputs
-        .results
-        .iter()
-        .filter(|(_, o)| matches!(o, StageOutcome::Failed(_)))
-        .count();
-    let skipped = inputs
-        .results
-        .iter()
-        .filter(|(_, o)| {
-            matches!(
-                o,
-                StageOutcome::Skipped(..) | StageOutcome::NotRun | StageOutcome::Reused { .. }
-            )
-        })
-        .count();
+    let tally = RunTally::of(inputs.results);
 
     // b119: name the operator's omissions in the run summary itself, sorted
     // for determinism (the underlying set is unordered).
@@ -1335,9 +1404,7 @@ where
             inputs.node_targets,
             &inputs.ctx.node_ids,
             inputs.ctx.network_id.as_str(),
-            passed,
-            failed,
-            skipped,
+            tally,
             inputs.results.len(),
             inputs.run_started_unix,
             inputs.run_started_utc,
@@ -1350,8 +1417,9 @@ where
         evidence_errors.push(format!("write run summary failed: {err}"));
     }
 
-    // 2. failure digest when any stage failed
-    if failed > 0 {
+    // 2. failure digest when any stage failed or could not be proven (a
+    //    NotProven-only run is a non-pass and gets its digest too)
+    if tally.failed > 0 || tally.not_proven > 0 {
         let run_id = format!("rust-{}", inputs.run_started_unix);
         if let Err(err) = evidence_fault_gate(EvidenceWriter::FailureDigest).and_then(|()| {
             write_rust_native_failure_digest(
@@ -1436,11 +1504,6 @@ where
         evidence_errors.push(format!("recorded plan integrity check failed: {err}"));
     }
 
-    let not_proven = inputs
-        .results
-        .iter()
-        .filter(|(_, o)| matches!(o, StageOutcome::NotProven { .. }))
-        .count();
     // A run is a pass candidate only if NO stage produced a BLOCKING outcome —
     // Failed, NotRun, OR NotProven — and no evidence error occurred. Gating on
     // `is_blocking()` (rather than an ad-hoc failed/not_run pair) is what makes a
@@ -1495,7 +1558,11 @@ where
     let scenario_pass = scenario_eval.as_ref().is_none_or(|e| e.all_passed);
     let will_pass = candidate_pass && evidence_errors.is_empty() && scenario_pass;
     let verdict_detail = format!(
-        "{passed} passed, {failed} failed, {not_proven} not_proven, {skipped} skipped; {} evidence error(s)",
+        "{} passed, {} failed, {} not_proven, {} skipped; {} evidence error(s)",
+        tally.passed,
+        tally.failed,
+        tally.not_proven,
+        tally.skipped,
         evidence_errors.len()
     );
     let candidate_verdict = match scenario_eval {

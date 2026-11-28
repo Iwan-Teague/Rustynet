@@ -304,9 +304,7 @@ impl StateMachineRunner {
                     .is_some_and(super::error::StageOutcome::is_blocking)
         }) {
             return Some(SkipDecision {
-                outcome: StageOutcome::Skipped(format!(
-                    "dependency `{dep}` did not pass, so this stage never ran"
-                )),
+                outcome: StageOutcome::blocked_by_dependency(dep.as_str()),
                 mark_blocked: true,
             });
         }
@@ -772,6 +770,96 @@ mod tests {
         );
     }
 
+    /// The lenovo-lab-968 shape with the REAL stage edges: `active_exit`
+    /// passes, the exit-DNS leak proof fails, and the NAT lifecycle proof
+    /// (truth edge to `active_exit`, ordering edge to the DNS proof) still
+    /// runs, after the DNS proof. The failure stays a failure. MUTANT: make
+    /// the DNS proof a truth dependency of the NAT lifecycle stage again and
+    /// the NAT stage is cascade-skipped here.
+    #[test]
+    fn a_failed_exit_dns_proof_no_longer_blocks_the_exit_nat_lifecycle_proof() {
+        use crate::vm_lab::orchestrator::stage::exit_nat_lifecycle_validation::ExitNatLifecycleValidationStage;
+        let real = ExitNatLifecycleValidationStage;
+        let stages: Vec<Box<dyn OrchestrationStage>> = vec![
+            // Deliberately listed first: the ordering edge, not list order,
+            // must place it after the DNS proof.
+            Box::new(MockStage {
+                id: real.id(),
+                name: "exit_nat_lifecycle",
+                deps: real.dependencies().to_vec(),
+                ordering_after: real.ordering_after().to_vec(),
+                outcome: StageOutcome::Passed,
+                always_run: false,
+                panics: false,
+                write_witness: true,
+            }),
+            witnessed_pass_stage(StageId::ActiveExit, vec![]),
+            fail_stage(
+                StageId::ExitDnsFailclosedValidation,
+                vec![StageId::ActiveExit],
+            ),
+        ];
+        let runner = StateMachineRunner::new(stages).expect("valid plan");
+        let mut ctx = make_ctx();
+        let results = runner.run(&mut ctx).expect("run");
+        let position = |id: &StageId| {
+            results
+                .iter()
+                .position(|(i, _)| i == id)
+                .expect("stage has a result")
+        };
+        let dns = position(&StageId::ExitDnsFailclosedValidation);
+        let nat = position(&StageId::ExitNatLifecycleValidation);
+        assert!(
+            matches!(results[dns].1, StageOutcome::Failed(_)),
+            "the DNS leak proof still fails visibly: {:?}",
+            results[dns].1
+        );
+        assert_eq!(
+            results[nat].1,
+            StageOutcome::Passed,
+            "the NAT lifecycle proof runs despite the failed DNS proof"
+        );
+        assert!(
+            dns < nat,
+            "the DNS proof runs before the destructive NAT proof"
+        );
+    }
+
+    /// The truth edge that remains still cascades: no active exit, no NAT
+    /// lifecycle proof.
+    #[test]
+    fn the_exit_nat_lifecycle_proof_is_still_blocked_without_an_active_exit() {
+        use crate::vm_lab::orchestrator::stage::exit_nat_lifecycle_validation::ExitNatLifecycleValidationStage;
+        let real = ExitNatLifecycleValidationStage;
+        let stages: Vec<Box<dyn OrchestrationStage>> = vec![
+            fail_stage(StageId::ActiveExit, vec![]),
+            Box::new(MockStage {
+                id: real.id(),
+                name: "exit_nat_lifecycle",
+                deps: real.dependencies().to_vec(),
+                ordering_after: real.ordering_after().to_vec(),
+                outcome: StageOutcome::Passed,
+                always_run: false,
+                panics: false,
+                write_witness: true,
+            }),
+        ];
+        let runner = StateMachineRunner::new(stages).expect("valid plan");
+        let mut ctx = make_ctx();
+        let results = runner.run(&mut ctx).expect("run");
+        let nat = results
+            .iter()
+            .find(|(id, _)| *id == StageId::ExitNatLifecycleValidation)
+            .map(|(_, outcome)| outcome.clone())
+            .expect("stage has a result");
+        assert_eq!(
+            nat.cascade_dependency(),
+            Some(StageId::ActiveExit.as_str()),
+            "a failed truth prerequisite still blocks the stage: {nat:?}"
+        );
+    }
+
     #[test]
     fn ordering_after_still_orders_the_dependent_after_its_predecessor() {
         // Insert the dependent FIRST to prove ordering is by edges, not
@@ -849,6 +937,60 @@ mod tests {
             ),
             "stage depending on failed stage must be skipped; got {:?}",
             outcome_of(&StageId::VerifySshReachability)
+        );
+    }
+
+    /// The runner's cascade skips carry the TYPED dependency (parsed back by
+    /// `StageOutcome::cascade_dependency`, the same statement the fleet run
+    /// report follows to the root failure): each link names the stage directly
+    /// in front of it, and a stage that skips for its own reason is not a
+    /// cascade.
+    #[test]
+    fn cascade_skips_name_their_blocking_dependency_through_a_chain() {
+        // A(fail) → B → C, plus D which skips for a topology reason of its own.
+        let stages: Vec<Box<dyn OrchestrationStage>> = vec![
+            fail_stage(StageId::Preflight, vec![]),
+            witnessed_pass_stage(StageId::PrepareSourceArchive, vec![StageId::Preflight]),
+            witnessed_pass_stage(
+                StageId::VerifySshReachability,
+                vec![StageId::PrepareSourceArchive],
+            ),
+            Box::new(MockStage {
+                id: StageId::CleanupHosts,
+                name: "topology_skip",
+                deps: vec![],
+                ordering_after: vec![],
+                outcome: StageOutcome::Skipped(
+                    "no node in this topology is assigned the aux role".to_owned(),
+                ),
+                always_run: false,
+                panics: false,
+                write_witness: false,
+            }),
+        ];
+        let runner = StateMachineRunner::new(stages).expect("valid plan");
+        let mut ctx = make_ctx();
+        let results = runner.run(&mut ctx).expect("run");
+        let outcome_of = |id: &StageId| {
+            results
+                .iter()
+                .find(|(i, _)| i == id)
+                .map(|(_, o)| o.clone())
+                .expect("stage ran or was decided")
+        };
+        assert_eq!(
+            outcome_of(&StageId::PrepareSourceArchive).cascade_dependency(),
+            Some(StageId::Preflight.as_str())
+        );
+        assert_eq!(
+            outcome_of(&StageId::VerifySshReachability).cascade_dependency(),
+            Some(StageId::PrepareSourceArchive.as_str()),
+            "a transitive link names the blocked stage directly in front of it"
+        );
+        assert_eq!(
+            outcome_of(&StageId::CleanupHosts).cascade_dependency(),
+            None,
+            "a topology skip is never a cascade"
         );
     }
 

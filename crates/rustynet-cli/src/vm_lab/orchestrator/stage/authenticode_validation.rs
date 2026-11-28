@@ -461,6 +461,7 @@ mod tests {
         let mut adapters: HashMap<String, Box<dyn NodeAdapter>> = HashMap::new();
         adapters.insert("deb-1".to_owned(), Box::new(FakeLinuxStubAdapter));
         let mut ctx = OrchestrationContext {
+            role_rewrites: std::collections::BTreeMap::new(),
             assignments: vec![NodeRoleAssignment {
                 alias: "deb-1".to_owned(),
                 role: NodeRole::Client,

@@ -42,6 +42,11 @@ const HANDOFF_PRE_MONITOR_TIMEOUT_SECS: u64 = 60;
 /// (reconvergence_secs = -1) and gross slowness still fail.
 const MAX_HANDOFF_RECONVERGENCE_SECS: i64 = 90;
 const HANDOFF_REFRESH_CONVERGENCE_TIMEOUT_SECS: u64 = 20;
+/// TTL of the signed handoff assignments, for the first issuance and for the
+/// re-issuance at the switch alike.
+const HANDOFF_BUNDLE_TTL_SECS: &str = "3600";
+/// Where the switch-time re-issuance env is staged on the authority.
+const HANDOFF_SWITCH_ISSUE_ENV_REMOTE: &str = "/tmp/rn_issue_handoff_switch.env";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ManagedDnsRefreshTarget {
@@ -279,17 +284,16 @@ fn run() -> Result<(), String> {
     append_env_assignment(
         &issue_env,
         "ASSIGNMENTS_SPEC",
-        &format!(
-            "{}|-;{}|-;{}|{}",
-            config.exit_a_node_id,
-            config.exit_b_node_id,
-            config.client_node_id,
-            config.exit_a_node_id
+        &handoff_assignments_spec(
+            &config.exit_a_node_id,
+            &config.exit_b_node_id,
+            &config.client_node_id,
+            &config.exit_a_node_id,
         ),
     )?;
     // BUNDLE_TTL_SECS: extend so handoff bundles survive the long enforce
     // pipeline that follows (default 300s expires before validation runs).
-    append_env_assignment(&issue_env, "BUNDLE_TTL_SECS", "3600")?;
+    append_env_assignment(&issue_env, "BUNDLE_TTL_SECS", HANDOFF_BUNDLE_TTL_SECS)?;
 
     logger.line(
         format!(
@@ -775,12 +779,21 @@ fn run() -> Result<(), String> {
                 )
                 .as_str(),
             )?;
-            pin_client_to_expected_exit(
-                &config.ssh_identity_file,
-                &work_known_hosts,
-                &config.client_host,
+            // The client is not its own assignment authority (exit A issued
+            // its bundle), so the authority re-issues the client's assignment
+            // for exit B first; see `switch_client_exit`. This runs after
+            // `switch_ts` was taken, so the issuance is INSIDE the measured
+            // reconvergence window, never outside it.
+            switch_client_exit(
+                &mut LiveExitSwitch {
+                    config: &config,
+                    known_hosts: &work_known_hosts,
+                    workspace: workspace.path(),
+                    nodes_spec: &nodes_spec,
+                    allow_spec: &allow_spec,
+                    platform,
+                },
                 &config.exit_b_node_id,
-                platform,
             )?;
         }
         std::thread::sleep(std::time::Duration::from_secs(1));
@@ -1784,6 +1797,173 @@ fn pin_client_to_expected_exit(
         client_host,
         &format!("{REMOTE_RUSTYNET_BIN} ops force-local-assignment-refresh-now"),
     )
+}
+
+/// `ASSIGNMENTS_SPEC` of the handoff topology: neither exit has an upstream
+/// exit, and the client is assigned `client_exit_node_id`.
+fn handoff_assignments_spec(
+    exit_a_node_id: &str,
+    exit_b_node_id: &str,
+    client_node_id: &str,
+    client_exit_node_id: &str,
+) -> String {
+    format!("{exit_a_node_id}|-;{exit_b_node_id}|-;{client_node_id}|{client_exit_node_id}")
+}
+
+/// The steps that move the client from one exit to the other. A trait so the
+/// ORDER can be tested without a lab: see [`switch_client_exit`].
+trait ExitSwitchOps {
+    /// The assignment authority issues the client's signed assignment naming
+    /// `exit_node_id`, and the bundle is installed on the client.
+    fn reissue_client_assignment(&mut self, exit_node_id: &str) -> Result<(), String>;
+    /// `ops apply-role-coupling` + forced local refresh on the client.
+    fn pin_client(&mut self, exit_node_id: &str) -> Result<(), String>;
+}
+
+/// Switch the client to `exit_node_id`.
+///
+/// The client's assignment was issued by exit A and the client holds exit A's
+/// verifier key, so the client is NOT its own assignment authority. On such a
+/// node the forced local refresh inside `apply-role-coupling` deliberately
+/// KEEPS the bundle ("assignment.pub belongs to a different authority; not
+/// re-issuing") and the CLI says "the authority must issue the updated
+/// assignment". That keep arm is correct product behaviour: a node must not be
+/// able to re-issue its own assignment. Coupling alone therefore left the
+/// client on exit A and the convergence wait timed out (katana-xnet-1456, the
+/// first run in which the extended soak reached this step). The authority has
+/// to issue the new assignment FIRST; the coupling then acts on a bundle that
+/// already names the intended exit. Same rule as the failback scenario's
+/// `reissue_client_for_failback` (katana-xnet-150).
+///
+/// A failed re-issuance stops here: pinning a client whose bundle still names
+/// the old exit can only time out and would hide the real error.
+fn switch_client_exit(ops: &mut dyn ExitSwitchOps, exit_node_id: &str) -> Result<(), String> {
+    ops.reissue_client_assignment(exit_node_id).map_err(|err| {
+        format!(
+            "the assignment authority could not re-issue the client assignment for exit {exit_node_id}: {err}"
+        )
+    })?;
+    ops.pin_client(exit_node_id)
+}
+
+/// The exit a signed assignment bundle names for its node: the payload's
+/// `exit_node_id=` line. `None` when the line is absent or empty.
+fn assignment_bundle_exit_node_id(bundle: &str) -> Option<&str> {
+    bundle
+        .lines()
+        .find_map(|line| line.strip_prefix("exit_node_id="))
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+}
+
+/// Refuse to install a re-issued client bundle that is not what the switch
+/// asked for: it must be the client's own bundle and it must name the new
+/// exit. Checked on the bytes read back from the authority, before anything is
+/// written on the client.
+fn require_reissued_client_bundle(
+    bundle: &str,
+    client_node_id: &str,
+    exit_node_id: &str,
+) -> Result<(), String> {
+    let scope = parse_assignment_authority_scope(bundle)?;
+    if scope.node_id != client_node_id {
+        return Err(format!(
+            "re-issued assignment bundle is for node {} and not for the client {client_node_id}",
+            scope.node_id
+        ));
+    }
+    match assignment_bundle_exit_node_id(bundle) {
+        Some(named) if named == exit_node_id => Ok(()),
+        Some(named) => Err(format!(
+            "re-issued client assignment names exit {named}, expected {exit_node_id}"
+        )),
+        None => Err(format!(
+            "re-issued client assignment names no exit, expected {exit_node_id}"
+        )),
+    }
+}
+
+/// The live implementation of [`ExitSwitchOps`]: exit A is the authority.
+struct LiveExitSwitch<'a> {
+    config: &'a Config,
+    known_hosts: &'a Path,
+    workspace: &'a Path,
+    nodes_spec: &'a str,
+    allow_spec: &'a str,
+    platform: ExitHandoffPlatform,
+}
+
+impl ExitSwitchOps for LiveExitSwitch<'_> {
+    fn reissue_client_assignment(&mut self, exit_node_id: &str) -> Result<(), String> {
+        let config = self.config;
+        let identity = config.ssh_identity_file.as_path();
+        let issue_env = self.workspace.join("rn_issue_handoff_switch.env");
+        write_file(&issue_env, "")?;
+        append_env_assignment(&issue_env, "NODES_SPEC", self.nodes_spec)?;
+        append_env_assignment(&issue_env, "ALLOW_SPEC", self.allow_spec)?;
+        append_env_assignment(
+            &issue_env,
+            "ASSIGNMENTS_SPEC",
+            &handoff_assignments_spec(
+                &config.exit_a_node_id,
+                &config.exit_b_node_id,
+                &config.client_node_id,
+                exit_node_id,
+            ),
+        )?;
+        append_env_assignment(&issue_env, "BUNDLE_TTL_SECS", HANDOFF_BUNDLE_TTL_SECS)?;
+        issue_assignment_bundles_from_env(
+            identity,
+            self.known_hosts,
+            &config.exit_a_host,
+            &issue_env,
+            HANDOFF_SWITCH_ISSUE_ENV_REMOTE,
+        )?;
+
+        let assign_pub_local = self.workspace.join("assignment-switch.pub");
+        let client_assignment_local = self.workspace.join("assignment-client-switch");
+        capture_root_file_to_local(
+            identity,
+            self.known_hosts,
+            &config.exit_a_host,
+            "/run/rustynet/assignment-issue/rn-assignment.pub",
+            &assign_pub_local,
+        )?;
+        capture_root_file_to_local(
+            identity,
+            self.known_hosts,
+            &config.exit_a_host,
+            &format!(
+                "/run/rustynet/assignment-issue/rn-assignment-{}.assignment",
+                config.client_node_id
+            ),
+            &client_assignment_local,
+        )?;
+        require_reissued_client_bundle(
+            &read_file(&client_assignment_local)?,
+            &config.client_node_id,
+            exit_node_id,
+        )?;
+        // Only the client's bundle changes: both exits keep the assignments
+        // they already hold (same nodes, same allow set, no upstream exit).
+        install_assignment_bundle(
+            identity,
+            self.known_hosts,
+            &config.client_host,
+            &assign_pub_local,
+            &client_assignment_local,
+        )
+    }
+
+    fn pin_client(&mut self, exit_node_id: &str) -> Result<(), String> {
+        pin_client_to_expected_exit(
+            &self.config.ssh_identity_file,
+            self.known_hosts,
+            &self.config.client_host,
+            exit_node_id,
+            self.platform,
+        )
+    }
 }
 
 fn handoff_runtime_ready(status: &str) -> bool {
@@ -2875,5 +3055,205 @@ peer.1.endpoint=192.168.128.26:51820
         assert!(cmds.nat_capture.contains("pfctl"));
         // macOS ping uses the `-t` deadline spelling, not Linux `-W`.
         assert!(cmds.ping_probe.contains("-t 1"));
+    }
+
+    // ── exit switch: the authority re-issues before the client is pinned ──
+    // katana-xnet-1456: the soak's handoff substep pinned the client to exit B
+    // with `apply-role-coupling` alone. The client holds exit A's verifier
+    // key, so its forced local refresh keeps the bundle that names exit A and
+    // the convergence wait can only time out.
+
+    #[derive(Default)]
+    struct RecordingSwitch {
+        calls: Vec<String>,
+        fail_reissue: bool,
+    }
+
+    impl super::ExitSwitchOps for RecordingSwitch {
+        fn reissue_client_assignment(&mut self, exit_node_id: &str) -> Result<(), String> {
+            self.calls.push(format!("reissue:{exit_node_id}"));
+            if self.fail_reissue {
+                return Err("issuer said no".to_owned());
+            }
+            Ok(())
+        }
+
+        fn pin_client(&mut self, exit_node_id: &str) -> Result<(), String> {
+            self.calls.push(format!("pin:{exit_node_id}"));
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn switch_reissues_from_the_authority_before_pinning_the_client() {
+        let mut ops = RecordingSwitch::default();
+        super::switch_client_exit(&mut ops, "exit-b").expect("switch");
+        assert_eq!(ops.calls, vec!["reissue:exit-b", "pin:exit-b"]);
+    }
+
+    #[test]
+    fn switch_does_not_pin_a_client_whose_assignment_was_not_reissued() {
+        let mut ops = RecordingSwitch {
+            fail_reissue: true,
+            ..RecordingSwitch::default()
+        };
+        let err = super::switch_client_exit(&mut ops, "exit-b").expect_err("must fail");
+        assert_eq!(ops.calls, vec!["reissue:exit-b"], "pin must not run");
+        assert!(err.contains("assignment authority"), "{err}");
+        assert!(err.contains("exit-b"), "{err}");
+        assert!(err.contains("issuer said no"), "{err}");
+    }
+
+    #[test]
+    fn handoff_assignments_spec_assigns_the_client_the_requested_exit() {
+        assert_eq!(
+            super::handoff_assignments_spec("exit-a", "exit-b", "client-1", "exit-a"),
+            "exit-a|-;exit-b|-;client-1|exit-a"
+        );
+        assert_eq!(
+            super::handoff_assignments_spec("exit-a", "exit-b", "client-1", "exit-b"),
+            "exit-a|-;exit-b|-;client-1|exit-b"
+        );
+    }
+
+    fn client_bundle(node_id: &str, exit_line: Option<&str>) -> String {
+        let mut bundle = format!("version=1\nnode_id={node_id}\nnode_capabilities=client\n");
+        if let Some(exit) = exit_line {
+            bundle.push_str(&format!("exit_node_id={exit}\n"));
+        }
+        bundle.push_str("peer_count=2\npeer.0.node_id=exit-a\npeer.1.node_id=exit-b\n");
+        bundle
+    }
+
+    #[test]
+    fn reissued_client_bundle_is_accepted_only_when_it_names_the_new_exit() {
+        super::require_reissued_client_bundle(
+            &client_bundle("client-1", Some("exit-b")),
+            "client-1",
+            "exit-b",
+        )
+        .expect("the bundle names exit-b");
+
+        let stale = super::require_reissued_client_bundle(
+            &client_bundle("client-1", Some("exit-a")),
+            "client-1",
+            "exit-b",
+        )
+        .expect_err("a bundle that still names exit-a must be refused");
+        assert!(
+            stale.contains("names exit exit-a, expected exit-b"),
+            "{stale}"
+        );
+
+        let empty = super::require_reissued_client_bundle(
+            &client_bundle("client-1", Some("")),
+            "client-1",
+            "exit-b",
+        )
+        .expect_err("an empty exit must be refused");
+        assert!(empty.contains("names no exit"), "{empty}");
+
+        let absent = super::require_reissued_client_bundle(
+            &client_bundle("client-1", None),
+            "client-1",
+            "exit-b",
+        )
+        .expect_err("a bundle with no exit line must be refused");
+        assert!(absent.contains("names no exit"), "{absent}");
+    }
+
+    #[test]
+    fn reissued_bundle_for_another_node_is_refused() {
+        let err = super::require_reissued_client_bundle(
+            &client_bundle("exit-b", Some("exit-b")),
+            "client-1",
+            "exit-b",
+        )
+        .expect_err("another node's bundle must be refused");
+        assert!(err.contains("not for the client client-1"), "{err}");
+    }
+
+    #[test]
+    fn assignment_bundle_exit_node_id_reads_only_the_exit_line() {
+        assert_eq!(
+            super::assignment_bundle_exit_node_id("node_id=c\nexit_node_id= exit-b \n"),
+            Some("exit-b")
+        );
+        // `exit_node_capabilities=` and peer lines must not be mistaken for it.
+        assert_eq!(
+            super::assignment_bundle_exit_node_id(
+                "node_id=c\nexit_node_capabilities=exit_server\npeer.0.node_id=exit-b\n"
+            ),
+            None
+        );
+        assert_eq!(
+            super::assignment_bundle_exit_node_id("exit_node_id=\n"),
+            None
+        );
+    }
+
+    /// The live pieces cannot run in a unit test (they are ssh), so pin how
+    /// they are wired: the monitor's switch goes through `switch_client_exit`,
+    /// the switch block does not pin the client directly, and the
+    /// live re-issuance issues on exit A, checks the bundle it read back, and
+    /// only then installs on the client.
+    #[test]
+    fn exit_switch_is_wired_through_the_reissuing_path() {
+        let source = include_str!("live_linux_exit_handoff_test.rs");
+        let impl_end = source.find("\nmod tests {").unwrap_or(source.len());
+        let implementation = &source[..impl_end];
+
+        // The switch block of the monitor loop: from the log line that
+        // announces the switch to the loop's sleep.
+        let switch_start = implementation
+            .find("[exit-handoff] switching client exit to {}")
+            .expect("the switch announcement");
+        let switch_block = &implementation[switch_start..];
+        let switch_end = switch_block
+            .find("std::thread::sleep(")
+            .expect("the monitor loop sleeps after the switch block");
+        let switch_block = &switch_block[..switch_end];
+        assert!(
+            switch_block.contains("switch_client_exit(\n"),
+            "the monitor loop must switch through switch_client_exit:\n{switch_block}"
+        );
+        assert!(
+            switch_block.contains("&config.exit_b_node_id,"),
+            "the switch must target exit B:\n{switch_block}"
+        );
+        assert!(
+            !switch_block.contains("pin_client_to_expected_exit("),
+            "a direct pin in the switch block bypasses the re-issuance:\n{switch_block}"
+        );
+
+        let live_start = implementation
+            .find("impl ExitSwitchOps for LiveExitSwitch<'_> {")
+            .expect("live switch impl");
+        let live = &implementation[live_start..];
+        let reissue_end = live
+            .find("fn pin_client(")
+            .expect("pin_client in live impl");
+        let reissue = &live[..reissue_end];
+        let issue = reissue
+            .find("issue_assignment_bundles_from_env(")
+            .expect("the live re-issuance must issue on the authority");
+        let check = reissue
+            .find("require_reissued_client_bundle(")
+            .expect("the live re-issuance must check the bundle it read back");
+        let install = reissue
+            .find("install_assignment_bundle(")
+            .expect("the live re-issuance must install on the client");
+        assert!(
+            issue < check && check < install,
+            "issue, check, then install"
+        );
+        assert!(
+            reissue.contains("&config.exit_a_host,\n            &issue_env,"),
+            "the issuer must be exit A, the assignment authority"
+        );
+        assert!(
+            reissue.contains("&config.client_host,\n            &assign_pub_local,"),
+            "the re-issued bundle must be installed on the client"
+        );
     }
 }
