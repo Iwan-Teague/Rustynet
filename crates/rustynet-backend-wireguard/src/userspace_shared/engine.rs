@@ -967,33 +967,41 @@ impl UserspaceEngine {
 
         let mapped =
             tunnel_index.and_then(|index| Self::receiver_index_lookup(receiver_index, index));
-        let node_id: Option<&NodeId> = match mapped {
-            Some(node_id) if peer_states.contains_key(node_id) => Some(node_id),
-            Some(_) => {
-                // The index named a peer whose live state is gone. Unreachable
-                // while every mutator maintains both structures in lockstep,
-                // so a hit here means internal state corruption. Fail closed:
-                // count it and DROP the datagram. It is deliberately NOT
-                // re-attributed through the endpoint match — a datagram that
-                // claims a session we no longer hold must not be steered to
-                // whichever peer shares its source address — and it never
-                // panics or asserts in any build: a panic here would kill the
-                // engine's single worker thread and every live session.
-                *receiver_index_divergence_drops += 1;
-                return Ok(None);
+        // One `peer_states` search per datagram: the hit arm resolves the live
+        // peer state with the same `get_mut` that used to follow a separate
+        // `contains_key` probe of the same key (nothing mutates `peer_states`
+        // between the two, so the probe established nothing the `get_mut`
+        // does not; efficiency review 2026-12-12, EFF-6).
+        let (node_id, peer_state): (&NodeId, &mut PeerEngineState) = match mapped {
+            Some(node_id) => match peer_states.get_mut(node_id) {
+                Some(peer_state) => (node_id, peer_state),
+                None => {
+                    // The index named a peer whose live state is gone. Unreachable
+                    // while every mutator maintains both structures in lockstep,
+                    // so a hit here means internal state corruption. Fail closed:
+                    // count it and DROP the datagram. It is deliberately NOT
+                    // re-attributed through the endpoint match — a datagram that
+                    // claims a session we no longer hold must not be steered to
+                    // whichever peer shares its source address — and it never
+                    // panics or asserts in any build: a panic here would kill the
+                    // engine's single worker thread and every live session.
+                    *receiver_index_divergence_drops += 1;
+                    return Ok(None);
+                }
+            },
+            None => {
+                let Some(node_id) = Self::endpoint_index_lookup(endpoint_index, remote_addr) else {
+                    return Ok(None);
+                };
+                // `endpoint_index` is maintained in lockstep with `peer_states`,
+                // so this cannot miss. The guard form is kept deliberately: the
+                // packet path must never panic, because the engine's worker
+                // thread dies with it.
+                let Some(peer_state) = peer_states.get_mut(node_id) else {
+                    return Ok(None);
+                };
+                (node_id, peer_state)
             }
-            None => Self::endpoint_index_lookup(endpoint_index, remote_addr),
-        };
-        let Some(node_id) = node_id else {
-            return Ok(None);
-        };
-        // The dispatch above guarantees `node_id` is live (hit arm checked
-        // `contains_key`; both fallback arms read it out of `endpoint_index`,
-        // which is maintained in lockstep with `peer_states`). The guard form
-        // is kept deliberately: the packet path must never panic, because the
-        // engine's worker thread dies with it.
-        let Some(peer_state) = peer_states.get_mut(node_id) else {
-            return Ok(None);
         };
         let initial_result =
             peer_state
@@ -3643,6 +3651,13 @@ mod tests {
             engine.receiver_index_divergence_drops(),
             2,
             "the second diverged lookup is counted too"
+        );
+        // Dropped means dropped: neither diverged datagram produced any
+        // ciphertext or plaintext (EFF-6 keeps this arm a pure count-and-drop).
+        assert!(
+            sink.events.is_empty(),
+            "a diverged datagram must emit nothing, got {:?}",
+            sink.events
         );
         // The endpoint index itself is intact: a datagram WITHOUT a claimed
         // session (a handshake init carries no receiver index) would still
