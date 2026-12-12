@@ -1840,6 +1840,12 @@ impl RelayTransport {
             return Err(RelayForwardError::SessionExpired);
         }
 
+        // One monotonic read stamps this frame's activity on BOTH sessions
+        // (EFF-5): both writes record the same event. Taken after the rate
+        // limiter, where the first write used to read the clock, so the peer
+        // stamp can only be nanoseconds EARLIER than a second read would
+        // give — idle eviction is never delayed by it.
+        let frame_seen_at;
         {
             // RLY-09: three strictly ordered phases. (1) Decide, WITHOUT
             // mutating anything, whether this source tuple is authorised and
@@ -1865,7 +1871,8 @@ impl RelayTransport {
             }
 
             // Update last_packet_at
-            session.last_packet_at = Instant::now();
+            frame_seen_at = Instant::now();
+            session.last_packet_at = frame_seen_at;
         }
 
         // Resolve the paired session id. Fast path: the cached id on the
@@ -1927,7 +1934,7 @@ impl RelayTransport {
         let Some(peer_addr) = peer_session.bound_peer_addr else {
             return Ok(None);
         };
-        peer_session.last_packet_at = Instant::now();
+        peer_session.last_packet_at = frame_seen_at;
         // Forward payload as-is — never inspected, never copied: the caller
         // sends the same received bytes to the returned target.
         Ok(Some(RelayForwardTarget {
@@ -4498,6 +4505,47 @@ mod tests {
             clock < lookup,
             "the RLY-15 clock check must precede the session lookup in forward_packet"
         );
+    }
+
+    /// EFF-5: one monotonic read stamps a forwarded frame on BOTH sessions.
+    /// The shared stamp is taken during the call, never before it, so idle
+    /// eviction can only ever see the activity as at least this fresh.
+    #[test]
+    fn forward_packet_stamps_both_sessions_with_one_activity_time() {
+        let (sk, _) = make_test_keypair();
+        let mut transport = make_transport(&sk);
+        let sid_a = accept_hello_from(
+            &mut transport,
+            &sk,
+            "node-a",
+            "node-b",
+            observed_addr([198, 51, 100, 22], 40_300),
+        );
+        let sid_b = accept_hello_from(
+            &mut transport,
+            &sk,
+            "node-b",
+            "node-a",
+            observed_addr([203, 0, 113, 33], 41_300),
+        );
+        // Bind both source tuples (the first packet of each side binds).
+        let _ =
+            transport.forward_packet(sid_a, b"bind-a", observed_addr([198, 51, 100, 22], 51_910));
+        let _ =
+            transport.forward_packet(sid_b, b"bind-b", observed_addr([203, 0, 113, 33], 51_911));
+
+        let before = Instant::now();
+        let target = transport
+            .forward_packet(sid_a, b"frame", observed_addr([198, 51, 100, 22], 51_910))
+            .expect("a paired, bound session forwards")
+            .expect("the paired peer is bound");
+        let after = Instant::now();
+        assert_eq!(target.peer_session_id, sid_b);
+
+        let stamp_a = transport.sessions.get(&sid_a).expect("a").last_packet_at;
+        let stamp_b = transport.sessions.get(&sid_b).expect("b").last_packet_at;
+        assert_eq!(stamp_a, stamp_b, "both sides record the same forward event");
+        assert!(stamp_a >= before && stamp_a <= after);
     }
 
     // ── Session cleanup ───────────────────────────────────────────────────────
