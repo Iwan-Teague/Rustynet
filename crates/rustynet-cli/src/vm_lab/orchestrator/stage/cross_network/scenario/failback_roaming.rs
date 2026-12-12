@@ -69,7 +69,7 @@ use super::baseline::{self, BaselinePaths, BaselineScenario};
 use super::endpoint_switch::{self, RoamAlias, SAMPLE_INTERVAL, unix_now};
 use super::host::ScenarioHost;
 use super::provisioning::{
-    self, AllowSpec, AssignmentsSpec, EXIT_NODE_CAPABILITIES, EnvFile, LabContext, NodeSpec, during,
+    self, AllowSpec, AssignmentsSpec, EXIT_NODE_CAPABILITIES, LabContext, NodeSpec, during,
 };
 use super::remote_exit_common::{BypassRun, run_bypass_validator, write_trust_summary};
 use super::{
@@ -778,10 +778,7 @@ fn reissue_client_for_failback(
     )?;
     let issue_env = during(
         phase,
-        EnvFile::new()
-            .set("NODES_SPEC", &nodes)?
-            .set("ALLOW_SPEC", &allow)?
-            .set("ASSIGNMENTS_SPEC", &assignments),
+        provisioning::assignment_issue_env(&nodes, &allow, &assignments),
     )?;
     during(
         phase,
@@ -864,10 +861,7 @@ fn reissue_for_roam(
 
     let issue_env = during(
         phase,
-        EnvFile::new()
-            .set("NODES_SPEC", &nodes)?
-            .set("ALLOW_SPEC", &allow)?
-            .set("ASSIGNMENTS_SPEC", &assignments),
+        provisioning::assignment_issue_env(&nodes, &allow, &assignments),
     )?;
     during(
         phase,
@@ -1541,6 +1535,54 @@ mod tests {
             "{env}"
         );
         assert!(env_value(&env, "ASSIGNMENTS_SPEC").is_some(), "{env}");
+    }
+
+    /// katana-xnet-1563: the failback re-issue signs with a lifetime that
+    /// outlives the refresh unit's gate.
+    /// MUTANTS: the key dropped from the helper, this call site back on an
+    /// inline env without it.
+    #[test]
+    fn the_failback_issue_env_states_a_lifetime_that_outlives_the_refresh_gate() {
+        let client = key_runner();
+        let exit = failback_exit_runner();
+        let relay = key_runner();
+        let inputs = failback_inputs(&client, &exit, &relay);
+        reissue_client_for_failback(&inputs, &relay_node(&relay)).expect("reissue");
+
+        let env = decoded_env_at(&exit, FAILBACK_ISSUE_ENV_PATH).expect("issue env written");
+        provisioning::test_support::assert_assignment_env_outlives_refresh_gate(
+            &env,
+            "failback re-issue",
+        );
+    }
+
+    /// katana-xnet-1563: so does the roam re-issue.
+    /// MUTANT: this call site back on an inline env without the key.
+    #[test]
+    fn the_roam_issue_env_states_a_lifetime_that_outlives_the_refresh_gate() {
+        let client = key_runner();
+        let relay = key_runner();
+        let exit = roam_exit_runner();
+        let inputs = failback_inputs(&client, &exit, &relay);
+        let lab = super::super::node_network_switch::test_support::lab("/tmp/rustynet-cn3-tests");
+        let alias = RoamAlias {
+            ip: "192.168.19.61".to_owned(),
+            prefix: 32,
+        };
+        reissue_for_roam(
+            &inputs,
+            &lab,
+            &relay_node(&relay),
+            lab.relay_src_dir.as_deref().expect("relay src dir"),
+            &alias,
+        )
+        .expect("roam reissue");
+
+        let env = decoded_env_at(&exit, ROAM_ISSUE_ENV_PATH).expect("roam issue env written");
+        provisioning::test_support::assert_assignment_env_outlives_refresh_gate(
+            &env,
+            "roam re-issue",
+        );
     }
 
     fn relay_node(relay: &MockLeafRunner) -> ScenarioNode<'_> {

@@ -542,22 +542,35 @@ fn run(config: ChaosConfig, target: Option<&LiveTarget>) -> Result<(), String> {
     )
     .map_err(|err| format!("write {} failed: {err}", config.report_path.display()))?;
 
-    if let SetuidVerdict::Fail(problems) = &setuid {
+    exit_result_from_report(&report, &outcomes, accepted_count, &setuid)
+}
+
+/// The process result, taken from the report that was just written: `Ok`
+/// exactly when the rendered `overall_status` is `pass`. The exit code and the
+/// report therefore cannot disagree (F-10 of the 41-patch review: a failed
+/// inspection that exited 0 was caught by no test). The error text is the
+/// same as before: the setuid inspection first, then the argv sweep.
+fn exit_result_from_report(
+    report: &Value,
+    outcomes: &[CaseOutcome],
+    accepted_count: usize,
+    setuid: &SetuidVerdict,
+) -> Result<(), String> {
+    if report["overall_status"] == "pass" {
+        return Ok(());
+    }
+    if let SetuidVerdict::Fail(problems) = setuid {
         return Err(format!(
             "setuid binary inspection failed: {}",
             problems.join("; ")
         ));
     }
-    if argv_passed {
-        Ok(())
-    } else {
-        Err(format!(
-            "privileged-boundary adversarial sweep failed: {} of {} cases not rejected as expected ({} accepted)",
-            outcomes.iter().filter(|outcome| !outcome.passed).count(),
-            outcomes.len(),
-            accepted_count,
-        ))
-    }
+    Err(format!(
+        "privileged-boundary adversarial sweep failed: {} of {} cases not rejected as expected ({} accepted)",
+        outcomes.iter().filter(|outcome| !outcome.passed).count(),
+        outcomes.len(),
+        accepted_count,
+    ))
 }
 
 fn write_log(config: &ChaosConfig, outcomes: &[CaseOutcome]) -> Result<(), String> {
@@ -941,6 +954,106 @@ setuid_inspection_complete=true\n";
         assert!(split_live_target(args(&["--target-host", "h"])).is_err());
         assert!(split_live_target(args(&["--target-host"])).is_err());
         assert!(split_live_target(args(&["--target-host", "--dry-run"])).is_err());
+    }
+
+    fn exit_test_config(dir: &Path) -> ChaosConfig {
+        ChaosConfig {
+            category: CATEGORY,
+            report_path: dir.join("r.json"),
+            log_path: dir.join("l.log"),
+            dry_run: false,
+            git_commit: "0".repeat(40),
+            stages: category_stages(),
+        }
+    }
+
+    /// F-10 of the 41-patch review: the exit result is `Ok` exactly when the
+    /// rendered report says `pass`. MUTANT B51c (a failed setuid inspection
+    /// exits 0) now fails here.
+    #[test]
+    fn the_exit_result_follows_the_rendered_overall_status() {
+        let config = exit_test_config(Path::new("."));
+        for (label, argv_passed, setuid) in [
+            ("clean", true, SetuidVerdict::Pass { binaries: 2 }),
+            ("inspection not run", true, SetuidVerdict::NotRun("why")),
+            (
+                "inspection failed",
+                true,
+                SetuidVerdict::Fail(vec!["p".to_owned()]),
+            ),
+            ("argv sweep failed", false, SetuidVerdict::NotRun("why")),
+            (
+                "argv sweep failed, inspection clean",
+                false,
+                SetuidVerdict::Pass { binaries: 2 },
+            ),
+            (
+                "both failed",
+                false,
+                SetuidVerdict::Fail(vec!["p".to_owned()]),
+            ),
+        ] {
+            let accepted = usize::from(!argv_passed);
+            let report = render_report(&config, &[], argv_passed, accepted, &setuid);
+            let exit = exit_result_from_report(&report, &[], accepted, &setuid);
+            let inspection_failed = matches!(setuid, SetuidVerdict::Fail(_));
+            assert_eq!(
+                exit.is_ok(),
+                report["overall_status"] == "pass",
+                "{label}: exit and report must agree: {exit:?}"
+            );
+            assert_eq!(
+                exit.is_ok(),
+                argv_passed && !inspection_failed,
+                "{label}: {exit:?}"
+            );
+            if let Err(err) = exit {
+                assert_eq!(
+                    err.contains("setuid binary inspection failed"),
+                    inspection_failed,
+                    "{label}: {err}"
+                );
+            }
+        }
+        // A report with no readable status is never a zero exit.
+        assert!(
+            exit_result_from_report(&json!({}), &[], 0, &SetuidVerdict::NotRun("why")).is_err()
+        );
+    }
+
+    /// The whole `run`, without a guest: an inspection that cannot even start
+    /// (no pinned known_hosts file) writes a `fail` report AND returns an
+    /// error; the same run with no target is a pass with exit Ok. MUTANT:
+    /// return `Ok(())` at the end of `run` and the first half fails.
+    #[test]
+    fn a_run_whose_inspection_cannot_start_writes_a_fail_report_and_returns_an_error() {
+        let dir = std::env::temp_dir().join(format!(
+            "rn-privileged-boundary-exit-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("temp dir");
+        let report = |dir: &Path| -> Value {
+            serde_json::from_str(&fs::read_to_string(dir.join("r.json")).expect("report written"))
+                .expect("report is json")
+        };
+
+        let target = LiveTarget {
+            host: "192.0.2.1".to_owned(),
+            identity: dir.join("absent-identity"),
+            known_hosts: dir.join("absent-known-hosts"),
+        };
+        let err = run(exit_test_config(&dir), Some(&target))
+            .expect_err("a failed inspection is a non-zero exit");
+        assert!(
+            err.contains("setuid binary inspection failed") && err.contains("could not run"),
+            "{err}"
+        );
+        assert_eq!(report(&dir)["overall_status"], "fail");
+
+        run(exit_test_config(&dir), None).expect("no target: nothing failed");
+        assert_eq!(report(&dir)["overall_status"], "pass");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

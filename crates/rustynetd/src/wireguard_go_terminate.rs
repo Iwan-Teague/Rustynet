@@ -142,7 +142,7 @@ pub(crate) fn execute_terminate_wireguard_go(
 #[cfg(not(windows))]
 fn resolve_validated_binary(candidates: &[&str], label: &str) -> Result<PathBuf, String> {
     for candidate in candidates {
-        if let Ok(validated) = crate::privileged_helper::validate_privileged_program_binary(
+        if let Ok(validated) = crate::binary_validation::validate_privileged_program_binary(
             Path::new(candidate),
             label,
         ) {

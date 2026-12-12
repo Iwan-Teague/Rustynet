@@ -66,6 +66,135 @@ fn classify_live_lab_error(message: &str) -> rustynetd::exit_codes::ExitCode {
 /// bundle is put in place (one status poll per second).
 const HIJACK_FAIL_CLOSED_POLL_ATTEMPTS: u32 = 30;
 
+/// Status polls after the post-restore restart (one per second).
+const HIJACK_RECOVERY_SOCKET_ATTEMPTS: u32 = 20;
+
+/// Settle time between the post-restore restart and the first status poll.
+const HIJACK_RECOVERY_SETTLE_SECS: u64 = 3;
+
+/// Head room for the ssh round trips and captures between taking the backup
+/// and restarting the daemon on it, on top of the poll windows themselves.
+const HIJACK_ASSIGNMENT_LIFETIME_MARGIN_SECS: u64 = 60;
+
+/// How much signed-assignment lifetime must remain when the backup is taken.
+///
+/// The test stops the refresh timer, tampers the assignment, waits for the
+/// live daemon to fail closed, then restores the BACKUP and restarts the
+/// daemon on it. The restart re-verifies that backup, and a daemon refuses a
+/// stale assignment at startup by design (`auto tunnel preflight failed:
+/// auto-tunnel bundle is stale`). The lab issues assignments with a 300 s
+/// lifetime, so a backup taken late in that window expires before the restart
+/// and the restart fails for a reason that has nothing to do with the hijack
+/// (katana-xnet-1549 and -1551: the restored bundle expired 40 s and 22 s
+/// before the end of the stage; -1550 restarted inside the window and passed).
+/// Each poll is counted at two seconds (one second of sleep plus at least one
+/// ssh round trip).
+const fn required_assignment_lifetime_secs() -> u64 {
+    2 * HIJACK_FAIL_CLOSED_POLL_ATTEMPTS as u64
+        + HIJACK_RECOVERY_SETTLE_SECS
+        + 2 * HIJACK_RECOVERY_SOCKET_ATTEMPTS as u64
+        + HIJACK_ASSIGNMENT_LIFETIME_MARGIN_SECS
+}
+
+/// The `expires_at_unix` of a signed assignment bundle's text. Exactly one
+/// such line is accepted: a missing, repeated or unparseable field fails
+/// closed, because the lifetime check below cannot be answered without it.
+fn assignment_expires_at_unix(bundle_text: &str) -> Result<u64, String> {
+    let mut found = None;
+    for line in bundle_text.lines() {
+        let Some(value) = line.trim().strip_prefix("expires_at_unix=") else {
+            continue;
+        };
+        if found.is_some() {
+            return Err(
+                "signed assignment carries more than one expires_at_unix line; \
+                 cannot judge its remaining lifetime"
+                    .to_owned(),
+            );
+        }
+        let parsed = value.trim().parse::<u64>().map_err(|_| {
+            format!("signed assignment expires_at_unix {value:?} is not a unix time")
+        })?;
+        found = Some(parsed);
+    }
+    found.ok_or_else(|| {
+        "signed assignment has no expires_at_unix line; cannot judge its remaining lifetime"
+            .to_owned()
+    })
+}
+
+/// `None` when the assignment outlives the whole tamper, observe and restore
+/// sequence; otherwise the reason it does not.
+fn assignment_lifetime_shortfall(expires_at_unix: u64, now_unix: u64) -> Option<String> {
+    let required = required_assignment_lifetime_secs();
+    let remaining = expires_at_unix.saturating_sub(now_unix);
+    (remaining < required).then(|| {
+        format!(
+            "the client's signed assignment expires in {remaining} s (expires_at_unix=\
+             {expires_at_unix}, now={now_unix}) but the hijack test needs at least \
+             {required} s: the restore would reinstall a bundle that is stale by the \
+             restart, which the daemon refuses at startup"
+        )
+    })
+}
+
+/// Read the current assignment's `expires_at_unix` on the client.
+fn read_assignment_expires_at_unix(
+    ctx: &LiveLabContext,
+    host: &str,
+    assignment_path: &str,
+) -> Result<u64, String> {
+    let line = ctx.capture_root_allow_failure(
+        host,
+        &["grep", "-m", "2", "^expires_at_unix=", assignment_path],
+    )?;
+    assignment_expires_at_unix(&line)
+}
+
+/// Before any mutation: make sure the assignment the test will back up and
+/// later restore outlives the test. A short one gets ONE refresh through the
+/// node's own refresh unit (the same path the timer drives); if it is still
+/// short, the test refuses before it tampers anything.
+fn ensure_assignment_outlives_hijack_test(
+    ctx: &LiveLabContext,
+    host: &str,
+    assignment_path: &str,
+    logger: &Logger,
+) -> Result<(), String> {
+    let expires_at = read_assignment_expires_at_unix(ctx, host, assignment_path)?;
+    let Some(shortfall) = assignment_lifetime_shortfall(expires_at, now_unix_secs()) else {
+        return Ok(());
+    };
+    logger.line(format!(
+        "{shortfall}; refreshing it once through rustynetd-assignment-refresh.service"
+    ))?;
+    let _ = ctx.run_root_allow_failure(
+        host,
+        &["systemctl", "start", "rustynetd-assignment-refresh.service"],
+    );
+    let expires_at = read_assignment_expires_at_unix(ctx, host, assignment_path)?;
+    match assignment_lifetime_shortfall(expires_at, now_unix_secs()) {
+        None => Ok(()),
+        Some(shortfall) => Err(format!(
+            "{shortfall}; the refresh did not extend it; refusing the endpoint hijack test \
+             before any mutation"
+        )),
+    }
+}
+
+/// Name the stale-bundle cause when the post-restore restart never answers.
+fn recovery_restart_error(err: String, restored_expires_at_unix: u64, now_unix: u64) -> String {
+    if now_unix >= restored_expires_at_unix {
+        format!(
+            "{err}; the restored signed assignment expired at {restored_expires_at_unix}, \
+             {} s before this check, so the daemon refusing to start on it is expected",
+            now_unix - restored_expires_at_unix
+        )
+    } else {
+        err
+    }
+}
+
 fn run() -> Result<(), String> {
     let root_dir = repo_root()?;
     let args = std::env::args().skip(1).collect::<Vec<_>>();
@@ -150,6 +279,10 @@ fn run() -> Result<(), String> {
 
     ctx.push_sudo_password(&client_host)?;
     ctx.wait_for_daemon_socket(&client_host, &socket_path, 20, 2)?;
+
+    // Before the baseline is captured, so a refresh this triggers is part of
+    // the baseline the test then judges.
+    ensure_assignment_outlives_hijack_test(&ctx, &client_host, &assignment_path, &logger)?;
 
     let baseline_status_output = ctx.capture_root_allow_failure(
         &client_host,
@@ -249,6 +382,10 @@ fn run() -> Result<(), String> {
     };
 
     ctx.run_root(&client_host, &["cp", &assignment_path, &backup_path])?;
+    // The lifetime of the bundle the restore will reinstall, read from the
+    // backup itself so a refresh between the check above and the copy cannot
+    // make the recovery diagnosis below name the wrong expiry.
+    let restored_expires_at = read_assignment_expires_at_unix(&ctx, &client_host, &backup_path)?;
     ctx.run_root(
         &client_host,
         &[
@@ -350,8 +487,14 @@ fn run() -> Result<(), String> {
     );
     reset_failed_then_restart_rustynetd(&ctx, &client_host)?;
     rollback.backup_path = None;
-    std::thread::sleep(std::time::Duration::from_secs(3));
-    ctx.wait_for_daemon_socket(&client_host, &socket_path, 20, 1)?;
+    std::thread::sleep(std::time::Duration::from_secs(HIJACK_RECOVERY_SETTLE_SECS));
+    ctx.wait_for_daemon_socket(
+        &client_host,
+        &socket_path,
+        HIJACK_RECOVERY_SOCKET_ATTEMPTS,
+        1,
+    )
+    .map_err(|err| recovery_restart_error(err, restored_expires_at, now_unix_secs()))?;
     if assignment_timer_was_active {
         let _ = ctx.run_root_allow_failure(
             &client_host,
@@ -513,6 +656,12 @@ fn now_unix() -> String {
     )
 }
 
+fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_secs())
+}
+
 fn now_utc() -> String {
     now_unix()
 }
@@ -593,5 +742,73 @@ mod tests {
         assert!(clipped.contains("state=FailClosed"));
         assert!(clipped.contains("[key-like-material-clipped]"));
         assert!(!clipped.contains("NGRkNDI2ZGQ"));
+    }
+
+    /// The real auto-tunnel bundle shape the lab issues (katana-xnet-1551
+    /// cross_network_controller_switch.log, the client's direct-baseline
+    /// assignment): generated 1794903613, expires 1794903913.
+    const REAL_ASSIGNMENT_HEAD: &str = "version=1\nnode_id=katana-client-1-bootstrap\nnode_capabilities=client\ngenerated_at_unix=1794903613\nexpires_at_unix=1794903913\nnonce=1794903613460875665\npeer_count=2\n";
+
+    #[test]
+    fn expiry_is_read_from_the_real_bundle_shape() {
+        assert_eq!(
+            super::assignment_expires_at_unix(REAL_ASSIGNMENT_HEAD),
+            Ok(1_794_903_913)
+        );
+    }
+
+    #[test]
+    fn a_missing_repeated_or_garbled_expiry_fails_closed() {
+        assert!(super::assignment_expires_at_unix("version=1\nnonce=1\n").is_err());
+        assert!(super::assignment_expires_at_unix("").is_err());
+        assert!(
+            super::assignment_expires_at_unix("expires_at_unix=10\nexpires_at_unix=20\n").is_err()
+        );
+        assert!(super::assignment_expires_at_unix("expires_at_unix=soon\n").is_err());
+    }
+
+    /// katana-xnet-1551: the backup was taken late in the bundle's 300 s
+    /// window and the restart on it came after expires_at_unix. The test must
+    /// refuse that up front instead of restarting the daemon on a bundle the
+    /// daemon is required to reject.
+    #[test]
+    fn a_bundle_that_expires_before_the_restore_completes_is_refused_up_front() {
+        let expires = 1_794_903_913;
+        // 230 s after issue: 70 s left, less than the sequence needs.
+        let reason = super::assignment_lifetime_shortfall(expires, expires - 70)
+            .expect("70 s of lifetime must be refused");
+        assert!(reason.contains("expires in 70 s"), "{reason}");
+        assert!(reason.contains("stale"), "{reason}");
+        // Already expired.
+        assert!(super::assignment_lifetime_shortfall(expires, expires + 5).is_some());
+        // Fresh from issue: the whole 300 s window is ample.
+        assert_eq!(
+            super::assignment_lifetime_shortfall(expires, expires - 300),
+            None
+        );
+    }
+
+    /// The budget covers both poll windows, the settle time and a margin, so
+    /// shortening the check cannot silently drop one of them.
+    #[test]
+    fn the_lifetime_budget_covers_every_wait_in_the_sequence() {
+        let required = super::required_assignment_lifetime_secs();
+        let waits = u64::from(super::HIJACK_FAIL_CLOSED_POLL_ATTEMPTS)
+            + super::HIJACK_RECOVERY_SETTLE_SECS
+            + u64::from(super::HIJACK_RECOVERY_SOCKET_ATTEMPTS);
+        assert!(
+            required > waits,
+            "{required} must exceed the bare waits {waits}"
+        );
+        // And a freshly issued lab bundle (300 s) must still pass it.
+        assert!(required < 300, "{required} would refuse every lab bundle");
+    }
+
+    #[test]
+    fn a_restart_on_an_expired_restore_names_the_expiry() {
+        let err = super::recovery_restart_error("socket file present".to_owned(), 100, 140);
+        assert!(err.contains("expired at 100, 40 s before"), "{err}");
+        let err = super::recovery_restart_error("socket file present".to_owned(), 100, 90);
+        assert_eq!(err, "socket file present");
     }
 }

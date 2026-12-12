@@ -21,6 +21,8 @@
 //! Wired through the CLI as
 //! `rustynetd linux-exit-nat-lifecycle-snapshot`.
 
+#[cfg(target_os = "linux")]
+use crate::privileged_helper::PrivilegedCommandProgram;
 use serde::{Deserialize, Serialize};
 #[cfg(target_os = "linux")]
 use std::fs;
@@ -209,7 +211,10 @@ fn interpret_forwarding_capture(captured: Option<String>) -> String {
 
 #[cfg(target_os = "linux")]
 fn capture_nft_nat_table(nat_table: &str) -> Result<String, ()> {
-    let output = Command::new("nft")
+    let nft = PrivilegedCommandProgram::Nft
+        .resolve_binary()
+        .map_err(|_| ())?;
+    let output = Command::new(nft)
         .args(["list", "table", "ip", nat_table])
         .output()
         .map_err(|_| ())?;

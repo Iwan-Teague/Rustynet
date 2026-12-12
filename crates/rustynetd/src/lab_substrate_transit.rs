@@ -346,7 +346,10 @@ fn local_ipv4_addresses() -> Result<Vec<Ipv4Addr>, String> {
 /// `ip -d -o link show dev <name>`, argv-only (the name is validated by the
 /// caller), read-only and unprivileged.
 fn probe_link_details(name: &str) -> Result<String, String> {
-    let output = std::process::Command::new("ip")
+    let ip = crate::privileged_helper::PrivilegedCommandProgram::Ip
+        .resolve_binary()
+        .map_err(|err| format!("resolve ip for the overlay link probe failed: {err}"))?;
+    let output = std::process::Command::new(ip)
         .args(["-d", "-o", "link", "show", "dev", name])
         .output()
         .map_err(|err| format!("spawn ip for the overlay link probe failed: {err}"))?;
@@ -879,13 +882,25 @@ mod tests {
         path
     }
 
+    /// A temp directory with its mode set explicitly. `tempfile::tempdir()`
+    /// leaves the mode to the process umask, and under `umask 002` (the
+    /// hub's non-login shell) that is 0775: the reader under test then
+    /// refuses the directory, correctly, and the test fails for a reason that
+    /// has nothing to do with the code (review finding F-12).
+    fn private_tempdir() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))
+            .expect("chmod tempdir");
+        dir
+    }
+
     fn current_uid() -> u32 {
         nix::unistd::getuid().as_raw()
     }
 
     #[test]
     fn lab_substrate_transit_read_accepts_a_private_file_and_absence() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = private_tempdir();
         let path = write_file(dir.path(), "substrate-transit", VALID, 0o600);
         let text = read_attestation_file(&path, current_uid())
             .expect("a private file must read")
@@ -903,7 +918,7 @@ mod tests {
 
     #[test]
     fn lab_substrate_transit_parse_refuses_symlink() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = private_tempdir();
         let target = write_file(dir.path(), "real", VALID, 0o600);
         let link = dir.path().join("substrate-transit");
         std::os::unix::fs::symlink(&target, &link).expect("symlink");
@@ -919,7 +934,7 @@ mod tests {
 
     #[test]
     fn lab_substrate_transit_parse_refuses_group_writable() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = private_tempdir();
         for mode in [0o620, 0o602, 0o666] {
             let path = write_file(dir.path(), "substrate-transit", VALID, mode);
             let err = read_attestation_file(&path, current_uid())
@@ -930,7 +945,7 @@ mod tests {
 
     #[test]
     fn lab_substrate_transit_parse_refuses_non_root_owner() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = private_tempdir();
         let path = write_file(dir.path(), "substrate-transit", VALID, 0o600);
         let other_uid = current_uid().wrapping_add(1);
         // The file itself (the directory check is exercised separately: an
@@ -952,7 +967,7 @@ mod tests {
     /// world-writable; an absent directory means transit off.
     #[test]
     fn lab_substrate_transit_refuses_an_untrustworthy_directory() {
-        let root = tempfile::tempdir().expect("tempdir");
+        let root = private_tempdir();
         let lab = root.path().join("lab");
         std::fs::create_dir(&lab).expect("mkdir");
         std::fs::set_permissions(&lab, std::fs::Permissions::from_mode(0o750)).expect("chmod");
@@ -995,7 +1010,7 @@ mod tests {
     /// same mode, valid content — is refused.
     #[test]
     fn lab_substrate_transit_refuses_a_file_swapped_between_inspection_and_open() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = private_tempdir();
         let path = write_file(dir.path(), "substrate-transit", VALID, 0o600);
         let swapped = VALID.replace("peer=192.168.0.32", "peer=10.9.9.9");
         let replacement = write_file(dir.path(), "replacement", &swapped, 0o600);
@@ -1015,7 +1030,7 @@ mod tests {
     /// (`O_NONBLOCK`): the read returns an error promptly.
     #[test]
     fn lab_substrate_transit_fifo_swap_cannot_hang_start() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = private_tempdir();
         let path = write_file(dir.path(), "substrate-transit", VALID, 0o600);
         let (done, finished) = std::sync::mpsc::channel();
         let racing_path = path.clone();
@@ -1047,7 +1062,7 @@ mod tests {
         if nix::unistd::geteuid().is_root() {
             return; // root reads a 0200 file; the shape is only observable unprivileged
         }
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = private_tempdir();
         let path = write_file(dir.path(), "substrate-transit", VALID, 0o200);
         let err = read_attestation_file(&path, current_uid()).expect_err("unreadable refuses");
         assert!(err.contains("0640 root:rustynetd"), "{err}");
@@ -1118,7 +1133,7 @@ mod tests {
     /// absent attestation is transit off.
     #[test]
     fn boot_check_loader_applies_the_host_facts() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = private_tempdir();
         let absent = dir.path().join("absent");
         let source = AttestationSource {
             path: &absent,
@@ -1181,7 +1196,7 @@ mod tests {
     /// port) and host facts both apply, in that order.
     #[test]
     fn daemon_loader_applies_context_and_host_facts() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = private_tempdir();
         let path = temp_source(dir.path(), VALID);
         let source = AttestationSource {
             path: &path,

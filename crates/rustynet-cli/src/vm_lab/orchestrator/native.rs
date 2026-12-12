@@ -58,6 +58,36 @@ fn entry_platform_or_fail(
     })
 }
 
+/// Whether ANY prebuilt flag list (x86_64 or aarch64) is populated: the
+/// gate for validation/probing/prepare and for the ignored-flags warning.
+fn prebuilt_flags_present(
+    prebuilt: &[(String, PathBuf)],
+    prebuilt_aarch64: &[(String, PathBuf)],
+) -> bool {
+    !prebuilt.is_empty() || !prebuilt_aarch64.is_empty()
+}
+
+/// The flags to name in the "bootstrap_hosts does not run" warning, with the
+/// verb agreeing with the count; `None` when no prebuilt list is populated.
+fn prebuilt_ignored_flag_names(
+    prebuilt: &[(String, PathBuf)],
+    prebuilt_aarch64: &[(String, PathBuf)],
+) -> Option<(String, &'static str)> {
+    let mut flags: Vec<&str> = Vec::new();
+    if !prebuilt.is_empty() {
+        flags.push("--prebuilt-node-binaries");
+    }
+    if !prebuilt_aarch64.is_empty() {
+        flags.push("--prebuilt-node-binaries-aarch64");
+    }
+    match flags.as_slice() {
+        [] => None,
+        [one] => Some(((*one).to_owned(), "is")),
+        [a, b] => Some((format!("{a} and {b}"), "are")),
+        _ => None,
+    }
+}
+
 pub(crate) fn execute_rust_native_orchestration(
     config: VmLabOrchestrateLiveLabConfig,
 ) -> Result<String, String> {
@@ -482,11 +512,13 @@ pub(crate) fn execute_rust_native_orchestration(
         }
         None => None,
     };
-    // --prebuilt-node-binaries: flag-level checks first (cheap, before any plan
-    // or evidence work); the directory validation follows once the plan is known.
-    orchestrator::stage::host_cross_build::check_prebuilt_flags(
+    // --prebuilt-node-binaries[-aarch64]: flag-level checks first (cheap,
+    // before any plan or evidence work); the directory validation follows once
+    // the plan is known.
+    orchestrator::stage::host_cross_build::check_prebuilt_flags_for_arch(
         config.source_mode.as_deref(),
         &config.prebuilt_node_binaries,
+        &config.prebuilt_node_binaries_aarch64,
         config.prebuilt_glibc_floor.as_deref(),
         config.allow_dirty,
     )?;
@@ -664,11 +696,18 @@ pub(crate) fn execute_rust_native_orchestration(
         &plan_stage_ids,
         reuse_binding.as_ref().map(|(reused, _)| reused.as_slice()),
     );
+    let prebuilt_flags_present = prebuilt_flags_present(
+        &config.prebuilt_node_binaries,
+        &config.prebuilt_node_binaries_aarch64,
+    );
     let prebuilt_run: Option<(String, String)> = if !bootstrap_executes {
-        if !config.prebuilt_node_binaries.is_empty() {
+        if let Some((names, verb)) = prebuilt_ignored_flag_names(
+            &config.prebuilt_node_binaries,
+            &config.prebuilt_node_binaries_aarch64,
+        ) {
             eprintln!(
                 "[prebuilt] bootstrap_hosts does not run in this invocation; \
-                 --prebuilt-node-binaries is ignored"
+                 {names} {verb} ignored"
             );
         }
         None
@@ -677,7 +716,7 @@ pub(crate) fn execute_rust_native_orchestration(
         let provenance_exists = report_dir
             .join(host_cross_build::PREBUILT_PROVENANCE_RELATIVE_PATH)
             .is_file();
-        if config.prebuilt_node_binaries.is_empty() && !provenance_exists {
+        if !prebuilt_flags_present && !provenance_exists {
             None
         } else {
             let repo_dir = std::env::current_dir()
@@ -688,7 +727,7 @@ pub(crate) fn execute_rust_native_orchestration(
                 &commit,
                 config.allow_dirty,
             )?;
-            if config.prebuilt_node_binaries.is_empty() {
+            if !prebuilt_flags_present {
                 None
             } else {
                 let targets = node_entries
@@ -701,12 +740,27 @@ pub(crate) fn execute_rust_native_orchestration(
                     })
                     .collect::<Result<Vec<_>, String>>()?;
                 host_cross_build::check_prebuilt_targets(&config.prebuilt_node_binaries, &targets)?;
+                host_cross_build::check_prebuilt_targets_for(
+                    &config.prebuilt_node_binaries_aarch64,
+                    &targets,
+                    "--prebuilt-node-binaries-aarch64",
+                    host_cross_build::Arch::Aarch64,
+                )?;
                 let floor = host_cross_build::resolve_prebuilt_glibc_floor(
                     config.prebuilt_glibc_floor.as_deref(),
                 )?;
                 for (alias, dir) in &config.prebuilt_node_binaries {
                     host_cross_build::validate_prebuilt_dir(dir, &commit, &floor)
                         .map_err(|e| format!("prebuilt binaries for '{alias}': {e}"))?;
+                }
+                for (alias, dir) in &config.prebuilt_node_binaries_aarch64 {
+                    host_cross_build::validate_prebuilt_dir_for_arch(
+                        dir,
+                        &commit,
+                        &floor,
+                        host_cross_build::Arch::Aarch64,
+                    )
+                    .map_err(|e| format!("prebuilt binaries for '{alias}': {e}"))?;
                 }
                 Some((commit, floor))
             }
@@ -927,16 +981,27 @@ pub(crate) fn execute_rust_native_orchestration(
         );
     }
 
-    // --prebuilt-node-binaries: probe each listed node's arch, re-validate the
-    // directories and write the same manifest the host-cross build writes, but
-    // ONLY for the listed aliases (the others still build on their guest), plus
+    // --prebuilt-node-binaries[-aarch64]: probe each listed node's arch (each
+    // list against its own architecture), re-validate the directories and
+    // write the same manifest the host-cross build writes, but ONLY for the
+    // listed aliases (the others still build on their guest), plus
     // `state/prebuilt_binaries_provenance.json`. Any failure aborts before
-    // deploy. A strict no-op unless the flag is present.
+    // deploy. A strict no-op unless a flag is present.
     if let Some((commit, floor)) = &prebuilt_run {
         use orchestrator::adapter::ssh;
         use orchestrator::stage::host_cross_build;
 
-        for (alias, _) in &config.prebuilt_node_binaries {
+        let listed = config
+            .prebuilt_node_binaries
+            .iter()
+            .map(|(alias, _)| (alias, host_cross_build::Arch::X86_64))
+            .chain(
+                config
+                    .prebuilt_node_binaries_aarch64
+                    .iter()
+                    .map(|(alias, _)| (alias, host_cross_build::Arch::Aarch64)),
+            );
+        for (alias, arch) in listed {
             let (entry, _) = node_entries
                 .iter()
                 .find(|(_, assignment)| &assignment.alias == alias)
@@ -961,15 +1026,16 @@ pub(crate) fn execute_rust_native_orchestration(
                     "prebuilt-node-binaries: build SSH connection for '{alias}' ({host}): {err}"
                 )
             })?;
-            let arch = ssh::run_remote(&conn, "uname -m", std::time::Duration::from_secs(30))
+            let uname_m = ssh::run_remote(&conn, "uname -m", std::time::Duration::from_secs(30))
                 .map_err(|err| {
                     format!("prebuilt-node-binaries: arch probe (uname -m) for '{alias}' ({host}): {err}")
                 })?;
-            host_cross_build::require_prebuilt_arch(alias, &arch)?;
+            host_cross_build::require_prebuilt_arch_for(alias, &uname_m, arch)?;
         }
-        let count = host_cross_build::prepare_prebuilt_node_binaries(
+        let count = host_cross_build::prepare_prebuilt_node_binaries_for_archs(
             &report_dir,
             &config.prebuilt_node_binaries,
+            &config.prebuilt_node_binaries_aarch64,
             commit,
             floor,
         )?;
@@ -2179,6 +2245,37 @@ mod tests {
         );
     }
 
+    /// Mutation guard for the union gate: the aarch64 list alone counts as
+    /// "flags present" (otherwise an aarch64-only run would skip probe,
+    /// validation and prepare entirely), and the ignored-flags warning names
+    /// every populated flag with an agreeing verb.
+    #[test]
+    fn prebuilt_flags_present_is_a_union_and_ignored_names_cover_both_flags() {
+        let x86 = vec![("a".to_owned(), PathBuf::from("/x"))];
+        let arm = vec![("b".to_owned(), PathBuf::from("/y"))];
+        assert!(!prebuilt_flags_present(&[], &[]));
+        assert!(prebuilt_flags_present(&x86, &[]));
+        assert!(prebuilt_flags_present(&[], &arm));
+        assert!(prebuilt_flags_present(&x86, &arm));
+
+        assert_eq!(prebuilt_ignored_flag_names(&[], &[]), None);
+        assert_eq!(
+            prebuilt_ignored_flag_names(&x86, &[]),
+            Some(("--prebuilt-node-binaries".to_owned(), "is"))
+        );
+        assert_eq!(
+            prebuilt_ignored_flag_names(&[], &arm),
+            Some(("--prebuilt-node-binaries-aarch64".to_owned(), "is"))
+        );
+        assert_eq!(
+            prebuilt_ignored_flag_names(&x86, &arm),
+            Some((
+                "--prebuilt-node-binaries and --prebuilt-node-binaries-aarch64".to_owned(),
+                "are"
+            ))
+        );
+    }
+
     #[test]
     fn anchor_election_uses_macos_assignment_without_raw_flag() {
         // Simulates the MCP/ai_lab_run path: the selector is synthesized into
@@ -2249,12 +2346,12 @@ mod tests {
                 .find(needle)
                 .unwrap_or_else(|| panic!("native.rs must contain {needle}"))
         };
-        let flags = at("host_cross_build::check_prebuilt_flags(");
+        let flags = at("host_cross_build::check_prebuilt_flags_for_arch(");
         let targets = at("host_cross_build::check_prebuilt_targets(");
         let validate = at("host_cross_build::validate_prebuilt_dir(");
         let readiness = at("orchestrator::readiness::run(");
-        let arch = at("host_cross_build::require_prebuilt_arch(");
-        let manifest = at("host_cross_build::prepare_prebuilt_node_binaries(");
+        let arch = at("host_cross_build::require_prebuilt_arch_for(");
+        let manifest = at("host_cross_build::prepare_prebuilt_node_binaries_for_archs(");
         let os_versions = at("let mut os_versions");
         // The resume branch (no flag, leftover provenance) must refuse a dirty
         // tree: the check is handed the real --allow-dirty setting.

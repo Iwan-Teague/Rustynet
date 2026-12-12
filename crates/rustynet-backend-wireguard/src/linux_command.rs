@@ -132,6 +132,9 @@ thread_local! {
 }
 
 // Run `body` with `helper_command_timeout` temporarily set to `timeout`.
+// Dead in a windows test build (its callers drive unix-only paths), hence
+// the targeted allow so the Windows test compile stays warning-clean.
+#[cfg_attr(all(not(unix), test), allow(dead_code))]
 #[cfg(test)]
 fn with_test_timeout<R>(timeout: Duration, body: impl FnOnce() -> R) -> R {
     TEST_TIMEOUT_OVERRIDE.with(|slot| slot.set(Some(timeout)));
@@ -149,6 +152,130 @@ fn helper_command_timeout() -> Duration {
         return override_timeout;
     }
     HELPER_COMMAND_TIMEOUT
+}
+
+/// RN-20: the ONLY helper programs this runner may spawn, each with hardcoded
+/// absolute candidates mirroring the daemon's `PrivilegedCommandProgram`
+/// tables. A bare `Command::new(program)` with a caller-supplied or
+/// `PATH`-resolved name would let an unprivileged user shadow the binary and
+/// ride the tunnel bring-up; every candidate here must instead pass the
+/// shared root-owned/non-group-other-writable/root-ancestor gauntlet in
+/// `binary_validation` before anything spawns.
+fn helper_program_candidates(program: &str) -> Option<&'static [&'static str]> {
+    match program {
+        "ip" => Some(&["/usr/sbin/ip", "/sbin/ip", "/usr/bin/ip"]),
+        "wg" => Some(&["/usr/bin/wg", "/usr/sbin/wg", "/sbin/wg"]),
+        "ifconfig" => Some(&["/sbin/ifconfig", "/usr/sbin/ifconfig", "/usr/bin/ifconfig"]),
+        "route" => Some(&["/sbin/route", "/usr/sbin/route", "/usr/bin/route"]),
+        _ => None,
+    }
+}
+
+// RN-20 test-only override: lets the bounded-wait machinery tests drive the
+// REAL `run_capture_within` path with ordinary coreutils binaries
+// (`/bin/echo`, `/bin/false`, `/bin/sleep`) that are not on the production
+// allowlist. The override path still passes the full validation gauntlet, so
+// the tests exercise the same resolution discipline production uses.
+// Thread-local, so concurrent tests cannot see each other's override.
+#[cfg(test)]
+thread_local! {
+    static TEST_PROGRAM_OVERRIDE: std::cell::Cell<Option<&'static str>> =
+        const { std::cell::Cell::new(None) };
+}
+
+// Run `body` with the helper program override temporarily set to `path`.
+// Dead in a windows test build (its callers drive unix-only paths), hence
+// the targeted allow so the Windows test compile stays warning-clean.
+#[cfg_attr(all(not(unix), test), allow(dead_code))]
+#[cfg(test)]
+fn with_test_program<R>(path: &'static str, body: impl FnOnce() -> R) -> R {
+    TEST_PROGRAM_OVERRIDE.with(|slot| slot.set(Some(path)));
+    let outcome = body();
+    TEST_PROGRAM_OVERRIDE.with(|slot| slot.set(None));
+    outcome
+}
+
+/// Validate one already-chosen absolute candidate (RN-20). Used by the
+/// test-only override so the machinery tests enforce the identical gauntlet
+/// production uses.
+#[cfg(all(unix, test))]
+fn validate_resolved_helper_program(
+    program: &str,
+    candidate: &std::path::Path,
+) -> Result<std::path::PathBuf, BackendError> {
+    crate::binary_validation::validate_privileged_program_binary(candidate, program)
+        .map_err(|err| BackendError::internal(format!("{program} helper binary rejected: {err}")))
+}
+
+/// Non-unix fallback: no validated candidate policy, so resolution fails
+/// closed instead of falling back to a bare `PATH` spawn.
+#[cfg(all(not(unix), test))]
+fn validate_resolved_helper_program(
+    _program: &str,
+    _candidate: &std::path::Path,
+) -> Result<std::path::PathBuf, BackendError> {
+    Err(BackendError::internal(
+        "helper binary resolution is unsupported on this platform",
+    ))
+}
+
+/// Non-unix, non-test production fallback (RN-20 follow-up): the same
+/// fail-closed answer as the test stub, so a Windows release build cannot
+/// hit the test-only stub's absence and fail to compile, and can never
+/// reach a bare `PATH` spawn either.
+#[cfg(all(not(unix), not(test)))]
+fn validate_resolved_helper_program(
+    _program: &str,
+    _candidate: &std::path::Path,
+) -> Result<std::path::PathBuf, BackendError> {
+    Err(BackendError::internal(
+        "helper binary resolution is unsupported on this platform",
+    ))
+}
+
+/// Resolve a helper program name to a validated absolute binary path (RN-20).
+///
+/// Test override first (still fully validated), then the fixed candidate
+/// table via the shared resolver: candidates that do not exist are skipped
+/// (usrmerge layouts stay supported) and the first present one must pass the
+/// full gauntlet. Unknown program names fail closed.
+fn resolve_helper_program(program: &str) -> Result<std::path::PathBuf, BackendError> {
+    #[cfg(test)]
+    if let Some(override_path) = TEST_PROGRAM_OVERRIDE.with(std::cell::Cell::get) {
+        return validate_resolved_helper_program(program, std::path::Path::new(override_path));
+    }
+    let candidates = helper_program_candidates(program).ok_or_else(|| {
+        BackendError::internal(format!(
+            "{program} is not an allowed helper program (allowed: ip, wg, ifconfig, route)"
+        ))
+    })?;
+    #[cfg(unix)]
+    {
+        resolve_candidate(
+            program,
+            candidates,
+            crate::binary_validation::resolve_first_valid_candidate,
+        )
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = candidates;
+        validate_resolved_helper_program(program, std::path::Path::new(""))
+    }
+}
+
+/// RN-20 follow-up: run one shared-resolver answer through the single seam
+/// that maps a refusal to the backend error. The answer is final: a refused
+/// or missing candidate is an error, never a fallback to the bare program
+/// name (which would be a `PATH` lookup an unprivileged user can shadow).
+#[cfg(unix)]
+fn resolve_candidate(
+    program: &str,
+    candidates: &[&str],
+    resolve: fn(&str, &[&str]) -> Result<std::path::PathBuf, String>,
+) -> Result<std::path::PathBuf, BackendError> {
+    resolve(program, candidates)
+        .map_err(|err| BackendError::internal(format!("{program} helper binary rejected: {err}")))
 }
 
 /// Poll granularity for the bounded child wait. Matches the house pattern in
@@ -205,9 +332,12 @@ fn run_capture_within(
     args: &[String],
     timeout: Duration,
 ) -> Result<WireguardCommandOutput, BackendError> {
+    // RN-20: spawn only a validated absolute binary, never the bare program
+    // name (a `PATH` lookup would let an unprivileged user shadow the helper).
+    let resolved = resolve_helper_program(program)?;
     // `stdin` is closed off: a helper that reads stdin must see EOF, not
     // inherit and steal the daemon's own stdin.
-    let mut child = Command::new(program)
+    let mut child = Command::new(&resolved)
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -888,6 +1018,37 @@ pub(crate) fn encode_wg_public_key_base64(value: &[u8; 32]) -> String {
 mod tests {
     use super::*;
 
+    // RN-20 follow-up (qwen4 review MEDIUM-2): the not(unix), not(test)
+    // production stub must FAIL CLOSED. A source pin, because no CI host can
+    // run the stub: a mutant that makes the Windows fallback resolve
+    // successfully (e.g. Ok("ip")) must fail this pin, not just compile.
+    // Needles are assembled so this test's own source never contains them.
+    #[test]
+    fn windows_production_stub_fails_closed_in_source() {
+        let source = include_str!("linux_command.rs");
+        let stub_cfg = ["#", "[cfg(all(not(unix), not(test)))]"].concat();
+        let stub_body = [
+            "Err(BackendError::internal(",
+            "\n        \"helper binary resolution is unsupported on this platform\",",
+            "\n    ))",
+        ]
+        .concat();
+        let start = source
+            .find(&stub_cfg)
+            .expect("the not(unix) not(test) stub must stay cfg-gated");
+        let body = &source[start..];
+        assert!(
+            body.contains(&stub_body),
+            "the Windows production fallback must return the fail-closed \
+             unsupported-platform error, not a resolvable path"
+        );
+        let ok_spawn = ["Ok(std::path::PathBuf::from(\"ip\"))"].concat();
+        assert!(
+            !body.contains(&ok_spawn),
+            "the Windows production fallback must never resolve a spawn path"
+        );
+    }
+
     #[derive(Debug, Default)]
     struct RecordingRunner {
         calls: Vec<(String, Vec<String>)>,
@@ -1532,10 +1693,15 @@ mod tests {
     #[test]
     fn helper_command_bound_kills_an_overrunning_child_instead_of_hanging() {
         let started = Instant::now();
+        // RN-20: `sleep` is not on the production allowlist, so the REAL
+        // bounded path is driven through the test-only override; the override
+        // binary still passes the full validation gauntlet.
         let err = with_test_timeout(Duration::from_millis(200), || {
-            // Through `LinuxCommandRunner::run_capture` itself, not the helper
-            // beneath it: the defect was the runner never bounding its wait.
-            LinuxCommandRunner.run_capture("sleep", &["30".to_owned()])
+            with_test_program("/bin/sleep", || {
+                // Through `LinuxCommandRunner::run_capture` itself, not the helper
+                // beneath it: the defect was the runner never bounding its wait.
+                LinuxCommandRunner.run_capture("sleep", &["30".to_owned()])
+            })
         })
         .expect_err("a helper that overruns its bound must fail the call, not hang the worker");
 
@@ -1558,18 +1724,134 @@ mod tests {
     fn helper_command_bound_preserves_fast_child_output_and_exit_status() {
         // The bound must not change the happy path: a helper that exits inside
         // the window still yields its stdout and its normal error shape.
-        let ok = LinuxCommandRunner
-            .run_capture("echo", &["ready".to_owned()])
-            .expect("a fast helper must succeed");
+        // RN-20: `echo`/`false` are not on the production allowlist, so the
+        // REAL bounded path is driven through the test-only override; the
+        // override binaries still pass the full validation gauntlet.
+        let ok = with_test_program("/bin/echo", || {
+            LinuxCommandRunner
+                .run_capture("echo", &["ready".to_owned()])
+                .expect("a fast helper must succeed")
+        });
         assert_eq!(ok.stdout.trim(), "ready");
 
-        let err = LinuxCommandRunner
-            .run_capture("false", &[])
-            .expect_err("a non-zero exit must surface");
+        let err = with_test_program("/bin/false", || {
+            LinuxCommandRunner
+                .run_capture("false", &[])
+                .expect_err("a non-zero exit must surface")
+        });
         assert_eq!(err.kind, BackendErrorKind::Internal);
         assert!(
             err.message.contains("exited with status"),
             "error must keep the exit-status shape, got: {}",
+            err.message
+        );
+    }
+
+    // ---- RN-20: helper programs resolve to validated absolute binaries ----
+
+    #[test]
+    fn helper_runner_rejects_program_names_off_the_allowlist() {
+        // The runner trait takes a program name; production callers pass only
+        // ip/wg/ifconfig/route. Anything else must fail closed BEFORE any
+        // spawn, or the trait is still a `PATH`-shadowing primitive.
+        for program in ["curl", "sh", "echo", "", "ip6", "/bin/sh"] {
+            let err = LinuxCommandRunner
+                .run_capture(program, &[])
+                .expect_err("an off-allowlist program must fail closed");
+            assert_eq!(err.kind, BackendErrorKind::Internal);
+            assert!(
+                err.message.contains("not an allowed helper program"),
+                "error must name the allowlist rule, got: {}",
+                err.message
+            );
+            assert!(
+                err.message.contains("ip, wg, ifconfig, route"),
+                "error must name the allowed set, got: {}",
+                err.message
+            );
+        }
+    }
+
+    #[test]
+    fn helper_program_allowlist_is_exactly_the_four_reviewed_programs() {
+        // Exact candidate lists, pinned per program: mirrors the daemon's
+        // PrivilegedCommandProgram tables; a reordered, trimmed or
+        // relative-polluted table fails this pin.
+        let reviewed: &[(&str, &[&str])] = &[
+            ("ip", &["/usr/sbin/ip", "/sbin/ip", "/usr/bin/ip"]),
+            ("wg", &["/usr/bin/wg", "/usr/sbin/wg", "/sbin/wg"]),
+            (
+                "ifconfig",
+                &["/sbin/ifconfig", "/usr/sbin/ifconfig", "/usr/bin/ifconfig"],
+            ),
+            (
+                "route",
+                &["/sbin/route", "/usr/sbin/route", "/usr/bin/route"],
+            ),
+        ];
+        for (name, expected) in reviewed {
+            let candidates = super::helper_program_candidates(name)
+                .unwrap_or_else(|| panic!("{name} must be on the allowlist"));
+            assert_eq!(
+                candidates, *expected,
+                "{name} candidate table must stay pinned to the reviewed absolute paths"
+            );
+        }
+        for impostor in ["curl", "nft", "systemctl", "tcpdump", "IP", "wg-quick"] {
+            assert!(
+                super::helper_program_candidates(impostor).is_none(),
+                "{impostor} must not silently join the allowlist"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn helper_program_resolution_validates_a_real_system_binary() {
+        // Linux CI has iproute2's `ip`; macOS has root-owned `/sbin/ifconfig`.
+        // Whichever platform binary resolves, it must be the validated
+        // canonical absolute path, not the bare name.
+        #[cfg(target_os = "macos")]
+        let program = "ifconfig";
+        #[cfg(not(target_os = "macos"))]
+        let program = "ip";
+        let resolved = super::resolve_helper_program(program)
+            .unwrap_or_else(|err| panic!("{program} must resolve on CI, got: {err}"));
+        assert!(
+            resolved.is_absolute(),
+            "resolved path must be absolute, got: {}",
+            resolved.display()
+        );
+        assert!(
+            resolved
+                .file_name()
+                .is_some_and(|name| name.to_string_lossy() == program),
+            "resolved file name must stay the reviewed program, got: {}",
+            resolved.display()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn helper_test_override_still_passes_the_full_validation_gauntlet() {
+        // The override exists so machinery tests can drive non-allowlisted
+        // coreutils; it must NOT bypass validation, or the tests would pin a
+        // path production never takes.
+        let resolved = with_test_program("/bin/echo", || {
+            super::resolve_helper_program("echo").expect("the override binary must resolve")
+        });
+        assert!(
+            resolved.is_absolute(),
+            "override resolution must stay absolute, got: {}",
+            resolved.display()
+        );
+        let err = with_test_program("relative/echo", || {
+            super::resolve_helper_program("echo")
+                .expect_err("a relative override path must be rejected")
+        });
+        assert!(
+            err.message.contains("rejected") || err.message.contains("absolute"),
+            "relative override must fail the gauntlet, got: {}",
             err.message
         );
     }
@@ -1597,6 +1879,26 @@ mod tests {
             !production.contains(".output()"),
             "no helper invocation may bypass the bounded wait"
         );
+        // RN-20: production must never spawn a bare string program name —
+        // `Command::new("ip")` is a PATH lookup an unprivileged user can
+        // shadow. Every spawn goes through the validated resolver instead.
+        assert!(
+            !production.contains("Command::new(\""),
+            "no helper may spawn a PATH-resolved program name (RN-20), found: {}",
+            production
+                .lines()
+                .find(|line| line.contains("Command::new(\""))
+                .unwrap_or("<none>")
+                .trim()
+        );
+        // RN-20 positive pin: the single spawn in `run_capture_within` must
+        // use the RESOLVED absolute path, not the program name — a mutant
+        // that spawns `program` after resolving would otherwise go unseen.
+        assert_eq!(
+            production.matches("Command::new(&resolved)").count(),
+            1,
+            "run_capture_within must spawn the validated absolute binary exactly once"
+        );
         assert!(
             production.contains("run_capture_within(program, args, helper_command_timeout())"),
             "run_capture must delegate to the bounded path, got a body that calls: {}",
@@ -1605,6 +1907,51 @@ mod tests {
                 .find(|line| line.contains("run_capture_within("))
                 .unwrap_or("<none>")
                 .trim()
+        );
+    }
+
+    // RN-20 follow-up (reviewer mutant M9 survived the whole suite): on a
+    // real host every candidate is valid, so no test forced the shared
+    // resolver to REFUSE on the production path, and a mutant that turned a
+    // refusal into `Ok(bare program name)` went unseen. This drives the
+    // production seam with a refusing resolver: the refusal must come back
+    // as the backend error, never as a fallback path.
+    #[cfg(unix)]
+    #[test]
+    fn helper_program_resolution_has_no_fallback_when_the_resolver_refuses() {
+        let err = resolve_candidate("ip", &["/usr/sbin/ip"], |_, _| {
+            Err("every candidate rejected".to_string())
+        })
+        .expect_err("a refused resolver answer must not become a spawn path");
+        assert_eq!(err.kind, BackendErrorKind::Internal);
+        assert!(
+            err.message
+                .contains("ip helper binary rejected: every candidate rejected"),
+            "the refusal must surface with the program name and the resolver reason, got: {}",
+            err.message
+        );
+        // Wiring pin: the production half hands the shared resolver to the
+        // seam exactly once (a call site that resolves on its own, with a
+        // fallback of its own, would bypass the behaviour pinned above).
+        let source = include_str!("linux_command.rs");
+        let production = source
+            .split("#[cfg(test)]\nmod tests {")
+            .next()
+            .unwrap_or_default();
+        let compact: String = production
+            .chars()
+            .filter(|ch| !ch.is_whitespace())
+            .collect();
+        assert!(
+            compact.contains(
+                "resolve_candidate(program,candidates,crate::binary_validation::resolve_first_valid_candidate"
+            ),
+            "resolve_helper_program must resolve through the seam with the shared resolver"
+        );
+        assert_eq!(
+            production.matches("resolve_candidate(").count(),
+            2,
+            "the production half must hold the seam definition and exactly one call"
         );
     }
 

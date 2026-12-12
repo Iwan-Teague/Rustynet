@@ -294,7 +294,10 @@ struct RefreshPairWitness {
 /// comment for why the traversal-only fleet-wide refresh was the HP-3 root
 /// cause. Fail-closed: any per-node failure aborts the stage (later nodes
 /// keep their setup-time bundles, which are self-consistent pairs).
-fn refresh_assignment_traversal_pair(
+/// `pub(crate)` so the LAN-toggle stage can reuse the exact same one-snapshot
+/// pair swap to restore fleet-wide signed state after its scenario narrowed
+/// it (see `live_lan_toggle_validation::restore_fleet_signed_state`).
+pub(crate) fn refresh_assignment_traversal_pair(
     ctx: &mut OrchestrationContext,
     max_parallel_node_workers: usize,
     shutdown_flag: &std::sync::atomic::AtomicBool,

@@ -247,10 +247,14 @@ fn ensure_private_dir(dir: &Path) -> Result<(), String> {
 /// and the operator config persister.
 fn write_file_atomic(dir: &Path, file_name: &str, body: &str) -> Result<(), String> {
     let final_path = dir.join(file_name);
+    let mut attempt = rustynet_control::durable_rewrite::Attempt::begin(&final_path);
     let tmp_path = dir.join(format!(".{file_name}.tmp"));
     // Remove any stale temp left by a previous crash so create_new
     // below cannot fail on it.
     remove_file_if_exists(&tmp_path)?;
+    if attempt.unchanged(body.as_bytes()) {
+        return Ok(());
+    }
 
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
@@ -264,7 +268,7 @@ fn write_file_atomic(dir: &Path, file_name: &str, body: &str) -> Result<(), Stri
         .map_err(|err| format!("create {} failed: {err}", tmp_path.display()))?;
     let write_result = file
         .write_all(body.as_bytes())
-        .and_then(|()| file.sync_all());
+        .and_then(|()| crate::durable_sync::sync(&file, crate::durable_sync::SyncOf::TempFile));
     drop(file);
     if let Err(err) = write_result {
         let _ = std::fs::remove_file(&tmp_path);
@@ -285,10 +289,10 @@ fn write_file_atomic(dir: &Path, file_name: &str, body: &str) -> Result<(), Stri
     {
         let parent_dir = std::fs::File::open(dir)
             .map_err(|err| format!("open access dir {} failed: {err}", dir.display()))?;
-        parent_dir
-            .sync_all()
+        crate::durable_sync::sync(&parent_dir, crate::durable_sync::SyncOf::ParentDir)
             .map_err(|err| format!("sync access dir {} failed: {err}", dir.display()))?;
     }
+    attempt.durable(body.as_bytes());
     Ok(())
 }
 
@@ -754,5 +758,104 @@ mod tests {
             .filter(|entry| entry.file_name().to_string_lossy().ends_with(".tmp"))
             .collect();
         assert!(leftovers.is_empty(), "failed step must clean its temp");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unchanged_snapshot_is_not_rewritten_and_stale_temp_is_still_removed() {
+        use std::os::unix::fs::MetadataExt;
+        let temp = tempfile::tempdir().expect("tempdir");
+        let dir = temp.path().join("access");
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let files = [ACCESS_GRANTS_FILE, ACCESS_PEERS_FILE, ACCESS_SCOPES_FILE];
+        write_access_state_atomic(&dir, &two_peer_snapshot()).expect("first write");
+        let before: Vec<u64> = files
+            .iter()
+            .map(|name| {
+                std::fs::symlink_metadata(dir.join(name))
+                    .expect("stat")
+                    .ino()
+            })
+            .collect();
+        write_access_state_atomic(&dir, &two_peer_snapshot()).expect("second write");
+        for (name, ino) in files.iter().zip(&before) {
+            assert_eq!(
+                std::fs::symlink_metadata(dir.join(name))
+                    .expect("stat")
+                    .ino(),
+                *ino,
+                "{name} must not be fsynced again while its bytes are unchanged"
+            );
+        }
+        std::fs::write(dir.join(".peers.v1.tmp"), b"stale").expect("seed stale temp");
+        write_access_state_atomic(&dir, &two_peer_snapshot()).expect("third write");
+        assert!(
+            !dir.join(".peers.v1.tmp").exists(),
+            "a stale temp must still be removed when nothing is rewritten"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn changed_snapshot_is_rewritten() {
+        use std::os::unix::fs::MetadataExt;
+        let temp = tempfile::tempdir().expect("tempdir");
+        let dir = temp.path().join("access");
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        write_access_state_atomic(&dir, &two_peer_snapshot()).expect("first write");
+        let before = std::fs::symlink_metadata(dir.join(ACCESS_GRANTS_FILE))
+            .expect("stat")
+            .ino();
+        let mut changed = two_peer_snapshot();
+        changed.grants.retain(|peer| peer != "peer-b");
+        write_access_state_atomic(&dir, &changed).expect("second write");
+        assert_ne!(
+            std::fs::symlink_metadata(dir.join(ACCESS_GRANTS_FILE))
+                .expect("stat")
+                .ino(),
+            before,
+            "changed access state must be rewritten through a new file"
+        );
+        let grants = std::fs::read_to_string(dir.join(ACCESS_GRANTS_FILE)).expect("grants");
+        assert_eq!(grants, "peer-a\n");
+    }
+
+    #[cfg(unix)]
+    fn assert_access_skip_protocol(dir_sync_fail_at: u32) {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let dir = temp.path().join("access");
+        // Bytes B differ from bytes A in every one of the three files.
+        let mut changed = two_peer_snapshot();
+        changed.grants.retain(|peer| peer != "peer-b");
+        changed.peers.retain(|(_, node_id)| node_id != "peer-b");
+        changed.scopes.push("tenant:alpha".to_owned());
+        let unchanged = two_peer_snapshot();
+        let write = |bytes_a: bool| {
+            write_access_state_atomic(&dir, if bytes_a { &unchanged } else { &changed })
+        };
+        let files = [
+            dir.join(ACCESS_PEERS_FILE),
+            dir.join(ACCESS_SCOPES_FILE),
+            dir.join(ACCESS_GRANTS_FILE),
+        ];
+        crate::durable_sync::seam::assert_skip_protocol(&files, dir_sync_fail_at, &write);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn access_state_skip_rule_holds_when_the_peers_dir_fsync_fails() {
+        assert_access_skip_protocol(1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn access_state_skip_rule_holds_when_the_scopes_dir_fsync_fails() {
+        assert_access_skip_protocol(2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn access_state_skip_rule_holds_when_the_grants_dir_fsync_fails() {
+        assert_access_skip_protocol(3);
     }
 }

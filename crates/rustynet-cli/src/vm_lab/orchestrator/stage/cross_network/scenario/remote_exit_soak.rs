@@ -67,7 +67,7 @@ use super::remote_exit_common::{
 };
 use super::{
     Checks, ScenarioInputs, ScenarioNode, ScenarioOutcome, Verdict, capture_peer_endpoints,
-    client_exit_selected, no_plaintext_passphrase_check, route_via_rustynet, status,
+    client_exit_selected, netcheck, no_plaintext_passphrase_check, route_via_rustynet, status,
     wait_for_daemon_socket,
 };
 
@@ -113,6 +113,8 @@ const MONITOR_LOG_FILE: &str = "cross_network_remote_exit_soak_monitor.log";
 const MONITOR_SUMMARY_FILE: &str = "cross_network_remote_exit_soak_monitor_summary.json";
 /// Artifact basename of the ssh trust summary.
 const TRUST_SUMMARY_FILE: &str = "cross_network_remote_exit_soak_ssh_trust_summary.txt";
+/// Artifact basename of the per-minute relay-token journal (P-003 diagnostic).
+const RELAY_TOKEN_JOURNAL_FILE: &str = "cross_network_remote_exit_soak_relay_token_journal.log";
 
 /// The scenario's two tunables. The shell's two failure allowances were dead
 /// — the first failing sample decides FAIL regardless of them — and are not
@@ -234,6 +236,7 @@ pub fn run(
         baseline::path_arg(&paths.baseline_log),
         baseline::path_arg(&paths.bypass_log),
         baseline::path_arg(&paths.monitor_log),
+        baseline::path_arg(&paths.relay_token_journal),
     ];
 
     let mut outcome = match execute(
@@ -265,6 +268,7 @@ pub struct Paths {
     pub monitor_log: PathBuf,
     pub monitor_summary: PathBuf,
     pub trust_summary: PathBuf,
+    pub relay_token_journal: PathBuf,
 }
 
 impl Paths {
@@ -277,6 +281,7 @@ impl Paths {
             monitor_log: artifact_dir.join(MONITOR_LOG_FILE),
             monitor_summary: artifact_dir.join(MONITOR_SUMMARY_FILE),
             trust_summary: artifact_dir.join(TRUST_SUMMARY_FILE),
+            relay_token_journal: artifact_dir.join(RELAY_TOKEN_JOURNAL_FILE),
         }
     }
 }
@@ -411,6 +416,21 @@ fn execute(
         phase,
         host.write_artifact(&paths.monitor_log, &soak.transcript),
     )?;
+    // P-003 diagnostic, never part of the verdict: the relay tokens the client
+    // spent per minute of soak. One netcheck read tells whether the client's
+    // signed bundle offers a relay candidate at all; without one a flat
+    // counter proves nothing, and the journal says so instead of reporting 0.
+    let relay_candidates = netcheck(client.runner).ok().and_then(|line| {
+        provisioning::extract_netcheck_value(&line, "relay_candidates")
+            .and_then(|value| value.parse::<u64>().ok())
+    });
+    during(
+        phase,
+        host.write_artifact(
+            &paths.relay_token_journal,
+            &render_relay_token_journal(&soak.relay_token_readings, relay_candidates),
+        ),
+    )?;
     during(
         phase,
         host.write_soak_monitor_summary(soak.summary_config(
@@ -480,6 +500,157 @@ pub struct SoakObservation {
     pub last_path_reason: String,
     pub first_failure_reason: String,
     pub transcript: String,
+    /// One relay-token reading per sample (P-003 diagnostic; not judged).
+    pub relay_token_readings: Vec<RelayTokenReading>,
+}
+
+/// The relay-token fields of one soak sample's client status line. Each is
+/// `None` when the daemon did not report it (an older build, a garbled line,
+/// a failed status command): absence is kept apart from zero.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct RelayTokenReading {
+    pub elapsed_secs: u64,
+    pub tokens_spent_total: Option<u64>,
+    pub relay_session_configured: Option<bool>,
+    pub direct_peers: Option<u64>,
+}
+
+impl RelayTokenReading {
+    fn from_status(elapsed_secs: u64, status_line: &str) -> Self {
+        let number = |key: &str| {
+            provisioning::extract_netcheck_value(status_line, key)
+                .and_then(|value| value.parse::<u64>().ok())
+        };
+        let configured =
+            provisioning::extract_netcheck_value(status_line, "relay_session_configured").and_then(
+                |value| match value.as_str() {
+                    "true" => Some(true),
+                    "false" => Some(false),
+                    _ => None,
+                },
+            );
+        Self {
+            elapsed_secs,
+            tokens_spent_total: number("relay_tokens_spent_total"),
+            relay_session_configured: configured,
+            direct_peers: number("traversal_probe_direct_peers"),
+        }
+    }
+}
+
+/// Seconds per journal bucket.
+const RELAY_TOKEN_JOURNAL_BUCKET_SECS: u64 = 60;
+
+/// Render the per-minute relay-token journal.
+///
+/// One line per minute of soak, then a `summary` line. A minute is
+/// `observable=true` only when every sample in it reported the counter, the
+/// client has a relay client configured, the client's signed bundle offers a
+/// relay candidate (`relay_candidates`, read once from netcheck) and the
+/// counter did not go backwards (a daemon restart). Anything else is
+/// `observable=false` with the first reason, and the summary rate reads
+/// `unmeasured` unless at least one minute was observable: a missing number is
+/// never reported as a zero burn.
+pub fn render_relay_token_journal(
+    readings: &[RelayTokenReading],
+    relay_candidates: Option<u64>,
+) -> String {
+    let mut out = String::new();
+    let mut previous: Option<&RelayTokenReading> = None;
+    let mut observed_secs: u64 = 0;
+    let mut observed_delta: u64 = 0;
+    let mut observable_minutes: u64 = 0;
+    let mut direct_peers_max: u64 = 0;
+    let mut first_reason: Option<&'static str> = None;
+    let mut index = 0;
+    while index < readings.len() {
+        let minute = readings[index].elapsed_secs / RELAY_TOKEN_JOURNAL_BUCKET_SECS;
+        let end = readings[index..]
+            .iter()
+            .position(|r| r.elapsed_secs / RELAY_TOKEN_JOURNAL_BUCKET_SECS != minute)
+            .map_or(readings.len(), |offset| index + offset);
+        let bucket = &readings[index..end];
+        let start = previous.unwrap_or(&bucket[0]);
+        let last = &bucket[bucket.len() - 1];
+        let mut reason: Option<&'static str> = None;
+        if relay_candidates.is_none() {
+            reason = Some("relay_candidates_unknown");
+        } else if relay_candidates == Some(0) {
+            reason = Some("no_relay_candidate_in_bundle");
+        }
+        for reading in std::iter::once(start).chain(bucket.iter()) {
+            if reason.is_some() {
+                break;
+            }
+            if reading.tokens_spent_total.is_none() {
+                reason = Some("token_counter_missing");
+            } else if reading.relay_session_configured != Some(true) {
+                reason = Some("relay_client_not_configured");
+            }
+        }
+        let mut delta = None;
+        if reason.is_none()
+            && let (Some(from), Some(to)) = (start.tokens_spent_total, last.tokens_spent_total)
+        {
+            let monotonic = std::iter::once(start)
+                .chain(bucket.iter())
+                .zip(bucket.iter())
+                .all(|(a, b)| b.tokens_spent_total >= a.tokens_spent_total);
+            if monotonic {
+                delta = Some(to - from);
+            } else {
+                reason = Some("token_counter_went_backwards");
+            }
+        }
+        let peers = bucket
+            .iter()
+            .filter_map(|r| r.direct_peers)
+            .max()
+            .unwrap_or(0);
+        let window = last.elapsed_secs.saturating_sub(start.elapsed_secs);
+        let observable = reason.is_none() && delta.is_some();
+        if observable {
+            observable_minutes += 1;
+            observed_secs += window;
+            observed_delta += delta.unwrap_or(0);
+            direct_peers_max = direct_peers_max.max(peers);
+        } else if first_reason.is_none() {
+            first_reason = reason;
+        }
+        out.push_str(&format!(
+            "minute={minute} samples={} window_secs={window} tokens_spent_delta={} \
+             tokens_spent_total={} direct_peers={peers} observable={observable} reason={}\n",
+            bucket.len(),
+            delta.map_or_else(|| "missing".to_owned(), |d| d.to_string()),
+            last.tokens_spent_total
+                .map_or_else(|| "missing".to_owned(), |t| t.to_string()),
+            reason.unwrap_or(REASON_NONE),
+        ));
+        previous = Some(last);
+        index = end;
+    }
+    let rate = if observable_minutes > 0 && observed_secs > 0 && direct_peers_max > 0 {
+        let per_30s = observed_delta as f64 * 30.0 / observed_secs as f64;
+        format!("{:.2}", per_30s / direct_peers_max as f64)
+    } else {
+        "unmeasured".to_owned()
+    };
+    let summary_reason = if rate != "unmeasured" {
+        REASON_NONE
+    } else if readings.is_empty() {
+        "no_samples"
+    } else if observable_minutes > 0 && direct_peers_max == 0 {
+        "no_direct_peer"
+    } else {
+        first_reason.unwrap_or("no_observable_window")
+    };
+    out.push_str(&format!(
+        "summary observable_minutes={observable_minutes} observed_secs={observed_secs} \
+         tokens_spent_delta={observed_delta} direct_peers_max={direct_peers_max} \
+         relay_candidates={} tokens_per_30s_per_direct_peer={rate} reason={summary_reason}\n",
+        relay_candidates.map_or_else(|| "missing".to_owned(), |c| c.to_string()),
+    ));
+    out
 }
 
 impl SoakObservation {
@@ -638,6 +809,12 @@ fn soak_loop(
         let endpoint_change_events =
             provisioning::netcheck_counter(&client_status, "traversal_endpoint_change_events");
 
+        observed
+            .relay_token_readings
+            .push(RelayTokenReading::from_status(
+                clock.elapsed_secs(),
+                &client_status,
+            ));
         if observed.samples == 1 {
             observed.endpoint_change_events_start = endpoint_change_events;
         }
@@ -1263,6 +1440,251 @@ mod tests {
         let defaults = SoakOptions::default();
         assert_eq!(defaults.duration_secs(), 120);
         assert_eq!(defaults.sample_interval_secs(), 5);
+    }
+
+    fn token_reading(elapsed: u64, spent: Option<u64>) -> RelayTokenReading {
+        RelayTokenReading {
+            elapsed_secs: elapsed,
+            tokens_spent_total: spent,
+            relay_session_configured: Some(true),
+            direct_peers: Some(1),
+        }
+    }
+
+    #[test]
+    fn the_relay_token_journal_reports_one_token_per_30s_per_direct_peer() {
+        // One spend every 30 s over two minutes, sampled every 5 s.
+        let readings: Vec<_> = (0..24u64)
+            .map(|i| token_reading(i * 5, Some(10 + (i * 5) / 30)))
+            .collect();
+        let journal = render_relay_token_journal(&readings, Some(1));
+        let lines: Vec<&str> = journal.lines().collect();
+        assert_eq!(lines.len(), 3, "{journal}");
+        assert!(
+            lines[0].starts_with("minute=0 samples=12 window_secs=55 "),
+            "{journal}"
+        );
+        assert!(
+            lines[0].contains(" observable=true reason=none"),
+            "{journal}"
+        );
+        assert!(
+            lines[1].starts_with("minute=1 samples=12 window_secs=60 "),
+            "{journal}"
+        );
+        assert!(lines[1].contains(" tokens_spent_delta=2 "), "{journal}");
+        assert!(
+            lines[2].contains(" tokens_per_30s_per_direct_peer=0.78 "),
+            "3 spends over 115 s observed: {journal}"
+        );
+    }
+
+    #[test]
+    fn the_relay_token_journal_never_reads_a_missing_counter_as_zero() {
+        let readings: Vec<_> = (0..24u64).map(|i| token_reading(i * 5, None)).collect();
+        let journal = render_relay_token_journal(&readings, Some(1));
+        assert!(journal.contains("tokens_spent_delta=missing"), "{journal}");
+        assert!(
+            journal.contains("observable=false reason=token_counter_missing"),
+            "{journal}"
+        );
+        assert!(
+            journal
+                .contains("tokens_per_30s_per_direct_peer=unmeasured reason=token_counter_missing"),
+            "{journal}"
+        );
+    }
+
+    #[test]
+    fn the_relay_token_journal_renders_the_exact_minute_and_summary_lines() {
+        // Exact-text pin for the known two-sample window: the whole journal
+        // is asserted character for character, so a reordered, renamed,
+        // duplicated or dropped field can no longer slip past a substring
+        // assertion.
+        let readings = vec![token_reading(0, Some(7)), token_reading(55, Some(9))];
+        let journal = render_relay_token_journal(&readings, Some(1));
+        assert_eq!(
+            journal,
+            "minute=0 samples=2 window_secs=55 tokens_spent_delta=2 \
+             tokens_spent_total=9 direct_peers=1 observable=true reason=none\n\
+             summary observable_minutes=1 observed_secs=55 tokens_spent_delta=2 \
+             direct_peers_max=1 relay_candidates=1 \
+             tokens_per_30s_per_direct_peer=1.09 reason=none\n"
+        );
+    }
+
+    #[test]
+    fn from_status_readings_feed_the_journal_fields_exactly() {
+        // Parse-through pin: counters parsed out of real daemon status lines
+        // must be the values the journal prints, so deleting or garbling the
+        // counter parse changes the rendered journal here, not just in the
+        // parse-only tests.
+        let line_a = format!(
+            "{} relay_session_configured=true relay_tokens_spent_total=7 \
+             relay_token_last_spent_unix=1760000000 traversal_probe_direct_peers=1",
+            healthy_status()
+        );
+        let line_b = format!(
+            "{} relay_session_configured=true relay_tokens_spent_total=9 \
+             relay_token_last_spent_unix=1760000055 traversal_probe_direct_peers=1",
+            healthy_status()
+        );
+        let readings = vec![
+            RelayTokenReading::from_status(0, &line_a),
+            RelayTokenReading::from_status(55, &line_b),
+        ];
+        assert_eq!(readings[0].tokens_spent_total, Some(7));
+        assert_eq!(readings[1].tokens_spent_total, Some(9));
+        assert_eq!(readings[0].relay_session_configured, Some(true));
+        assert_eq!(readings[1].direct_peers, Some(1));
+        let journal = render_relay_token_journal(&readings, Some(1));
+        assert_eq!(
+            journal,
+            "minute=0 samples=2 window_secs=55 tokens_spent_delta=2 \
+             tokens_spent_total=9 direct_peers=1 observable=true reason=none\n\
+             summary observable_minutes=1 observed_secs=55 tokens_spent_delta=2 \
+             direct_peers_max=1 relay_candidates=1 \
+             tokens_per_30s_per_direct_peer=1.09 reason=none\n"
+        );
+    }
+
+    #[test]
+    fn the_relay_token_journal_refuses_a_window_with_no_relay_candidate() {
+        // The trap the forecast named: a soak whose bundles carry no relay
+        // candidate can never spend a token, so its zero proves nothing.
+        let readings: Vec<_> = (0..24u64).map(|i| token_reading(i * 5, Some(4))).collect();
+        for (candidates, reason) in [
+            (Some(0), "no_relay_candidate_in_bundle"),
+            (None, "relay_candidates_unknown"),
+        ] {
+            let journal = render_relay_token_journal(&readings, candidates);
+            assert!(!journal.contains("observable=true"), "{journal}");
+            assert!(
+                journal.contains(&format!(
+                    "tokens_per_30s_per_direct_peer=unmeasured reason={reason}"
+                )),
+                "{journal}"
+            );
+        }
+        // A client with no relay client configured is the same case.
+        let unconfigured: Vec<_> = (0..12u64)
+            .map(|i| RelayTokenReading {
+                relay_session_configured: Some(false),
+                ..token_reading(i * 5, Some(0))
+            })
+            .collect();
+        let journal = render_relay_token_journal(&unconfigured, Some(1));
+        assert!(
+            journal.contains("reason=relay_client_not_configured"),
+            "{journal}"
+        );
+        assert!(
+            journal.contains("tokens_per_30s_per_direct_peer=unmeasured"),
+            "{journal}"
+        );
+    }
+
+    #[test]
+    fn the_relay_token_journal_marks_a_daemon_restart_unobservable() {
+        let mut readings: Vec<_> = (0..12u64).map(|i| token_reading(i * 5, Some(9))).collect();
+        readings[6].tokens_spent_total = Some(0);
+        let journal = render_relay_token_journal(&readings, Some(1));
+        assert!(
+            journal.contains("reason=token_counter_went_backwards"),
+            "{journal}"
+        );
+        assert!(
+            journal.contains("tokens_per_30s_per_direct_peer=unmeasured"),
+            "{journal}"
+        );
+    }
+
+    #[test]
+    fn the_soak_collects_one_token_reading_per_sample_without_changing_its_verdict() {
+        let mut client = stable_client();
+        client.stdout_by_match[0].1 = format!(
+            "{} relay_session_configured=true relay_tokens_spent_total=3 \
+             traversal_probe_direct_peers=1",
+            healthy_status()
+        );
+        let observed = soak(&client, options(20, 5));
+        assert_eq!(observed.relay_token_readings.len(), 4);
+        assert_eq!(observed.relay_token_readings[0], token_reading(0, Some(3)));
+        assert_eq!(observed.relay_token_readings[3].elapsed_secs, 15);
+        assert!(observed.is_stable(options(20, 5)));
+        // A daemon that does not report the counter yields readings, not zeros.
+        let legacy = soak(&stable_client(), options(20, 5));
+        assert!(
+            legacy
+                .relay_token_readings
+                .iter()
+                .all(|r| r.tokens_spent_total.is_none())
+        );
+        assert!(legacy.is_stable(options(20, 5)));
+    }
+
+    #[test]
+    fn from_status_reads_both_new_relay_keys_on_a_current_daemon_line() {
+        // A current daemon emits the spend counter and the last-spend stamp
+        // together; the reading takes the counter and tolerates the stamp.
+        let reading = RelayTokenReading::from_status(
+            5,
+            &format!(
+                "{} relay_session_configured=true relay_tokens_spent_total=3 \
+                 relay_token_last_spent_unix=1760000000 traversal_probe_direct_peers=1",
+                healthy_status()
+            ),
+        );
+        assert_eq!(reading.elapsed_secs, 5);
+        assert_eq!(reading.tokens_spent_total, Some(3));
+        assert_eq!(reading.relay_session_configured, Some(true));
+        assert_eq!(reading.direct_peers, Some(1));
+    }
+
+    #[test]
+    fn from_status_parses_relay_token_last_spent_unix_none_without_panic() {
+        // A daemon without a relay client reports 0 / none: the zero is the
+        // daemon's own reading and must survive, the `none` stamp is not a
+        // number and must not break the parse.
+        let reading = RelayTokenReading::from_status(
+            10,
+            &format!(
+                "{} relay_session_configured=false relay_tokens_spent_total=0 \
+                 relay_token_last_spent_unix=none",
+                healthy_status()
+            ),
+        );
+        assert_eq!(reading.tokens_spent_total, Some(0));
+        assert_eq!(reading.relay_session_configured, Some(false));
+    }
+
+    #[test]
+    fn from_status_keeps_an_old_daemon_line_without_the_relay_keys_at_none() {
+        // An older daemon line carries no relay-token keys at all: the relay
+        // readings stay None (absence kept apart from zero) and the rest of
+        // the line still parses, with no panic.
+        let reading = RelayTokenReading::from_status(
+            15,
+            &format!("{} traversal_probe_direct_peers=1", healthy_status()),
+        );
+        assert_eq!(reading.tokens_spent_total, None);
+        assert_eq!(reading.relay_session_configured, None);
+        assert_eq!(reading.direct_peers, Some(1));
+    }
+
+    #[test]
+    fn from_status_reads_a_garbled_token_counter_as_none_never_zero() {
+        // A garbled counter is not a reading: None, never a fabricated 0.
+        let reading = RelayTokenReading::from_status(
+            20,
+            &format!(
+                "{} relay_session_configured=true relay_tokens_spent_total=abc \
+                 relay_token_last_spent_unix=none",
+                healthy_status()
+            ),
+        );
+        assert_eq!(reading.tokens_spent_total, None);
+        assert_ne!(reading.tokens_spent_total, Some(0));
     }
 
     #[test]

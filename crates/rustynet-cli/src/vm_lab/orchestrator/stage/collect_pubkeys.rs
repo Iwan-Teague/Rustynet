@@ -2,9 +2,20 @@
 use crate::vm_lab::orchestrator::context::OrchestrationContext;
 use crate::vm_lab::orchestrator::error::{GossipIdentity, StageOutcome};
 use crate::vm_lab::orchestrator::evidence::append_stage_evidence_line;
+use crate::vm_lab::orchestrator::parallel::bounded_parallel_map;
 use crate::vm_lab::orchestrator::role::NodeRole;
 use crate::vm_lab::orchestrator::stage::cross_network::substrate::EndpointPlane;
+use crate::vm_lab::orchestrator::stage::node_diagnostics::CAPTURE_PARALLELISM;
 use crate::vm_lab::orchestrator::stage::{OrchestrationStage, StageFanout, StageId};
+
+/// Workers used by the collect pass. Each node's reads are independent SSH
+/// round trips against a different guest, and the per-node `netcheck` STUN
+/// gather dominates the stage (serially ~30 s per node, ESTIMATED), so the
+/// pass runs on the same bounded pool width the other read-only per-node
+/// fan-out (diagnostic capture) already uses. It is deliberately NOT tied to
+/// `--max-parallel-node-workers`: that flag defaults to 1 and no lab launcher
+/// passes it, so tying the pass to it would leave the stage serial.
+const COLLECT_PARALLELISM: usize = CAPTURE_PARALLELISM;
 
 /// Writes the QH-83 witness line for a collect_pubkeys PASS: the collected
 /// identity counts travel with the verdict (the values themselves are
@@ -76,46 +87,48 @@ impl OrchestrationStage for CollectPubkeysStage {
             stun_candidates: Result<Option<Vec<String>>, String>,
         }
 
-        // Collect pass: no ctx mutation
-        let data: Vec<NodeData> = aliases
-            .iter()
-            .map(|alias| {
-                let (pubkey, gossip, node_id, mesh_ip, endpoint, stun_candidates) =
-                    match ctx.adapters.get(alias.as_str()) {
-                        Some(adapter) => {
-                            let pk = adapter
-                                .collect_wireguard_public_key()
-                                .map_err(|e| e.to_string());
-                            let gk = adapter.collect_gossip_identity().map_err(|e| e.to_string());
-                            let nid = adapter
-                                .collect_node_id()
-                                .map(|n| n.0)
-                                .map_err(|e| e.to_string());
-                            let mip = adapter.collect_mesh_ip().ok();
-                            let ep = adapter.endpoint();
-                            let stun = adapter.collect_stun_candidates().map_err(|e| e.to_string());
-                            (pk, gk, nid, mip, ep, stun)
-                        }
-                        None => (
-                            Err(format!("no adapter for '{alias}'")),
-                            Err(format!("no adapter for '{alias}'")),
-                            Err(format!("no adapter for '{alias}'")),
-                            None,
-                            "0.0.0.0:51820".to_owned(),
-                            Ok(None),
-                        ),
-                    };
-                NodeData {
-                    alias: alias.clone(),
-                    pubkey,
-                    gossip,
-                    node_id,
-                    mesh_ip,
-                    endpoint,
-                    stun_candidates,
-                }
-            })
-            .collect();
+        // Collect pass: no ctx mutation. Per-node collection is independent
+        // (one connection per node, no shared state), so it runs on a bounded
+        // worker pool. `bounded_parallel_map` returns results in INPUT order,
+        // so the mutate pass below sees the nodes, and therefore aggregates
+        // its errors, in exactly the assignment order the serial loop did.
+        let adapters = &ctx.adapters;
+        let data: Vec<NodeData> = bounded_parallel_map(&aliases, COLLECT_PARALLELISM, |alias| {
+            let (pubkey, gossip, node_id, mesh_ip, endpoint, stun_candidates) =
+                match adapters.get(alias.as_str()) {
+                    Some(adapter) => {
+                        let pk = adapter
+                            .collect_wireguard_public_key()
+                            .map_err(|e| e.to_string());
+                        let gk = adapter.collect_gossip_identity().map_err(|e| e.to_string());
+                        let nid = adapter
+                            .collect_node_id()
+                            .map(|n| n.0)
+                            .map_err(|e| e.to_string());
+                        let mip = adapter.collect_mesh_ip().ok();
+                        let ep = adapter.endpoint();
+                        let stun = adapter.collect_stun_candidates().map_err(|e| e.to_string());
+                        (pk, gk, nid, mip, ep, stun)
+                    }
+                    None => (
+                        Err(format!("no adapter for '{alias}'")),
+                        Err(format!("no adapter for '{alias}'")),
+                        Err(format!("no adapter for '{alias}'")),
+                        None,
+                        "0.0.0.0:51820".to_owned(),
+                        Ok(None),
+                    ),
+                };
+            NodeData {
+                alias: alias.clone(),
+                pubkey,
+                gossip,
+                node_id,
+                mesh_ip,
+                endpoint,
+                stun_candidates,
+            }
+        });
 
         // DATAPLANE ENDPOINT OVERRIDE source: the same inventory the run was
         // planned from (ctx.inventory_path, threaded on both fresh and resumed
@@ -373,6 +386,8 @@ pub(crate) fn load_dataplane_overrides(
 mod tests {
     use super::*;
     use std::collections::HashMap;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
 
     #[test]
     /// Setup provenance F3: an empty scope validated nothing, so the stage
@@ -436,6 +451,68 @@ mod tests {
         /// fail-closed default (unimplemented platform); `Some(Ok(..))` = an
         /// observed gather; `Some(Err(msg))` = a transport failure.
         stun_candidates: Option<Result<Option<Vec<String>>, String>>,
+        /// `Some(msg)` = `collect_wireguard_public_key` fails with an SSH error.
+        pubkey_failure: Option<String>,
+        /// `Some(msg)` = `collect_gossip_identity` fails with an SSH error.
+        gossip_failure: Option<String>,
+        /// Time spent inside `collect_wireguard_public_key` (a slow guest).
+        pubkey_delay: Duration,
+        /// Shared gauge entered from `collect_wireguard_public_key`.
+        probe: Option<std::sync::Arc<ConcurrencyProbe>>,
+    }
+
+    impl FakeCollectAdapter {
+        fn new(
+            alias: &str,
+            endpoint: &str,
+            stun_candidates: Option<Result<Option<Vec<String>>, String>>,
+        ) -> Self {
+            Self {
+                alias: alias.to_owned(),
+                endpoint: endpoint.to_owned(),
+                stun_candidates,
+                pubkey_failure: None,
+                gossip_failure: None,
+                pubkey_delay: Duration::ZERO,
+                probe: None,
+            }
+        }
+    }
+
+    /// How long a worker holds the gauge once the rendezvous is satisfied. It
+    /// only has to dwarf thread-spawn skew so that every worker the pool
+    /// admitted at once is in flight at the same instant.
+    const PROBE_HOLD: Duration = Duration::from_millis(100);
+    /// Upper bound on the rendezvous wait: a serial implementation can never
+    /// satisfy it, and must fail the test rather than hang it.
+    const PROBE_RENDEZVOUS_TIMEOUT: Duration = Duration::from_secs(2);
+
+    /// Counts how many workers are inside the collect pass at once.
+    #[derive(Debug, Default)]
+    struct ConcurrencyProbe {
+        active: AtomicUsize,
+        peak: AtomicUsize,
+        rendezvous_timed_out: AtomicBool,
+    }
+
+    impl ConcurrencyProbe {
+        /// Enter, wait until `rendezvous` workers have been in flight at the
+        /// same time (peak is a high-water mark, so later batches pass at
+        /// once), hold, leave. A serial pass never reaches the rendezvous.
+        fn visit(&self, rendezvous: usize) {
+            let now = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+            self.peak.fetch_max(now, Ordering::SeqCst);
+            let deadline = Instant::now() + PROBE_RENDEZVOUS_TIMEOUT;
+            while self.peak.load(Ordering::SeqCst) < rendezvous {
+                if Instant::now() >= deadline {
+                    self.rendezvous_timed_out.store(true, Ordering::SeqCst);
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            std::thread::sleep(PROBE_HOLD);
+            self.active.fetch_sub(1, Ordering::SeqCst);
+        }
     }
 
     impl NodeAdapter for FakeCollectAdapter {
@@ -446,12 +523,26 @@ mod tests {
             &self.alias
         }
         fn collect_wireguard_public_key(&self) -> Result<WireguardPublicKey, AdapterError> {
-            Ok(WireguardPublicKey("a".repeat(64)))
+            if let Some(probe) = &self.probe {
+                probe.visit(COLLECT_PARALLELISM);
+            }
+            std::thread::sleep(self.pubkey_delay);
+            match &self.pubkey_failure {
+                Some(message) => Err(AdapterError::Ssh {
+                    message: message.clone(),
+                }),
+                None => Ok(WireguardPublicKey("a".repeat(64))),
+            }
         }
         fn collect_gossip_identity(
             &self,
         ) -> Result<crate::vm_lab::orchestrator::error::GossipIdentity, AdapterError> {
-            Ok(crate::vm_lab::orchestrator::error::GossipIdentity::DeferredPlatform)
+            match &self.gossip_failure {
+                Some(message) => Err(AdapterError::Ssh {
+                    message: message.clone(),
+                }),
+                None => Ok(crate::vm_lab::orchestrator::error::GossipIdentity::DeferredPlatform),
+            }
         }
         fn collect_node_id(&self) -> Result<NodeId, AdapterError> {
             Ok(NodeId(format!("{}-node-id", self.alias)))
@@ -567,11 +658,7 @@ mod tests {
         for (alias, endpoint) in nodes {
             ctx.adapters.insert(
                 (*alias).to_owned(),
-                Box::new(FakeCollectAdapter {
-                    alias: (*alias).to_owned(),
-                    endpoint: (*endpoint).to_owned(),
-                    stun_candidates: None,
-                }),
+                Box::new(FakeCollectAdapter::new(alias, endpoint, None)),
             );
         }
         ctx
@@ -593,11 +680,11 @@ mod tests {
         );
         ctx.adapters.insert(
             "utm-1".to_owned(),
-            Box::new(FakeCollectAdapter {
-                alias: "utm-1".to_owned(),
-                endpoint: "192.168.64.10:51820".to_owned(),
-                stun_candidates: stun,
-            }),
+            Box::new(FakeCollectAdapter::new(
+                "utm-1",
+                "192.168.64.10:51820",
+                stun,
+            )),
         );
         if servers_configured {
             ctx.lab_stun_servers = vec!["74.125.250.129:19302".parse().expect("socket addr")];
@@ -1087,5 +1174,168 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ── Parallel collect pass (B2 patch 0301) ───────────────────────────────
+    //
+    // The collect pass used to be a serial `.map`. It now runs on a bounded
+    // worker pool; these tests pin what must not change: bounded concurrency,
+    // one failing node still fails the stage with the same error text, and the
+    // aggregated error order is the assignment order (not completion order).
+
+    fn ctx_with_adapters(adapters: Vec<FakeCollectAdapter>) -> OrchestrationContext {
+        let mut ctx = OrchestrationContext::new(
+            adapters
+                .iter()
+                .map(|adapter| NodeRoleAssignment {
+                    alias: adapter.alias.clone(),
+                    role: NodeRole::Client,
+                })
+                .collect(),
+            std::env::temp_dir(),
+            "net".to_owned(),
+        );
+        for adapter in adapters {
+            ctx.adapters
+                .insert(adapter.alias.clone(), Box::new(adapter));
+        }
+        ctx
+    }
+
+    /// The pool is wide enough to matter and bounded. Mutation caught: a width
+    /// of 1 (serial pass) or an unbounded width.
+    #[test]
+    fn collect_parallelism_is_a_small_bounded_pool() {
+        // `black_box`: a plain `assert!` on a constant is a compile-time truth
+        // that clippy rejects (assertions_on_constants), and a runtime read
+        // keeps this a real failing test for a mutated constant.
+        let width = std::hint::black_box(COLLECT_PARALLELISM);
+        assert!(width > 1, "a width of 1 is the serial pass");
+        assert!(
+            width <= 8,
+            "the pool must stay bounded (SSH fan-out to one hypervisor host)"
+        );
+    }
+
+    /// More nodes than workers: exactly `COLLECT_PARALLELISM` collections are
+    /// in flight at once, and never fewer than two whatever the constant is
+    /// (the absolute floor keeps this test from adapting to a serial width).
+    /// A serial pass never reaches the rendezvous (timeout flag) and an
+    /// unbounded pass overshoots the peak. Mutations caught: width 1; width =
+    /// node count.
+    #[test]
+    fn collect_pass_runs_nodes_concurrently_and_stays_bounded() {
+        let probe = std::sync::Arc::new(ConcurrencyProbe::default());
+        let adapters: Vec<FakeCollectAdapter> = (0..COLLECT_PARALLELISM + 2)
+            .map(|index| {
+                let mut adapter = FakeCollectAdapter::new(
+                    format!("node-{index}").as_str(),
+                    "192.168.64.10:51820",
+                    None,
+                );
+                adapter.probe = Some(std::sync::Arc::clone(&probe));
+                adapter
+            })
+            .collect();
+        let mut ctx = ctx_with_adapters(adapters);
+        assert_eq!(CollectPubkeysStage.execute(&mut ctx), StageOutcome::Passed);
+        assert!(
+            !probe.rendezvous_timed_out.load(Ordering::SeqCst),
+            "the collect pass never had COLLECT_PARALLELISM nodes in flight at once"
+        );
+        assert!(
+            probe.peak.load(Ordering::SeqCst) >= 2,
+            "the collect pass must be concurrent at all, whatever the configured width"
+        );
+        assert_eq!(
+            probe.peak.load(Ordering::SeqCst),
+            COLLECT_PARALLELISM,
+            "peak concurrency must equal the pool width"
+        );
+        assert_eq!(ctx.collected_pubkeys.len(), COLLECT_PARALLELISM + 2);
+    }
+
+    /// One failing node among healthy ones still fails the stage, names that
+    /// node with the unchanged error text, and every other node is still
+    /// collected. Mutation caught: dropping the failure from the aggregation.
+    #[test]
+    fn one_failing_node_still_fails_the_stage_with_the_same_error_text() {
+        let mut adapters: Vec<FakeCollectAdapter> = ["n1", "n2", "n3", "n4"]
+            .iter()
+            .map(|alias| FakeCollectAdapter::new(alias, "192.168.64.10:51820", None))
+            .collect();
+        adapters[1].pubkey_failure = Some("ssh reset by peer".to_owned());
+        let mut ctx = ctx_with_adapters(adapters);
+        let expected = format!(
+            "n2: pubkey: {}",
+            AdapterError::Ssh {
+                message: "ssh reset by peer".to_owned()
+            }
+        );
+        assert_eq!(
+            CollectPubkeysStage.execute(&mut ctx),
+            StageOutcome::Failed(expected)
+        );
+        for healthy in ["n1", "n3", "n4"] {
+            assert!(
+                ctx.collected_pubkeys.contains_key(healthy),
+                "{healthy} must still be collected"
+            );
+        }
+        assert!(!ctx.collected_pubkeys.contains_key("n2"));
+    }
+
+    /// Several failures aggregate in ASSIGNMENT order even when the earlier
+    /// node finishes last. Mutations caught: aggregating in completion order,
+    /// reversing the results.
+    #[test]
+    fn failures_aggregate_in_assignment_order_not_completion_order() {
+        let mut adapters: Vec<FakeCollectAdapter> = ["slow-first", "healthy", "fast-last"]
+            .iter()
+            .map(|alias| FakeCollectAdapter::new(alias, "192.168.64.10:51820", None))
+            .collect();
+        adapters[0].pubkey_failure = Some("first failed".to_owned());
+        adapters[0].pubkey_delay = Duration::from_millis(300);
+        adapters[2].gossip_failure = Some("last failed".to_owned());
+        let mut ctx = ctx_with_adapters(adapters);
+        let first = AdapterError::Ssh {
+            message: "first failed".to_owned(),
+        };
+        let last = AdapterError::Ssh {
+            message: "last failed".to_owned(),
+        };
+        assert_eq!(
+            CollectPubkeysStage.execute(&mut ctx),
+            StageOutcome::Failed(format!(
+                "slow-first: pubkey: {first}; fast-last: gossip_identity: {last}"
+            ))
+        );
+    }
+
+    /// An alias with no adapter still fails closed with the same text.
+    #[test]
+    fn a_node_without_an_adapter_still_fails_closed() {
+        let mut ctx = ctx_with_nodes(&[("have", "192.168.64.10:51820")]);
+        ctx.assignments.push(NodeRoleAssignment {
+            alias: "missing".to_owned(),
+            role: NodeRole::Client,
+        });
+        match CollectPubkeysStage.execute(&mut ctx) {
+            StageOutcome::Failed(message) => {
+                assert!(
+                    message.contains("missing: pubkey: no adapter for 'missing'"),
+                    "{message}"
+                );
+                assert!(
+                    message.contains("missing: gossip_identity: no adapter for 'missing'"),
+                    "{message}"
+                );
+                assert!(
+                    message.contains("missing: node_id: no adapter for 'missing'"),
+                    "{message}"
+                );
+            }
+            other => panic!("expected Failed, got {other:?}"),
+        }
     }
 }

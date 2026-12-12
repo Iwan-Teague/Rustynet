@@ -29,6 +29,7 @@
 
 use std::path::Path;
 
+use crate::ops_cross_network_nat_witness::NAT_LABEL_BRACKET_CHILD;
 use crate::ops_cross_network_reports::GenerateCrossNetworkRemoteExitReportConfig;
 
 use super::host::ScenarioHost;
@@ -177,7 +178,7 @@ pub fn compose(
         client_network_id: Some(lab.client_network_id.clone()),
         exit_network_id: Some(lab.exit_network_id.clone()),
         relay_network_id,
-        nat_profile: inputs.nat_profile.as_str().to_owned(),
+        nat_profile: child_nat_label(inputs.nat_profile.as_str()),
         impairment_profile: inputs.impairment_profile.clone(),
         check_overrides: outcome.checks.as_report_args(),
         path_status_line: outcome.path_status_line.clone(),
@@ -190,9 +191,32 @@ pub fn compose(
         entry_status_line: outcome.entry_status_line.clone(),
         entry_status_uncaptured_reason: outcome.entry_status_uncaptured_reason.clone(),
         evidence_notes: outcome.evidence_notes.clone(),
+        // A composed baseline records no NAT witness: the NAT bracket belongs
+        // to the stage that owns the (stage, profile) cell, and a baseline's
+        // own report under a NAT label would be refused as unwitnessed.
+        nat_enforcement: None,
     };
     during(phase, host.write_report(config))?;
     Ok(BaselineResult { outcome })
+}
+
+/// The NAT label a composed baseline's own report carries: `baseline_lan` when
+/// the outer profile is the flat LAN, [`NAT_LABEL_BRACKET_CHILD`] under any NAT
+/// profile.
+///
+/// Under a NAT bracket the outer profile belongs to the stage that owns the
+/// (stage, profile) cell, and that stage's own report carries the witness. The
+/// child is only its bootstrap and holds no witness, so stamping it with the
+/// outer NAT profile made a passing report that claims a NAT profile without a
+/// witness, which the validator refuses: the composing stage then failed before
+/// it started. Every report that does claim a NAT profile still needs a judged
+/// witness; this label claims none.
+fn child_nat_label(outer: &str) -> String {
+    if outer == "baseline_lan" {
+        outer.to_owned()
+    } else {
+        NAT_LABEL_BRACKET_CHILD.to_owned()
+    }
 }
 
 /// The `environment` field every ported scenario's report carries.
@@ -203,4 +227,108 @@ pub const BASELINE_IMPLEMENTATION_STATE: &str = "live_measured_validator";
 /// Render a path for a report artifact list. See [`provisioning::path_arg`].
 pub fn path_arg(path: &Path) -> String {
     provisioning::path_arg(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::host::recording::{HostCall, RecordingHost};
+    use super::super::node_network_switch::test_support::lab;
+    use super::super::{ScenarioInputs, ScenarioNode};
+    use super::*;
+    use crate::ops_cross_network_nat_witness::nat_witness_problems;
+    use crate::vm_lab::orchestrator::stage::cross_network::substrate::NatProfileId;
+    use crate::vm_lab::orchestrator::stage::cross_network::substrate::mock::MockLeafRunner;
+    use serde_json::json;
+
+    /// Compose `scenario` over empty mock guests under `profile` (the baseline
+    /// fails there, and its report is written on every path) and return the
+    /// config the report writer received.
+    fn child_report_config(
+        profile: &str,
+        scenario: BaselineScenario,
+    ) -> Box<GenerateCrossNetworkRemoteExitReportConfig> {
+        let host = RecordingHost::default();
+        let lab = lab("/tmp/rustynet-baseline-tests");
+        let (client_runner, exit_runner, relay_runner) = (
+            MockLeafRunner::default(),
+            MockLeafRunner::default(),
+            MockLeafRunner::default(),
+        );
+        let inputs = ScenarioInputs {
+            client: ScenarioNode::new(&client_runner, "client-1", "192.168.18.40"),
+            exit: ScenarioNode::new(&exit_runner, "exit-1", "192.168.19.40"),
+            relay: Some(ScenarioNode::new(&relay_runner, "relay-1", "192.168.20.40")),
+            probe: None,
+            nat_profile: NatProfileId::parse(profile).expect("known profile"),
+            impairment_profile: "none".to_owned(),
+        };
+        let paths = BaselinePaths {
+            report_path: Path::new("/tmp/rustynet-baseline-tests/child_report.json"),
+            log_path: Path::new("/tmp/rustynet-baseline-tests/child.log"),
+        };
+        compose(&host, &inputs, &lab, scenario, &paths, "baseline").expect("composed");
+        host.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .find_map(|call| match call {
+                HostCall::WriteReport(config) => Some(config.clone()),
+                _ => None,
+            })
+            .expect("the baseline's report was written")
+    }
+
+    #[test]
+    fn a_baseline_composed_under_a_nat_bracket_claims_no_nat_profile() {
+        for scenario in [BaselineScenario::Direct, BaselineScenario::Relay] {
+            for outer in ["full_cone", "port_restricted_cone", "symmetric"] {
+                let config = child_report_config(outer, scenario);
+                assert_eq!(
+                    config.nat_profile,
+                    NAT_LABEL_BRACKET_CHILD,
+                    "{outer}, {}",
+                    scenario.suite()
+                );
+                assert!(config.nat_enforcement.is_none(), "{outer}");
+                assert_eq!(config.suite, scenario.suite());
+            }
+        }
+    }
+
+    #[test]
+    fn a_baseline_composed_on_the_flat_lan_keeps_its_baseline_label() {
+        let config = child_report_config("baseline_lan", BaselineScenario::Direct);
+        assert_eq!(config.nat_profile, "baseline_lan");
+        assert!(config.nat_enforcement.is_none());
+    }
+
+    /// The validator takes the label `compose` writes for a PASSING child
+    /// (the mock guests make the child fail, so the label is checked against
+    /// the pass rule directly), and under the outer NAT label the same report
+    /// would have been refused: the refusal that failed remote_exit_dns and
+    /// remote_exit_soak in katana-xnet-1565.
+    #[test]
+    fn the_label_compose_writes_is_one_the_validator_accepts_for_a_passing_child() {
+        for scenario in [BaselineScenario::Direct, BaselineScenario::Relay] {
+            for outer in ["full_cone", "port_restricted_cone", "symmetric"] {
+                let label = child_report_config(outer, scenario).nat_profile;
+                let mut context = serde_json::Map::new();
+                context.insert("nat_profile".to_owned(), json!(label));
+                assert_eq!(
+                    nat_witness_problems(scenario.suite(), &context),
+                    Vec::<String>::new(),
+                    "{outer}, {}",
+                    scenario.suite()
+                );
+                // The outer label without a witness is what the child used to
+                // carry.
+                context.insert("nat_profile".to_owned(), json!(outer));
+                assert!(
+                    !nat_witness_problems(scenario.suite(), &context).is_empty(),
+                    "{outer}, {}",
+                    scenario.suite()
+                );
+            }
+        }
+    }
 }

@@ -330,12 +330,19 @@ pubkey_b64="$7"
 token="$8"
 
 # One wire consume over the loopback listener. All values argv; body fixed.
+# The wait for the reply is 30 s. The daemon serves at most one enrollment
+# connection per main-loop iteration, inline, so under load a reply can arrive
+# many seconds after the request (katana-xnet-1597: the guest journal and the
+# ledger put the genuine consume about 11 s after it was sent, and a 5 s wait
+# read that as no response; success is not logged, so that figure is an
+# inference). A longer wait changes no verdict rule: a reply that never comes
+# is still no response, and every reply that does come is judged by its content.
 wire_consume() {
   bash -c '
     token="$1"; pk="$2"; push="$3"; port="$4"
     exec 3<>/dev/tcp/127.0.0.1/"$port" || exit 9
     printf "enrollment consume %s %s %s\n" "$token" "$pk" "$push" >&3
-    IFS= read -r -t 5 line <&3 || exit 8
+    IFS= read -r -t 30 line <&3 || exit 8
     printf "%s" "$line"
     exec 3>&- 3<&-
   ' nc-wire "$1" "$2" "$3" "$port"
@@ -1672,6 +1679,190 @@ exit 0
             // daemon serves and the ledger spool the stage parses.
             assert!(ATTACK_SCRIPT.contains("already_consumed"));
             assert!(ATTACK_SCRIPT.contains("consumed_exp="));
+        }
+
+        /// The number that follows `marker` in `haystack`. `marker` must occur
+        /// exactly once.
+        fn number_after(haystack: &str, marker: &str) -> u64 {
+            assert_eq!(
+                haystack.matches(marker).count(),
+                1,
+                "{marker:?} must occur exactly once"
+            );
+            let at = haystack.find(marker).expect("marker") + marker.len();
+            haystack[at..]
+                .chars()
+                .take_while(char::is_ascii_digit)
+                .collect::<String>()
+                .parse()
+                .expect("a number follows the marker")
+        }
+
+        /// The number that follows `marker` in the attack script.
+        fn script_number_after(marker: &str) -> u64 {
+            number_after(ATTACK_SCRIPT, marker)
+        }
+
+        /// Runs the attack script's own `wire_consume` function (the text from
+        /// `wire_consume() {` to the first line that is a lone `}`) under bash
+        /// against a loopback listener, so the test exercises the script text
+        /// that ships. `wait_override` shortens the reply wait. Returns the
+        /// exit code and stdout.
+        fn run_wire_consume(
+            port: u16,
+            token: &str,
+            wait_override: Option<u64>,
+        ) -> (Option<i32>, String) {
+            let start = ATTACK_SCRIPT
+                .find("wire_consume() {")
+                .expect("wire_consume function");
+            let end = start
+                + ATTACK_SCRIPT[start..]
+                    .find("\n}\n")
+                    .expect("end of wire_consume")
+                + "\n}\n".len();
+            let mut function = ATTACK_SCRIPT[start..end].to_owned();
+            if let Some(secs) = wait_override {
+                let shipped = format!("read -r -t {} ", script_number_after("read -r -t "));
+                assert!(
+                    function.contains(&shipped),
+                    "the reply wait is inside wire_consume"
+                );
+                function = function.replacen(&shipped, &format!("read -r -t {secs} "), 1);
+            }
+            let program = format!("port=\"$1\"\n{function}\nwire_consume \"$2\" \"$3\" \"$4\"\n");
+            let out = std::process::Command::new("bash")
+                .arg("-c")
+                .arg(program)
+                .arg("nc-wire-test")
+                .arg(port.to_string())
+                .arg(token)
+                .arg("pk")
+                .arg("127.0.0.1:9")
+                .output()
+                .expect("bash runs wire_consume");
+            (
+                out.status.code(),
+                String::from_utf8_lossy(&out.stdout).into_owned(),
+            )
+        }
+
+        /// How long the test server waits for the script to connect and to send
+        /// its request line. Every wait in these tests is bounded, so a script
+        /// that never connects or never sends fails the test instead of hanging
+        /// it.
+        const SERVER_WAIT_SECS: u64 = 20;
+
+        /// Serves one wire consume on `listener`: accepts a connection, reads the
+        /// request line, waits `delay_secs`, writes `reply` if there is one, and
+        /// closes. Returns the request line. Panics when no connection or no
+        /// request line arrives within `SERVER_WAIT_SECS`.
+        fn serve_one_wire_consume(
+            listener: &std::net::TcpListener,
+            delay_secs: u64,
+            reply: Option<&str>,
+        ) -> String {
+            use std::io::{BufRead as _, BufReader, Write as _};
+            listener
+                .set_nonblocking(true)
+                .expect("non-blocking listener");
+            let deadline =
+                std::time::Instant::now() + std::time::Duration::from_secs(SERVER_WAIT_SECS);
+            let mut conn = loop {
+                match listener.accept() {
+                    Ok((conn, _)) => break conn,
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        assert!(
+                            std::time::Instant::now() < deadline,
+                            "wire_consume did not connect to the listener within {SERVER_WAIT_SECS} s"
+                        );
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                    }
+                    Err(err) => panic!("accept failed: {err}"),
+                }
+            };
+            conn.set_nonblocking(false).expect("blocking connection");
+            conn.set_read_timeout(Some(std::time::Duration::from_secs(SERVER_WAIT_SECS)))
+                .expect("read timeout");
+            let mut request = String::new();
+            BufReader::new(conn.try_clone().expect("clone"))
+                .read_line(&mut request)
+                .expect("request line within the read timeout");
+            std::thread::sleep(std::time::Duration::from_secs(delay_secs));
+            if let Some(reply) = reply {
+                conn.write_all(reply.as_bytes()).expect("reply");
+            }
+            request
+        }
+
+        #[test]
+        fn wire_consume_reads_a_reply_that_comes_later_than_five_seconds() {
+            // katana-xnet-1597: a loaded daemon answered the genuine consume
+            // late (the triage put it at about 11 s, inferred from the guest
+            // journal and the ledger). The old 5 s wait read that as no response
+            // and failed the control. A reply 6 s late must be read.
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+            let port = listener.local_addr().expect("local addr").port();
+            let server = std::thread::spawn(move || {
+                serve_one_wire_consume(&listener, 6, Some("OK late reply\n"))
+            });
+            let (code, stdout) = run_wire_consume(port, "tok", None);
+            let request = match server.join() {
+                Ok(request) => request,
+                Err(panic) => std::panic::resume_unwind(panic),
+            };
+            assert_eq!(code, Some(0), "a late reply must not fail the consume");
+            assert_eq!(stdout, "OK late reply");
+            assert_eq!(request, "enrollment consume tok pk 127.0.0.1:9\n");
+        }
+
+        #[test]
+        fn wire_consume_without_a_reply_still_gives_up_with_no_output() {
+            // Silence is never read as a reply: the function exits 8 and prints
+            // nothing, so the adjudicator sees an empty response and fails
+            // closed. The wait is shortened to 1 s so the test is quick.
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+            let port = listener.local_addr().expect("local addr").port();
+            let server = std::thread::spawn(move || serve_one_wire_consume(&listener, 3, None));
+            let (code, stdout) = run_wire_consume(port, "tok", Some(1));
+            if let Err(panic) = server.join() {
+                std::panic::resume_unwind(panic);
+            }
+            assert_eq!(code, Some(8), "silence must exit 8");
+            assert_eq!(stdout, "", "silence must print nothing");
+        }
+
+        #[test]
+        fn wire_consume_wait_outlasts_a_loaded_daemon_and_the_script_fits_the_transport_cap() {
+            // The daemon serves at most one enrollment connection per main-loop
+            // iteration, inline. In katana-xnet-1597 the triage put the genuine
+            // consume about 11 s after it was sent (an inference from the guest
+            // journal and the ledger).
+            let wait = script_number_after("read -r -t ");
+            assert!(
+                wait >= 30,
+                "the reply wait is {wait} s; the 1597 reply came after about 11 s, keep at least 30 s"
+            );
+            // One remote shell operation is cut at remote_shell::TRANSPORT_TIMEOUT,
+            // read here from its source so the cap is not a second copy.
+            let cap = number_after(
+                include_str!("../remote_shell.rs"),
+                "const TRANSPORT_TIMEOUT: Duration = Duration::from_secs(",
+            );
+            // Worst case of this script: the listener wait, the genuine wait, one
+            // sleep, the sequential replay wait, the concurrent replays' wait
+            // (they overlap), the ssh connect (ConnectTimeout=15 in
+            // adapter/ssh.rs) and 20 s for everything else (the sudo, mktemp and
+            // base64 wrapper, enrollment verify, three sha256sum, the ledger
+            // loops). The 15 s and the 20 s are allowances, not measurements.
+            const SSH_CONNECT_SECS: u64 = 15;
+            const OTHER_SECS: u64 = 20;
+            let listener_wait = script_number_after("\"$tries\" -ge ");
+            let worst_case = listener_wait + wait + 1 + wait + wait + SSH_CONNECT_SECS + OTHER_SECS;
+            assert!(
+                worst_case <= cap,
+                "worst case {worst_case} s exceeds the {cap} s transport cap"
+            );
         }
 
         #[test]

@@ -22,11 +22,18 @@
 //! EXACT per-node listener set, positive and negative:
 //!
 //! 1. `udp <dns_bind_addr>` present exactly once.
-//! 2. WireGuard port: on the userspace backend exactly one `udp <addr>` whose
-//!    address equals the daemon's own `transport_socket_identity_local_addr`
-//!    (cross-checked against `rustynet status`, never hard-coded); on the
-//!    kernel backend (`blocked_backend_opaque_socket`) NO rustynetd socket on
-//!    that port. An unknown backend fails.
+//! 2. WireGuard port (owner decision D3): on the userspace backend exactly
+//!    one `udp 0.0.0.0:<pin>` where the pin is `RUSTYNET_WG_LISTEN_PORT` in
+//!    the root-owned installer-written `/etc/default/rustynetd`, NEVER the
+//!    daemon's own `transport_socket_identity_local_addr`. The BACKEND KIND
+//!    is still the daemon's report (`transport_socket_identity_state`), but
+//!    the SOCKET is not: the self-report may only ADD a mismatch failure,
+//!    never admit a socket. The pin file must be a root:root regular file
+//!    with no group/other write bit, and the pin a canonical decimal port
+//!    1-65535 that collides with neither the resolver, the gossip nor the
+//!    anchor pull port; anything else fails closed. On the kernel backend
+//!    (`blocked_backend_opaque_socket`) NO rustynetd socket on that port
+//!    (the pin is not read there). An unknown backend fails.
 //! 3. Gossip: exactly one `udp <rustynet0 IPv4>:51821` iff `gossip_state` is
 //!    `active`, and the address equals the IPv4 of `rustynet0` captured in the
 //!    same ssh session; any wildcard/other bind, or a gossip socket while
@@ -62,7 +69,7 @@
 //! per host), its `remote_underlay_dns_probe_blocked` != `fail` — see
 //! `shipped_check_gate_defects`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -76,6 +83,25 @@ pub const ANCHOR_PULL_ADDR: &str = "127.0.0.1:51822";
 pub const ANCHOR_BUNDLE_PULL_CAPABILITY: &str = "anchor.bundle_pull";
 /// The CS3 gossip scope table.
 pub const GOSSIP_SCOPE_TABLE: &str = "rustynet_svc_gossip";
+/// N12: the key under which `render_report` exposes its aggregate verdict in
+/// the top-level `checks` map, so the cross-network traversal stage can read
+/// it with the same `read_report_checks` seam it already uses for the primary
+/// report. A missing key reads as "fail" downstream, so the stage stays fail
+/// closed against any report shape that predates this field.
+pub const EXPECTED_SET_AGGREGATE_KEY: &str = "expected_listener_set_all_hosts";
+/// D3: the installer-written daemon environment file (mirror of
+/// `ops_install_systemd::ENV_DST`). Root-owned; the unprivileged `rustynetd`
+/// user cannot rewrite it, so its WG listen-port pin is independent evidence.
+pub const DAEMON_ENV_FILE_PATH: &str = "/etc/default/rustynetd";
+/// D3 round 3 (G6): the single `stat -c` format shared by the custody gate and
+/// the capture binary so the two cannot drift. Four `:`-separated specifiers:
+/// uid, gid, octal mode, file kind (`%F`).
+pub const ENV_FILE_STAT_FORMAT: &str = "%u:%g:%a:%F";
+/// D3: the installer-written key holding the canonical WireGuard listen port
+/// (mirror of the installer's env entry key).
+pub const WG_LISTEN_PORT_ENV_KEY: &str = "RUSTYNET_WG_LISTEN_PORT";
+/// D3: refuse absurdly large env-file captures (fail closed).
+const MAX_ENV_FILE_BYTES: usize = 65_536;
 
 /// Which WireGuard data plane the node runs, as the DAEMON reports it
 /// (`transport_socket_identity_state`), never from orchestrator config.
@@ -99,13 +125,33 @@ pub struct DaemonSelfReport {
 }
 
 /// Parse the single-line `rustynet status` output (space-separated
-/// `key=value`). Duplicate keys: the first wins, like the daemon's readers.
+/// `key=value`). Duplicate keys: the first wins, like the daemon's readers,
+/// EXCEPT any `transport_socket_identity_*` key: a duplicate there makes the
+/// backend `Unknown` (fail closed, owner decision D3 / hole H-B).
 pub fn parse_status(status_text: &str) -> DaemonSelfReport {
     let mut fields: BTreeMap<&str, &str> = BTreeMap::new();
+    let mut identity_keys: BTreeSet<&str> = BTreeSet::new();
+    let mut duplicated_identity: Option<&str> = None;
     for token in status_text.split_whitespace() {
         if let Some((key, value)) = token.split_once('=') {
+            if key.starts_with("transport_socket_identity_")
+                && !identity_keys.insert(key)
+                && duplicated_identity.is_none()
+            {
+                duplicated_identity = Some(key);
+            }
             fields.entry(key).or_insert(value);
         }
+    }
+    if let Some(key) = duplicated_identity {
+        return DaemonSelfReport {
+            node_id: fields.get("node_id").map(|v| (*v).to_owned()),
+            backend: WireguardBackend::Unknown(format!(
+                "status carries {:?} more than once",
+                clip(key)
+            )),
+            gossip_state: fields.get("gossip_state").map(|v| (*v).to_owned()),
+        };
     }
     let backend = match fields.get("transport_socket_identity_state").copied() {
         Some("authoritative_backend_shared_transport") => {
@@ -120,7 +166,8 @@ pub fn parse_status(status_text: &str) -> DaemonSelfReport {
         }
         Some("blocked_backend_opaque_socket") => WireguardBackend::Kernel,
         Some(other) => WireguardBackend::Unknown(format!(
-            "unrecognised transport_socket_identity_state={other}"
+            "unrecognised transport_socket_identity_state={:?}",
+            clip(other)
         )),
         None => WireguardBackend::Unknown(
             "status carries no transport_socket_identity_state".to_owned(),
@@ -277,12 +324,204 @@ pub struct HostEvidence {
     pub gossip_scope_table_output: Option<String>,
     /// `None` when no probe host was available (reported as skipped, not pass).
     pub underlay_probe: Option<UnderlayProbe>,
+    /// D3: `stat -c %u:%g:%a:%F -- /etc/default/rustynetd` capture (custody of
+    /// the pin file; empty when the capture failed, which fails closed).
+    pub env_file_stat_output: String,
+    /// D3: `cat -- /etc/default/rustynetd` capture (the pin itself; empty when
+    /// the capture failed, which fails closed).
+    pub env_file_output: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ExpectedSetOptions {
     /// Require the CS3 `rustynet_svc_gossip` table (set once CS3 is deployed).
     pub expect_gossip_scope_table: bool,
+}
+
+/// D3 round 3 (G4): bound a daemon-controlled token before it is embedded in a
+/// failure reason (callers format the result with `{:?}`), so a hostile status
+/// cannot inflate a reason without limit. Takes at most 40 chars.
+fn clip(text: &str) -> String {
+    text.chars().take(40).collect()
+}
+
+/// D3: the port of an `addr:port` text (the text after the LAST `:`), as u16.
+fn addr_port(text: &str) -> Option<u16> {
+    text.rsplit_once(':')?.1.parse::<u16>().ok()
+}
+
+/// D3: strip exactly ONE matching pair of surrounding quotes (as systemd's
+/// EnvironmentFile reader does); anything else is returned unchanged.
+fn strip_one_quote_pair(value: &str) -> &str {
+    let bytes = value.as_bytes();
+    if bytes.len() >= 2 {
+        let first = bytes[0];
+        if (first == b'"' || first == b'\'') && bytes[bytes.len() - 1] == first {
+            return &value[1..value.len() - 1];
+        }
+    }
+    value
+}
+
+/// D3 custody gate for the pin file: the `stat -c` capture in the
+/// [`ENV_FILE_STAT_FORMAT`] shape must be exactly four `:`-separated fields, a
+/// regular file, uid:gid `0:0`, and a mode with no group/other write bit.
+/// Userspace nodes only (the kernel owns its socket; the pin is not read there).
+pub fn check_env_file_custody(stat_output: &str) -> Result<(), String> {
+    let text = stat_output.trim();
+    if text.is_empty() {
+        return Err("env file stat capture is empty".to_owned());
+    }
+    let mut fields = text.split(':');
+    let (Some(uid), Some(gid), Some(mode_text), Some(kind), None) = (
+        fields.next(),
+        fields.next(),
+        fields.next(),
+        fields.next(),
+        fields.next(),
+    ) else {
+        return Err("env file stat capture is unparsable".to_owned());
+    };
+    let Ok(mode) = u32::from_str_radix(mode_text, 8) else {
+        return Err("env file stat capture is unparsable".to_owned());
+    };
+    if kind != "regular file" {
+        return Err("env file is not a regular file".to_owned());
+    }
+    if uid != "0" || gid != "0" {
+        return Err("env file is not owned by root:root".to_owned());
+    }
+    if (mode & 0o022) != 0 {
+        return Err("env file is writable by group or others".to_owned());
+    }
+    Ok(())
+}
+
+/// D3: read the canonical WireGuard listen-port pin from the env-file text.
+/// Fail closed on every ambiguous or malformed shape: the installer writes one
+/// raw unquoted `KEY=VALUE` line, so anything systemd might read differently
+/// (duplicates, continuations, quoting, non-canonical decimals) is refused.
+pub fn parse_wg_listen_port_pin(env_file_text: &str) -> Result<u16, String> {
+    if env_file_text.trim().is_empty() {
+        return Err("env file capture is empty".to_owned());
+    }
+    if env_file_text.len() > MAX_ENV_FILE_BYTES {
+        return Err(format!(
+            "env file capture is larger than {MAX_ENV_FILE_BYTES} bytes"
+        ));
+    }
+    if env_file_text.contains('\0') {
+        return Err("env file capture contains a NUL byte".to_owned());
+    }
+    if env_file_text.contains('\r') {
+        return Err("env file capture contains a carriage return".to_owned());
+    }
+    let mut pin_value: Option<String> = None;
+    for (index, raw_line) in env_file_text.split('\n').enumerate() {
+        let line_no = index + 1;
+        let head = raw_line.trim_start_matches([' ', '\t']);
+        if raw_line.ends_with('\\') {
+            return Err(format!("env file line {line_no} ends in a backslash"));
+        }
+        if head.is_empty() || head.starts_with('#') || head.starts_with(';') {
+            continue;
+        }
+        if head.starts_with(WG_LISTEN_PORT_ENV_KEY) && !raw_line.starts_with(WG_LISTEN_PORT_ENV_KEY)
+        {
+            return Err(format!(
+                "env file line {line_no} has leading whitespace before an assignment"
+            ));
+        }
+        if let Some((_, value)) = raw_line.split_once('=') {
+            let value = value.trim_start_matches([' ', '\t']);
+            if value.starts_with('"') || value.starts_with('\'') {
+                let quote = value.as_bytes()[0];
+                let closed = value.len() >= 2 && value.as_bytes()[value.len() - 1] == quote;
+                let interior_clean =
+                    closed && !value.as_bytes()[1..value.len() - 1].contains(&quote);
+                if !closed || !interior_clean {
+                    return Err(format!(
+                        "env file line {line_no} has an unterminated quoted value"
+                    ));
+                }
+            } else if value.contains('"') || value.contains('\'') {
+                return Err(format!(
+                    "env file line {line_no} has an unterminated quoted value"
+                ));
+            }
+        }
+        let Some(after_key) = raw_line.strip_prefix(WG_LISTEN_PORT_ENV_KEY) else {
+            continue;
+        };
+        if !after_key.starts_with('=') {
+            if after_key.is_empty() || after_key.starts_with(' ') || after_key.starts_with('\t') {
+                return Err(format!(
+                    "{WG_LISTEN_PORT_ENV_KEY} line {line_no} is not KEY=VALUE"
+                ));
+            }
+            continue;
+        }
+        if pin_value.is_some() {
+            return Err(format!(
+                "{WG_LISTEN_PORT_ENV_KEY} is assigned more than once"
+            ));
+        }
+        pin_value = Some(after_key[1..].to_owned());
+    }
+    let Some(value) = pin_value else {
+        return Err(format!(
+            "{WG_LISTEN_PORT_ENV_KEY} is not set in {DAEMON_ENV_FILE_PATH}"
+        ));
+    };
+    let trimmed = value.trim_matches(|c| c == ' ' || c == '\t');
+    let unquoted = strip_one_quote_pair(trimmed);
+    let bytes = unquoted.as_bytes();
+    let canonical = !bytes.is_empty()
+        && bytes.len() <= 5
+        && bytes[0] != b'0'
+        && bytes.iter().all(u8::is_ascii_digit);
+    let parsed = if canonical {
+        unquoted.parse::<u16>().ok()
+    } else {
+        None
+    };
+    let Some(port) = parsed else {
+        let shown: String = value.chars().take(40).collect();
+        return Err(format!(
+            "{WG_LISTEN_PORT_ENV_KEY} value {shown:?} is not a canonical decimal port 1-65535"
+        ));
+    };
+    Ok(port)
+}
+
+/// D3: the pinned WireGuard port for a userspace node, after the custody gate,
+/// the strict parse and the collision checks (resolver, gossip, anchor pull).
+/// Every error here is prefixed `wireguard port pin: ` by `evaluate_host`.
+pub fn pinned_wireguard_port(evidence: &HostEvidence, dns_bind_addr: &str) -> Result<u16, String> {
+    check_env_file_custody(&evidence.env_file_stat_output)?;
+    let pin = parse_wg_listen_port_pin(&evidence.env_file_output)?;
+    let Some(resolver_port) = addr_port(dns_bind_addr) else {
+        return Err(format!(
+            "resolver bind address {dns_bind_addr:?} has no parsable port"
+        ));
+    };
+    if pin == resolver_port {
+        return Err(format!("pinned port {pin} collides with the resolver port"));
+    }
+    if pin == GOSSIP_PORT {
+        return Err(format!("pinned port {pin} collides with the gossip port"));
+    }
+    let Some(anchor_port) = addr_port(ANCHOR_PULL_ADDR) else {
+        return Err(format!(
+            "anchor pull address {ANCHOR_PULL_ADDR:?} has no parsable port"
+        ));
+    };
+    if pin == anchor_port {
+        return Err(format!(
+            "pinned port {pin} collides with the anchor pull port"
+        ));
+    }
+    Ok(pin)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -307,7 +546,19 @@ pub fn evaluate_host(
     let mut expected: Vec<(&'static str, String)> = vec![("udp", dns_bind_addr.to_owned())];
     match &status.backend {
         WireguardBackend::Userspace { local_addr } => {
-            expected.push(("udp", local_addr.clone()));
+            match pinned_wireguard_port(evidence, dns_bind_addr) {
+                Ok(pin) => {
+                    let pinned = format!("0.0.0.0:{pin}");
+                    if *local_addr != pinned {
+                        reasons.push(format!(
+                            "daemon self-reported wireguard local_addr {:?} differs from the pinned {pinned}",
+                            clip(local_addr)
+                        ));
+                    }
+                    expected.push(("udp", pinned));
+                }
+                Err(why) => reasons.push(format!("wireguard port pin: {why}")),
+            }
         }
         WireguardBackend::Kernel => {}
         WireguardBackend::Unknown(why) => {
@@ -568,6 +819,14 @@ pub fn render_report(
         "owner_approval_required": "this report redefines the control-surface check; the shipped check is unchanged",
         "captured_at_unix": captured_at_unix,
         "status": if all_pass { "pass" } else { "fail" },
+        // N12: additive `checks` aggregate mirroring `status`, in the shape
+        // `read_report_checks` expects (top-level `checks` map of strings).
+        // `combined_verdict` keeps gating on `status`; this exists so the
+        // traversal stage can require the aggregate by key and stay fail
+        // closed on a report that predates it (missing key reads as "fail").
+        "checks": {
+            EXPECTED_SET_AGGREGATE_KEY: if all_pass { "pass" } else { "fail" },
+        },
         "dns_bind_addr": dns_bind_addr,
         "expect_gossip_scope_table": options.expect_gossip_scope_table,
         "hosts": per_host,
@@ -647,6 +906,9 @@ mod tests {
                 // answered: the harness demonstrably works.
                 tcp_positive_control: ProbeOutcome::Answered,
             }),
+            env_file_stat_output: "0:0:644:regular file\n".to_owned(),
+            env_file_output: "RUSTYNET_BACKEND=linux-wireguard\nRUSTYNET_WG_LISTEN_PORT=51820\n"
+                .to_owned(),
         }
     }
 
@@ -714,6 +976,695 @@ mod tests {
             "{needle:?} not in {:?}",
             v.reasons
         );
+    }
+
+    // ── D3 (owner decision "3: b"): the WG socket expectation comes from the
+    // installer-written pin, never the daemon self-report ──────────────────
+
+    #[test]
+    fn pin_parser_accepts_the_installer_shapes() {
+        // Mutation caught: hard-coded 51820; no quote strip.
+        for (text, want) in [
+            ("RUSTYNET_WG_LISTEN_PORT=51820\n", 51820u16),
+            (
+                "# c\nRUSTYNET_BACKEND=linux-wireguard\n\nRUSTYNET_WG_LISTEN_PORT=51820\n; c\n",
+                51820,
+            ),
+            ("RUSTYNET_WG_LISTEN_PORT=\"51821\"\n", 51821),
+            ("RUSTYNET_WG_LISTEN_PORT='51821'\n", 51821),
+            ("RUSTYNET_WG_LISTEN_PORT=51820 \t\n", 51820),
+            ("RUSTYNET_WG_LISTEN_PORT=1\n", 1),
+            ("RUSTYNET_WG_LISTEN_PORT=65535\n", 65535),
+            (
+                "RUSTYNET_WG_LISTEN_PORT_X=1\nRUSTYNET_WG_LISTEN_PORT=51820\n",
+                51820,
+            ),
+            ("RUSTYNET_WG_LISTEN_PORT=51820\n# trailing comment\n", 51820),
+            ("FOO=\"a b\"\nRUSTYNET_WG_LISTEN_PORT=\"51820\"\n", 51820),
+            ("FOO='x'\nRUSTYNET_WG_LISTEN_PORT=51820\n", 51820),
+        ] {
+            assert_eq!(parse_wg_listen_port_pin(text), Ok(want), "text {text:?}");
+        }
+    }
+
+    #[test]
+    fn pin_parser_rejects_every_ambiguous_or_malformed_shape() {
+        // Mutation caught: first-wins or last-wins, u16::from_str leniency,
+        // trim() of \r, multi-line hiding.
+        for (text, needle) in [
+            (
+                "RUSTYNET_BACKEND=linux-wireguard\n",
+                "RUSTYNET_WG_LISTEN_PORT is not set in /etc/default/rustynetd",
+            ),
+            ("", "env file capture is empty"),
+            (" \t\n", "env file capture is empty"),
+            ("#RUSTYNET_WG_LISTEN_PORT=51820\n", "is not set in"),
+            (
+                "RUSTYNET_WG_LISTEN_PORT=51820\nRUSTYNET_WG_LISTEN_PORT=4444\n",
+                "is assigned more than once",
+            ),
+            (
+                "RUSTYNET_WG_LISTEN_PORT=4444\nRUSTYNET_WG_LISTEN_PORT=51820\n",
+                "is assigned more than once",
+            ),
+            (
+                "RUSTYNET_WG_LISTEN_PORT=51820\nRUSTYNET_WG_LISTEN_PORT=51820\n",
+                "is assigned more than once",
+            ),
+            (
+                "RUSTYNET_WG_LISTEN_PORT=\"51820\n",
+                "unterminated quoted value",
+            ),
+            (
+                "RUSTYNET_WG_LISTEN_PORT=\"51820'\n",
+                "unterminated quoted value",
+            ),
+            ("RUSTYNET_WG_LISTEN_PORT =51820\n", "is not KEY=VALUE"),
+            ("RUSTYNET_WG_LISTEN_PORT\n", "is not KEY=VALUE"),
+            ("rustynet_wg_listen_port=51820\n", "is not set in"),
+            ("export RUSTYNET_WG_LISTEN_PORT=51820\n", "is not set in"),
+            (
+                "FOO=a\\\nRUSTYNET_WG_LISTEN_PORT=51820\n",
+                "env file line 1 ends in a backslash",
+            ),
+            (
+                "FOO=\"abc\nRUSTYNET_WG_LISTEN_PORT=4444\n\"\n",
+                "env file line 1 has an unterminated quoted value",
+            ),
+            (
+                "RUSTYNET_WG_LISTEN_PORT=51820\0\n",
+                "env file capture contains a NUL byte",
+            ),
+            (
+                "RUSTYNET_WG_LISTEN_PORT=51820\n RUSTYNET_WG_LISTEN_PORT=4444\n",
+                "env file line 2 has leading whitespace before an assignment",
+            ),
+            (
+                "\tRUSTYNET_WG_LISTEN_PORT=1\n",
+                "env file line 1 has leading whitespace before an assignment",
+            ),
+            (
+                "A=1\rRUSTYNET_WG_LISTEN_PORT=4444\n",
+                "env file capture contains a carriage return",
+            ),
+            (
+                "RUSTYNET_WG_LISTEN_PORT=51820\r\n",
+                "env file capture contains a carriage return",
+            ),
+            (
+                "# n \\\nRUSTYNET_WG_LISTEN_PORT=4444\n",
+                "env file line 1 ends in a backslash",
+            ),
+            (
+                "FOO= \"abc\nRUSTYNET_WG_LISTEN_PORT=4444\n\"\n",
+                "env file line 1 has an unterminated quoted value",
+            ),
+            (
+                "FOO='abc\nRUSTYNET_WG_LISTEN_PORT=4444\n'\n",
+                "env file line 1 has an unterminated quoted value",
+            ),
+            (
+                "FOO=\"\n",
+                "env file line 1 has an unterminated quoted value",
+            ),
+            ("RUSTYNET_WG_LISTEN_PORT\t=51820\n", "is not KEY=VALUE"),
+        ] {
+            let err = parse_wg_listen_port_pin(text).expect_err("must refuse");
+            assert!(
+                err.contains(needle),
+                "{needle:?} not in {err:?} (text {text:?})"
+            );
+        }
+        let big = "a".repeat(70_000);
+        let err = parse_wg_listen_port_pin(&big).expect_err("oversize must refuse");
+        assert!(
+            err.contains("env file capture is larger than 65536 bytes"),
+            "{err:?}"
+        );
+        for value in [
+            "",
+            "0",
+            "65536",
+            "99999999999",
+            "-1",
+            "+51820",
+            "051820",
+            "5 1",
+            "5e4",
+            "0x10",
+            "51820 # c",
+            "51820;",
+            "$PORT",
+            "\u{ff15}\u{ff11}\u{ff18}\u{ff12}\u{ff10}",
+        ] {
+            let text = format!("RUSTYNET_WG_LISTEN_PORT={value}\n");
+            let err = parse_wg_listen_port_pin(&text).expect_err("must refuse");
+            assert!(
+                err.contains("is not a canonical decimal port 1-65535"),
+                "{value:?}: {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn pin_parser_size_boundary_is_exact() {
+        // Mutation caught: off-by-one in the capture size cap (>= instead of
+        // >), which would refuse a capture of exactly MAX_ENV_FILE_BYTES.
+        let pin_line = "RUSTYNET_WG_LISTEN_PORT=51820\n";
+        let pad = MAX_ENV_FILE_BYTES - pin_line.len() - 2;
+        let exact = format!("#{}\n{pin_line}", "a".repeat(pad));
+        assert_eq!(exact.len(), MAX_ENV_FILE_BYTES);
+        assert_eq!(parse_wg_listen_port_pin(&exact), Ok(51820));
+        let over = format!("#{}\n{pin_line}", "a".repeat(pad + 1));
+        let err = parse_wg_listen_port_pin(&over).expect_err("one byte over must refuse");
+        assert!(
+            err.contains("env file capture is larger than 65536 bytes"),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn env_file_custody_gate() {
+        // Mutation caught: no owner check; mode check only on the owner bits.
+        for good in [
+            "0:0:644:regular file\n",
+            "0:0:600:regular file\n",
+            "0:0:755:regular file\n",
+        ] {
+            assert_eq!(check_env_file_custody(good), Ok(()), "{good:?}");
+        }
+        for (bad, needle) in [
+            (
+                "1000:1000:644:regular file\n",
+                "env file is not owned by root:root",
+            ),
+            // Mutation caught: ownership check on gid only (a bad uid slips through).
+            (
+                "1000:0:644:regular file\n",
+                "env file is not owned by root:root",
+            ),
+            (
+                "0:1000:644:regular file\n",
+                "env file is not owned by root:root",
+            ),
+            (
+                "0:0:664:regular file\n",
+                "env file is writable by group or others",
+            ),
+            (
+                "0:0:646:regular file\n",
+                "env file is writable by group or others",
+            ),
+            (
+                "0:0:777:regular file\n",
+                "env file is writable by group or others",
+            ),
+            ("0:0:644:symbolic link\n", "env file is not a regular file"),
+            ("0:0:644:directory\n", "env file is not a regular file"),
+            ("", "env file stat capture is empty"),
+            ("garbage\n", "env file stat capture is unparsable"),
+            (
+                "0:0:abc:regular file\n",
+                "env file stat capture is unparsable",
+            ),
+            (
+                "0:0:644:regular file:extra\n",
+                "env file stat capture is unparsable",
+            ),
+        ] {
+            let err = check_env_file_custody(bad).expect_err("must refuse");
+            assert!(err.contains(needle), "{needle:?} not in {err:?}");
+        }
+    }
+
+    #[test]
+    fn env_file_stat_format_is_shared_and_well_formed() {
+        // Mutation caught: the custody gate and the capture binary drifting to
+        // different stat formats; a format that is not four ':'-separated
+        // specifiers ending in %F.
+        assert_eq!(ENV_FILE_STAT_FORMAT, "%u:%g:%a:%F");
+        let specifiers: Vec<&str> = ENV_FILE_STAT_FORMAT.split(':').collect();
+        assert_eq!(specifiers.len(), 4, "{ENV_FILE_STAT_FORMAT:?}");
+        assert!(
+            specifiers
+                .iter()
+                .all(|s| s.starts_with('%') && s.len() == 2),
+            "{ENV_FILE_STAT_FORMAT:?}"
+        );
+        assert_eq!(specifiers.last(), Some(&"%F"));
+        // The documented shape is exactly what the custody gate accepts.
+        assert_eq!(check_env_file_custody("0:0:644:regular file"), Ok(()));
+    }
+
+    #[test]
+    fn pinned_port_not_hard_coded() {
+        // Mutation caught: the constant 51820.
+        let mut ev = healthy_userspace_anchor();
+        ev.env_file_output = "RUSTYNET_WG_LISTEN_PORT=51999\n".to_owned();
+        ev.status_text = status(USERSPACE, "0.0.0.0:51999", "active");
+        ev.ss_output = [
+            line("udp", DNS),
+            line("udp", "0.0.0.0:51999"),
+            line("udp", "100.64.0.1:51821"),
+            line("tcp", "127.0.0.1:51822"),
+        ]
+        .join("\n");
+        assert!(verdict(&ev).pass, "{:?}", verdict(&ev).reasons);
+        // Same node, but status/ss still at 51820 while the pin says 51999.
+        let mut ev = healthy_userspace_anchor();
+        ev.env_file_output = "RUSTYNET_WG_LISTEN_PORT=51999\n".to_owned();
+        assert_fails(&ev, "expected listener missing: udp 0.0.0.0:51999");
+    }
+
+    #[test]
+    fn lying_self_report_cannot_admit_a_socket() {
+        // Mutation caught: expected taken from the self-report (hole H-A, xe5).
+        let mut ev = healthy_userspace_anchor();
+        ev.status_text = status(USERSPACE, "0.0.0.0:4444", "active");
+        ev.ss_output = [
+            line("udp", DNS),
+            line("udp", "0.0.0.0:4444"),
+            line("udp", "100.64.0.1:51821"),
+            line("tcp", "127.0.0.1:51822"),
+        ]
+        .join("\n");
+        let v = verdict(&ev);
+        assert!(!v.pass);
+        for needle in [
+            "daemon self-reported wireguard local_addr",
+            "expected listener missing: udp 0.0.0.0:51820",
+            "unexpected rustynetd listener",
+        ] {
+            assert!(
+                v.reasons.iter().any(|r| r.contains(needle)),
+                "{needle:?}: {:?}",
+                v.reasons
+            );
+        }
+        // A specific-IP or IPv6 bind is not the pinned wildcard either.
+        for addr in ["100.64.0.1:51820", "[::]:51820", "192.0.2.1:51820"] {
+            let mut ev = healthy_userspace_anchor();
+            ev.status_text = status(USERSPACE, addr, "active");
+            ev.ss_output = [
+                line("udp", DNS),
+                line("udp", addr),
+                line("udp", "100.64.0.1:51821"),
+                line("tcp", "127.0.0.1:51822"),
+            ]
+            .join("\n");
+            assert_fails(&ev, "daemon self-reported wireguard local_addr");
+            assert_fails(&ev, "expected listener missing: udp 0.0.0.0:51820");
+        }
+    }
+
+    #[test]
+    fn kernel_and_backend_lies() {
+        // Mutation caught: reading the pin on kernel nodes; trusting the
+        // backend kind to excuse a missing userspace socket.
+        let mut ev = healthy_userspace_anchor();
+        ev.status_text = status(KERNEL, "none", "active");
+        assert_fails(&ev, "unexpected rustynetd listener");
+        // userspace claimed, pin fine, but no WG socket in ss.
+        let mut ev = healthy_userspace_anchor();
+        ev.ss_output = [
+            line("udp", DNS),
+            line("udp", "100.64.0.1:51821"),
+            line("tcp", "127.0.0.1:51822"),
+        ]
+        .join("\n");
+        assert_fails(&ev, "expected listener missing: udp 0.0.0.0:51820");
+        // A healthy KERNEL node passes even with NO pin evidence at all: the
+        // kernel owns that socket, the pin is deliberately not read there.
+        let mut ev = evidence(
+            &[line("udp", DNS), line("udp", "100.64.0.1:51821")],
+            status(KERNEL, "none", "active"),
+            false,
+        );
+        ev.env_file_output = String::new();
+        ev.env_file_stat_output = String::new();
+        assert!(verdict(&ev).pass, "{:?}", verdict(&ev).reasons);
+    }
+
+    #[test]
+    fn duplicate_status_keys_fail_closed() {
+        // Mutation caught: first-wins on transport_socket_identity_* (H-B).
+        let base = healthy_userspace_anchor();
+        for text in [
+            format!(
+                "{} transport_socket_identity_state={KERNEL}",
+                base.status_text
+            ),
+            format!(
+                "transport_socket_identity_state={KERNEL} {}",
+                base.status_text
+            ),
+            format!(
+                "{} transport_socket_identity_state={USERSPACE}",
+                base.status_text
+            ),
+            format!(
+                "{} transport_socket_identity_local_addr=0.0.0.0:4444",
+                base.status_text
+            ),
+            format!(
+                "{} transport_socket_identity_local_addr=0.0.0.0:51820",
+                base.status_text
+            ),
+            // G5: the daemon also emits _error and _label; the prefix rule
+            // must catch their duplicates too (each appended twice).
+            format!(
+                "{} transport_socket_identity_error=boom transport_socket_identity_error=boom2",
+                base.status_text
+            ),
+            format!(
+                "{} transport_socket_identity_label=eth0 transport_socket_identity_label=eth1",
+                base.status_text
+            ),
+        ] {
+            let mut ev = base.clone();
+            ev.status_text = text;
+            let v = verdict(&ev);
+            assert!(!v.pass, "{:?}", v.reasons);
+            assert!(
+                v.reasons
+                    .iter()
+                    .any(|r| r.contains("wireguard backend cannot be determined")
+                        && r.contains("more than once")),
+                "{:?}",
+                v.reasons
+            );
+        }
+        // A duplicate NON-identity key keeps the first value (unchanged).
+        let st = parse_status("node_id=first node_id=second gossip_state=active");
+        assert_eq!(st.node_id.as_deref(), Some("first"));
+    }
+
+    #[test]
+    fn pin_parser_skips_comment_lines_whole() {
+        // Mutation caught (D3 mutation run MU07, MU08): dropping the `#` or `;`
+        // comment skip. A comment line may hold `=` and a stray quote; it must be
+        // ignored whole, as systemd does, not rejected as a malformed assignment.
+        for text in [
+            "# note: a=\"b\nRUSTYNET_WG_LISTEN_PORT=51820\n",
+            "; note: a=\"b\nRUSTYNET_WG_LISTEN_PORT=51820\n",
+            "  # indented note: a='b\nRUSTYNET_WG_LISTEN_PORT=51820\n",
+            "\t; indented note: a=b\"c\nRUSTYNET_WG_LISTEN_PORT=51820\n",
+        ] {
+            assert_eq!(parse_wg_listen_port_pin(text), Ok(51820), "text {text:?}");
+        }
+    }
+
+    #[test]
+    fn pin_parser_refuses_a_stray_or_interior_quote_on_any_line() {
+        // Mutation caught (MU10, MU11): the quote checks on a NON-pin line. systemd
+        // may read such a line differently from a naive parser, so the whole file
+        // is refused even though the pin line itself is clean.
+        for text in [
+            "FOO=ab\"c\nRUSTYNET_WG_LISTEN_PORT=51820\n",
+            "FOO=ab'c\nRUSTYNET_WG_LISTEN_PORT=51820\n",
+            "FOO=\"a\"b\"\nRUSTYNET_WG_LISTEN_PORT=51820\n",
+            "FOO='a'b'\nRUSTYNET_WG_LISTEN_PORT=51820\n",
+        ] {
+            let err = parse_wg_listen_port_pin(text).expect_err(text);
+            assert!(
+                err.contains("unterminated quoted value"),
+                "text {text:?}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn addr_port_takes_the_text_after_the_last_colon() {
+        // Mutation caught (MU24): `split_once` instead of `rsplit_once` mis-reads
+        // an IPv6 `[addr]:port`.
+        assert_eq!(addr_port("127.0.0.1:53535"), Some(53535));
+        assert_eq!(addr_port("[::1]:5353"), Some(5353));
+        assert_eq!(addr_port("[fd00::53]:53"), Some(53));
+        assert_eq!(addr_port("garbage"), None);
+        assert_eq!(addr_port("127.0.0.1:"), None);
+        assert_eq!(addr_port("127.0.0.1:99999"), None);
+    }
+
+    #[test]
+    fn pin_collides_with_an_ipv6_resolver_port() {
+        // Mutation caught (MU24): the resolver-collision check must also work when
+        // the resolver binds an IPv6 address.
+        let mut ev = healthy_userspace_anchor();
+        ev.env_file_output = "RUSTYNET_WG_LISTEN_PORT=5353\n".to_owned();
+        assert_eq!(
+            pinned_wireguard_port(&ev, "[::1]:5353"),
+            Err("pinned port 5353 collides with the resolver port".to_owned())
+        );
+        ev.env_file_output = "RUSTYNET_WG_LISTEN_PORT=5354\n".to_owned();
+        assert_eq!(pinned_wireguard_port(&ev, "[::1]:5353"), Ok(5354));
+    }
+
+    #[test]
+    fn pin_collisions() {
+        // Mutation caught: off-by-one range, only one of the two ports
+        // refused, refusal done on the self-report instead of the pin.
+        for (port, needle) in [
+            (53535u16, "collides with the resolver port"),
+            (51821, "collides with the gossip port"),
+            (51822, "collides with the anchor pull port"),
+        ] {
+            let addr = format!("0.0.0.0:{port}");
+            let mut ev = healthy_userspace_anchor();
+            ev.env_file_output = format!("RUSTYNET_WG_LISTEN_PORT={port}\n");
+            ev.status_text = status(USERSPACE, &addr, "active");
+            ev.ss_output = [
+                line("udp", DNS),
+                line("udp", &addr),
+                line("udp", "100.64.0.1:51821"),
+                line("tcp", "127.0.0.1:51822"),
+            ]
+            .join("\n");
+            let v = verdict(&ev);
+            assert!(!v.pass, "port {port}");
+            assert!(
+                v.reasons.iter().any(|r| r.contains(needle)),
+                "{needle:?}: {:?}",
+                v.reasons
+            );
+        }
+        for port in [51820u16, 51823] {
+            let addr = format!("0.0.0.0:{port}");
+            let mut ev = healthy_userspace_anchor();
+            ev.env_file_output = format!("RUSTYNET_WG_LISTEN_PORT={port}\n");
+            ev.status_text = status(USERSPACE, &addr, "active");
+            ev.ss_output = [
+                line("udp", DNS),
+                line("udp", &addr),
+                line("udp", "100.64.0.1:51821"),
+                line("tcp", "127.0.0.1:51822"),
+            ]
+            .join("\n");
+            assert!(verdict(&ev).pass, "port {port}: {:?}", verdict(&ev).reasons);
+        }
+        // An unparsable resolver bind address fails closed on its own.
+        let ev = healthy_userspace_anchor();
+        let v = evaluate_host(&ev, "garbage", NO_TABLE);
+        assert!(!v.pass);
+        assert!(
+            v.reasons.iter().any(|r| r.contains("has no parsable port")),
+            "{:?}",
+            v.reasons
+        );
+        // G3. Mutation caught: resolver collision hard-coded to the default
+        // port instead of the real bind address; collision judged on the
+        // daemon self-report instead of the pin.
+        let resolver = "127.0.0.1:5300";
+        let mut ev = healthy_userspace_anchor();
+        ev.env_file_output = "RUSTYNET_WG_LISTEN_PORT=5300\n".to_owned();
+        ev.status_text = status(USERSPACE, "0.0.0.0:5300", "active");
+        ev.ss_output = [
+            line("udp", resolver),
+            line("udp", "0.0.0.0:5300"),
+            line("udp", "100.64.0.1:51821"),
+            line("tcp", "127.0.0.1:51822"),
+        ]
+        .join("\n");
+        let v = evaluate_host(&ev, resolver, NO_TABLE);
+        assert!(!v.pass);
+        assert!(
+            v.reasons
+                .iter()
+                .any(|r| r.contains("collides with the resolver port")),
+            "{:?}",
+            v.reasons
+        );
+        // The old default resolver port is NOT a collision once the real
+        // resolver moved: the pin step passes (no collision reason).
+        let mut ev = healthy_userspace_anchor();
+        ev.env_file_output = "RUSTYNET_WG_LISTEN_PORT=53535\n".to_owned();
+        ev.status_text = status(USERSPACE, "0.0.0.0:53535", "active");
+        ev.ss_output = [
+            line("udp", resolver),
+            line("udp", "0.0.0.0:53535"),
+            line("udp", "100.64.0.1:51821"),
+            line("tcp", "127.0.0.1:51822"),
+        ]
+        .join("\n");
+        let v = evaluate_host(&ev, resolver, NO_TABLE);
+        assert!(
+            v.reasons.iter().all(|r| !r.contains("collides with")),
+            "pin step must pass: {:?}",
+            v.reasons
+        );
+        assert!(v.pass, "{:?}", v.reasons);
+        // A gossip-port PIN is refused even when the self-report and ss both
+        // claim the ordinary 51820 socket: the refusal is on the pin.
+        let mut ev = healthy_userspace_anchor();
+        ev.env_file_output = "RUSTYNET_WG_LISTEN_PORT=51821\n".to_owned();
+        ev.ss_output = [
+            line("udp", resolver),
+            line("udp", "0.0.0.0:51820"),
+            line("udp", "100.64.0.1:51821"),
+            line("tcp", "127.0.0.1:51822"),
+        ]
+        .join("\n");
+        let v = evaluate_host(&ev, resolver, NO_TABLE);
+        assert!(!v.pass);
+        assert!(
+            v.reasons
+                .iter()
+                .any(|r| r.contains("collides with the gossip port")),
+            "{:?}",
+            v.reasons
+        );
+    }
+
+    #[test]
+    fn pin_inputs_fail_closed_through_evaluate_host() {
+        // Mutation caught: custody/parse errors swallowed or reported without
+        // the pin prefix; reasons leaking other file text.
+        let with_marker = |env: &str| format!("OTHER_KEY=SECRET-MARKER-XYZ\n{env}");
+        let pin_line = "RUSTYNET_WG_LISTEN_PORT=51820\n";
+        for (stat, env, needle) in [
+            (
+                "0:0:644:regular file\n",
+                String::new(),
+                "wireguard port pin: env file capture is empty",
+            ),
+            (
+                "",
+                with_marker(pin_line),
+                "wireguard port pin: env file stat capture is empty",
+            ),
+            (
+                "1000:1000:644:regular file\n",
+                with_marker(pin_line),
+                "wireguard port pin: env file is not owned by root:root",
+            ),
+            (
+                "0:0:664:regular file\n",
+                with_marker(pin_line),
+                "wireguard port pin: env file is writable by group or others",
+            ),
+            (
+                "0:0:644:regular file\n",
+                with_marker("RUSTYNET_WG_LISTEN_PORT=51820\nRUSTYNET_WG_LISTEN_PORT=51820\n"),
+                "wireguard port pin: RUSTYNET_WG_LISTEN_PORT is assigned more than once",
+            ),
+        ] {
+            let mut ev = healthy_userspace_anchor();
+            ev.env_file_stat_output = stat.to_owned();
+            ev.env_file_output = env;
+            let v = verdict(&ev);
+            assert!(!v.pass, "{needle}");
+            assert!(
+                v.reasons.iter().any(|r| r.contains(needle)),
+                "{needle:?}: {:?}",
+                v.reasons
+            );
+            assert!(
+                v.reasons.iter().all(|r| !r.contains("SECRET-MARKER-XYZ")),
+                "reason leaked file text: {:?}",
+                v.reasons
+            );
+        }
+    }
+
+    #[test]
+    fn reason_text_is_bounded() {
+        // Mutation caught: daemon-controlled tokens (self-reported local_addr,
+        // duplicated identity key, unknown state) embedded unbounded in
+        // failure reasons; a non-canonical pin echoing other env-file lines.
+        let mut ev = healthy_userspace_anchor();
+        ev.env_file_output =
+            "OTHER_KEY=SECRET-MARKER-XYZ\nRUSTYNET_WG_LISTEN_PORT=abc\n".to_owned();
+        let v = verdict(&ev);
+        assert!(!v.pass);
+        assert!(
+            v.reasons
+                .iter()
+                .any(|r| r.contains("is not a canonical decimal port")),
+            "{:?}",
+            v.reasons
+        );
+        assert!(
+            v.reasons.iter().all(|r| !r.contains("SECRET-MARKER-XYZ")),
+            "reason leaked file text: {:?}",
+            v.reasons
+        );
+        // A 200-char non-numeric pin value shows at most 40 of its characters.
+        let mut ev = healthy_userspace_anchor();
+        ev.env_file_output = format!("RUSTYNET_WG_LISTEN_PORT={}\n", "z".repeat(200));
+        let v = verdict(&ev);
+        assert!(!v.pass);
+        let reason = v
+            .reasons
+            .iter()
+            .find(|r| r.contains("is not a canonical decimal port"))
+            .expect("canonical reason");
+        assert!(reason.matches('z').count() <= 40, "{reason:?}");
+        // A 1000-char duplicated identity key: the reason stays short.
+        let mut ev = healthy_userspace_anchor();
+        let long_key = format!("transport_socket_identity_{}", "k".repeat(1000));
+        ev.status_text = format!("{} {long_key}=x {long_key}=y", ev.status_text);
+        let v = verdict(&ev);
+        assert!(!v.pass);
+        let reason = v
+            .reasons
+            .iter()
+            .find(|r| r.contains("more than once"))
+            .expect("duplicate reason");
+        assert!(reason.len() < 200, "{reason:?}");
+        // A 1000-char self-reported local_addr that differs from the pin.
+        let mut ev = healthy_userspace_anchor();
+        let long_addr = format!("0.0.0.0:{}", "9".repeat(1000));
+        ev.status_text = status(USERSPACE, &long_addr, "active");
+        let v = verdict(&ev);
+        assert!(!v.pass);
+        let reason = v
+            .reasons
+            .iter()
+            .find(|r| r.contains("daemon self-reported wireguard local_addr"))
+            .expect("differs reason");
+        assert!(reason.len() < 200, "{reason:?}");
+        // A 1000-char unknown backend state token.
+        let mut ev = healthy_userspace_anchor();
+        let long_state = "s".repeat(1000);
+        ev.status_text = status(&long_state, "none", "active");
+        let v = verdict(&ev);
+        assert!(!v.pass);
+        let reason = v
+            .reasons
+            .iter()
+            .find(|r| r.contains("unrecognised transport_socket_identity_state"))
+            .expect("unknown-state reason");
+        assert!(reason.len() < 200, "{reason:?}");
+    }
+
+    #[test]
+    fn constants_mirror_the_installer_text() {
+        // Mutation caught: the checker's mirrors drifting from the installer.
+        assert_eq!(DAEMON_ENV_FILE_PATH, "/etc/default/rustynetd");
+        assert_eq!(WG_LISTEN_PORT_ENV_KEY, "RUSTYNET_WG_LISTEN_PORT");
+        assert_eq!(addr_port("127.0.0.1:53535"), Some(53535));
+        assert_eq!(addr_port(ANCHOR_PULL_ADDR), Some(51822));
+        assert_eq!(addr_port("garbage"), None);
+        assert_eq!(addr_port("host:99999"), None);
     }
 
     #[test]
@@ -863,6 +1814,96 @@ mod tests {
             ..base
         };
         assert_fails(&ev, "anchor capability cannot be determined");
+    }
+
+    /// The protocol is part of a listener's identity: the same address bound
+    /// over the other protocol is a missing expected listener (and an
+    /// unexpected one), never a match.
+    #[test]
+    fn a_listener_counts_only_on_the_protocol_it_is_expected_on() {
+        // the resolver address bound over TCP, not UDP
+        let mut ev = healthy_userspace_anchor();
+        ev.ss_output = [
+            line("tcp", DNS),
+            line("udp", "0.0.0.0:51820"),
+            line("udp", "100.64.0.1:51821"),
+            line("tcp", "127.0.0.1:51822"),
+        ]
+        .join("\n");
+        assert_fails(&ev, "expected listener missing: udp 127.0.0.1:53535");
+        assert_fails(&ev, "unexpected rustynetd listener");
+        // the gossip port bound over TCP, not UDP
+        let mut ev = healthy_userspace_anchor();
+        ev.ss_output = [
+            line("udp", DNS),
+            line("udp", "0.0.0.0:51820"),
+            line("tcp", "100.64.0.1:51821"),
+            line("tcp", "127.0.0.1:51822"),
+        ]
+        .join("\n");
+        assert_fails(&ev, "expected listener missing: udp 100.64.0.1:51821");
+        assert_fails(&ev, "unexpected rustynetd listener");
+    }
+
+    /// Only the exact netids `tcp` and `udp` describe a listener. Any other
+    /// netid on a rustynetd line (an IPv6, raw or SCTP socket) is a line the
+    /// parser cannot judge, so it must be refused as unparsable — never read
+    /// as a listener of a known protocol, and never silently skipped. A
+    /// second copy of an expected listener is an unexpected listener: the
+    /// first match does not consume the expectation for both.
+    #[test]
+    fn netid_variants_and_duplicate_listeners_fail_closed() {
+        for netid in ["tcp6", "udp6", "raw", "sctp"] {
+            let mut ev = healthy_userspace_anchor();
+            ev.ss_output.push('\n');
+            ev.ss_output.push_str(&format!(
+                "{netid} UNCONN 0 0 0.0.0.0:7 0.0.0.0:* users:((\"rustynetd\",pid=1,fd=9))"
+            ));
+            assert_fails(&ev, "unparsable rustynetd listener line");
+        }
+        let mut ev = healthy_userspace_anchor();
+        ev.ss_output.push('\n');
+        ev.ss_output.push_str(&line("udp", DNS));
+        assert_fails(&ev, "unexpected rustynetd listener");
+    }
+
+    /// The listener set is derived from `gossip_state`: a status that does
+    /// not say whether gossip is active cannot be judged, so the absence is
+    /// a failure of its own — also when nothing unexpected is listening.
+    #[test]
+    fn a_status_without_gossip_state_fails_closed() {
+        let mut ev = healthy_userspace_anchor();
+        ev.status_text = "node_id=exit-1 node_role=admin \
+            transport_socket_identity_state=authoritative_backend_shared_transport \
+            transport_socket_identity_local_addr=0.0.0.0:51820"
+            .to_owned();
+        ev.ss_output = [
+            line("udp", DNS),
+            line("udp", "0.0.0.0:51820"),
+            line("tcp", "127.0.0.1:51822"),
+        ]
+        .join("\n");
+        assert_fails(&ev, "status carries no gossip_state");
+    }
+
+    /// Whether the anchor pull listener is expected follows from the node
+    /// id: a status that does not say which node it describes cannot be
+    /// judged, so the absence is a failure of its own — also when the pull
+    /// listener is simply not there.
+    #[test]
+    fn a_status_without_node_id_fails_closed() {
+        let mut ev = healthy_userspace_anchor();
+        ev.status_text = "node_role=admin \
+            transport_socket_identity_state=authoritative_backend_shared_transport \
+            transport_socket_identity_local_addr=0.0.0.0:51820 gossip_state=active"
+            .to_owned();
+        ev.ss_output = [
+            line("udp", DNS),
+            line("udp", "0.0.0.0:51820"),
+            line("udp", "100.64.0.1:51821"),
+        ]
+        .join("\n");
+        assert_fails(&ev, "status carries no node_id");
     }
 
     #[test]
@@ -1314,10 +2355,11 @@ mod tests {
                     .map(|(_, (l, _))| l.clone())
                     .collect();
                 let text = selected.join("\n");
-                let new_pass = {
+                let (new_pass, new_verdict) = {
                     let mut ev = ctx_evidence(ctx, &text);
                     ev.underlay_probe = None;
-                    evaluate_host(&ev, DNS, NO_TABLE).pass
+                    let verdict = evaluate_host(&ev, DNS, NO_TABLE);
+                    (verdict.pass, verdict)
                 };
                 // What the shipped check says about the same node once the
                 // admitted product-owned lines are set aside.
@@ -1352,6 +2394,18 @@ mod tests {
                     let rustynetd_lines =
                         selected.iter().filter(|l| l.contains("rustynetd")).count();
                     assert_eq!(rustynetd_lines, 1 + admitted_lines.len());
+                    // (E) N12 differential: for every passing context, the
+                    // `checks` aggregate the traversal stage reads mirrors the
+                    // verdict this test just derived, and the report's hosts
+                    // cover exactly the evaluated node.
+                    let rendered =
+                        render_report(std::slice::from_ref(&new_verdict), DNS, NO_TABLE, 1);
+                    assert_eq!(
+                        rendered["checks"][EXPECTED_SET_AGGREGATE_KEY], "pass",
+                        "ctx userspace={} gossip={} anchor={} set={selected:?}",
+                        ctx.userspace, ctx.gossip, ctx.anchor
+                    );
+                    assert_eq!(rendered["hosts"][&new_verdict.label]["pass"], true);
                 }
                 // (D) monotone: adding any rustynetd line outside the admitted
                 // set to a passing node makes it fail.
@@ -1428,6 +2482,35 @@ mod tests {
         assert_eq!(render_report(&[ok], DNS, NO_TABLE, 1)["status"], "pass");
         // zero hosts never passes
         assert_eq!(render_report(&[], DNS, NO_TABLE, 1)["status"], "fail");
+    }
+
+    /// N12: the `checks` aggregate the traversal stage reads must mirror
+    /// `status` exactly (same `all_pass` source) and fail on an empty host
+    /// list — a vacuous report must never read as a passing gate.
+    #[test]
+    fn render_report_checks_aggregate_mirrors_status_and_fails_on_empty() {
+        let ok = HostVerdict {
+            label: "a".into(),
+            pass: true,
+            reasons: vec![],
+            probe: "skipped".into(),
+        };
+        let bad = HostVerdict {
+            label: "b".into(),
+            pass: false,
+            reasons: vec!["x".into()],
+            probe: "skipped".into(),
+        };
+        let mixed = render_report(&[ok.clone(), bad.clone()], DNS, NO_TABLE, 1);
+        assert_eq!(mixed["checks"][EXPECTED_SET_AGGREGATE_KEY], "fail");
+        assert_eq!(mixed["status"], "fail");
+        let passing = render_report(&[ok.clone()], DNS, NO_TABLE, 1);
+        assert_eq!(passing["checks"][EXPECTED_SET_AGGREGATE_KEY], "pass");
+        assert_eq!(passing["status"], "pass");
+        // zero hosts never passes, in either spelling
+        let empty = render_report(&[], DNS, NO_TABLE, 1);
+        assert_eq!(empty["checks"][EXPECTED_SET_AGGREGATE_KEY], "fail");
+        assert_eq!(empty["status"], "fail");
     }
 
     /// D4 witness: the opt-in gate is the conjunction of the shipped-report

@@ -1,4 +1,7 @@
 #![allow(dead_code)]
+pub mod nat_bracket;
+pub mod nat_diagnostic;
+pub mod nat_witness;
 pub mod netns;
 pub mod scenario;
 pub mod slirp;
@@ -225,7 +228,9 @@ macro_rules! cross_network_stage {
             }
 
             fn execute(&self, ctx: &mut OrchestrationContext) -> StageOutcome {
-                run_cross_network_stage(ctx, &self.options, &Self::SPEC)
+                with_substrate_handle(ctx, |ctx, handle| {
+                    run_cross_network_stage(ctx, handle, &self.options, &Self::SPEC)
+                })
             }
         }
     };
@@ -298,8 +303,30 @@ cross_network_stage!(
     NatMatrix
 );
 
+/// Run `body` with the live substrate handle taken OUT of the context, so a
+/// stage can change it (the NAT bracket records the kernel objects it creates
+/// on it, which is how the teardown stage knows to remove them) while it
+/// reads the rest of the context. The handle goes back into the context
+/// whatever `body` does, a panic included: the runner catches a panic from a
+/// stage and still runs the teardown, which needs this handle.
+fn with_substrate_handle<R>(
+    ctx: &mut OrchestrationContext,
+    body: impl FnOnce(&OrchestrationContext, Option<&mut substrate::SubstrateHandle>) -> R,
+) -> R {
+    let mut handle = ctx.substrate.take();
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        body(&*ctx, handle.as_mut())
+    }));
+    ctx.substrate = handle;
+    match outcome {
+        Ok(result) => result,
+        Err(panic) => std::panic::resume_unwind(panic),
+    }
+}
+
 fn run_cross_network_stage(
     ctx: &OrchestrationContext,
+    handle: Option<&mut substrate::SubstrateHandle>,
     options: &CrossNetworkOptions,
     spec: &CrossNetworkStageSpec,
 ) -> StageOutcome {
@@ -330,7 +357,9 @@ fn run_cross_network_stage(
         | CrossNetworkStageKind::FailbackRoaming
         | CrossNetworkStageKind::ControllerSwitch
         | CrossNetworkStageKind::RemoteExitDns
-        | CrossNetworkStageKind::RemoteExitSoak => run_ported_scenario_stage(ctx, options, spec),
+        | CrossNetworkStageKind::RemoteExitSoak => {
+            run_ported_scenario_stage(ctx, handle, options, spec)
+        }
     }
 }
 
@@ -412,24 +441,6 @@ fn run_nat_classification(
     // systemd-run). The veth probe is a create-then-delete around loopback —
     // zero residue on success — and proves the guest kernel can actually
     // build netns topology, which no `--version` check can see.
-    // A non-login ssh shell has no `$HOME/.cargo/bin` on PATH (the probe
-    // build below runs under `bash -lc` for the same reason), so the check
-    // must run in the same login-shell context or it reports `missing_cargo`
-    // on every correctly bootstrapped guest (review XNETREV).
-    let user_dependency_check = concat!(
-        "bash -lc 'm=0; ",
-        "test -d \"$HOME/Rustynet\" || { echo missing_rustynet_source_tree=true >&2; m=1; }; ",
-        "cargo --version >/dev/null 2>&1 || { echo missing_cargo=true >&2; m=1; }; ",
-        "exit $m'",
-    );
-    if let Some(outcome) = run_ssh_checked(
-        &host,
-        user_dependency_check,
-        &log_path,
-        "netns user dependency check (source tree, cargo)",
-    ) {
-        return outcome;
-    }
     let root_dependency_check = concat!(
         "sudo -n bash -lc 'm=0; ",
         "nft --version >/dev/null 2>&1 || { echo missing_nft=true; m=1; }; ",
@@ -449,18 +460,13 @@ fn run_nat_classification(
         return outcome;
     }
 
-    // Build the Rust netns probe on-guest (std-only → offline, no new cargo-cache
-    // entries) from the deployed source, then stage it at the path the gate
-    // invokes (`/tmp/rustynet-netns-probe`). Runs as the SSH user (cargo is on
-    // the user PATH from bootstrap); `chmod +x` keeps it executable by the
-    // root-run probes.
-    let build_probe = "bash -lc 'cd \"$HOME/Rustynet\" && cargo build --release -p rustynet-netns-probe && install -m 0755 target/release/rustynet-netns-probe /tmp/rustynet-netns-probe'";
-    if let Some(outcome) = run_ssh_checked(
-        &host,
-        build_probe,
-        &log_path,
-        "build+stage rustynet-netns-probe",
-    ) {
+    // Stage the Rust netns probe at the path the gate invokes. A prebuilt,
+    // hash-pinned probe from the run's prebuilt directory is shipped when there
+    // is one; otherwise it is built on the guest strictly OFFLINE. Guests have
+    // no crates.io access, and an online build blocks on index timeouts and
+    // fails on any workspace dependency the guest never cached
+    // (lenovo-lab-1003: `failed to get zip as a dependency`).
+    if let Some(outcome) = stage_netns_probe(ctx, &alias, &host, &log_path) {
         return outcome;
     }
 
@@ -710,33 +716,38 @@ fn cross_network_unprovable_on_pinned_backend(
     })
 }
 
-/// The interim guard against a false NAT-profile pass.
+/// The guard against a false NAT-profile pass, one (stage, profile) cell at a
+/// time.
 ///
-/// The vxlan scenario stages never call `NatSubstrateProvider::apply_nat_profile`:
-/// the requested profile reaches the scenario only as a label that is copied into
-/// the report (`ScenarioInputs.nat_profile`) and the per-profile witness line. A run
-/// asked for `symmetric`, `full_cone` or `port_restricted_cone` therefore runs on the
-/// flat overlay and would write a passing report naming a NAT that no packet crossed
-/// (and `double_nat_cgnat` is not realisable on a vxlan site at all). Until the
-/// stage applies the profile and records an enforcement witness, any profile other
-/// than the default is NOT PROVEN, never a pass and never a skip: the suite was
-/// requested, so the run must say it could not prove it.
+/// A requested NAT profile is provable for a stage only when two things hold:
+/// the stage's claim is defined under that profile (the judge's own path table,
+/// [`nat_bracket_cell`]) AND the stage runs inside the NAT bracket
+/// ([`nat_bracket_wired`]), which applies the profile and collects the
+/// enforcement witness the report is judged on. Any other cell is NOT PROVEN,
+/// never a pass and never a skip: the suite was requested, so the run must say
+/// it could not prove it. Without the bracket a run asked for `symmetric`,
+/// `full_cone` or `port_restricted_cone` would run on the flat overlay and
+/// write a passing report naming a NAT that no packet crossed, and
+/// `double_nat_cgnat` is not realisable on a vxlan site at all.
 ///
-/// Returns the first non-default profile in request order. A request that only
-/// names the default profile (`baseline_lan`, which needs no NAT) is not judged here.
-fn cross_network_nat_profile_not_applied(
+/// Returns the first closed profile in request order, and is evaluated for the
+/// whole request before the first profile runs, so a closed cell costs no
+/// command to any guest and a mixed request cannot launder a closed profile
+/// behind a pass of an open one. The default profile (`baseline_lan`, which
+/// needs no NAT) is never judged here.
+fn cross_network_nat_cell_closed(
     profiles: &[substrate::NatProfileId],
+    kind: CrossNetworkStageKind,
     stage_name: &str,
 ) -> Option<StageOutcome> {
-    let default_profile = default_nat_profile();
-    let unapplied = profiles
-        .iter()
-        .find(|profile| **profile != default_profile)?;
-    Some(StageOutcome::NotProven {
-        reason: crate::vm_lab::orchestrator::error::ReasonCode::RequiredCapabilityAbsent,
-        detail: format!(
-            "{stage_name} is not provable for NAT profile `{unapplied}`: this build runs the vxlan scenario stages on the flat overlay and does not yet apply a NAT profile or record an enforcement witness, so a pass report would name a NAT that no packet crossed; only `{DEFAULT_PROFILE}` is provable here"
-        ),
+    profiles.iter().find_map(|profile| match nat_cell_for(kind, profile) {
+        NatCell::Undefined(why) => Some(StageOutcome::NotProven {
+            reason: crate::vm_lab::orchestrator::error::ReasonCode::RequiredCapabilityAbsent,
+            detail: format!(
+                "{stage_name} is not provable for NAT profile `{profile}`: {why}; only `{DEFAULT_PROFILE}` and the cells whose claim is defined and whose stage runs in the NAT bracket are provable"
+            ),
+        }),
+        NatCell::NoBracket | NatCell::Bracket(_) => None,
     })
 }
 
@@ -750,6 +761,7 @@ fn cross_network_nat_profile_not_applied(
 /// proved.
 fn run_ported_scenario_stage(
     ctx: &OrchestrationContext,
+    mut handle: Option<&mut substrate::SubstrateHandle>,
     options: &CrossNetworkOptions,
     spec: &CrossNetworkStageSpec,
 ) -> StageOutcome {
@@ -775,9 +787,11 @@ fn run_ported_scenario_stage(
     }
 
     // After the topology gate, before the first profile runs and before any
-    // guest is touched: a requested NAT profile this stage cannot apply is NOT
-    // PROVEN (see `cross_network_nat_profile_not_applied`).
-    if let Some(outcome) = cross_network_nat_profile_not_applied(&options.nat_profiles, spec.name) {
+    // guest is touched: a requested NAT cell this stage cannot prove is NOT
+    // PROVEN (see `cross_network_nat_cell_closed`).
+    if let Some(outcome) =
+        cross_network_nat_cell_closed(&options.nat_profiles, spec.kind, spec.name)
+    {
         return outcome;
     }
 
@@ -790,12 +804,15 @@ fn run_ported_scenario_stage(
         let log_path = stage_log_path_for_idx(&stage_dir, spec.name, profile.as_str(), idx);
         let outcome = run_ported_scenario_profile(
             ctx,
+            handle.as_deref_mut(),
             &topology,
             options,
             spec.kind,
             profile,
-            report_path.as_path(),
-            log_path.as_path(),
+            &ScenarioReportPaths {
+                report: report_path.as_path(),
+                log: log_path.as_path(),
+            },
         );
         if !matches!(outcome, StageOutcome::Passed) {
             return outcome;
@@ -843,13 +860,15 @@ fn write_scenario_profile_witness(
 /// One NAT profile's run of a ported scenario.
 fn run_ported_scenario_profile(
     ctx: &OrchestrationContext,
+    handle: Option<&mut substrate::SubstrateHandle>,
     topology: &CrossNetworkTopology,
     options: &CrossNetworkOptions,
     kind: CrossNetworkStageKind,
     nat_profile: &substrate::NatProfileId,
-    report_path: &Path,
-    log_path: &Path,
+    paths: &ScenarioReportPaths<'_>,
 ) -> StageOutcome {
+    let report_path = paths.report;
+    let log_path = paths.log;
     // Only the relay scenarios resolve a relay, and only the adversarial one a
     // probe. Building either unconditionally would open an ssh transport to a
     // node the scenario never touches.
@@ -973,14 +992,61 @@ fn run_ported_scenario_profile(
         // traversal_adversarial empty-log failure).
         .with_stage_log(Some(log_path.to_path_buf()));
 
-    let (suite, outcome) = match kind {
+    let participants = ScenarioParticipants {
+        relay: needs_relay,
+        probe: needs_probe,
+        nat_enforcement: None,
+    };
+    // `baseline_lan` needs no NAT: the scenario runs on the flat overlay with
+    // the management addresses, exactly as it did before the bracket existed.
+    // Every other profile goes through the NAT bracket.
+    if *nat_profile == default_nat_profile() {
+        let (suite, outcome) = match run_scenario_kind(kind, &host, &inputs, &lab) {
+            Ok(ran) => ran,
+            Err(outcome) => return outcome,
+        };
+        return write_cross_network_scenario_report(
+            suite,
+            &outcome,
+            topology,
+            options,
+            nat_profile,
+            &participants,
+            paths,
+        );
+    }
+    run_nat_bracketed_scenario(BracketedRun {
+        ctx,
+        handle,
+        topology,
+        options,
+        kind,
+        nat_profile,
+        paths,
+        participants,
+        host: &host,
+        inputs: &inputs,
+        lab: &lab,
+    })
+}
+
+/// Run the scenario of `kind` and return the suite it belongs to with its
+/// outcome. `Err` is a stage outcome that stands for itself (the scenario
+/// could not even start).
+fn run_scenario_kind(
+    kind: CrossNetworkStageKind,
+    host: &scenario::host::LocalScenarioHost,
+    inputs: &scenario::ScenarioInputs<'_>,
+    lab: &scenario::provisioning::LabContext,
+) -> Result<(&'static str, scenario::ScenarioOutcome), StageOutcome> {
+    Ok(match kind {
         CrossNetworkStageKind::DirectRemoteExit => (
             scenario::direct_remote_exit::SUITE,
-            scenario::direct_remote_exit::run(&host, &inputs, &lab),
+            scenario::direct_remote_exit::run(host, inputs, lab),
         ),
         CrossNetworkStageKind::RelayRemoteExit => (
             scenario::relay_remote_exit::SUITE,
-            scenario::relay_remote_exit::run(&host, &inputs, &lab),
+            scenario::relay_remote_exit::run(host, inputs, lab),
         ),
         // The reconnect SLO stays at the shell's default. It was a
         // `--reconnect-slo-secs` flag no orchestrator call site ever passed, so
@@ -988,9 +1054,9 @@ fn run_ported_scenario_profile(
         CrossNetworkStageKind::NodeNetworkSwitch => (
             scenario::node_network_switch::SUITE,
             scenario::node_network_switch::run(
-                &host,
-                &inputs,
-                &lab,
+                host,
+                inputs,
+                lab,
                 scenario::node_network_switch::NodeNetworkSwitchOptions::default(),
             ),
         ),
@@ -999,18 +1065,18 @@ fn run_ported_scenario_profile(
         CrossNetworkStageKind::FailbackRoaming => (
             scenario::failback_roaming::SUITE,
             scenario::failback_roaming::run(
-                &host,
-                &inputs,
-                &lab,
+                host,
+                inputs,
+                lab,
                 scenario::failback_roaming::FailbackRoamingOptions::default(),
             ),
         ),
         CrossNetworkStageKind::ControllerSwitch => (
             scenario::controller_switch::SUITE,
             scenario::controller_switch::run(
-                &host,
-                &inputs,
-                &lab,
+                host,
+                inputs,
+                lab,
                 scenario::controller_switch::ControllerSwitchOptions::default(),
             ),
         ),
@@ -1019,9 +1085,9 @@ fn run_ported_scenario_profile(
         CrossNetworkStageKind::RemoteExitDns => (
             scenario::remote_exit_dns::SUITE,
             scenario::remote_exit_dns::run(
-                &host,
-                &inputs,
-                &lab,
+                host,
+                inputs,
+                lab,
                 &scenario::remote_exit_dns::RemoteExitDnsOptions::default(),
             ),
         ),
@@ -1031,9 +1097,9 @@ fn run_ported_scenario_profile(
         CrossNetworkStageKind::RemoteExitSoak => (
             scenario::remote_exit_soak::SUITE,
             scenario::remote_exit_soak::run(
-                &host,
-                &inputs,
-                &lab,
+                host,
+                inputs,
+                lab,
                 scenario::remote_exit_soak::SoakOptions::default(),
             ),
         ),
@@ -1045,7 +1111,7 @@ fn run_ported_scenario_profile(
             let probe_target =
                 match lab.require_probe_ssh_target(scenario::traversal_adversarial::SUITE) {
                     Ok(target) => target.to_owned(),
-                    Err(err) => return StageOutcome::Failed(err),
+                    Err(err) => return Err(StageOutcome::Failed(err)),
                 };
             let adversarial_inputs = scenario::traversal_adversarial::TraversalAdversarialInputs {
                 ssh_identity_file: lab.ssh_identity_file.as_path(),
@@ -1054,10 +1120,13 @@ fn run_ported_scenario_profile(
                 probe_host: probe_target.as_str(),
                 rogue_endpoint_ip: scenario::traversal_adversarial::DEFAULT_ROGUE_ENDPOINT_IP,
                 artifact_dir: lab.artifact_dir.as_path(),
+                refresh_signed_baseline: &|| {
+                    scenario::direct_remote_exit::restore_direct_baseline(inputs, lab)
+                },
             };
             (
                 scenario::traversal_adversarial::SUITE,
-                scenario::traversal_adversarial::run(&host, &adversarial_inputs),
+                scenario::traversal_adversarial::run(host, &adversarial_inputs),
             )
         }
         // Unreachable in practice: `run_cross_network_stage` only routes the
@@ -1065,26 +1134,426 @@ fn run_ported_scenario_profile(
         // than an `unreachable!`, because a new stage kind added to the enum
         // should surface as a stage failure naming itself, not a panic.
         other => {
-            return StageOutcome::Failed(format!(
+            return Err(StageOutcome::Failed(format!(
                 "{other:?} is not a cross-network scenario stage"
+            )));
+        }
+    })
+}
+
+/// What running a scenario of some kind returns: its suite and outcome, or a
+/// stage outcome that stands for itself.
+type ScenarioRun = Result<(&'static str, scenario::ScenarioOutcome), StageOutcome>;
+
+/// The scenario a NAT-bracketed run executes. It is the stage's own scenario
+/// for every kind but the relay stage, which under a NAT profile is the
+/// three-party claim ([`scenario::relay_three_party`]): the original relay
+/// stage chains the client through the relay, which proves nothing about a
+/// relayed path on a flat overlay (katana-xnet-1550..1553).
+fn run_bracketed_scenario_kind(
+    kind: CrossNetworkStageKind,
+    host: &scenario::host::LocalScenarioHost,
+    inputs: &scenario::ScenarioInputs<'_>,
+    lab: &scenario::provisioning::LabContext,
+) -> ScenarioRun {
+    match kind {
+        CrossNetworkStageKind::RelayRemoteExit => Ok((
+            scenario::relay_three_party::SUITE,
+            scenario::relay_three_party::run(host, inputs, lab),
+        )),
+        other => run_scenario_kind(other, host, inputs, lab),
+    }
+}
+
+/// The report suite of a scenario stage kind; `None` for the kinds that are
+/// not scenario stages.
+fn scenario_suite(kind: CrossNetworkStageKind) -> Option<&'static str> {
+    match kind {
+        CrossNetworkStageKind::DirectRemoteExit => Some(scenario::direct_remote_exit::SUITE),
+        CrossNetworkStageKind::RelayRemoteExit => Some(scenario::relay_remote_exit::SUITE),
+        CrossNetworkStageKind::NodeNetworkSwitch => Some(scenario::node_network_switch::SUITE),
+        CrossNetworkStageKind::FailbackRoaming => Some(scenario::failback_roaming::SUITE),
+        CrossNetworkStageKind::ControllerSwitch => Some(scenario::controller_switch::SUITE),
+        CrossNetworkStageKind::RemoteExitDns => Some(scenario::remote_exit_dns::SUITE),
+        CrossNetworkStageKind::RemoteExitSoak => Some(scenario::remote_exit_soak::SUITE),
+        CrossNetworkStageKind::TraversalAdversarial => Some(scenario::traversal_adversarial::SUITE),
+        CrossNetworkStageKind::Preflight
+        | CrossNetworkStageKind::NatClassification
+        | CrossNetworkStageKind::NatMatrix => None,
+    }
+}
+
+/// What the NAT bracket does for one (suite, NAT profile) cell.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum NatCell {
+    /// `baseline_lan`: no NAT, no bracket, no extra command.
+    NoBracket,
+    /// The profile is applied and its witness judged against this path.
+    Bracket(crate::ops_cross_network_nat_witness::NatPathExpectation),
+    /// No pass shape is defined for the cell: NOT PROVEN, zero commands.
+    Undefined(String),
+}
+
+/// The cell decision, read from the judge's own path table
+/// (`nat_path_expectation`) so the stage and the report validator cannot
+/// disagree about which cells are defined.
+fn nat_bracket_cell(suite: &str, profile: &substrate::NatProfileId) -> NatCell {
+    use crate::ops_cross_network_nat_witness::{
+        NatPathExpectation, nat_expectation_defines_a_pass, nat_path_expectation,
+    };
+    if *profile == default_nat_profile() {
+        return NatCell::NoBracket;
+    }
+    match nat_path_expectation(suite, profile.as_str()) {
+        Some(expectation) if nat_expectation_defines_a_pass(expectation) => {
+            NatCell::Bracket(expectation)
+        }
+        Some(NatPathExpectation::NoPath) => NatCell::Undefined(format!(
+            "{suite} expects no path under NAT profile `{profile}` and no pass shape is defined for that"
+        )),
+        _ => NatCell::Undefined(format!(
+            "{suite} has no defined expected path under NAT profile `{profile}`, so a pass cannot be judged"
+        )),
+    }
+}
+
+/// Whether a stage kind runs inside the NAT bracket. The four whose
+/// scenario takes the overlay addresses and nothing else from the substrate
+/// do: the three direct remote-exit stages and the relay stage (the three-party
+/// claim). Every other kind stays closed under any NAT profile: the roaming
+/// and controller-switch scenarios are not restated for a NAT (their relay leg
+/// is the chain), and the adversarial scenario drives sibling validators over
+/// the management addresses (N12).
+fn nat_bracket_wired(kind: CrossNetworkStageKind) -> bool {
+    matches!(
+        kind,
+        CrossNetworkStageKind::DirectRemoteExit
+            | CrossNetworkStageKind::RemoteExitDns
+            | CrossNetworkStageKind::RemoteExitSoak
+            | CrossNetworkStageKind::RelayRemoteExit
+    )
+}
+
+/// The cell of a stage kind under a profile: the judge's path table
+/// ([`nat_bracket_cell`]) narrowed to the stages that run in the bracket
+/// ([`nat_bracket_wired`]). The open cells are exactly the defined cells of the
+/// wired stages: the direct, DNS and soak stages under both cone profiles, and
+/// the relay stage under `symmetric`.
+fn nat_cell_for(kind: CrossNetworkStageKind, profile: &substrate::NatProfileId) -> NatCell {
+    let Some(suite) = scenario_suite(kind) else {
+        return NatCell::Undefined(format!("{kind:?} is not a cross-network scenario stage"));
+    };
+    match nat_bracket_cell(suite, profile) {
+        NatCell::Bracket(_) if !nat_bracket_wired(kind) => NatCell::Undefined(format!(
+            "{suite} has a defined expected path under NAT profile `{profile}`, but the NAT bracket is not wired into that stage"
+        )),
+        cell => cell,
+    }
+}
+
+/// NOT PROVEN for a NAT cell the bracket cannot run or could not prove: a
+/// blocking non-pass, never a pass and never a skip.
+fn nat_cell_not_proven(detail: String) -> StageOutcome {
+    StageOutcome::NotProven {
+        reason: crate::vm_lab::orchestrator::error::ReasonCode::RequiredCapabilityAbsent,
+        detail,
+    }
+}
+
+/// Everything one NAT-bracketed scenario run needs.
+struct BracketedRun<'a> {
+    ctx: &'a OrchestrationContext,
+    handle: Option<&'a mut substrate::SubstrateHandle>,
+    topology: &'a CrossNetworkTopology,
+    options: &'a CrossNetworkOptions,
+    kind: CrossNetworkStageKind,
+    nat_profile: &'a substrate::NatProfileId,
+    paths: &'a ScenarioReportPaths<'a>,
+    participants: ScenarioParticipants,
+    host: &'a scenario::host::LocalScenarioHost,
+    /// The scenario inputs with the MANAGEMENT addresses: what the direct
+    /// baseline is restored with after the bracket.
+    inputs: &'a scenario::ScenarioInputs<'a>,
+    lab: &'a scenario::provisioning::LabContext,
+}
+
+/// The nodes a bracket run is built from, resolved from the context and the
+/// live substrate handle.
+struct BracketNodes {
+    client_alias: String,
+    client_overlay: Ipv4Addr,
+    exit_alias: String,
+    exit_overlay: Ipv4Addr,
+    /// The flat guest: hosts the observer and, for a relay path, is the relay.
+    flat_alias: String,
+    flat_overlay: Ipv4Addr,
+    /// The witness topology.
+    specs: Vec<nat_witness::WitnessNodeSpec>,
+}
+
+fn bracket_nodes(
+    ctx: &OrchestrationContext,
+    topology: &CrossNetworkTopology,
+    handle: &substrate::SubstrateHandle,
+    expectation: crate::ops_cross_network_nat_witness::NatPathExpectation,
+) -> Result<BracketNodes, String> {
+    let alias_for = |labels: &[&str]| -> Result<String, String> {
+        labels
+            .iter()
+            .find_map(|label| {
+                ctx.assignments
+                    .iter()
+                    .find(|assignment| assignment.role.as_str() == *label)
+                    .map(|assignment| assignment.alias.clone())
+            })
+            .ok_or_else(|| format!("no node assigned to any of roles {}", labels.join(", ")))
+    };
+    let overlay_of = |alias: &str| -> Result<Ipv4Addr, String> {
+        handle
+            .overlay_ips
+            .get(alias)
+            .ok_or_else(|| format!("the vxlan substrate holds no overlay address for {alias}"))?
+            .parse()
+            .map_err(|_| format!("the overlay address of {alias} is not an IPv4 literal"))
+    };
+    let client_alias = alias_for(&["client"])?;
+    let exit_alias = alias_for(&["exit"])?;
+    let flat_alias = alias_for(&["entry", "aux"])?;
+    let client_overlay = overlay_of(&client_alias)?;
+    let exit_overlay = overlay_of(&exit_alias)?;
+    let flat_overlay = overlay_of(&flat_alias)?;
+    let mut specs = vec![
+        nat_witness::WitnessNodeSpec {
+            alias: client_alias.clone(),
+            role: "client".to_owned(),
+            node_id: Some(topology.client.node_id.clone()),
+            overlay: client_overlay,
+            underlay: topology.client.host.clone(),
+            host: client_alias.clone(),
+        },
+        nat_witness::WitnessNodeSpec {
+            alias: exit_alias.clone(),
+            role: "exit".to_owned(),
+            node_id: Some(topology.exit.node_id.clone()),
+            overlay: exit_overlay,
+            underlay: topology.exit.host.clone(),
+            host: exit_alias.clone(),
+        },
+        nat_witness::WitnessNodeSpec {
+            alias: format!("{flat_alias}-observer"),
+            role: "observer".to_owned(),
+            node_id: None,
+            overlay: substrate::ObserverAddressing::for_group_of(flat_overlay).overlay,
+            underlay: topology.relay.host.clone(),
+            host: flat_alias.clone(),
+        },
+    ];
+    if expectation == crate::ops_cross_network_nat_witness::NatPathExpectation::Relay {
+        specs.push(nat_witness::WitnessNodeSpec {
+            alias: flat_alias.clone(),
+            role: "relay".to_owned(),
+            node_id: Some(topology.relay.node_id.clone()),
+            overlay: flat_overlay,
+            underlay: topology.relay.host.clone(),
+            host: flat_alias.clone(),
+        });
+    }
+    Ok(BracketNodes {
+        client_alias,
+        client_overlay,
+        exit_alias,
+        exit_overlay,
+        flat_alias,
+        flat_overlay,
+        specs,
+    })
+}
+
+/// One (stage, NAT profile) run inside the NAT bracket (see
+/// [`nat_bracket`]). Every way the bracket cannot prove the cell is a
+/// `NotProven` returned BEFORE the first command; once a site is touched the
+/// bracket resets it on every path, and a lab it could not restore is a
+/// `Failed`.
+fn run_nat_bracketed_scenario(run: BracketedRun<'_>) -> StageOutcome {
+    let BracketedRun {
+        ctx,
+        handle,
+        topology,
+        options,
+        kind,
+        nat_profile,
+        paths,
+        mut participants,
+        host,
+        inputs,
+        lab,
+    } = run;
+    let Some(suite) = scenario_suite(kind) else {
+        return StageOutcome::Failed(format!("{kind:?} is not a cross-network scenario stage"));
+    };
+    let expectation = match nat_cell_for(kind, nat_profile) {
+        NatCell::Bracket(expectation) => expectation,
+        NatCell::Undefined(detail) => return nat_cell_not_proven(detail),
+        NatCell::NoBracket => {
+            return StageOutcome::Failed(format!(
+                "{suite}: the NAT bracket was entered for the default profile `{nat_profile}`"
             ));
         }
     };
-    write_cross_network_scenario_report(
-        suite,
-        &outcome,
-        topology,
-        options,
-        nat_profile,
-        &ScenarioParticipants {
-            relay: needs_relay,
-            probe: needs_probe,
+    let Some(handle) = handle else {
+        return nat_cell_not_proven(format!(
+            "{suite} is not provable for NAT profile `{nat_profile}`: this run holds no live vxlan substrate handle, so no site can be reshaped"
+        ));
+    };
+    if !handle.record.provisioned {
+        return nat_cell_not_proven(format!(
+            "{suite} is not provable for NAT profile `{nat_profile}`: the vxlan substrate provisioned no overlay for this topology"
+        ));
+    }
+    let nodes = match bracket_nodes(ctx, topology, handle, expectation) {
+        Ok(nodes) => nodes,
+        Err(err) => {
+            return nat_cell_not_proven(format!(
+                "{suite} is not provable for NAT profile `{nat_profile}`: {err}"
+            ));
+        }
+    };
+    // The relay stage's two counters on the exit's router; no other stage
+    // carries them. Refused here, before the first command, when the relay and
+    // the client could not be told apart.
+    let exit_relay_counters = if matches!(kind, CrossNetworkStageKind::RelayRemoteExit) {
+        match scenario::relay_three_party::exit_relay_counters(
+            nodes.client_overlay,
+            nodes.flat_overlay,
+        ) {
+            Ok(counters) => Some(counters),
+            Err(err) => {
+                return nat_cell_not_proven(format!(
+                    "{suite} is not provable for NAT profile `{nat_profile}`: {err}"
+                ));
+            }
+        }
+    } else {
+        None
+    };
+    let nonce = match nat_bracket::new_run_nonce() {
+        Ok(nonce) => nonce,
+        Err(err) => return StageOutcome::Failed(err),
+    };
+    // One runner per participating guest, keyed by alias: the substrate
+    // provider and the witness collector both look their guest up by alias.
+    let mut owned = Vec::new();
+    for alias in [&nodes.client_alias, &nodes.exit_alias, &nodes.flat_alias] {
+        match remote_host_for_alias(ctx, alias) {
+            Ok(remote) => owned.push((
+                alias.clone(),
+                substrate::RemoteShellRunner::new(remote, paths.log.to_path_buf(), alias.clone()),
+            )),
+            Err(err) => return StageOutcome::Failed(err),
+        }
+    }
+    let runners: std::collections::BTreeMap<String, &dyn substrate::NetLeafRunner> = owned
+        .iter()
+        .map(|(alias, runner)| (alias.clone(), runner as &dyn substrate::NetLeafRunner))
+        .collect();
+    // The scenario dials the nodes on their OVERLAY addresses: behind a NAT
+    // the overlay address is the router's WAN address, the one every peer was
+    // handed, so the NAT is what decides the path.
+    let overlay_inputs = scenario::ScenarioInputs {
+        client: scenario::ScenarioNode::new(
+            inputs.client.runner,
+            inputs.client.node_id.as_str(),
+            nodes.client_overlay.to_string(),
+        ),
+        exit: scenario::ScenarioNode::new(
+            inputs.exit.runner,
+            inputs.exit.node_id.as_str(),
+            nodes.exit_overlay.to_string(),
+        ),
+        relay: inputs.relay.as_ref().map(|relay| {
+            scenario::ScenarioNode::new(
+                relay.runner,
+                relay.node_id.as_str(),
+                nodes.flat_overlay.to_string(),
+            )
+        }),
+        probe: None,
+        nat_profile: nat_profile.clone(),
+        impairment_profile: options.impairment_profile.clone(),
+    };
+    let pause = |duration: std::time::Duration| std::thread::sleep(duration);
+    let mut bracket_substrate = nat_bracket::VxlanBracketSubstrate::new(handle, &runners);
+    let scenario_passed =
+        |ran: &ScenarioRun| matches!(ran, Ok((_, scenario_outcome)) if scenario_outcome.is_pass());
+    // The relay stage's in-run negative control: with both sites flat again
+    // the SAME pair must go direct, or the relayed result is not attributable
+    // to the NAT. It runs only after a passing scenario; a failed one has
+    // nothing to attribute.
+    let control: Option<nat_bracket::Control<'_, ScenarioRun>> =
+        matches!(kind, CrossNetworkStageKind::RelayRemoteExit).then(|| {
+            Box::new(|ran: &ScenarioRun| {
+                if scenario_passed(ran) {
+                    scenario::relay_three_party::negative_control(&overlay_inputs, lab)
+                } else {
+                    Ok(())
+                }
+            }) as nat_bracket::Control<'_, ScenarioRun>
+        });
+    let outcome = nat_bracket::run_nat_bracket(
+        nat_bracket::BracketSpec {
+            profile: nat_profile,
+            expectation,
+            run_nonce: &nonce,
+            nodes: nodes.specs,
+            exit_relay_counters,
         },
-        &ScenarioReportPaths {
-            report: report_path,
-            log: log_path,
-        },
-    )
+        &mut bracket_substrate,
+        &runners,
+        &pause,
+        || run_bracketed_scenario_kind(kind, host, &overlay_inputs, lab),
+        control,
+        // The egress pin follows the device that carries the route to the
+        // exit endpoint: with the site back to flat, re-enforce the direct
+        // baseline with the management addresses so it follows it back.
+        || scenario::direct_remote_exit::restore_direct_baseline(inputs, lab),
+    );
+    match outcome.decide(scenario_passed) {
+        nat_bracket::BracketDecision::LabNotRestored(why) => StageOutcome::Failed(format!(
+            "{suite} left the lab dirty under NAT profile `{nat_profile}`: {why}"
+        )),
+        nat_bracket::BracketDecision::ControlFailed(why) => StageOutcome::Failed(format!(
+            "{suite}: the in-run negative control failed under NAT profile `{nat_profile}`, so the result cannot be attributed to the NAT: {why}"
+        )),
+        // The one place a diagnostic is written: a judge refusal used to drop
+        // the scenario's own checks and notes and the witness along with it.
+        // The file is not evidence and changes no verdict (`nat_diagnostic`).
+        nat_bracket::BracketDecision::NotProven(reason) => nat_diagnostic::not_proven_cell(
+            paths,
+            suite,
+            nat_profile,
+            expectation,
+            &reason,
+            &outcome,
+        ),
+        nat_bracket::BracketDecision::ScenarioFailed | nat_bracket::BracketDecision::Proven => {
+            participants.nat_enforcement = outcome.witness;
+            match outcome.scenario {
+                Some(Ok((ran_suite, scenario_outcome))) => write_cross_network_scenario_report(
+                    ran_suite,
+                    &scenario_outcome,
+                    topology,
+                    options,
+                    nat_profile,
+                    &participants,
+                    paths,
+                ),
+                Some(Err(stage_outcome)) => stage_outcome,
+                None => StageOutcome::Failed(format!(
+                    "{suite}: the NAT bracket reached a verdict without running the scenario"
+                )),
+            }
+        }
+    }
 }
 
 /// Where one ported scenario's own report and log go.
@@ -1093,7 +1562,8 @@ struct ScenarioReportPaths<'a> {
     log: &'a Path,
 }
 
-/// Which optional participants a scenario's report must name.
+/// Which optional participants a scenario's report must name, and the NAT
+/// witness it carries.
 ///
 /// The report schema requires `participants.relay_host` +
 /// `network_context.relay_network_id` for the relay suites and
@@ -1103,6 +1573,9 @@ struct ScenarioReportPaths<'a> {
 struct ScenarioParticipants {
     relay: bool,
     probe: bool,
+    /// The judged NAT witness the report carries as
+    /// `network_context.nat_enforcement` (only the NAT bracket supplies one).
+    nat_enforcement: Option<serde_json::Value>,
 }
 
 /// `live_lab_remote_src_dir` for a resolved role, derived from its ssh user.
@@ -1169,6 +1642,7 @@ fn write_cross_network_scenario_report(
         entry_status_line: outcome.entry_status_line.clone(),
         entry_status_uncaptured_reason: outcome.entry_status_uncaptured_reason.clone(),
         evidence_notes: outcome.evidence_notes.clone(),
+        nat_enforcement: participants.nat_enforcement.clone(),
     };
     if let Err(err) =
         crate::ops_cross_network_reports::execute_ops_generate_cross_network_remote_exit_report(
@@ -1508,9 +1982,25 @@ fn parse_profile_value(value: &str, flag: &str) -> Result<String, String> {
 }
 
 fn build_ssh_command(host: &RemoteHost, remote_script: &str) -> Command {
+    build_ssh_command_with_stdin(host, remote_script, false)
+}
+
+/// The shared ssh command line. `keep_stdin` leaves ssh's standard input as
+/// the caller's pipe, for a remote command that reads a payload from stdin.
+/// Without it ssh gets `-n` and reads /dev/null: a payload streamed into the
+/// child never reaches the guest and the writer sees `Broken pipe`
+/// (lenovo-lab-1004, `ship+verify prebuilt rustynet-netns-probe`: the guest
+/// hashed an empty file against the pin and refused it).
+fn build_ssh_command_with_stdin(
+    host: &RemoteHost,
+    remote_script: &str,
+    keep_stdin: bool,
+) -> Command {
     let mut cmd = Command::new("ssh");
+    if !keep_stdin {
+        cmd.arg("-n");
+    }
     cmd.args([
-        "-n",
         "-F",
         "/dev/null",
         "-o",
@@ -1539,6 +2029,157 @@ fn build_ssh_command(host: &RemoteHost, remote_script: &str) -> Command {
     }
     cmd.arg("--").arg(&host.host).arg(remote_script);
     cmd
+}
+
+/// Ship or build the netns probe onto `host` at [`netns::PROBE_BIN`].
+fn stage_netns_probe(
+    ctx: &OrchestrationContext,
+    alias: &str,
+    host: &RemoteHost,
+    log_path: &Path,
+) -> Option<StageOutcome> {
+    use crate::vm_lab::orchestrator::stage::host_cross_build;
+    match host_cross_build::read_prebuilt_lab_tool(
+        &ctx.report_dir,
+        alias,
+        host_cross_build::NETNS_PROBE_BINARY_NAME,
+    ) {
+        Err(err) => Some(StageOutcome::Failed(format!(
+            "netns probe provenance for '{alias}' is unreadable: {err}"
+        ))),
+        Ok(Some((path, sha256))) => ship_prebuilt_netns_probe(host, &path, &sha256, log_path),
+        Ok(None) => {
+            // A non-login ssh shell has no `$HOME/.cargo/bin` on PATH (the probe
+            // build below runs under `bash -lc` for the same reason), so the check
+            // must run in the same login-shell context or it reports `missing_cargo`
+            // on every correctly bootstrapped guest (review XNETREV).
+            let user_dependency_check = concat!(
+                "bash -lc 'm=0; ",
+                "test -d \"$HOME/Rustynet\" || { echo missing_rustynet_source_tree=true >&2; m=1; }; ",
+                "cargo --version >/dev/null 2>&1 || { echo missing_cargo=true >&2; m=1; }; ",
+                "exit $m'",
+            );
+            if let Some(outcome) = run_ssh_checked(
+                host,
+                user_dependency_check,
+                log_path,
+                "netns user dependency check (source tree, cargo)",
+            ) {
+                return Some(outcome);
+            }
+            run_ssh_checked(
+                host,
+                NETNS_PROBE_OFFLINE_BUILD,
+                log_path,
+                "offline build+stage rustynet-netns-probe (no prebuilt probe for this node)",
+            )
+        }
+    }
+}
+
+/// The on-guest fallback: `--offline --locked`, so it never touches the
+/// network, then a root-owned install (the probe runs as root, so it must not
+/// stay writable by the SSH user in sticky `/tmp`).
+const NETNS_PROBE_OFFLINE_BUILD: &str = "bash -lc 'set -e; cd \"$HOME/Rustynet\"; cargo build --release --offline --locked -p rustynet-netns-probe; sudo -n rm -f /tmp/rustynet-netns-probe; sudo -n install -o root -g root -m 0755 target/release/rustynet-netns-probe /tmp/rustynet-netns-probe'";
+
+/// Remote script that receives the probe on stdin, checks it against the
+/// pinned hash BEFORE installing it, installs it root-owned at
+/// [`netns::PROBE_BIN`], and checks the installed copy again. `sha256` is
+/// interpolated, so anything but 64 lowercase hex digits is refused.
+fn netns_probe_ship_script(sha256: &str) -> Result<String, String> {
+    if sha256.len() != 64
+        || !sha256
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return Err(format!(
+            "netns probe pin {sha256:?} is not 64 lowercase hex digits"
+        ));
+    }
+    let probe = netns::PROBE_BIN;
+    Ok(format!(
+        "set -eu; umask 077; t=$(mktemp /tmp/rn-netns-probe.XXXXXX); trap 'rm -f \"$t\"' EXIT; \
+         cat > \"$t\"; printf '%s  %s\\n' {sha256} \"$t\" | sha256sum -c --quiet -; \
+         sudo -n rm -f {probe}; sudo -n install -o root -g root -m 0755 \"$t\" {probe}; \
+         printf '%s  %s\\n' {sha256} {probe} | sudo -n sha256sum -c --quiet -"
+    ))
+}
+
+/// The ssh command that receives the probe: [`netns_probe_ship_script`] on the
+/// guest, with ssh's stdin left open (no `-n`) because the probe travels on it.
+fn netns_probe_ship_command(host: &RemoteHost, sha256: &str) -> Result<Command, String> {
+    let script = netns_probe_ship_script(sha256)?;
+    Ok(build_ssh_command_with_stdin(host, &script, true))
+}
+
+/// Ship the prebuilt probe: re-hash the local copy against its pin, then
+/// stream it over ssh to [`netns_probe_ship_script`].
+fn ship_prebuilt_netns_probe(
+    host: &RemoteHost,
+    path: &Path,
+    sha256: &str,
+    log_path: &Path,
+) -> Option<StageOutcome> {
+    let label = "ship+verify prebuilt rustynet-netns-probe";
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            return Some(StageOutcome::Failed(format!(
+                "{label}: read {} failed: {err}",
+                path.display()
+            )));
+        }
+    };
+    let local = crate::vm_lab::sha256_hex_bytes(&bytes);
+    if local != sha256 {
+        return Some(StageOutcome::Failed(format!(
+            "{label}: {} hashes to {local}, not its pinned {sha256}",
+            path.display()
+        )));
+    }
+    let mut cmd = match netns_probe_ship_command(host, sha256) {
+        Ok(cmd) => cmd,
+        Err(err) => return Some(StageOutcome::Failed(format!("{label}: {err}"))),
+    };
+    cmd.stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(err) => {
+            return Some(StageOutcome::Failed(format!(
+                "failed to run {label}: {err}"
+            )));
+        }
+    };
+    let written = child
+        .stdin
+        .take()
+        .map(|mut stdin| stdin.write_all(&bytes))
+        .unwrap_or(Ok(()));
+    let output = match child.wait_with_output() {
+        Ok(output) => output,
+        Err(err) => {
+            return Some(StageOutcome::Failed(format!(
+                "failed to run {label}: {err}"
+            )));
+        }
+    };
+    append_command_output(log_path, label, &output.stdout, &output.stderr);
+    if let Err(err) = written {
+        return Some(StageOutcome::Failed(format!(
+            "{label}: streaming the probe failed: {err}"
+        )));
+    }
+    if output.status.success() {
+        None
+    } else {
+        Some(StageOutcome::Failed(format!(
+            "{label} exited with {}: {}",
+            output.status,
+            failure_snippet(&output.stderr, &output.stdout)
+        )))
+    }
 }
 
 fn run_ssh_checked(
@@ -1766,6 +2407,60 @@ mod tests {
 
     use super::*;
 
+    /// F-8 of the 41-patch review: the backend gate of patch 0017 was tested
+    /// as a function, but nothing checked that the stage RETURNS its outcome.
+    /// The stage body cannot be driven without guests, so this reads it: the
+    /// gate is called with the run's backend pin, its outcome is returned,
+    /// and that happens after the topology gate and before the first NAT
+    /// profile runs. MUTANT H17b (`let _ = outcome;` at the call site) now
+    /// fails here.
+    #[test]
+    fn the_scenario_stage_returns_the_backend_gate_outcome_before_any_profile_runs() {
+        // The implementation slice only: a search of the whole file would be
+        // satisfied by this test's own text.
+        let source = crate::vm_lab::implementation_source_slice(include_str!("cross_network.rs"))
+            .expect("cross_network.rs has an implementation slice");
+        let body = source
+            .split("\nfn run_ported_scenario_stage(")
+            .nth(1)
+            .and_then(|rest| rest.split("\nfn ").next())
+            .expect("run_ported_scenario_stage body");
+        // Whitespace-free, so line wrapping cannot change the match.
+        let compact: String = body.split_whitespace().collect();
+        let topology_at = compact
+            .find("prepare_scenario_stage(ctx,options,spec)")
+            .expect("the topology gate");
+        let gate_at = compact
+            .find(
+                "ifletSome(outcome)=cross_network_unprovable_on_pinned_backend(\
+                 ctx.linux_backend.as_deref(),has_linux_node,spec.name,){returnoutcome;}",
+            )
+            .expect("the backend gate is called with the run's pin and its outcome is returned");
+        let first_profile_at = compact
+            .find("for(idx,profile)inoptions.nat_profiles.iter().enumerate(){")
+            .expect("the profile loop");
+        assert!(
+            topology_at < gate_at && gate_at < first_profile_at,
+            "topology gate, then backend gate, then the profiles"
+        );
+        assert_eq!(
+            compact
+                .matches("cross_network_unprovable_on_pinned_backend(")
+                .count(),
+            1,
+            "one call site in the stage"
+        );
+        // The Linux-node input is computed from the adapters of this run.
+        assert!(
+            compact.contains(
+                "lethas_linux_node=ctx.assignments.iter().any(|assignment|{ctx.adapters\
+                 .get(assignment.alias.as_str()).is_some_and(|adapter|adapter.platform()==\
+                 VmGuestPlatform::Linux)});"
+            ),
+            "has_linux_node is derived from the run's adapters: {compact}"
+        );
+    }
+
     /// A run pinned to the kernel backend gets the typed, BLOCKING "not
     /// provable on this backend" outcome for a cross-network scenario: never
     /// a pass, never a skip. MUTANT: return `None` (run the scenario) or a
@@ -1964,17 +2659,18 @@ mod tests {
         substrate::NatProfileId::parse(name).expect("known NAT profile")
     }
 
-    /// The interim guard: the vxlan scenario stages do not apply a NAT profile,
-    /// so every profile except the default is NOT PROVEN. It is a blocking
-    /// non-pass, never a pass and never a skip, and the default (which needs no
+    /// The guard, cell by cell: a stage that does not run in the NAT bracket
+    /// is NOT PROVEN under every profile except the default, a blocking
+    /// non-pass, never a pass and never a skip; the default (which needs no
     /// NAT) is left to the scenario and its report.
     #[test]
     fn a_nat_profile_the_stage_cannot_apply_is_not_proven_never_a_pass() {
+        let kind = CrossNetworkStageKind::TraversalAdversarial;
         assert_eq!(
-            cross_network_nat_profile_not_applied(&[profile("baseline_lan")], "s"),
+            cross_network_nat_cell_closed(&[profile("baseline_lan")], kind, "s"),
             None
         );
-        assert_eq!(cross_network_nat_profile_not_applied(&[], "s"), None);
+        assert_eq!(cross_network_nat_cell_closed(&[], kind, "s"), None);
         for name in [
             "full_cone",
             "port_restricted_cone",
@@ -1982,7 +2678,7 @@ mod tests {
             "double_nat_cgnat",
         ] {
             let outcome =
-                cross_network_nat_profile_not_applied(&[profile(name)], "cross_network_stage")
+                cross_network_nat_cell_closed(&[profile(name)], kind, "cross_network_stage")
                     .unwrap_or_else(|| panic!("{name} must not be provable here"));
             match &outcome {
                 StageOutcome::NotProven { reason, detail } => {
@@ -2004,23 +2700,119 @@ mod tests {
         }
     }
 
-    /// A mixed request is refused as a whole, and names the first profile that
-    /// cannot be applied, so `baseline_lan,symmetric` cannot launder the
-    /// second profile behind a pass of the first.
+    /// A mixed request is refused as a whole, and names the first profile
+    /// whose cell is closed, so `baseline_lan,symmetric` cannot launder the
+    /// closed profile behind a pass of the first, and an open profile
+    /// (`full_cone` for the direct stage) is never named.
     #[test]
     fn a_mixed_nat_profile_request_is_refused_naming_the_first_unapplied_profile() {
         let requested = [
             profile("baseline_lan"),
             profile("symmetric"),
-            profile("full_cone"),
+            profile("double_nat_cgnat"),
         ];
-        match cross_network_nat_profile_not_applied(&requested, "s") {
+        match cross_network_nat_cell_closed(
+            &requested,
+            CrossNetworkStageKind::DirectRemoteExit,
+            "s",
+        ) {
+            Some(StageOutcome::NotProven { detail, .. }) => {
+                assert!(detail.contains("`symmetric`"), "{detail}");
+                assert!(!detail.contains("`double_nat_cgnat`"), "{detail}");
+            }
+            other => panic!("expected NotProven, got {other:?}"),
+        }
+        // An open cell ahead of a closed one does not hide it.
+        let requested = [profile("full_cone"), profile("symmetric")];
+        match cross_network_nat_cell_closed(
+            &requested,
+            CrossNetworkStageKind::DirectRemoteExit,
+            "s",
+        ) {
             Some(StageOutcome::NotProven { detail, .. }) => {
                 assert!(detail.contains("`symmetric`"), "{detail}");
                 assert!(!detail.contains("`full_cone`"), "{detail}");
             }
             other => panic!("expected NotProven, got {other:?}"),
         }
+    }
+
+    /// The open cells, written out: exactly the defined cells (the path
+    /// table, dossier section 9.4) of the stages that run in the NAT bracket.
+    /// Everything else, the adversarial stage under both cones included, is
+    /// closed. A change of the table, of the wired set or of how the two are
+    /// combined shows up here.
+    /// MUTANTS: a stage added to or dropped from the wired set, the wired
+    /// narrowing removed, a cell opened that the judge does not define.
+    #[test]
+    fn the_open_cells_are_exactly_the_defined_cells_of_the_wired_stages() {
+        use CrossNetworkStageKind as Kind;
+        let kinds = [
+            Kind::DirectRemoteExit,
+            Kind::NodeNetworkSwitch,
+            Kind::RelayRemoteExit,
+            Kind::FailbackRoaming,
+            Kind::ControllerSwitch,
+            Kind::TraversalAdversarial,
+            Kind::RemoteExitDns,
+            Kind::RemoteExitSoak,
+        ];
+        let open = |kind: Kind| -> Vec<&'static str> {
+            match kind {
+                Kind::DirectRemoteExit | Kind::RemoteExitDns | Kind::RemoteExitSoak => {
+                    vec!["full_cone", "port_restricted_cone"]
+                }
+                Kind::RelayRemoteExit => vec!["symmetric"],
+                _ => Vec::new(),
+            }
+        };
+        let mut opened = 0;
+        for kind in kinds {
+            for name in substrate::KNOWN_NAT_PROFILES {
+                let cell = nat_cell_for(kind, &profile(name));
+                if *name == "baseline_lan" {
+                    assert_eq!(cell, NatCell::NoBracket, "{kind:?}");
+                } else if open(kind).contains(name) {
+                    opened += 1;
+                    assert!(
+                        matches!(cell, NatCell::Bracket(_)),
+                        "{kind:?} x {name}: {cell:?}"
+                    );
+                    assert_eq!(
+                        cross_network_nat_cell_closed(&[profile(name)], kind, "s"),
+                        None,
+                        "{kind:?} x {name}"
+                    );
+                } else {
+                    assert!(
+                        matches!(cell, NatCell::Undefined(_)),
+                        "{kind:?} x {name}: {cell:?}"
+                    );
+                    assert!(
+                        matches!(
+                            cross_network_nat_cell_closed(&[profile(name)], kind, "s"),
+                            Some(StageOutcome::NotProven { .. })
+                        ),
+                        "{kind:?} x {name}"
+                    );
+                }
+            }
+        }
+        assert_eq!(opened, 3 * 2 + 1, "seven cells are open");
+        // The wired set is exactly the four kinds the cells above come from.
+        for kind in kinds {
+            assert_eq!(nat_bracket_wired(kind), !open(kind).is_empty(), "{kind:?}");
+        }
+        // The adversarial stage has a defined cell under the cones (the judge's
+        // table) and stays closed because the bracket is not wired into it.
+        assert!(matches!(
+            nat_bracket_cell("cross_network_traversal_adversarial", &profile("full_cone")),
+            NatCell::Bracket(_)
+        ));
+        assert!(matches!(
+            nat_cell_for(Kind::TraversalAdversarial, &profile("full_cone")),
+            NatCell::Undefined(why) if why.contains("not wired")
+        ));
     }
 
     /// Source pin: the guard runs after the topology gate (`prepare_scenario_stage`)
@@ -2038,7 +2830,7 @@ mod tests {
             .find("prepare_scenario_stage(ctx, options, spec)")
             .expect("topology gate");
         let nat_guard = body
-            .find("cross_network_nat_profile_not_applied(")
+            .find("cross_network_nat_cell_closed(")
             .expect("nat guard");
         let profiles = body
             .find("for (idx, profile) in options.nat_profiles.iter().enumerate()")
@@ -2048,10 +2840,286 @@ mod tests {
         // NotProven unconditionally would stop every baseline_lan run too.
         assert!(
             body.contains(
-                "if let Some(outcome) = cross_network_nat_profile_not_applied(&options.nat_profiles, spec.name) {\n        return outcome;\n    }"
+                "if let Some(outcome) =\n        cross_network_nat_cell_closed(&options.nat_profiles, spec.kind, spec.name)\n    {\n        return outcome;\n    }"
             ),
             "the guard result must be returned only when the guard speaks"
         );
+    }
+
+    /// The cells of the NAT bracket, written out (the path table of the
+    /// dossier, section 9.4) so a change of the judge's table, or of how the
+    /// stage reads it, shows up here. `baseline_lan` is never bracketed; every
+    /// other cell is bracketed against the one path the judge defines for it,
+    /// or is NOT PROVEN with no command sent.
+    #[test]
+    fn the_nat_bracket_cells_follow_the_path_table() {
+        use crate::ops_cross_network_nat_witness::NatPathExpectation::{self, Direct, Relay};
+        let all_suites = [
+            "cross_network_direct_remote_exit",
+            "cross_network_relay_remote_exit",
+            "cross_network_node_network_switch",
+            "cross_network_failback_roaming",
+            "cross_network_controller_switch",
+            "cross_network_remote_exit_dns",
+            "cross_network_remote_exit_soak",
+            "cross_network_traversal_adversarial",
+        ];
+        let defined = |suite: &str| -> Vec<(&'static str, NatPathExpectation)> {
+            match suite {
+                "cross_network_direct_remote_exit"
+                | "cross_network_remote_exit_dns"
+                | "cross_network_remote_exit_soak"
+                | "cross_network_traversal_adversarial" => {
+                    vec![("full_cone", Direct), ("port_restricted_cone", Direct)]
+                }
+                "cross_network_relay_remote_exit" => vec![("symmetric", Relay)],
+                _ => Vec::new(),
+            }
+        };
+        let mut bracketed = 0;
+        for suite in all_suites {
+            for name in substrate::KNOWN_NAT_PROFILES {
+                let cell = nat_bracket_cell(suite, &profile(name));
+                let want = defined(suite).into_iter().find(|(known, _)| known == name);
+                match (*name, want) {
+                    ("baseline_lan", _) => assert_eq!(cell, NatCell::NoBracket, "{suite}"),
+                    (_, Some((_, expectation))) => {
+                        bracketed += 1;
+                        assert_eq!(cell, NatCell::Bracket(expectation), "{suite} x {name}");
+                    }
+                    (_, None) => assert!(
+                        matches!(&cell, NatCell::Undefined(detail)
+                            if detail.contains(suite) && detail.contains(&format!("`{name}`"))),
+                        "{suite} x {name}: {cell:?}"
+                    ),
+                }
+            }
+        }
+        assert_eq!(bracketed, 4 * 2 + 1, "the defined cells are exactly nine");
+    }
+
+    /// A stage kind's suite is the suite its stage reports under; the three
+    /// kinds that run no scenario have none.
+    #[test]
+    fn every_scenario_stage_kind_resolves_to_its_own_suite() {
+        macro_rules! suite_of {
+            ($stage:ident) => {
+                (
+                    $stage::SPEC.kind,
+                    scenario_suite($stage::SPEC.kind),
+                    $stage::SPEC.name,
+                )
+            };
+        }
+        for (_, suite, name) in [
+            suite_of!(CrossNetworkDirectRemoteExitStage),
+            suite_of!(CrossNetworkRelayRemoteExitStage),
+            suite_of!(CrossNetworkNodeNetworkSwitchStage),
+            suite_of!(CrossNetworkFailbackRoamingStage),
+            suite_of!(CrossNetworkControllerSwitchStage),
+            suite_of!(CrossNetworkTraversalAdversarialStage),
+            suite_of!(CrossNetworkRemoteExitDnsStage),
+            suite_of!(CrossNetworkRemoteExitSoakStage),
+        ] {
+            assert_eq!(suite, Some(name));
+        }
+        for kind in [
+            CrossNetworkStageKind::Preflight,
+            CrossNetworkStageKind::NatClassification,
+            CrossNetworkStageKind::NatMatrix,
+        ] {
+            assert_eq!(scenario_suite(kind), None, "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn a_nat_cell_that_cannot_be_proven_is_a_blocking_non_pass() {
+        let outcome = nat_cell_not_proven("why".to_owned());
+        match &outcome {
+            StageOutcome::NotProven { reason, detail } => {
+                assert_eq!(
+                    *reason,
+                    crate::vm_lab::orchestrator::error::ReasonCode::RequiredCapabilityAbsent
+                );
+                assert_eq!(detail, "why");
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(outcome.is_blocking());
+    }
+
+    /// Source pin: a `baseline_lan` profile returns from the flat branch with
+    /// the management addresses before the bracket is ever called, so such a
+    /// run issues no bracket command; every other profile reaches the bracket.
+    #[test]
+    fn the_default_profile_never_enters_the_nat_bracket() {
+        let production =
+            crate::vm_lab::implementation_source_slice(include_str!("cross_network.rs"))
+                .expect("cross_network.rs implementation slice must parse");
+        let body = production
+            .split("\nfn run_ported_scenario_profile(")
+            .nth(1)
+            .and_then(|rest| rest.split("\nfn ").next())
+            .expect("run_ported_scenario_profile body");
+        let compact: String = body.split_whitespace().collect();
+        let flat_at = compact
+            .find("if*nat_profile==default_nat_profile(){")
+            .expect("the default-profile branch");
+        let flat_run_at = compact
+            .find("run_scenario_kind(kind,&host,&inputs,&lab)")
+            .expect("the flat run uses the management inputs");
+        let bracket_at = compact
+            .find("run_nat_bracketed_scenario(BracketedRun{")
+            .expect("the bracket call");
+        assert!(
+            flat_at < flat_run_at && flat_run_at < bracket_at,
+            "the default profile runs flat and returns before the bracket"
+        );
+        assert_eq!(compact.matches("run_nat_bracketed_scenario(").count(), 1);
+        // The flat branch returns its report: no fall-through into the bracket.
+        let flat_branch = &compact[flat_at..bracket_at];
+        assert!(flat_branch.contains("returnwrite_cross_network_scenario_report("));
+    }
+
+    /// Source pin: the bracketed run decides the cell, and checks that a live
+    /// handle exists, before any runner is built, so a closed cell and a run
+    /// without a handle cost no command. The restore runs with the management
+    /// inputs, after the bracket (inside it, after the resets).
+    #[test]
+    fn the_bracketed_run_refuses_a_closed_cell_before_any_runner_exists() {
+        let production =
+            crate::vm_lab::implementation_source_slice(include_str!("cross_network.rs"))
+                .expect("cross_network.rs implementation slice must parse");
+        let body = production
+            .split("\nfn run_nat_bracketed_scenario(")
+            .nth(1)
+            .and_then(|rest| rest.split("\nfn ").next())
+            .expect("run_nat_bracketed_scenario body");
+        let compact: String = body.split_whitespace().collect();
+        let at = |needle: &str| {
+            compact
+                .find(needle)
+                .unwrap_or_else(|| panic!("{needle} missing from the bracketed run"))
+        };
+        let cell = at("matchnat_cell_for(kind,nat_profile){");
+        let handle = at("letSome(handle)=handleelse{");
+        let provisioned = at("if!handle.record.provisioned{");
+        let nodes = at("bracket_nodes(ctx,topology,handle,expectation)");
+        let runner = at("substrate::RemoteShellRunner::new(");
+        let bracket = at("nat_bracket::run_nat_bracket(");
+        let decide = at("outcome.decide(scenario_passed)");
+        assert!(
+            cell < handle
+                && handle < provisioned
+                && provisioned < nodes
+                && nodes < runner
+                && runner < bracket
+                && bracket < decide,
+            "cell, handle, nodes, runners, bracket, decision"
+        );
+        assert_eq!(compact.matches("nat_bracket::run_nat_bracket(").count(), 1);
+        assert!(
+            compact
+                .contains("||scenario::direct_remote_exit::restore_direct_baseline(inputs,lab),"),
+            "the baseline is restored with the management inputs"
+        );
+        assert!(
+            compact.contains("||run_bracketed_scenario_kind(kind,host,&overlay_inputs,lab),"),
+            "the scenario runs with the overlay inputs"
+        );
+    }
+
+    /// The relay stage is the only one whose bracketed scenario differs from
+    /// its flat one, and the only one that gets the exit's relay counters and
+    /// the in-run control. Source pins: every other kind falls through to the
+    /// shared runner, the counters are built before any runner exists (so a
+    /// refusal costs no command), the control sits between the pause and the
+    /// restore, and a failed control is a `Failed`, never a pass or a skip.
+    /// MUTANTS: the relay arm dropped, the control or the counters given to
+    /// every kind, the control skipped, a failed control read as a pass.
+    #[test]
+    fn only_the_relay_stage_runs_three_party_and_gets_counters_and_a_control() {
+        let production =
+            crate::vm_lab::implementation_source_slice(include_str!("cross_network.rs"))
+                .expect("cross_network.rs implementation slice must parse");
+        let kind_body = production
+            .split("\nfn run_bracketed_scenario_kind(")
+            .nth(1)
+            .and_then(|rest| rest.split("\nfn ").next())
+            .expect("run_bracketed_scenario_kind body");
+        let kind: String = kind_body.split_whitespace().collect();
+        assert!(kind.contains(
+            "CrossNetworkStageKind::RelayRemoteExit=>Ok((scenario::relay_three_party::SUITE,scenario::relay_three_party::run(host,inputs,lab),))"
+        ));
+        assert!(kind.contains("other=>run_scenario_kind(other,host,inputs,lab)"));
+        assert_eq!(kind.matches("relay_three_party::run(").count(), 1);
+
+        let body = production
+            .split("\nfn run_nat_bracketed_scenario(")
+            .nth(1)
+            .and_then(|rest| rest.split("\nfn ").next())
+            .expect("run_nat_bracketed_scenario body");
+        let compact: String = body.split_whitespace().collect();
+        let at = |needle: &str| {
+            compact
+                .find(needle)
+                .unwrap_or_else(|| panic!("{needle} missing from the bracketed run"))
+        };
+        assert_eq!(
+            compact
+                .matches("matches!(kind,CrossNetworkStageKind::RelayRemoteExit)")
+                .count(),
+            2,
+            "one gate for the counters and one for the control, no other kind"
+        );
+        let counters = at("scenario::relay_three_party::exit_relay_counters(");
+        let runner = at("substrate::RemoteShellRunner::new(");
+        assert!(
+            counters < runner,
+            "the counters are refused before any runner exists"
+        );
+        let spec_counters = at("exit_relay_counters,},&mutbracket_substrate,&runners,");
+        // Comments sit between the control and the restore, so the two
+        // needles are ordered rather than joined.
+        let call =
+            at("&pause,||run_bracketed_scenario_kind(kind,host,&overlay_inputs,lab),control,");
+        let restore = at("||scenario::direct_remote_exit::restore_direct_baseline(inputs,lab),");
+        assert!(
+            spec_counters < call && call < restore,
+            "the spec carries the counters, then pause, scenario, control, restore in that order"
+        );
+        assert!(
+            compact.contains("scenario::relay_three_party::negative_control(&overlay_inputs,lab)"),
+            "the control runs with the overlay inputs"
+        );
+        assert!(
+            compact
+                .contains("ifscenario_passed(ran){scenario::relay_three_party::negative_control"),
+            "the control runs only after a passing scenario"
+        );
+        let failed = at("nat_bracket::BracketDecision::ControlFailed(why)=>StageOutcome::Failed(");
+        assert!(failed < at("nat_bracket::BracketDecision::NotProven(reason)"));
+    }
+
+    /// The relay stage opens exactly one NAT cell: `symmetric`, judged against
+    /// a relayed path. Under `baseline_lan` it is not bracketed (the flat
+    /// stage), and under both cone profiles a direct path is possible, so no
+    /// pass shape is defined and the cell is NOT PROVEN with no command sent.
+    #[test]
+    fn the_relay_stage_opens_only_the_symmetric_cell() {
+        use crate::ops_cross_network_nat_witness::NatPathExpectation::Relay;
+        let suite = scenario::relay_three_party::SUITE;
+        assert_eq!(suite, scenario::relay_remote_exit::SUITE);
+        for name in substrate::KNOWN_NAT_PROFILES {
+            let cell = nat_bracket_cell(suite, &profile(name));
+            match *name {
+                "baseline_lan" => assert_eq!(cell, NatCell::NoBracket),
+                "symmetric" => assert_eq!(cell, NatCell::Bracket(Relay)),
+                other => assert!(matches!(&cell, NatCell::Undefined(_)), "{other}: {cell:?}"),
+            }
+        }
+        // The profile the three-party stage insists on is the one cell.
+        assert_eq!(scenario::relay_three_party::RELAY_PROFILE, "symmetric");
     }
 
     #[test]
@@ -2449,13 +3517,21 @@ mod tests {
         }
 
         /// The decisive wiring of the NAT guard, through the real stages: a
-        /// dispatchable vxlan run that asks for a profile the stage cannot apply
+        /// dispatchable vxlan run that asks for a cell the stage cannot prove
         /// is NOT PROVEN (never a pass, never a skip), whichever of the eight
         /// scenario stages it reaches, and also when `baseline_lan` is the
         /// REQUIRED profile (so the guard must read `nat_profiles`, the list
         /// that selects the scenario, not `required_nat_profiles`, the list the
         /// matrix grades). Pins the call site that the unit tests of the guard
-        /// function alone cannot see: a discarded result or the wrong list.
+        /// function alone cannot see: a discarded result, the wrong list, or
+        /// the stage kind left out of the cell.
+        ///
+        /// Two families: `double_nat_cgnat` is closed for every stage (it is
+        /// not realisable on a vxlan site), and each stage also has cells that
+        /// are closed for it in particular. The cells that are OPEN (the
+        /// direct stages under the cones, the relay stage under `symmetric`)
+        /// are deliberately not driven here: they leave the guard and reach
+        /// the bracket, which needs a live substrate (see the bracket tests).
         #[test]
         fn a_dispatchable_run_with_an_unapplied_nat_profile_is_not_proven() {
             // Documentation addresses (RFC 5737, never routed) and a private report
@@ -2469,63 +3545,323 @@ mod tests {
                 ("aux-1", NodeRole::Aux, "198.51.100.31"),
             ]);
             ctx.report_dir = unique_witness_dir("nat_guard_through_stage");
-            for (profiles, required) in [
-                ("symmetric", "symmetric"),
-                ("baseline_lan,symmetric", "baseline_lan"),
-                ("baseline_lan,baseline_lan,full_cone", "baseline_lan"),
-            ] {
-                let options = CrossNetworkOptions::from_cli(
+            let stages = [
+                "direct_remote_exit",
+                "relay_remote_exit",
+                "traversal_adversarial",
+                "node_network_switch",
+                "failback_roaming",
+                "controller_switch",
+                "remote_exit_dns",
+                "remote_exit_soak",
+            ];
+            // Every scenario stage kind shares `run_ported_scenario_stage`;
+            // all eight are driven so a guard limited to some of them
+            // (a kind-specific exemption) cannot stay green.
+            let run = |stage: &str,
+                       options: &CrossNetworkOptions,
+                       ctx: &mut OrchestrationContext| {
+                let options = options.clone();
+                match stage {
+                    "direct_remote_exit" => {
+                        CrossNetworkDirectRemoteExitStage::new(options).execute(ctx)
+                    }
+                    "relay_remote_exit" => {
+                        CrossNetworkRelayRemoteExitStage::new(options).execute(ctx)
+                    }
+                    "traversal_adversarial" => {
+                        CrossNetworkTraversalAdversarialStage::new(options).execute(ctx)
+                    }
+                    "node_network_switch" => {
+                        CrossNetworkNodeNetworkSwitchStage::new(options).execute(ctx)
+                    }
+                    "failback_roaming" => {
+                        CrossNetworkFailbackRoamingStage::new(options).execute(ctx)
+                    }
+                    "controller_switch" => {
+                        CrossNetworkControllerSwitchStage::new(options).execute(ctx)
+                    }
+                    "remote_exit_dns" => CrossNetworkRemoteExitDnsStage::new(options).execute(ctx),
+                    "remote_exit_soak" => {
+                        CrossNetworkRemoteExitSoakStage::new(options).execute(ctx)
+                    }
+                    other => panic!("unknown stage {other}"),
+                }
+            };
+            let options_for = |profiles: &str, required: &str| {
+                CrossNetworkOptions::from_cli(
                     true,
                     Some(profiles),
                     Some(required),
                     None,
                     Some("vxlan"),
                 )
-                .expect("options");
-                // Every scenario stage kind shares `run_ported_scenario_stage`;
-                // all eight are driven so a guard limited to some of them
-                // (a kind-specific exemption) cannot stay green.
-                for (stage, outcome) in [
-                    (
-                        "direct_remote_exit",
-                        CrossNetworkDirectRemoteExitStage::new(options.clone()).execute(&mut ctx),
-                    ),
-                    (
-                        "relay_remote_exit",
-                        CrossNetworkRelayRemoteExitStage::new(options.clone()).execute(&mut ctx),
-                    ),
-                    (
-                        "traversal_adversarial",
-                        CrossNetworkTraversalAdversarialStage::new(options.clone())
-                            .execute(&mut ctx),
-                    ),
-                    (
-                        "node_network_switch",
-                        CrossNetworkNodeNetworkSwitchStage::new(options.clone()).execute(&mut ctx),
-                    ),
-                    (
-                        "failback_roaming",
-                        CrossNetworkFailbackRoamingStage::new(options.clone()).execute(&mut ctx),
-                    ),
-                    (
-                        "controller_switch",
-                        CrossNetworkControllerSwitchStage::new(options.clone()).execute(&mut ctx),
-                    ),
-                    (
-                        "remote_exit_dns",
-                        CrossNetworkRemoteExitDnsStage::new(options.clone()).execute(&mut ctx),
-                    ),
-                    (
-                        "remote_exit_soak",
-                        CrossNetworkRemoteExitSoakStage::new(options.clone()).execute(&mut ctx),
-                    ),
-                ] {
+                .expect("options")
+            };
+            for (profiles, required) in [
+                ("double_nat_cgnat", "double_nat_cgnat"),
+                ("baseline_lan,double_nat_cgnat", "baseline_lan"),
+                ("baseline_lan,baseline_lan,double_nat_cgnat", "baseline_lan"),
+            ] {
+                let options = options_for(profiles, required);
+                for stage in stages {
+                    let outcome = run(stage, &options, &mut ctx);
                     assert!(
                         matches!(outcome, StageOutcome::NotProven { .. }),
                         "{stage}: {profiles} / required {required}: {outcome:?}"
                     );
                 }
             }
+            // The cells that are closed for ONE stage while open for another.
+            for (stage, profiles, required) in [
+                (
+                    "direct_remote_exit",
+                    "baseline_lan,symmetric",
+                    "baseline_lan",
+                ),
+                ("remote_exit_dns", "baseline_lan,symmetric", "baseline_lan"),
+                ("remote_exit_soak", "symmetric", "symmetric"),
+                (
+                    "relay_remote_exit",
+                    "baseline_lan,full_cone",
+                    "baseline_lan",
+                ),
+                (
+                    "relay_remote_exit",
+                    "baseline_lan,port_restricted_cone",
+                    "baseline_lan",
+                ),
+                (
+                    "traversal_adversarial",
+                    "baseline_lan,full_cone",
+                    "baseline_lan",
+                ),
+                (
+                    "node_network_switch",
+                    "baseline_lan,symmetric",
+                    "baseline_lan",
+                ),
+                (
+                    "failback_roaming",
+                    "baseline_lan,port_restricted_cone",
+                    "baseline_lan",
+                ),
+                ("controller_switch", "symmetric", "symmetric"),
+            ] {
+                let outcome = run(stage, &options_for(profiles, required), &mut ctx);
+                assert!(
+                    matches!(outcome, StageOutcome::NotProven { .. }),
+                    "{stage}: {profiles} / required {required}: {outcome:?}"
+                );
+            }
+            let _ = fs::remove_dir_all(&ctx.report_dir);
+        }
+
+        fn provisioned_handle() -> substrate::SubstrateHandle {
+            substrate::SubstrateHandle {
+                record: substrate::SubstrateRecord {
+                    substrate_id: "vxlan".to_owned(),
+                    topology_digest: "digest".to_owned(),
+                    provisioned: true,
+                    participants: vec![
+                        "client-1".to_owned(),
+                        "exit-1".to_owned(),
+                        "entry-1".to_owned(),
+                        "aux-1".to_owned(),
+                    ],
+                },
+                overlay_ips: [
+                    ("client-1", "172.20.10.2"),
+                    ("exit-1", "172.20.20.2"),
+                    ("entry-1", "172.20.10.3"),
+                    ("aux-1", "172.20.20.3"),
+                ]
+                .into_iter()
+                .map(|(alias, ip)| (alias.to_owned(), ip.to_owned()))
+                .collect(),
+                underlay_ips: std::collections::BTreeMap::new(),
+                created_resources: Vec::new(),
+            }
+        }
+
+        /// The substrate handle is taken out of the context for the stage and
+        /// goes back on every path, a panic included (the runner catches the
+        /// panic and still tears the substrate down), with the stage's
+        /// changes to it kept.
+        #[test]
+        fn the_substrate_handle_goes_back_into_the_context_on_every_path() {
+            let mut ctx = ctx_with(&[]);
+            let original = provisioned_handle();
+            ctx.substrate = Some(original.clone());
+            let kept = with_substrate_handle(&mut ctx, |inside, handle| {
+                assert!(inside.substrate.is_none(), "taken out while the stage runs");
+                handle
+                    .expect("the handle is passed down")
+                    .created_resources
+                    .push(substrate::CreatedResource::netns(
+                        "client-1",
+                        "rustynet-vxr",
+                    ));
+                7
+            });
+            assert_eq!(kept, 7);
+            let after_normal = ctx.substrate.clone().expect("handle restored");
+            assert_eq!(after_normal.created_resources.len(), 1);
+
+            let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                with_substrate_handle(&mut ctx, |_, handle| {
+                    handle
+                        .expect("the handle is passed down")
+                        .created_resources
+                        .push(substrate::CreatedResource::link("exit-1", "rustynet-vxl"));
+                    panic!("a stage panicked");
+                })
+            }));
+            assert!(caught.is_err(), "the panic still propagates");
+            let after_panic = ctx.substrate.expect("handle restored after a panic");
+            assert_eq!(
+                after_panic.created_resources.len(),
+                2,
+                "the changes made before the panic are kept for teardown"
+            );
+
+            // No handle in, none out, and the stage is told so.
+            let mut bare = ctx_with(&[]);
+            let told = with_substrate_handle(&mut bare, |_, handle| handle.is_none());
+            assert!(told && bare.substrate.is_none());
+        }
+
+        /// The NAT-matrix gate must propagate the validator run's outcome:
+        /// when the `cargo ops validate-cross-network-nat-matrix` command
+        /// exits nonzero, the stage is FAILED — never a pass. The workspace
+        /// root is forced to a marker-only tree (`Cargo.toml` +
+        /// `documents/operations`, no members), which passes root resolution
+        /// but makes `cargo run -p rustynet-cli` die immediately, so the stage
+        /// is driven through its REAL `run_command` path without compiling
+        /// anything. Only the dispatchable-topology prefix is exercised here;
+        /// the skip paths on a non-dispatchable topology are covered by the
+        /// resolve tests above.
+        #[test]
+        fn a_nat_matrix_gate_whose_validator_run_fails_is_failed_never_passed() {
+            let ctx = ctx_with(&[
+                ("client-1", NodeRole::Client, "192.0.2.10"),
+                ("exit-1", NodeRole::Exit, "198.51.100.30"),
+                ("entry-1", NodeRole::Entry, "192.0.2.12"),
+                ("aux-1", NodeRole::Aux, "198.51.100.31"),
+            ]);
+            let options = CrossNetworkOptions::from_cli(
+                true,
+                Some("baseline_lan"),
+                Some("baseline_lan"),
+                None,
+                Some("vxlan"),
+            )
+            .expect("options");
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let runtime_root = tmp.path().join("runtime-tree");
+            fs::create_dir_all(runtime_root.join("documents/operations")).expect("marker dir");
+            fs::write(runtime_root.join("Cargo.toml"), "[workspace]\n").expect("marker file");
+            let outcome =
+                with_forced_workspace_root(Some(runtime_root), || run_nat_matrix(&ctx, &options));
+            assert!(
+                matches!(outcome, StageOutcome::Failed(_)),
+                "a validator run that cannot execute must fail the matrix stage, got {outcome:?}"
+            );
+        }
+
+        /// A live, provisioned substrate handle does not open a closed NAT
+        /// cell: the guard answers NOT PROVEN before any guest is touched (the
+        /// documentation addresses reach no host), and the handle comes back
+        /// exactly as it went in. The cells the bracket runs are left out here
+        /// on purpose: they would drive a real scenario against hosts that do
+        /// not exist (their bracket behaviour is pinned in `nat_bracket` and the
+        /// relay stage tests); which cells are left out is read from
+        /// `nat_cell_for`, so a cell that closes again is covered again.
+        #[test]
+        fn a_live_substrate_handle_does_not_open_a_closed_nat_cell_and_comes_back_untouched() {
+            use CrossNetworkStageKind as Kind;
+            let mut ctx = ctx_with(&[
+                ("client-1", NodeRole::Client, "192.0.2.10"),
+                ("exit-1", NodeRole::Exit, "198.51.100.30"),
+                ("entry-1", NodeRole::Entry, "192.0.2.12"),
+                ("aux-1", NodeRole::Aux, "198.51.100.31"),
+            ]);
+            ctx.report_dir = unique_witness_dir("nat_guard_with_handle");
+            let handle = provisioned_handle();
+            ctx.substrate = Some(handle.clone());
+            let run = |stage: &str,
+                       options: &CrossNetworkOptions,
+                       ctx: &mut OrchestrationContext|
+             -> StageOutcome {
+                let options = options.clone();
+                match stage {
+                    "direct_remote_exit" => {
+                        CrossNetworkDirectRemoteExitStage::new(options).execute(ctx)
+                    }
+                    "relay_remote_exit" => {
+                        CrossNetworkRelayRemoteExitStage::new(options).execute(ctx)
+                    }
+                    "remote_exit_dns" => CrossNetworkRemoteExitDnsStage::new(options).execute(ctx),
+                    "remote_exit_soak" => {
+                        CrossNetworkRemoteExitSoakStage::new(options).execute(ctx)
+                    }
+                    "traversal_adversarial" => {
+                        CrossNetworkTraversalAdversarialStage::new(options).execute(ctx)
+                    }
+                    "node_network_switch" => {
+                        CrossNetworkNodeNetworkSwitchStage::new(options).execute(ctx)
+                    }
+                    "failback_roaming" => {
+                        CrossNetworkFailbackRoamingStage::new(options).execute(ctx)
+                    }
+                    "controller_switch" => {
+                        CrossNetworkControllerSwitchStage::new(options).execute(ctx)
+                    }
+                    other => panic!("unknown stage {other}"),
+                }
+            };
+            let stages = [
+                ("direct_remote_exit", Kind::DirectRemoteExit),
+                ("relay_remote_exit", Kind::RelayRemoteExit),
+                ("remote_exit_dns", Kind::RemoteExitDns),
+                ("remote_exit_soak", Kind::RemoteExitSoak),
+                ("traversal_adversarial", Kind::TraversalAdversarial),
+                ("node_network_switch", Kind::NodeNetworkSwitch),
+                ("failback_roaming", Kind::FailbackRoaming),
+                ("controller_switch", Kind::ControllerSwitch),
+            ];
+            let mut closed = 0;
+            for profile_name in ["full_cone", "port_restricted_cone", "symmetric"] {
+                let options = CrossNetworkOptions::from_cli(
+                    true,
+                    Some(profile_name),
+                    Some(profile_name),
+                    None,
+                    Some("vxlan"),
+                )
+                .expect("options");
+                for (stage, kind) in stages {
+                    if matches!(
+                        nat_cell_for(kind, &profile(profile_name)),
+                        NatCell::Bracket(_)
+                    ) {
+                        continue;
+                    }
+                    closed += 1;
+                    let outcome = run(stage, &options, &mut ctx);
+                    assert!(
+                        matches!(outcome, StageOutcome::NotProven { .. }),
+                        "{stage} ({kind:?}) x {profile_name}: {outcome:?}"
+                    );
+                    assert_eq!(
+                        ctx.substrate.as_ref(),
+                        Some(&handle),
+                        "{stage} x {profile_name}: the handle must come back unchanged"
+                    );
+                }
+            }
+            // 24 cells, seven of them open.
+            assert_eq!(closed, 24 - 7, "every closed cell was exercised");
             let _ = fs::remove_dir_all(&ctx.report_dir);
         }
 
@@ -2835,5 +4171,96 @@ mod tests {
         assert!(body.contains("== netns NAT mapping + filtering gates =="));
         assert!(body.contains("GATE COULD NOT RUN: gate unavailable"));
         std::fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    /// lenovo-lab-1003: the on-guest probe build went to crates.io and timed
+    /// out. The fallback build must never touch the network.
+    #[test]
+    fn the_on_guest_probe_build_is_offline_and_locked() {
+        assert!(
+            NETNS_PROBE_OFFLINE_BUILD
+                .contains("cargo build --release --offline --locked -p rustynet-netns-probe")
+        );
+        assert!(NETNS_PROBE_OFFLINE_BUILD.contains("install -o root -g root -m 0755"));
+    }
+
+    fn dummy_remote_host() -> RemoteHost {
+        RemoteHost {
+            host: "192.0.2.10".to_string(),
+            port: 22,
+            user: Some("debian".to_string()),
+            identity_file: PathBuf::from("/nonexistent/id"),
+            known_hosts: PathBuf::from("/nonexistent/known_hosts"),
+        }
+    }
+
+    fn ssh_args(cmd: &Command) -> Vec<String> {
+        cmd.get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    /// lenovo-lab-1004: the probe is streamed to the guest on ssh's stdin, but
+    /// the shared ssh command line carried `-n` (stdin from /dev/null), so the
+    /// guest received nothing and the stage failed with `Broken pipe`. The
+    /// streaming command must not carry `-n`; every other remote command still
+    /// does, so none of them can swallow the stage's own stdin.
+    #[test]
+    fn the_probe_ship_command_keeps_stdin_and_every_other_ssh_command_drops_it() {
+        let host = dummy_remote_host();
+        let script = "cat > /x";
+        let streaming = ssh_args(&build_ssh_command_with_stdin(&host, script, true));
+        assert!(!streaming.iter().any(|arg| arg == "-n"), "{streaming:?}");
+        let plain = ssh_args(&build_ssh_command(&host, script));
+        assert_eq!(plain.first().map(String::as_str), Some("-n"), "{plain:?}");
+        // Everything else is identical, so the streaming form loses no
+        // hardening option (batch mode, strict host keys, identity pinning).
+        assert_eq!(streaming, plain[1..].to_vec());
+        for must_have in [
+            "BatchMode=yes",
+            "StrictHostKeyChecking=yes",
+            "IdentitiesOnly=yes",
+        ] {
+            assert!(streaming.iter().any(|arg| arg == must_have), "{must_have}");
+        }
+        assert_eq!(streaming.last().map(String::as_str), Some(script));
+    }
+
+    /// The command the stage really spawns to ship the probe: no `-n` (the
+    /// probe is its stdin), the pinned-hash script as the remote command, and a
+    /// bad pin refused before anything is spawned.
+    #[test]
+    fn the_probe_ship_stage_command_streams_on_stdin_and_runs_the_pinned_script() {
+        let host = dummy_remote_host();
+        let sha = "ab".repeat(32);
+        let cmd = netns_probe_ship_command(&host, &sha).unwrap();
+        let args = ssh_args(&cmd);
+        assert!(!args.iter().any(|arg| arg == "-n"), "{args:?}");
+        assert_eq!(
+            args.last().map(String::as_str),
+            Some(netns_probe_ship_script(&sha).unwrap().as_str())
+        );
+        assert!(netns_probe_ship_command(&host, "not-a-hash").is_err());
+    }
+
+    #[test]
+    fn the_ship_script_checks_the_pin_before_and_after_installing() {
+        let sha = "ab".repeat(32);
+        let script = netns_probe_ship_script(&sha).unwrap();
+        let check = script.find("sha256sum -c").expect("pre-install check");
+        let install = script
+            .find("install -o root -g root -m 0755")
+            .expect("install");
+        let recheck = script.rfind("sha256sum -c").expect("post-install check");
+        assert!(check < install && install < recheck, "{script}");
+        assert!(script.contains(netns::PROBE_BIN));
+        for bad in [
+            "",
+            "AB",
+            &"g".repeat(64),
+            &format!("{}; rm -rf /", "a".repeat(64)),
+        ] {
+            assert!(netns_probe_ship_script(bad).is_err(), "{bad:?}");
+        }
     }
 }

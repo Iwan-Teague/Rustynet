@@ -16,6 +16,7 @@ pub mod atrest;
 pub mod atrest_key;
 pub mod blind_relay;
 pub mod credential_unwrap;
+pub mod durable_rewrite;
 pub mod enrollment;
 pub mod ga;
 pub mod key_rotation;
@@ -29,6 +30,7 @@ pub mod role_presets;
 pub mod role_signing_subflow;
 pub mod roles;
 pub mod scale;
+pub mod state_parent_dir;
 pub mod tandem_dns;
 pub mod tandem_dns_redirect;
 
@@ -1266,26 +1268,19 @@ fn ensure_secure_parent_directory(path: &Path) -> Result<(), TrustStateError> {
         if metadata.file_type().is_symlink() || !metadata.file_type().is_dir() {
             return Err(TrustStateError::PermissionDenied);
         }
-        #[cfg(unix)]
-        {
-            let metadata = fs::metadata(parent).map_err(|_| TrustStateError::PersistFailure)?;
-            let mode = metadata.permissions().mode() & 0o777;
-            if mode & 0o077 != 0 {
-                return Err(TrustStateError::PermissionDenied);
-            }
-            let owner_uid = metadata.uid();
-            let expected_uid = Uid::effective().as_raw();
-            if owner_uid != expected_uid {
-                return Err(TrustStateError::PermissionDenied);
-            }
-        }
-        return Ok(());
     }
-    fs::create_dir_all(parent).map_err(|_| TrustStateError::PersistFailure)?;
-    #[cfg(unix)]
-    fs::set_permissions(parent, fs::Permissions::from_mode(0o700))
-        .map_err(|_| TrustStateError::PersistFailure)?;
-    Ok(())
+    // The one parent-directory rule shared with the membership and daemon
+    // watermark writers (`state_parent_dir`): refuse a parent that group or
+    // other can write, require it to be ours, never chmod an existing one,
+    // create a missing one 0700.
+    state_parent_dir::prepare_state_parent_dir(parent, state_parent_dir::ParentOwner::EffectiveUser)
+        .map_err(|err| {
+            if err.is_refusal() {
+                TrustStateError::PermissionDenied
+            } else {
+                TrustStateError::PersistFailure
+            }
+        })
 }
 
 fn atomic_write_secure(
@@ -5127,6 +5122,93 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(format!("{}.integrity.key", path.display()));
         let _ = std::fs::remove_dir(&test_dir);
+    }
+
+    /// MED-6 (hardening review): the trust-state writer's call of the shared
+    /// parent-directory rule keeps the owner check
+    /// (`ParentOwner::EffectiveUser`). A foreign-owned parent cannot be staged
+    /// without root, so the call site is pinned in the source, comments and
+    /// whitespace aside. MUTANT: flip it to `ParentOwner::Any`.
+    #[test]
+    fn the_trust_state_writer_checks_the_parent_owner() {
+        let source = include_str!("lib.rs");
+        let start = source
+            .find("\nfn ensure_secure_parent_directory(")
+            .expect("ensure_secure_parent_directory must exist");
+        let body = &source[start..];
+        let body = &body[..body.find("\n}\n").expect("end of function")];
+        let compact: String = body
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .flat_map(str::split_whitespace)
+            .collect();
+        assert_eq!(compact.matches("prepare_state_parent_dir(").count(), 1);
+        assert!(
+            compact.contains(
+                "state_parent_dir::prepare_state_parent_dir(parent,state_parent_dir::ParentOwner::EffectiveUser)"
+            ),
+            "{compact}"
+        );
+        assert!(!compact.contains("ParentOwner::Any"), "{compact}");
+    }
+
+    /// MED-6: the trust-state writer judged its parent by `mode & 0o077`
+    /// while the membership and daemon writers judge by `mode & 0o022`, so
+    /// the documented `root:<group> 0750` state directory was accepted by
+    /// one writer and refused by another. One rule now: group/other-writable
+    /// is refused (and left as it is), group-readable is accepted (and left
+    /// as it is), a missing parent is created 0700. MUTANT: restore the
+    /// `0o077` mask in `ensure_secure_parent_directory` and the 0750 case
+    /// fails.
+    #[cfg(unix)]
+    #[test]
+    fn trust_state_persist_applies_the_shared_parent_directory_rule() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode_of = |dir: &std::path::Path| {
+            std::fs::metadata(dir).expect("stat").permissions().mode() & 0o777
+        };
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock should be valid")
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("rustynet-trust-state-parent-rule-{unique}"));
+        std::fs::create_dir_all(&root).expect("root dir");
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+        let state = TrustState {
+            generation: 3,
+            signing_fingerprint: "ed25519:abc123".to_owned(),
+            updated_at_unix: 1_000,
+        };
+
+        for accepted in [0o750, 0o755, 0o700] {
+            let parent = root.join(format!("ok-{accepted:o}"));
+            std::fs::create_dir_all(&parent).expect("mkdir");
+            std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(accepted))
+                .expect("chmod");
+            let path = parent.join("trust.state");
+            persist_trust_state(&path, &state)
+                .unwrap_or_else(|err| panic!("a {accepted:o} parent must be accepted: {err:?}"));
+            assert_eq!(load_trust_state(&path).expect("load"), state);
+            assert_eq!(mode_of(&parent), accepted, "the writer must not chmod it");
+        }
+        for refused in [0o770, 0o777, 0o702, 0o720] {
+            let parent = root.join(format!("open-{refused:o}"));
+            std::fs::create_dir_all(&parent).expect("mkdir");
+            std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(refused))
+                .expect("chmod");
+            let err = persist_trust_state(parent.join("trust.state"), &state)
+                .expect_err("a group/other-writable parent must be refused");
+            assert!(
+                matches!(err, super::TrustStateError::PermissionDenied),
+                "{refused:o}: {err:?}"
+            );
+            assert_eq!(mode_of(&parent), refused, "a refused parent keeps its mode");
+            assert_eq!(std::fs::read_dir(&parent).expect("list").count(), 0);
+        }
+        let fresh = root.join("fresh").join("nested");
+        persist_trust_state(fresh.join("trust.state"), &state).expect("missing parent is created");
+        assert_eq!(mode_of(&fresh), 0o700);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

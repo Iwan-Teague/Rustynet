@@ -17,7 +17,6 @@
 //! `systemctl` argv-only command construction.
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 /// The `rustynet-exit.service` unit body, embedded at compile time from
 /// `scripts/systemd/rustynet-exit.service` so the installer works on an
@@ -205,7 +204,7 @@ fn run_systemctl(args: &[&str], dry_run: bool, steps: &mut Vec<String>) -> Resul
         steps.push(format!("would run: systemctl {}", args.join(" ")));
         return Ok(());
     }
-    let output = Command::new("systemctl")
+    let output = crate::root_exec::command("systemctl")?
         .args(args)
         .output()
         .map_err(|err| format!("systemctl exec failed: {err}"))?;

@@ -58,11 +58,30 @@ impl OrchestrationStage for LiveLanToggleValidationStage {
 /// build or an ssh session.
 type LanToggleSpawner<'a> = &'a dyn Fn(&mut Command) -> std::io::Result<std::process::Output>;
 
+/// How the stage restores fleet-wide signed state once the guest binary ran.
+/// Production passes [`restore_fleet_signed_state`]; the unit tests pass a
+/// double, so WHICH arms restore, in WHAT order relative to the role-snapshot
+/// reconcile, and how a failed restore is reported are pinned by behaviour
+/// instead of by reading this file's text. `pub(crate)` so the extended-soak
+/// stage can take the same restorer shape in its own seam
+/// (`chain_then_restore`) without widening anything beyond the crate.
+pub(crate) type FleetRestorer<'a> =
+    &'a dyn Fn(&mut OrchestrationContext, &str) -> Result<(), String>;
+
 impl LiveLanToggleValidationStage {
     fn execute_with_spawner(
         &self,
         ctx: &mut OrchestrationContext,
         spawn: LanToggleSpawner<'_>,
+    ) -> StageOutcome {
+        self.execute_with_spawner_and_restorer(ctx, spawn, &restore_fleet_signed_state)
+    }
+
+    fn execute_with_spawner_and_restorer(
+        &self,
+        ctx: &mut OrchestrationContext,
+        spawn: LanToggleSpawner<'_>,
+        restore: FleetRestorer<'_>,
     ) -> StageOutcome {
         if let Some(skip) = crate::vm_lab::orchestrator::stage::exit_only_topology_skip(
             ctx,
@@ -182,22 +201,31 @@ impl LiveLanToggleValidationStage {
         // the actual reason unrecoverable from the run's own evidence.
         match spawn(&mut cmd) {
             Ok(output) if output.status.success() => {
-                if let Err(e) = verify_report_artifact(&ctx.report_dir) {
-                    return StageOutcome::Failed(e);
-                }
-                // Review finding 4 (blind-exit candidate, 2026-10-03): the
-                // binary's own exit code is not the postcondition. The
-                // scenario's cleanup restores interfaces and DNS but NOT the
-                // promoted node's role, so a node left permanently
-                // fail-closed (katana-u37) used to pass here and poison
-                // every later stage. Verify the whole mesh is healthy
-                // before declaring Passed.
-                if let Err(e) =
+                // From here on the binary RAN to completion, so it has
+                // installed its narrowed signed bundles: a missing report or
+                // a failed postcondition goes through ONE call site of
+                // `fail_after_binary_ran`, which restores the fleet (or says
+                // why it could not) instead of leaving the narrowed state
+                // behind an unrelated-looking failure.
+                let verified = verify_report_artifact(&ctx.report_dir).and_then(|()| {
+                    // Review finding 4 (blind-exit candidate, 2026-10-03): the
+                    // binary's own exit code is not the postcondition. The
+                    // scenario's cleanup restores interfaces and DNS but NOT the
+                    // promoted node's role, so a node left permanently
+                    // fail-closed (katana-u37) used to pass here and poison
+                    // every later stage. Verify the whole mesh is healthy
+                    // before declaring Passed.
                     verify_mesh_postcondition(ctx, &blind_exit_params.alias, self.name())
-                {
-                    return StageOutcome::Failed(format!(
-                        "postcondition violated after LAN toggle: {e}"
-                    ));
+                        .map_err(|e| format!("postcondition violated after LAN toggle: {e}"))
+                });
+                if let Err(e) = verified {
+                    return fail_after_binary_ran(
+                        ctx,
+                        &blind_exit_params.alias,
+                        self.name(),
+                        restore,
+                        e,
+                    );
                 }
                 // xnet-186: the postcondition PROVED the daemon holds the
                 // promoted blind_exit role; reconcile the orchestrator's
@@ -239,24 +267,478 @@ impl LiveLanToggleValidationStage {
                     }
                     Err(e) => return StageOutcome::Failed(e),
                 }
+                // AUX-RESTORE (2026-11-18): even a SUCCESSFUL toggle leaves
+                // fleet-wide signed state narrowed. Its scenario issues signed
+                // assignment bundles (ASSIGNMENTS_SPEC, 24h TTL) and its
+                // cleanup restores only node-local refresh env + timers —
+                // never the assignment/traversal/dns-zone bundles. Restore the
+                // fleet before declaring Passed: a pass that leaves exit and
+                // client narrowed for every later fleet-wide consumer (the
+                // chaos zone refresh, the soak's refreshes) is the defect.
+                if let Err(e) = restore(ctx, self.name()) {
+                    return StageOutcome::Failed(format!(
+                        "postcondition passed but the fleet-wide signed-state restore \
+                         failed: {e}"
+                    ));
+                }
                 StageOutcome::Passed
             }
-            Ok(output) => StageOutcome::Failed(
-                // QH-09: name the binary's own complete log (--log-path above)
-                // so the clip disclosure cannot read as evidence loss when the
-                // unclipped output sits beside it.
-                crate::vm_lab::orchestrator::stage::format_stage_binary_failure_with_log(
-                    "live_linux_lan_toggle_test",
-                    output.status,
-                    &output.stdout,
-                    &output.stderr,
-                    Some(&log_path),
-                ),
-            ),
+            Ok(output) => {
+                let toggle_error =
+                    crate::vm_lab::orchestrator::stage::format_stage_binary_failure_with_log(
+                        "live_linux_lan_toggle_test",
+                        output.status,
+                        &output.stdout,
+                        &output.stderr,
+                        Some(&log_path),
+                    );
+                // AUX-RESTORE: the binary RAN, so it may already have issued
+                // its narrowed signed assignment bundles and/or promoted the
+                // candidate before dying. Probe the candidate's live daemon
+                // role (the promoted snapshot must reflect what the daemon
+                // actually holds before anything is minted against it), then
+                // restore the fleet. The toggle failure still fails the stage;
+                // a failed restore is composed into the same failure, never
+                // swallowed.
+                fail_after_binary_ran(
+                    ctx,
+                    &blind_exit_params.alias,
+                    self.name(),
+                    restore,
+                    toggle_error,
+                )
+            }
             Err(e) => {
                 StageOutcome::Failed(format!("failed to run live_linux_lan_toggle_test: {e}"))
             }
         }
+    }
+}
+
+/// AUX-RESTORE: the one exit for every `Failed` the stage returns AFTER the
+/// guest binary ran, except a failed role-snapshot reconcile (there the
+/// snapshot cannot legally hold the promotion, so no mint is safe): a non-zero
+/// exit, a missing report, a failed postcondition. The binary has by then
+/// installed its narrowed signed bundles, so: probe the candidate's live
+/// role, restore the fleet when that role is safe to mint against, and
+/// compose a refused or failed restore into the SAME failure so the narrowed
+/// state is never left behind an unrelated-looking message.
+fn fail_after_binary_ran(
+    ctx: &mut OrchestrationContext,
+    candidate_alias: &str,
+    stage_name: &str,
+    restore: FleetRestorer<'_>,
+    primary_error: String,
+) -> StageOutcome {
+    let restored = match probe_and_reconcile_candidate_role(ctx, candidate_alias, stage_name) {
+        Ok(()) => restore(ctx, stage_name),
+        Err(e) => Err(e),
+    };
+    match restored {
+        Ok(()) => StageOutcome::Failed(primary_error),
+        Err(restore_error) => StageOutcome::Failed(format!("{primary_error}; {restore_error}")),
+    }
+}
+
+/// AUX-RESTORE (2026-11-18): restore fleet-wide signed state after the
+/// LAN-toggle scenario ran. The scenario issues fleet-wide SIGNED assignment
+/// bundles (24h TTL) and its cleanup restores only node-local refresh env +
+/// timers — never the signed bundles. On the narrowed shapes every later
+/// fleet-wide consumer saw the narrowed state: `refresh_signed_bundles`
+/// self-heals it only on relay-forwarding-elected runs, and
+/// `chaos_network_impairment`'s zone-only refresh then fail-closed every
+/// daemon whose signed assignment state no longer contained the zone's
+/// records (`DnsZoneBootstrapError::AssignmentMismatch`).
+///
+/// Two steps, in this order:
+/// 1. The full-fleet assignment+traversal PAIR, via the refresh stage's
+///    own one-snapshot swap (`refresh_assignment_traversal_pair`): both
+///    bundles are minted from ONE `ctx.assignments` snapshot (the exact
+///    proven mint path, so a promoted aux/extra node is minted blind_exit
+///    capabilities after the reconcile) and the pair is a superset of any
+///    narrowing — pair-first can never transit a failing intermediate,
+///    zone-first would.
+/// 2. A fresh signed dns-zone generation, through the exact pre-stage seam
+///    the chaos stage uses (`distribute_bundle_kind_before_stage`), minted
+///    AFTER the pair so the daemon's zone-vs-assignment cross-check sees
+///    the restored fleet.
+///
+/// Fail-closed: any step failure is `Err` naming the step; the caller never
+/// swallows it into a pass.
+pub(crate) fn restore_fleet_signed_state(
+    ctx: &mut OrchestrationContext,
+    stage_name: &str,
+) -> Result<(), String> {
+    use crate::vm_lab::orchestrator::error::BundleKind;
+    use crate::vm_lab::orchestrator::stage::distribute_assignments::{
+        DNS_ZONE_BUNDLE_FILE_EXT, DNS_ZONE_BUNDLE_FILE_PREFIX, distribute_bundle_kind_before_stage,
+    };
+    use crate::vm_lab::orchestrator::stage::refresh_signed_bundles::refresh_assignment_traversal_pair;
+    let shutdown_flag = std::sync::atomic::AtomicBool::new(false);
+    restore_signed_state_steps(
+        ctx,
+        &|ctx| refresh_assignment_traversal_pair(ctx, 1, &shutdown_flag),
+        &|ctx| {
+            distribute_bundle_kind_before_stage(
+                ctx,
+                BundleKind::DnsZone,
+                DNS_ZONE_BUNDLE_FILE_PREFIX,
+                DNS_ZONE_BUNDLE_FILE_EXT,
+                stage_name,
+            )
+        },
+    )
+}
+
+/// One step of the signed-state restore (the pair swap, the dns-zone
+/// distribution). A seam so the unit tests pin the ORDER of the two steps and
+/// how each outcome is reported by behaviour, not by reading this file's text.
+type RestoreStep<'a> = &'a dyn Fn(&mut OrchestrationContext) -> StageOutcome;
+
+/// The pair first, the zone second, fail-closed on anything but `Passed`:
+/// a failed or unexpected pair never reaches the zone, and a zone that did
+/// not pass fails the restore naming the zone step.
+fn restore_signed_state_steps(
+    ctx: &mut OrchestrationContext,
+    pair: RestoreStep<'_>,
+    zone: RestoreStep<'_>,
+) -> Result<(), String> {
+    match pair(ctx) {
+        StageOutcome::Passed => {}
+        StageOutcome::Failed(pair_error) => {
+            return Err(format!(
+                "signed-state restore (assignment+traversal pair): {pair_error}"
+            ));
+        }
+        other => {
+            return Err(format!(
+                "signed-state restore (assignment+traversal pair): unexpected outcome {other:?}"
+            ));
+        }
+    }
+    match zone(ctx) {
+        StageOutcome::Passed => Ok(()),
+        StageOutcome::Failed(zone_error) => {
+            Err(format!("signed-state restore (dns-zone): {zone_error}"))
+        }
+        other => Err(format!(
+            "signed-state restore (dns-zone): unexpected outcome {other:?}"
+        )),
+    }
+}
+
+/// AUX-RESTORE, post-soak half (katana-xnet-1575): the mint decision for ONE
+/// restore candidate. The LAN-toggle VALIDATION stage reconciles the role
+/// snapshot of its candidate to `BlindExit` (xnet-186), but the extended
+/// soak then uses that same node as its SECOND CLIENT (four-guest shape) and
+/// its last operation (the nested two-hop run inside reboot_recovery)
+/// enforces the daemon role `client` on it. At the soak's end the snapshot
+/// can therefore disagree with the live daemon, and minting blindly from the
+/// snapshot would hand a `client`-role daemon a blind_exit capability set it
+/// refuses ("assignment target intent lacks required local capability
+/// client"). The decision is PURE and fail closed: only the combinations in
+/// the table below mint; every other combination is an `Err` naming both the
+/// snapshot role and the live daemon role.
+///   snapshot BlindExit + live "blind_exit": Keep (the xnet-186 shape).
+///   snapshot BlindExit + live "client": mint the RECORDED ORIGINAL role
+///     (role_rewrites), but only when it parses to Aux or Extra and that
+///     role's Linux daemon mapping is `client` (it is, role.rs); the node
+///     really is the soak's second client. No recorded original, or any
+///     other original: Err.
+///   snapshot Aux/Extra + live "client": Keep (the five-guest shape).
+///   snapshot Aux/Extra + live "blind_exit": Override(BlindExit) — promoted
+///     live but never reconciled into the snapshot.
+///   any other snapshot or live role (including "admin", "" and unknown
+///     strings): Err.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum MintRole {
+    /// The snapshot role already matches the live daemon role: mint from the
+    /// snapshot untouched.
+    Keep,
+    /// Mint this role for the restore call ONLY; the snapshot role is
+    /// reverted right after, because later stages must keep seeing exactly
+    /// what they saw before the soak.
+    Override(NodeRole),
+}
+
+fn restore_mint_role(
+    snapshot: &NodeRole,
+    live_daemon_role: &str,
+    original_role: Option<&str>,
+) -> Result<MintRole, String> {
+    let snapshot_role = snapshot.as_str();
+    match (snapshot, live_daemon_role) {
+        (NodeRole::BlindExit, PROMOTED_BLIND_EXIT_ROLE) => Ok(MintRole::Keep),
+        (NodeRole::BlindExit, "client") => {
+            // The recorded ORIGINAL role is the only honest answer to "what
+            // is this node": the LAN-toggle stage wrote it when it reconciled
+            // the snapshot to BlindExit. Minting the snapshot role itself
+            // would repeat the HIGH-1 refusal; minting anything but a client
+            // daemon-role original would be a guess.
+            let original = original_role.ok_or_else(|| {
+                format!(
+                    "signed-state restore: node reports live daemon role `client` while the \
+                 role snapshot says {snapshot_role} and no original role is recorded \
+                 for it; refusing to mint against that disagreement"
+                )
+            })?;
+            let parsed = NodeRole::parse(original).map_err(|parse_error| {
+                format!(
+                    "signed-state restore: node reports live daemon role `client` while the \
+                 role snapshot says {snapshot_role} and its recorded original role \
+                 '{original}' does not parse ({parse_error}); refusing to mint"
+                )
+            })?;
+            let daemon_role = parsed.daemon_node_role_for_platform(&VmGuestPlatform::Linux);
+            match parsed {
+                NodeRole::Aux | NodeRole::Extra if daemon_role == Ok("client") => {
+                    Ok(MintRole::Override(parsed))
+                }
+                other => Err(format!(
+                    "signed-state restore: node reports live daemon role `client` while \
+                     the role snapshot says {snapshot_role}, but its recorded original \
+                     role '{}' is not an aux/extra node (Linux daemon role {}); \
+                     refusing to mint against that disagreement",
+                    other.as_str(),
+                    daemon_role.unwrap_or("<unmapped>"),
+                )),
+            }
+        }
+        (NodeRole::Aux | NodeRole::Extra, "client") => Ok(MintRole::Keep),
+        (NodeRole::Aux | NodeRole::Extra, PROMOTED_BLIND_EXIT_ROLE) => {
+            // The F1 shape: promoted live but never reconciled into the
+            // snapshot. Mint the PROVED live role.
+            Ok(MintRole::Override(NodeRole::BlindExit))
+        }
+        _ => Err(format!(
+            "signed-state restore: the role snapshot says {snapshot_role} but the live \
+             daemon role is {live_daemon_role}; refusing to mint against that \
+             disagreement"
+        )),
+    }
+}
+
+/// AUX-RESTORE, post-soak half: the production probe of ONE candidate's live
+/// daemon role — the same collect + field-parse the LAN-toggle stage's
+/// probe_and_reconcile_candidate_role does, with the same refusal style. A
+/// failed collection or a missing `node_role` field is an `Err`, never a
+/// guess.
+fn probe_live_daemon_role(ctx: &OrchestrationContext, alias: &str) -> Result<String, String> {
+    let collected = match ctx.adapters.get(alias) {
+        Some(adapter) => adapter.collect_daemon_status().map_err(|e| e.to_string()),
+        None => Err("no adapter for node".to_owned()),
+    };
+    let status_line = collected.map_err(|e| {
+        format!(
+            "signed-state restore: the daemon status of {alias} could not be collected \
+             ({e}); refusing to restore signed state against an unknown live role"
+        )
+    })?;
+    parse_status_field(&status_line, "node_role").ok_or_else(|| {
+        format!(
+            "signed-state restore: the daemon status of {alias} carries no node_role \
+             field; refusing to restore signed state against an unknown live role"
+        )
+    })
+}
+
+/// AUX-RESTORE, post-soak half: restore fleet-wide signed state with the
+/// role snapshot made HONEST about the soak's second client. Probe every
+/// blind-exit candidate that is actually reachable through the recorded role
+/// rewrites, decide the mint with [`restore_mint_role`], and only when EVERY
+/// decision is legal, apply the overrides TEMPORARILY around the restore
+/// call.
+///
+/// Fail-closed ordering: ALL probing and deciding happens BEFORE any change
+/// to `ctx`; any Err returns immediately with the restore NOT called and the
+/// snapshot untouched. The overrides are applied and then ALWAYS reverted —
+/// no `?` and no early return between applying and reverting — so on both
+/// the Ok and the Err path of the restore the snapshot ends exactly as it
+/// began: later stages (chaos_*, negative controls) must keep seeing exactly
+/// the pre-soak snapshot (they passed on it in run 1575); only the restore
+/// mints need the live-true role.
+///
+/// Non-Linux candidates are NOT probed, mirroring the LAN-toggle stage's
+/// find_blind_exit (a macOS/Windows daemon role probe has no live precedent
+/// here; the soak's probe set is the Linux lab).
+///
+/// One best-effort evidence line per override is appended to the calling
+/// stage's log. Safe by construction: the run-matrix validator's strict
+/// evidence parser (parse_role_snapshot_reconciled_line) reads ONLY the
+/// live_lan_toggle_validation stage log, never any other stage's log, so an
+/// unknown prefix in the calling stage's log has no strict reader.
+fn restore_with_live_roles(
+    ctx: &mut OrchestrationContext,
+    stage_name: &str,
+    probe: &dyn Fn(&OrchestrationContext, &str) -> Result<String, String>,
+    restore: FleetRestorer<'_>,
+) -> Result<(), String> {
+    // (1) Candidates: the same labels the LAN-toggle stage promotes, resolved
+    // through the recorded role rewrites, de-duplicated, Linux only.
+    let mut candidates: Vec<String> = Vec::new();
+    for label in BLIND_EXIT_CANDIDATE_LABELS {
+        if let Ok(alias) = ctx.resolve_role_alias(label)
+            && !candidates.contains(&alias)
+            && ctx
+                .adapters
+                .get(&alias)
+                .is_some_and(|adapter| adapter.platform() == VmGuestPlatform::Linux)
+        {
+            candidates.push(alias);
+        }
+    }
+    // (2) Probe + decide EVERYTHING before any mutation of ctx. (alias,
+    // snapshot role, live daemon role, decision).
+    let mut decisions: Vec<(String, String, String, MintRole)> = Vec::new();
+    for alias in &candidates {
+        let live_role = probe(ctx, alias)
+            .map_err(|probe_error| format!("signed-state restore: {probe_error}"))?;
+        let snapshot_role = ctx
+            .assignments
+            .iter()
+            .find(|a| &a.alias == alias)
+            .map(|a| a.role.clone())
+            .ok_or_else(|| {
+                format!(
+                    "signed-state restore: node {alias} is absent from the role snapshot; \
+                     refusing to restore signed state against an unknown live role"
+                )
+            })?;
+        let original_role = ctx.role_rewrites.get(alias).map(|s| s.as_str());
+        let decision = restore_mint_role(&snapshot_role, &live_role, original_role)?;
+        decisions.push((
+            alias.clone(),
+            snapshot_role.as_str().to_owned(),
+            live_role,
+            decision,
+        ));
+    }
+    // (3) Apply the overrides TEMPORARILY, restore, ALWAYS revert. The
+    // remembered previous role (not the decision) is what comes back, so the
+    // snapshot ends exactly as it began on both restore outcomes.
+    let mut previous_roles: Vec<(String, NodeRole)> = Vec::new();
+    for (alias, _, _, decision) in &decisions {
+        if let MintRole::Override(mint_as) = decision
+            && let Some(assignment) = ctx.assignments.iter_mut().find(|a| &a.alias == alias)
+        {
+            previous_roles.push((alias.clone(), assignment.role.clone()));
+            assignment.role = mint_as.clone();
+        }
+    }
+    let restore_result = restore(ctx, stage_name);
+    for (alias, previous) in previous_roles {
+        if let Some(assignment) = ctx.assignments.iter_mut().find(|a| a.alias == alias) {
+            assignment.role = previous;
+        }
+    }
+    // Best-effort evidence: one line per override, write errors ignored (the
+    // restore decision itself is already made and returned below).
+    for (alias, snapshot_role, live_role, decision) in &decisions {
+        if let MintRole::Override(mint_as) = decision {
+            let _ = append_stage_evidence_line(
+                &ctx.report_dir,
+                stage_name,
+                &format!(
+                    "restore_live_role_override alias={alias} snapshot={snapshot_role} \
+                     live={live_role} mint_as={}",
+                    mint_as.as_str()
+                ),
+            );
+        }
+    }
+    restore_result
+}
+
+/// AUX-RESTORE, post-soak half: the production wrapper the extended soak
+/// calls — probe the LIVE daemon role of every reachable blind-exit
+/// candidate, decide the mint from the live truth (never blindly from the
+/// snapshot), then restore with the overrides applied only around the call.
+pub(crate) fn restore_fleet_signed_state_from_live_roles(
+    ctx: &mut OrchestrationContext,
+    stage_name: &str,
+) -> Result<(), String> {
+    restore_with_live_roles(
+        ctx,
+        stage_name,
+        &probe_live_daemon_role,
+        &restore_fleet_signed_state,
+    )
+}
+
+/// AUX-RESTORE, failed-toggle half: ONE daemon-status probe of the toggle's
+/// blind-exit candidate. The binary ran and may have promoted the candidate
+/// before dying (the xnet-186 shape): restoring fleet-wide signed state
+/// against an un-reconciled snapshot would mint aux capabilities for a
+/// daemon that holds blind_exit and brick it again. On a probe that PROVES
+/// the live `blind_exit` role, reconcile the snapshot (and record the
+/// original-role rewrite, exactly like the success arm); on a live role equal
+/// to the one the snapshot already implies (the binary died before the
+/// promotion), the unreconciled snapshot is already right and nothing is
+/// reconciled; on a probe failure or any other live role, refuse — the
+/// caller reports the restore as failed rather than minting against an
+/// unknown role.
+fn probe_and_reconcile_candidate_role(
+    ctx: &mut OrchestrationContext,
+    alias: &str,
+    stage_name: &str,
+) -> Result<(), String> {
+    let collected = match ctx.adapters.get(alias) {
+        Some(adapter) => adapter.collect_daemon_status().map_err(|e| e.to_string()),
+        None => Err("no adapter for node".to_owned()),
+    };
+    let status_line = collected.map_err(|e| {
+        format!(
+            "signed-state restore: the daemon status of the promoted candidate {alias} \
+             could not be collected ({e}); refusing to restore signed state against \
+             an unknown live role"
+        )
+    })?;
+    // The daemon role the snapshot ALREADY implies for the candidate
+    // (aux/extra -> "client"). A binary that died BEFORE it promoted the
+    // candidate leaves the daemon exactly there, and a mint from the
+    // unreconciled snapshot is then exactly what that daemon expects:
+    // refusing it would leave the narrowed pair installed by the binary's
+    // early steps (exit and client already hold it).
+    let snapshot_daemon_role = ctx
+        .assignments
+        .iter()
+        .find(|a| a.alias == alias)
+        .and_then(|a| {
+            a.role
+                .daemon_node_role_for_platform(&VmGuestPlatform::Linux)
+                .ok()
+        });
+    match parse_status_field(&status_line, "node_role").as_deref() {
+        Some(PROMOTED_BLIND_EXIT_ROLE) => {
+            match reconcile_promoted_role_snapshot(&mut ctx.assignments, alias) {
+                Ok(previous_role) => {
+                    if previous_role != PROMOTED_BLIND_EXIT_ROLE {
+                        ctx.record_role_rewrite(alias, &previous_role);
+                    }
+                    // Same line shape as the success arm: the run-matrix
+                    // validator's strict parser rejects any extra key.
+                    let _ = append_stage_evidence_line(
+                        &ctx.report_dir,
+                        stage_name,
+                        &format!(
+                            "{ROLE_SNAPSHOT_RECONCILED_LINE_PREFIX} alias={alias} \
+                             from={previous_role} to={PROMOTED_BLIND_EXIT_ROLE}"
+                        ),
+                    );
+                    Ok(())
+                }
+                Err(e) => Err(format!("signed-state restore: {e}")),
+            }
+        }
+        Some(live) if Some(live) == snapshot_daemon_role => Ok(()),
+        other => Err(format!(
+            "signed-state restore: the promoted candidate {alias} reports \
+             node_role={}; expected {PROMOTED_BLIND_EXIT_ROLE} (promoted) or {} \
+             (not yet promoted); refusing to mint a fleet-wide restore against \
+             that live role",
+            other.unwrap_or("<missing>"),
+            snapshot_daemon_role.unwrap_or("<unmapped>")
+        )),
     }
 }
 
@@ -1332,17 +1814,17 @@ mod tests {
         }
     }
 
-    /// exit + client + aux over offline SSH connections (the struct is built
-    /// directly, so nothing is dialled and no file is read) with VALID
-    /// management CIDRs, so a stage that gets past its guards reaches the
-    /// spawner. `execute_with_spawner` is the only way the stage can start
-    /// cargo, which is what lets these tests run the real stage logic.
+    /// exit + client + aux over OFFLINE test doubles (`RestoreStatusAdapter`:
+    /// nothing is dialled, no file is read) with VALID management CIDRs, so a
+    /// stage that gets past its guards reaches the spawner.
+    /// `execute_with_spawner` is the only way the stage can start cargo, which
+    /// is what lets these tests run the real stage logic. A failed toggle
+    /// probes the candidate's daemon status once: the double answers an ssh
+    /// error at once instead of dialling a TEST-NET address.
     fn lan_toggle_ctx(
         substrate_record: Option<SubstrateRecord>,
         report_dir: PathBuf,
     ) -> OrchestrationContext {
-        use crate::vm_lab::orchestrator::adapter::linux::LinuxNodeAdapter;
-        use crate::vm_lab::orchestrator::connection::NodeConnection;
         let assignments = vec![
             snap_assignment("exit-1", NodeRole::Exit),
             snap_assignment("client-1", NodeRole::Client),
@@ -1357,17 +1839,12 @@ mod tests {
         ] {
             ctx.adapters.insert(
                 alias.to_owned(),
-                Box::new(LinuxNodeAdapter::new(
+                Box::new(RestoreStatusAdapter {
                     alias,
-                    NodeConnection::Ssh {
-                        host: host.to_owned(),
-                        port: 22,
-                        user: Some("debian".to_owned()),
-                        identity_file: PathBuf::from("/nonexistent/lan_toggle_guard_id"),
-                        known_hosts: PathBuf::from("/nonexistent/lan_toggle_guard_known_hosts"),
-                        ssh_password: None,
-                    },
-                )),
+                    host,
+                    status: Err("ssh: offline test double, nothing is dialled".to_owned()),
+                    calls: std::sync::Arc::default(),
+                }),
             );
         }
         ctx.substrate_record = substrate_record;
@@ -1826,5 +2303,1346 @@ mod tests {
             }
         }
         assert_eq!(cascaded, 11);
+    }
+
+    // ── AUX-RESTORE (2026-11-18): fleet-wide signed-state restore ──
+
+    use crate::vm_lab::orchestrator::adapter::node_adapter::{NodeAdapter, SshConnectionParams};
+    use crate::vm_lab::orchestrator::error::{
+        AdapterError, GossipIdentity, InstallReport, MembershipOwnerKey, MembershipSnapshot,
+        NodeId, TrafficTestResult, TunnelsList, ValidatorReport, WireguardPublicKey,
+    };
+
+    /// Daemon-status-only adapter. The restore path reads ONE
+    /// `collect_daemon_status` per probe and then fails fast on the missing
+    /// inventory path (the pair swap's first invariant) BEFORE any transport
+    /// is touched, so nothing else here needs a body — the PairEnvAdapter
+    /// precedent in refresh_signed_bundles.
+    #[derive(Debug)]
+    struct RestoreStatusAdapter {
+        alias: &'static str,
+        host: &'static str,
+        status: Result<String, String>,
+        /// Counts every `collect_daemon_status` (the only guest-touching
+        /// call these doubles implement; every other call panics).
+        calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl NodeAdapter for RestoreStatusAdapter {
+        fn platform(&self) -> VmGuestPlatform {
+            VmGuestPlatform::Linux
+        }
+        fn alias(&self) -> &str {
+            self.alias
+        }
+        fn ssh_connection_params(&self) -> Option<SshConnectionParams> {
+            Some(SshConnectionParams::new(
+                self.host.to_owned(),
+                22,
+                Some("debian".to_owned()),
+                PathBuf::from("/nonexistent/restore_identity"),
+                PathBuf::from("/nonexistent/restore_known_hosts"),
+            ))
+        }
+        fn collect_daemon_status(&self) -> Result<String, AdapterError> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.status
+                .clone()
+                .map_err(|message| AdapterError::Ssh { message })
+        }
+        fn collect_artifacts(&self, _dst: &std::path::Path) -> Result<(), AdapterError> {
+            unimplemented!("not reached by the restore tests")
+        }
+        fn start_daemon(&self) -> Result<(), AdapterError> {
+            unimplemented!("not reached by the restore tests")
+        }
+        fn stop_daemon(&self) -> Result<(), AdapterError> {
+            unimplemented!("not reached by the restore tests")
+        }
+        fn restart_daemon(&self) -> Result<(), AdapterError> {
+            unimplemented!("not reached by the restore tests")
+        }
+        fn uninstall_daemon(&self) -> Result<(), AdapterError> {
+            unimplemented!("not reached by the restore tests")
+        }
+        fn issue_membership_owner_key(&self) -> Result<MembershipOwnerKey, AdapterError> {
+            unimplemented!("not reached by the restore tests")
+        }
+        fn collect_wireguard_public_key(&self) -> Result<WireguardPublicKey, AdapterError> {
+            unimplemented!("not reached by the restore tests")
+        }
+        fn collect_gossip_identity(&self) -> Result<GossipIdentity, AdapterError> {
+            unimplemented!("not reached by the restore tests")
+        }
+        fn collect_node_id(&self) -> Result<NodeId, AdapterError> {
+            unimplemented!("not reached by the restore tests")
+        }
+        fn run_validator(
+            &self,
+            _op: crate::vm_lab::DaemonProbeOp,
+            _extra_args: &[String],
+        ) -> Result<ValidatorReport, AdapterError> {
+            unimplemented!("not reached by the restore tests")
+        }
+        fn ping_mesh_peer(&self, _peer_mesh_ip: &str) -> Result<TrafficTestResult, AdapterError> {
+            unimplemented!("not reached by the restore tests")
+        }
+        fn probe_denied_peer(&self, _denied_ip: &str) -> Result<TrafficTestResult, AdapterError> {
+            unimplemented!("not reached by the restore tests")
+        }
+        fn collect_active_tunnels(&self) -> Result<TunnelsList, AdapterError> {
+            unimplemented!("not reached by the restore tests")
+        }
+        fn cleanup_runtime_state(&self) -> Result<(), AdapterError> {
+            unimplemented!("not reached by the restore tests")
+        }
+        fn check_ssh_reachable(&self) -> Result<(), AdapterError> {
+            unimplemented!("not reached by the restore tests")
+        }
+        fn endpoint(&self) -> String {
+            unimplemented!("not reached by the restore tests")
+        }
+        fn collect_mesh_ip(&self) -> Result<String, AdapterError> {
+            unimplemented!("not reached by the restore tests")
+        }
+        fn install_daemon(
+            &self,
+            _source: &crate::vm_lab::orchestrator::source_archive::SourceArchive,
+            _ctx: &OrchestrationContext,
+        ) -> Result<InstallReport, AdapterError> {
+            unimplemented!("not reached by the restore tests")
+        }
+        fn init_membership_snapshot(
+            &self,
+            _owner_key: &MembershipOwnerKey,
+            _peers: &[crate::vm_lab::orchestrator::error::NodeMembershipPeer],
+        ) -> Result<MembershipSnapshot, AdapterError> {
+            unimplemented!("not reached by the restore tests")
+        }
+        fn distribute_signed_bundle(
+            &self,
+            _kind: crate::vm_lab::orchestrator::error::BundleKind,
+            _bundle_path: &std::path::Path,
+        ) -> Result<(), AdapterError> {
+            unimplemented!("not reached by the restore tests")
+        }
+        fn distribute_verifier_key(
+            &self,
+            _kind: crate::vm_lab::orchestrator::error::BundleKind,
+            _pub_key_path: &std::path::Path,
+        ) -> Result<(), AdapterError> {
+            unimplemented!("not reached by the restore tests")
+        }
+        fn issue_bundles_to_dir(
+            &self,
+            _kind: crate::vm_lab::orchestrator::error::BundleKind,
+            _env_content: &str,
+            _local_out_dir: &std::path::Path,
+        ) -> Result<(), AdapterError> {
+            unimplemented!("not reached by the restore tests")
+        }
+    }
+
+    /// exit + client + aux with daemon-status-only adapters: exit and client
+    /// answer healthy, the candidate answers `aux_status`. No node_ids, no
+    /// pubkeys, no inventory path — the restore's pair swap fails fast on
+    /// its first invariant with NO transport touched, which is exactly the
+    /// boundary these tests need (fast, deterministic, offline).
+    fn restore_ctx(
+        report_dir: &std::path::Path,
+        aux_status: Result<String, String>,
+    ) -> OrchestrationContext {
+        let assignments = vec![
+            snap_assignment("exit-1", NodeRole::Exit),
+            snap_assignment("client-1", NodeRole::Client),
+            snap_assignment("aux-1", NodeRole::Aux),
+        ];
+        let mut ctx =
+            OrchestrationContext::new(assignments, report_dir.to_path_buf(), "net".to_owned());
+        ctx.ssh_allow_cidrs = "192.0.2.0/24".to_owned();
+        for (alias, host, status) in [
+            ("exit-1", "192.0.2.10", Ok(healthy_status("exit"))),
+            ("client-1", "192.0.2.11", Ok(healthy_status("client"))),
+            ("aux-1", "192.0.2.12", aux_status),
+        ] {
+            ctx.adapters.insert(
+                alias.to_owned(),
+                Box::new(RestoreStatusAdapter {
+                    alias,
+                    host,
+                    status,
+                    calls: std::sync::Arc::default(),
+                }),
+            );
+        }
+        ctx
+    }
+
+    fn restore_test_ctx(report_dir: &std::path::Path) -> OrchestrationContext {
+        restore_ctx(report_dir, Ok(healthy_status("blind_exit")))
+    }
+
+    /// Restorer double for the behaviour pins below. It counts its calls and
+    /// records, AT CALL TIME, the candidate's role in the orchestrator's
+    /// snapshot, so the ORDER (reconcile before restore) is pinned by what the
+    /// restore actually sees, not by reading this file's text.
+    struct RestoreProbe {
+        calls: Cell<usize>,
+        candidate_role_at_call: Cell<Option<NodeRole>>,
+        outcome: Result<(), String>,
+    }
+
+    impl RestoreProbe {
+        fn new(outcome: Result<(), String>) -> Self {
+            Self {
+                calls: Cell::new(0),
+                candidate_role_at_call: Cell::new(None),
+                outcome,
+            }
+        }
+
+        fn restorer(&self) -> impl Fn(&mut OrchestrationContext, &str) -> Result<(), String> + '_ {
+            move |ctx: &mut OrchestrationContext, _stage: &str| {
+                self.calls.set(self.calls.get() + 1);
+                self.candidate_role_at_call.set(
+                    ctx.assignments
+                        .iter()
+                        .find(|a| a.alias == "aux-1")
+                        .map(|a| a.role.clone()),
+                );
+                self.outcome.clone()
+            }
+        }
+    }
+
+    fn candidate_role(ctx: &OrchestrationContext) -> NodeRole {
+        ctx.assignments
+            .iter()
+            .find(|a| a.alias == "aux-1")
+            .expect("the candidate exists")
+            .role
+            .clone()
+    }
+
+    /// Step double for `restore_signed_state_steps`: records its name in the
+    /// shared log AT CALL TIME and answers a canned outcome.
+    fn restore_step<'a>(
+        name: &'static str,
+        log: &'a std::cell::RefCell<Vec<&'static str>>,
+        outcome: StageOutcome,
+    ) -> impl Fn(&mut OrchestrationContext) -> StageOutcome + 'a {
+        move |_ctx: &mut OrchestrationContext| {
+            log.borrow_mut().push(name);
+            outcome.clone()
+        }
+    }
+
+    fn bare_ctx() -> OrchestrationContext {
+        OrchestrationContext::new(
+            Vec::new(),
+            PathBuf::from("/nonexistent/restore_steps"),
+            "net".to_owned(),
+        )
+    }
+
+    /// The restore swaps the assignment+traversal PAIR first and the dns zone
+    /// second (the pair is a superset of any narrowing; a full zone against a
+    /// still-narrowed assignment is what the daemon rejects) and passes only
+    /// when both steps pass.
+    #[test]
+    fn the_restore_runs_the_pair_then_the_zone_and_passes_when_both_pass() {
+        let log = std::cell::RefCell::new(Vec::new());
+        let mut ctx = bare_ctx();
+        let result = restore_signed_state_steps(
+            &mut ctx,
+            &restore_step("pair", &log, StageOutcome::Passed),
+            &restore_step("zone", &log, StageOutcome::Passed),
+        );
+        assert_eq!(result, Ok(()));
+        assert_eq!(*log.borrow(), vec!["pair", "zone"]);
+    }
+
+    /// A failed pair never reaches the zone and names the pair step.
+    #[test]
+    fn a_failed_pair_never_reaches_the_zone_and_names_the_pair() {
+        let log = std::cell::RefCell::new(Vec::new());
+        let mut ctx = bare_ctx();
+        let result = restore_signed_state_steps(
+            &mut ctx,
+            &restore_step(
+                "pair",
+                &log,
+                StageOutcome::Failed("aux-1: health timeout".to_owned()),
+            ),
+            &restore_step("zone", &log, StageOutcome::Passed),
+        );
+        let err = result.expect_err("a failed pair must fail the restore");
+        assert!(
+            err.contains("signed-state restore (assignment+traversal pair): aux-1: health timeout"),
+            "{err}"
+        );
+        assert_eq!(
+            *log.borrow(),
+            vec!["pair"],
+            "the zone must not run after a failed pair"
+        );
+    }
+
+    /// A failed zone fails the restore (never a pass) and names the zone step.
+    #[test]
+    fn a_failed_zone_fails_the_restore_and_names_the_zone() {
+        let log = std::cell::RefCell::new(Vec::new());
+        let mut ctx = bare_ctx();
+        let result = restore_signed_state_steps(
+            &mut ctx,
+            &restore_step("pair", &log, StageOutcome::Passed),
+            &restore_step("zone", &log, StageOutcome::Failed("zone boom".to_owned())),
+        );
+        let err = result.expect_err("a failed zone must fail the restore");
+        assert!(
+            err.contains("signed-state restore (dns-zone): zone boom"),
+            "{err}"
+        );
+        assert_eq!(*log.borrow(), vec!["pair", "zone"]);
+    }
+
+    /// Fail-closed on every outcome that is neither Passed nor Failed, for
+    /// BOTH steps (a skipped or not-run step is never a restored fleet).
+    #[test]
+    fn a_skipped_or_not_run_step_is_a_failed_restore() {
+        for odd in [
+            StageOutcome::Skipped("no nodes".to_owned()),
+            StageOutcome::NotRun,
+        ] {
+            let log = std::cell::RefCell::new(Vec::new());
+            let mut ctx = bare_ctx();
+            let pair_odd = restore_signed_state_steps(
+                &mut ctx,
+                &restore_step("pair", &log, odd.clone()),
+                &restore_step("zone", &log, StageOutcome::Passed),
+            );
+            let err = pair_odd.expect_err("an unexpected pair outcome must fail the restore");
+            assert!(
+                err.contains("signed-state restore (assignment+traversal pair)")
+                    && err.contains("unexpected outcome"),
+                "{err}"
+            );
+            assert_eq!(*log.borrow(), vec!["pair"]);
+
+            let log = std::cell::RefCell::new(Vec::new());
+            let zone_odd = restore_signed_state_steps(
+                &mut ctx,
+                &restore_step("pair", &log, StageOutcome::Passed),
+                &restore_step("zone", &log, odd),
+            );
+            let err = zone_odd.expect_err("an unexpected zone outcome must fail the restore");
+            assert!(
+                err.contains("signed-state restore (dns-zone)")
+                    && err.contains("unexpected outcome"),
+                "{err}"
+            );
+            assert_eq!(*log.borrow(), vec!["pair", "zone"]);
+        }
+    }
+
+    /// A SUCCESSFUL toggle restores exactly once, AFTER the role-snapshot
+    /// reconcile (the restore sees the candidate as blind_exit), and a
+    /// restore that succeeds lets the stage Pass.
+    #[cfg(unix)]
+    #[test]
+    fn a_successful_toggle_restores_once_after_the_reconcile_then_passes() {
+        let dir = tempfile::tempdir().expect("temp report dir");
+        std::fs::write(dir.path().join(LAN_TOGGLE_REPORT_RELATIVE), "{}")
+            .expect("pass witness artifact");
+        let mut ctx = restore_test_ctx(dir.path());
+        let probe = RestoreProbe::new(Ok(()));
+        let outcome = LiveLanToggleValidationStage.execute_with_spawner_and_restorer(
+            &mut ctx,
+            &|_cmd: &mut Command| Ok(finished(0, "ok", "")),
+            &probe.restorer(),
+        );
+        assert!(matches!(outcome, StageOutcome::Passed), "{outcome:?}");
+        assert_eq!(probe.calls.get(), 1, "exactly one restore");
+        assert_eq!(
+            probe.candidate_role_at_call.take(),
+            Some(NodeRole::BlindExit),
+            "the restore must run AFTER the snapshot reconcile"
+        );
+    }
+
+    /// A SUCCESSFUL toggle whose restore fails never passes, and the failure
+    /// carries the restore's own text.
+    #[cfg(unix)]
+    #[test]
+    fn a_successful_toggle_whose_restore_fails_never_passes() {
+        let dir = tempfile::tempdir().expect("temp report dir");
+        std::fs::write(dir.path().join(LAN_TOGGLE_REPORT_RELATIVE), "{}")
+            .expect("pass witness artifact");
+        let mut ctx = restore_test_ctx(dir.path());
+        let probe = RestoreProbe::new(Err("signed-state restore (dns-zone): boom".to_owned()));
+        let outcome = LiveLanToggleValidationStage.execute_with_spawner_and_restorer(
+            &mut ctx,
+            &|_cmd: &mut Command| Ok(finished(0, "ok", "")),
+            &probe.restorer(),
+        );
+        match &outcome {
+            StageOutcome::Failed(reason) => assert!(
+                reason.contains("fleet-wide signed-state restore")
+                    && reason.contains("(dns-zone): boom"),
+                "{reason}"
+            ),
+            other => panic!("a failed restore must fail the stage: {other:?}"),
+        }
+        assert_eq!(probe.calls.get(), 1);
+    }
+
+    /// A FAILED toggle whose candidate is PROVEN promoted: the snapshot
+    /// reconciles first (the restore sees blind_exit), the restore runs once,
+    /// and a restore that succeeds leaves the toggle's own error as the only
+    /// failure text.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_toggle_with_a_promoted_candidate_reconciles_then_restores_once() {
+        let dir = tempfile::tempdir().expect("temp report dir");
+        let mut ctx = restore_test_ctx(dir.path());
+        let probe = RestoreProbe::new(Ok(()));
+        let outcome = LiveLanToggleValidationStage.execute_with_spawner_and_restorer(
+            &mut ctx,
+            &|_cmd: &mut Command| Ok(finished(1, "", "enforce-host failed for aux-1")),
+            &probe.restorer(),
+        );
+        match &outcome {
+            StageOutcome::Failed(reason) => {
+                assert!(
+                    reason.contains("live_linux_lan_toggle_test failed")
+                        && reason.contains("enforce-host failed for aux-1"),
+                    "{reason}"
+                );
+                assert!(
+                    !reason.contains("signed-state restore"),
+                    "a restore that succeeded must not add failure text: {reason}"
+                );
+            }
+            other => panic!("a failed toggle must stay Failed: {other:?}"),
+        }
+        assert_eq!(probe.calls.get(), 1);
+        assert_eq!(
+            probe.candidate_role_at_call.take(),
+            Some(NodeRole::BlindExit)
+        );
+        assert_eq!(candidate_role(&ctx), NodeRole::BlindExit);
+        assert_eq!(
+            ctx.resolve_role_alias("aux").as_deref(),
+            Ok("aux-1"),
+            "the original aux role must stay resolvable for later stages"
+        );
+    }
+
+    /// The failed-toggle arm probes the candidate EXACTLY ONCE (review
+    /// mutant m16): a second probe-and-reconcile would re-collect guest
+    /// status and could re-reconcile against a changed fleet. The candidate
+    /// adapter's call counter is shared with the test, so the count is read
+    /// off the real execution path, not off this file's text.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_toggle_probes_the_candidate_exactly_once() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir = tempfile::tempdir().expect("temp report dir");
+        let probes = Arc::new(AtomicUsize::new(0));
+        let assignments = vec![
+            snap_assignment("exit-1", NodeRole::Exit),
+            snap_assignment("client-1", NodeRole::Client),
+            snap_assignment("aux-1", NodeRole::Aux),
+        ];
+        let mut ctx =
+            OrchestrationContext::new(assignments, dir.path().to_path_buf(), "net".to_owned());
+        ctx.ssh_allow_cidrs = "192.0.2.0/24".to_owned();
+        for (alias, role) in [
+            ("exit-1", "exit"),
+            ("client-1", "client"),
+            ("aux-1", "blind_exit"),
+        ] {
+            ctx.adapters.insert(
+                alias.to_owned(),
+                Box::new(RestoreStatusAdapter {
+                    alias,
+                    host: "192.0.2.10",
+                    status: Ok(healthy_status(role)),
+                    calls: Arc::clone(&probes),
+                }),
+            );
+        }
+        let probe = RestoreProbe::new(Ok(()));
+        let outcome = LiveLanToggleValidationStage.execute_with_spawner_and_restorer(
+            &mut ctx,
+            &|_cmd: &mut Command| Ok(finished(1, "", "boom")),
+            &probe.restorer(),
+        );
+        assert!(
+            matches!(&outcome, StageOutcome::Failed(reason)
+                if reason.contains("live_linux_lan_toggle_test failed")),
+            "{outcome:?}"
+        );
+        assert_eq!(probe.calls.get(), 1);
+        assert_eq!(
+            probes.load(Ordering::SeqCst),
+            1,
+            "the failed toggle probes the candidate exactly once"
+        );
+    }
+
+    /// A FAILED toggle whose restore fails names BOTH errors.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_toggle_with_a_failing_restore_names_both_errors() {
+        let dir = tempfile::tempdir().expect("temp report dir");
+        let mut ctx = restore_test_ctx(dir.path());
+        let probe = RestoreProbe::new(Err(
+            "signed-state restore (assignment+traversal pair): node aux-1 failed".to_owned(),
+        ));
+        let outcome = LiveLanToggleValidationStage.execute_with_spawner_and_restorer(
+            &mut ctx,
+            &|_cmd: &mut Command| Ok(finished(1, "", "boom")),
+            &probe.restorer(),
+        );
+        match &outcome {
+            StageOutcome::Failed(reason) => assert!(
+                reason.contains("live_linux_lan_toggle_test failed")
+                    && reason.contains("node aux-1 failed"),
+                "{reason}"
+            ),
+            other => panic!("a failed toggle must stay Failed: {other:?}"),
+        }
+        assert_eq!(probe.calls.get(), 1);
+    }
+
+    /// The (c) gap: the binary died BEFORE it promoted the candidate (its
+    /// narrowed pair is already installed on exit and client). The candidate
+    /// still reports the daemon role its snapshot implies (`client`), so the
+    /// unreconciled snapshot is exactly what the daemon expects: the restore
+    /// runs, and NOTHING is reconciled.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_toggle_before_the_promotion_restores_against_the_snapshot_role() {
+        let dir = tempfile::tempdir().expect("temp report dir");
+        let mut ctx = restore_ctx(dir.path(), Ok(healthy_status("client")));
+        let probe = RestoreProbe::new(Ok(()));
+        let outcome = LiveLanToggleValidationStage.execute_with_spawner_and_restorer(
+            &mut ctx,
+            &|_cmd: &mut Command| Ok(finished(1, "", "boom")),
+            &probe.restorer(),
+        );
+        assert!(
+            matches!(&outcome, StageOutcome::Failed(reason)
+                if reason.contains("live_linux_lan_toggle_test failed")
+                    && !reason.contains("signed-state restore")),
+            "{outcome:?}"
+        );
+        assert_eq!(probe.calls.get(), 1, "the narrowed fleet must be restored");
+        assert_eq!(
+            probe.candidate_role_at_call.take(),
+            Some(NodeRole::Aux),
+            "an unpromoted candidate must not be reconciled"
+        );
+        assert_eq!(candidate_role(&ctx), NodeRole::Aux);
+    }
+
+    /// The refusal stays for every live role the snapshot does not imply and
+    /// for an unreadable probe: a foreign role, a missing `node_role` field
+    /// and an uncollectable status NEVER reach the restore, and the snapshot
+    /// stays untouched.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_toggle_refuses_to_restore_against_a_foreign_missing_or_unreadable_role() {
+        for (label, status) in [
+            ("foreign admin", Ok(healthy_status("admin"))),
+            ("foreign entry", Ok(healthy_status("entry"))),
+            (
+                "missing node_role",
+                Ok("state=Active generation=7 restricted_safe_mode=false".to_owned()),
+            ),
+            ("uncollectable", Err("ssh: connection refused".to_owned())),
+        ] {
+            let dir = tempfile::tempdir().expect("temp report dir");
+            let mut ctx = restore_ctx(dir.path(), status);
+            let probe = RestoreProbe::new(Ok(()));
+            let outcome = LiveLanToggleValidationStage.execute_with_spawner_and_restorer(
+                &mut ctx,
+                &|_cmd: &mut Command| Ok(finished(1, "", "boom")),
+                &probe.restorer(),
+            );
+            match &outcome {
+                StageOutcome::Failed(reason) => assert!(
+                    reason.contains("live_linux_lan_toggle_test failed")
+                        && (reason.contains("refusing to mint")
+                            || reason.contains("unknown live role")),
+                    "{label}: {reason}"
+                ),
+                other => panic!("{label}: a failed toggle must stay Failed: {other:?}"),
+            }
+            assert_eq!(probe.calls.get(), 0, "{label}: no restore may run");
+            assert_eq!(candidate_role(&ctx), NodeRole::Aux, "{label}");
+        }
+    }
+
+    /// A zero exit with no pass witness is a FAILED toggle that ran to
+    /// completion: its narrowed bundles are installed, so the restore runs
+    /// and the report error stays the stage's failure.
+    #[cfg(unix)]
+    #[test]
+    fn a_zero_exit_without_the_report_still_restores_and_keeps_the_report_error() {
+        let dir = tempfile::tempdir().expect("temp report dir");
+        let mut ctx = restore_test_ctx(dir.path());
+        let probe = RestoreProbe::new(Ok(()));
+        let outcome = LiveLanToggleValidationStage.execute_with_spawner_and_restorer(
+            &mut ctx,
+            &|_cmd: &mut Command| Ok(finished(0, "ok", "")),
+            &probe.restorer(),
+        );
+        assert!(
+            matches!(&outcome, StageOutcome::Failed(reason)
+                if reason.contains(LAN_TOGGLE_REPORT_RELATIVE)),
+            "{outcome:?}"
+        );
+        assert_eq!(probe.calls.get(), 1);
+    }
+
+    /// The probe's last guard before a mint: the candidate is PROVEN promoted
+    /// (`blind_exit`) but its snapshot role cannot legally hold the promotion
+    /// (`find_blind_exit` only offers aux/extra, so this is the harness
+    /// disagreeing with itself). A mint from that snapshot would hand a
+    /// blind_exit daemon the capabilities of another role (the xnet-186
+    /// brick), so the probe refuses, names the reconcile error and leaves the
+    /// snapshot untouched.
+    #[test]
+    fn the_probe_refuses_when_the_promoted_candidates_snapshot_cannot_hold_the_promotion() {
+        let dir = tempfile::tempdir().expect("temp report dir");
+        let mut ctx = restore_test_ctx(dir.path());
+        ctx.assignments
+            .iter_mut()
+            .find(|a| a.alias == "aux-1")
+            .expect("the candidate exists")
+            .role = NodeRole::Client;
+        let err = super::probe_and_reconcile_candidate_role(
+            &mut ctx,
+            "aux-1",
+            "live_lan_toggle_validation",
+        )
+        .expect_err("a snapshot that cannot hold the promotion must refuse the restore");
+        assert!(
+            err.contains("signed-state restore") && err.contains("neither aux nor extra"),
+            "{err}"
+        );
+        assert_eq!(
+            candidate_role(&ctx),
+            NodeRole::Client,
+            "the snapshot must stay untouched"
+        );
+    }
+
+    /// Every SKIP path and the spawn-error arm (the binary never ran) issue
+    /// ZERO guest commands: no daemon-status probe on any adapter, no spawn
+    /// (skips) and no restore.
+    #[cfg(unix)]
+    #[test]
+    fn skip_paths_and_a_spawn_error_never_probe_spawn_or_restore() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let dir = tempfile::tempdir().expect("temp report dir");
+        struct Case {
+            label: &'static str,
+            nodes: Vec<(&'static str, NodeRole)>,
+            record: Option<SubstrateRecord>,
+            is_skip: bool,
+        }
+        let exit = ("exit-1", NodeRole::Exit);
+        let client = ("client-1", NodeRole::Client);
+        let aux = ("aux-1", NodeRole::Aux);
+        let cases = vec![
+            Case {
+                label: "no client node",
+                nodes: vec![exit.clone(), aux.clone()],
+                record: None,
+                is_skip: true,
+            },
+            Case {
+                label: "no aux/extra candidate",
+                nodes: vec![exit.clone(), client.clone()],
+                record: None,
+                is_skip: true,
+            },
+            Case {
+                label: "substrate conflict",
+                nodes: vec![exit.clone(), client.clone(), aux.clone()],
+                record: Some(lan_toggle_substrate_record(
+                    true,
+                    &["exit-1", "client-1", "aux-1"],
+                )),
+                is_skip: true,
+            },
+            Case {
+                label: "spawn error (the binary never ran)",
+                nodes: vec![exit.clone(), client.clone(), aux.clone()],
+                record: None,
+                is_skip: false,
+            },
+        ];
+        for Case {
+            label,
+            nodes,
+            record,
+            is_skip,
+        } in cases
+        {
+            let probes = Arc::new(AtomicUsize::new(0));
+            let assignments = nodes
+                .iter()
+                .map(|(alias, role)| snap_assignment(alias, role.clone()))
+                .collect::<Vec<_>>();
+            let mut ctx =
+                OrchestrationContext::new(assignments, dir.path().to_path_buf(), "net".to_owned());
+            ctx.ssh_allow_cidrs = "192.0.2.0/24".to_owned();
+            for (alias, role) in &nodes {
+                ctx.adapters.insert(
+                    (*alias).to_owned(),
+                    Box::new(RestoreStatusAdapter {
+                        alias,
+                        host: "192.0.2.10",
+                        status: Ok(healthy_status(role.as_str())),
+                        calls: Arc::clone(&probes),
+                    }),
+                );
+            }
+            ctx.substrate_record = record;
+            let spawns = Cell::new(0);
+            let restores = RestoreProbe::new(Ok(()));
+            let outcome = LiveLanToggleValidationStage.execute_with_spawner_and_restorer(
+                &mut ctx,
+                &counting_spawner(&spawns),
+                &restores.restorer(),
+            );
+            if is_skip {
+                assert!(
+                    matches!(&outcome, StageOutcome::Skipped(_)),
+                    "{label}: must skip: {outcome:?}"
+                );
+                assert_eq!(spawns.get(), 0, "{label}: a skip must not spawn");
+            } else {
+                assert!(
+                    matches!(&outcome, StageOutcome::Failed(reason)
+                        if reason.contains("failed to run live_linux_lan_toggle_test")),
+                    "{label}: {outcome:?}"
+                );
+                assert_eq!(spawns.get(), 1, "{label}: the spawn was attempted once");
+            }
+            assert_eq!(
+                probes.load(Ordering::SeqCst),
+                0,
+                "{label}: ZERO guest commands (no daemon-status probe)"
+            );
+            assert_eq!(restores.calls.get(), 0, "{label}: no restore");
+        }
+    }
+
+    /// The core regression: a SUCCESSFUL toggle whose restore fails fails the
+    /// stage (never a pass), and the failure names the pair step that ran
+    /// first. The pair swap actually executes here — it fails on its first
+    /// invariant (no inventory path in this offline context) BEFORE any
+    /// transport is touched, so the test stays fast and deterministic.
+    #[cfg(unix)]
+    #[test]
+    fn a_successful_toggle_whose_restore_fails_fails_the_stage_naming_the_pair() {
+        let dir = tempfile::tempdir().expect("temp report dir");
+        std::fs::write(dir.path().join(LAN_TOGGLE_REPORT_RELATIVE), "{}")
+            .expect("pass witness artifact");
+        let mut ctx = restore_test_ctx(dir.path());
+        let outcome = LiveLanToggleValidationStage
+            .execute_with_spawner(&mut ctx, &|_cmd: &mut Command| Ok(finished(0, "ok", "")));
+        match &outcome {
+            StageOutcome::Failed(reason) => {
+                assert!(
+                    reason.contains("fleet-wide signed-state restore"),
+                    "the restore failure must be named: {reason}"
+                );
+                assert!(
+                    reason.contains("assignment+traversal pair"),
+                    "the pair step must be named: {reason}"
+                );
+                assert!(
+                    reason.contains("no node_id"),
+                    "the pair swap must actually have run (its mint input check fired): {reason}"
+                );
+                assert!(
+                    !reason.contains("dns-zone"),
+                    "the zone must not run before the pair failed: {reason}"
+                );
+            }
+            other => panic!("a successful toggle with a failed restore must NOT pass: {other:?}"),
+        }
+    }
+
+    /// The failed-toggle half: the binary ran and failed, the candidate's
+    /// live daemon role is PROVEN blind_exit, the snapshot reconciles (and
+    /// the original role stays resolvable for later stages), and the restore
+    /// still runs — the stage names BOTH the toggle failure and the restore
+    /// failure.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_toggle_probes_reconciles_and_restores_naming_both_errors() {
+        let dir = tempfile::tempdir().expect("temp report dir");
+        let mut ctx = restore_test_ctx(dir.path());
+        let outcome = LiveLanToggleValidationStage
+            .execute_with_spawner(&mut ctx, &|_cmd: &mut Command| {
+                Ok(finished(1, "", "enforce-host failed for aux-1"))
+            });
+        match &outcome {
+            StageOutcome::Failed(reason) => {
+                assert!(
+                    reason.contains("live_linux_lan_toggle_test failed")
+                        && reason.contains("enforce-host failed for aux-1"),
+                    "the toggle failure must survive the composition: {reason}"
+                );
+                assert!(
+                    reason.contains("signed-state restore (assignment+traversal pair)"),
+                    "the restore failure must be composed after it: {reason}"
+                );
+            }
+            other => panic!("a failed toggle must stay Failed: {other:?}"),
+        }
+        assert_eq!(
+            ctx.assignments
+                .iter()
+                .find(|a| a.alias == "aux-1")
+                .expect("the candidate exists")
+                .role,
+            NodeRole::BlindExit,
+            "the probe proved the live blind_exit role; the snapshot must reconcile"
+        );
+        assert_eq!(
+            ctx.resolve_role_alias("aux").as_deref(),
+            Ok("aux-1"),
+            "the original aux role must stay resolvable for later stages"
+        );
+    }
+
+    /// A probe that reports a live role the snapshot does NOT imply and that
+    /// is not the promoted one (here `admin`) refuses the restore: minting a
+    /// fleet-wide bundle against an un-proven role is the xnet-186 brick
+    /// shape. The snapshot stays untouched and no restore step runs.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_toggle_refuses_the_restore_when_the_candidate_reports_a_foreign_role() {
+        let dir = tempfile::tempdir().expect("temp report dir");
+        let mut ctx = restore_ctx(dir.path(), Ok(healthy_status("admin")));
+        let outcome = LiveLanToggleValidationStage
+            .execute_with_spawner(&mut ctx, &|_cmd: &mut Command| Ok(finished(1, "", "boom")));
+        match &outcome {
+            StageOutcome::Failed(reason) => {
+                assert!(
+                    reason.contains("live_linux_lan_toggle_test failed"),
+                    "the toggle failure must survive: {reason}"
+                );
+                assert!(
+                    reason.contains("node_role=admin")
+                        && reason.contains("refusing to mint a fleet-wide restore"),
+                    "the refusal must name the observed live role: {reason}"
+                );
+                assert!(
+                    !reason.contains("assignment+traversal pair"),
+                    "no restore step may run against an unproven role: {reason}"
+                );
+            }
+            other => panic!("a failed toggle must stay Failed: {other:?}"),
+        }
+        assert_eq!(
+            ctx.assignments
+                .iter()
+                .find(|a| a.alias == "aux-1")
+                .expect("the candidate exists")
+                .role,
+            NodeRole::Aux,
+            "an unproven role must never reconcile the snapshot"
+        );
+    }
+
+    /// A probe whose daemon status cannot be collected at all refuses the
+    /// restore the same way: an unknown live role is never minted against.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_toggle_refuses_the_restore_when_the_candidate_status_is_uncollectable() {
+        let dir = tempfile::tempdir().expect("temp report dir");
+        let mut ctx = restore_ctx(dir.path(), Err("ssh: connection refused".to_owned()));
+        let outcome = LiveLanToggleValidationStage
+            .execute_with_spawner(&mut ctx, &|_cmd: &mut Command| Ok(finished(1, "", "boom")));
+        match &outcome {
+            StageOutcome::Failed(reason) => {
+                assert!(
+                    reason.contains("could not be collected")
+                        && reason.contains("ssh: connection refused"),
+                    "the probe failure must travel: {reason}"
+                );
+                assert!(
+                    reason.contains("unknown live role"),
+                    "the refusal reason must be explicit: {reason}"
+                );
+                assert!(
+                    !reason.contains("assignment+traversal pair"),
+                    "no restore step may run against an unknown role: {reason}"
+                );
+            }
+            other => panic!("a failed toggle must stay Failed: {other:?}"),
+        }
+        assert_eq!(
+            ctx.assignments
+                .iter()
+                .find(|a| a.alias == "aux-1")
+                .expect("the candidate exists")
+                .role,
+            NodeRole::Aux,
+            "an unknown live role must never reconcile the snapshot"
+        );
+    }
+
+    // ── evidence line shape: writer and run-matrix parser must agree ──
+
+    /// The role-snapshot evidence line each arm writes into
+    /// `logs/live_lan_toggle_validation.log` must be readable by the
+    /// run-matrix validator's own STRICT parser (an unknown key rejects the
+    /// whole line, so a promoted node would lose its documented-promotion
+    /// tolerance). Pinned against the real parser, for both arms.
+    #[cfg(unix)]
+    #[test]
+    fn both_arms_write_an_evidence_line_the_run_matrix_parser_accepts() {
+        for (label, exit_code) in [("failed toggle", 1), ("successful toggle", 0)] {
+            let dir = tempfile::tempdir().expect("temp report dir");
+            std::fs::write(dir.path().join(LAN_TOGGLE_REPORT_RELATIVE), "{}")
+                .expect("pass witness artifact");
+            let mut ctx = restore_test_ctx(dir.path());
+            let probe = RestoreProbe::new(Ok(()));
+            let _ = LiveLanToggleValidationStage.execute_with_spawner_and_restorer(
+                &mut ctx,
+                &|_cmd: &mut Command| Ok(finished(exit_code, "ok", "boom")),
+                &probe.restorer(),
+            );
+            let log = std::fs::read_to_string(
+                dir.path()
+                    .join("logs")
+                    .join("live_lan_toggle_validation.log"),
+            )
+            .expect("the stage log must exist");
+            let line = log
+                .lines()
+                .find(|line| line.starts_with(ROLE_SNAPSHOT_RECONCILED_LINE_PREFIX))
+                .unwrap_or_else(|| panic!("{label}: the arm must write the evidence line"));
+            let parsed =
+                crate::live_lab_run_matrix::role_snapshot_reconciled_evidence_for_test(line)
+                    .unwrap_or_else(|| panic!("{label}: the strict parser rejected: {line}"));
+            assert_eq!(
+                parsed,
+                (
+                    "aux-1".to_owned(),
+                    "aux".to_owned(),
+                    "blind_exit".to_owned()
+                ),
+                "{label}"
+            );
+        }
+    }
+
+    // ── AUX-RESTORE v2 (reviewer extras): gaps found by mutation ──
+
+    /// Five-guest-like fixture: the four-guest ctx plus an `extra-1` node
+    /// (snapshot Extra) so BOTH blind-exit candidate labels resolve.
+    fn five_guest_ctx(report_dir: &std::path::Path) -> OrchestrationContext {
+        let mut ctx = four_guest_ctx(report_dir, Ok(healthy_status("blind_exit")));
+        ctx.assignments
+            .push(snap_assignment("extra-1", NodeRole::Extra));
+        ctx.adapters.insert(
+            "extra-1".to_owned(),
+            Box::new(RestoreStatusAdapter {
+                alias: "extra-1",
+                host: "192.0.2.14",
+                status: Ok(healthy_status("client")),
+                calls: std::sync::Arc::default(),
+            }),
+        );
+        ctx
+    }
+
+    /// Promoted live but never reconciled (the F1 shape): snapshot Aux, live
+    /// blind_exit. The restore must see BlindExit DURING the call and the
+    /// ORIGINAL snapshot role (Aux, not a constant) again afterwards.
+    #[test]
+    fn an_unreconciled_aux_snapshot_is_overridden_to_blind_exit_then_reverted_to_aux() {
+        let dir = tempfile::tempdir().expect("temp report dir");
+        let mut ctx = four_guest_ctx(dir.path(), Ok(healthy_status("blind_exit")));
+        for a in &mut ctx.assignments {
+            if a.alias == "aux-1" {
+                a.role = NodeRole::Aux;
+            }
+        }
+        let seen = std::cell::RefCell::new(None::<NodeRole>);
+        let restored = restore_with_live_roles(
+            &mut ctx,
+            "live_extended_soak_validation",
+            &|_ctx, _alias| Ok(PROMOTED_BLIND_EXIT_ROLE.to_owned()),
+            &|ctx: &mut OrchestrationContext, _stage: &str| {
+                *seen.borrow_mut() = Some(candidate_role(ctx));
+                Ok(())
+            },
+        );
+        assert_eq!(restored, Ok(()));
+        assert_eq!(*seen.borrow(), Some(NodeRole::BlindExit));
+        assert_eq!(candidate_role(&ctx), NodeRole::Aux);
+    }
+
+    /// BOTH candidate labels are probed (aux then extra), and a refusal for
+    /// the SECOND candidate (extra reports a foreign role) stops the restore.
+    #[test]
+    fn every_resolved_candidate_is_probed_and_a_refusal_for_extra_blocks_the_restore() {
+        let dir = tempfile::tempdir().expect("temp report dir");
+        let mut ctx = five_guest_ctx(dir.path());
+        let probed = std::cell::RefCell::new(Vec::<String>::new());
+        let calls = Cell::new(0usize);
+        let restored = restore_with_live_roles(
+            &mut ctx,
+            "live_extended_soak_validation",
+            &|_ctx, alias| {
+                probed.borrow_mut().push(alias.to_owned());
+                Ok(if alias == "extra-1" {
+                    "admin".to_owned()
+                } else {
+                    PROMOTED_BLIND_EXIT_ROLE.to_owned()
+                })
+            },
+            &|_ctx: &mut OrchestrationContext, _stage: &str| {
+                calls.set(calls.get() + 1);
+                Ok(())
+            },
+        );
+        let error = restored.expect_err("a foreign live role on extra must refuse");
+        assert!(error.contains("admin"), "{error}");
+        assert_eq!(
+            *probed.borrow(),
+            vec!["aux-1".to_owned(), "extra-1".to_owned()]
+        );
+        assert_eq!(calls.get(), 0, "the restore must not run");
+        assert_eq!(candidate_role(&ctx), NodeRole::BlindExit);
+    }
+
+    /// The REAL probe's success path: a healthy status line yields the live
+    /// node_role verbatim (the other tests only reach its error paths).
+    #[test]
+    fn the_real_probe_returns_the_live_node_role_from_a_healthy_status() {
+        let dir = tempfile::tempdir().expect("temp report dir");
+        let ctx = four_guest_ctx(dir.path(), Ok(healthy_status("client")));
+        assert_eq!(
+            probe_live_daemon_role(&ctx, "aux-1"),
+            Ok("client".to_owned())
+        );
+        let ctx = four_guest_ctx(dir.path(), Ok(healthy_status("blind_exit")));
+        assert_eq!(
+            probe_live_daemon_role(&ctx, "aux-1"),
+            Ok("blind_exit".to_owned())
+        );
+    }
+
+    /// The production wrapper must hand the CALLER's stage name to the
+    /// restore (the dns-zone evidence names the calling stage). The wrapper
+    /// binds the real restorer so it is pinned by source, sliced so this
+    /// module cannot match its own text.
+    #[test]
+    fn the_live_role_wrapper_forwards_the_callers_stage_name_and_the_real_probe() {
+        let source = crate::vm_lab::implementation_source_slice(include_str!(
+            "live_lan_toggle_validation.rs"
+        ))
+        .expect("implementation source must slice");
+        let start = source
+            .find("pub(crate) fn restore_fleet_signed_state_from_live_roles(")
+            .expect("wrapper must exist");
+        let body = &source[start..(start + 400).min(source.len())];
+        assert!(
+            body.contains("restore_with_live_roles(\n        ctx,\n        stage_name,\n        &probe_live_daemon_role,\n        &restore_fleet_signed_state,"),
+            "wrapper must forward stage_name, the real probe and the real restorer: {body}"
+        );
+    }
+
+    // ── AUX-RESTORE v2: live-role probe + temporary mint override ──
+
+    /// The four-guest soak shape: the LAN-toggle stage reconciled aux-1 to
+    /// BlindExit in the snapshot (and recorded the original role), but the
+    /// soak's reboot recovery left the daemon running as `client`. The
+    /// restore must mint from the LIVE truth, not the stale snapshot.
+    fn four_guest_ctx(
+        report_dir: &std::path::Path,
+        aux_status: Result<String, String>,
+    ) -> OrchestrationContext {
+        let assignments = vec![
+            snap_assignment("exit-1", NodeRole::Exit),
+            snap_assignment("client-1", NodeRole::Client),
+            snap_assignment("entry-1", NodeRole::Entry),
+            snap_assignment("aux-1", NodeRole::BlindExit),
+        ];
+        let mut ctx =
+            OrchestrationContext::new(assignments, report_dir.to_path_buf(), "net".to_owned());
+        ctx.ssh_allow_cidrs = "192.0.2.0/24".to_owned();
+        ctx.record_role_rewrite("aux-1", "aux");
+        for (alias, host, status) in [
+            ("exit-1", "192.0.2.10", Ok(healthy_status("exit"))),
+            ("client-1", "192.0.2.11", Ok(healthy_status("client"))),
+            ("entry-1", "192.0.2.13", Ok(healthy_status("client"))),
+            ("aux-1", "192.0.2.12", aux_status),
+        ] {
+            ctx.adapters.insert(
+                alias.to_owned(),
+                Box::new(RestoreStatusAdapter {
+                    alias,
+                    host,
+                    status,
+                    calls: std::sync::Arc::default(),
+                }),
+            );
+        }
+        ctx
+    }
+
+    /// The mint decision table, pinned value by value: every legal
+    /// (snapshot, live) pair and every refusal the fail-closed rule demands.
+    #[test]
+    fn the_mint_decision_table_covers_every_legal_and_refused_pair() {
+        let mint = |snapshot: NodeRole, live: &str, original: Option<&str>| {
+            restore_mint_role(&snapshot, live, original)
+        };
+        // snapshot BlindExit + live blind_exit: the xnet-186 shape, keep.
+        assert_eq!(
+            mint(NodeRole::BlindExit, "blind_exit", None),
+            Ok(MintRole::Keep)
+        );
+        // snapshot BlindExit + live client with a recorded aux/extra
+        // original: mint the RECORDED ORIGINAL (the HIGH-1 fix).
+        assert_eq!(
+            mint(NodeRole::BlindExit, "client", Some("aux")),
+            Ok(MintRole::Override(NodeRole::Aux))
+        );
+        assert_eq!(
+            mint(NodeRole::BlindExit, "client", Some("extra")),
+            Ok(MintRole::Override(NodeRole::Extra))
+        );
+        // ... but no recorded original, a non-aux/extra original, or an
+        // unparseable one: refuse, never guess.
+        for original in [None, Some("client"), Some("exit"), Some("bogus")] {
+            assert!(
+                mint(NodeRole::BlindExit, "client", original).is_err(),
+                "live client with original {original:?} must refuse"
+            );
+        }
+        // snapshot Aux/Extra + live client: the five-guest shape, keep.
+        assert_eq!(mint(NodeRole::Aux, "client", None), Ok(MintRole::Keep));
+        assert_eq!(mint(NodeRole::Extra, "client", None), Ok(MintRole::Keep));
+        // snapshot Aux/Extra + live blind_exit: promoted live but never
+        // reconciled into the snapshot; mint the PROVED live role.
+        assert_eq!(
+            mint(NodeRole::Aux, "blind_exit", None),
+            Ok(MintRole::Override(NodeRole::BlindExit))
+        );
+        assert_eq!(
+            mint(NodeRole::Extra, "blind_exit", None),
+            Ok(MintRole::Override(NodeRole::BlindExit))
+        );
+        // Everything else: refuse. Unknown live roles, empty strings, admin,
+        // and any snapshot role that is never a blind-exit candidate.
+        for (snapshot, live) in [
+            (NodeRole::Aux, "admin"),
+            (NodeRole::Extra, "admin"),
+            (NodeRole::BlindExit, "admin"),
+            (NodeRole::BlindExit, ""),
+            (NodeRole::BlindExit, "some_unknown_role"),
+            (NodeRole::Client, "client"),
+            (NodeRole::Exit, "admin"),
+            (NodeRole::Entry, "client"),
+        ] {
+            let snapshot_str = snapshot.as_str().to_owned();
+            let refused = mint(snapshot, live, Some("aux"));
+            assert!(
+                refused.is_err(),
+                "snapshot {snapshot_str} + live {live} must refuse"
+            );
+        }
+    }
+
+    /// The HIGH-1 fix end to end: the snapshot says blind_exit, the live
+    /// daemon says client, the restore mints the recorded ORIGINAL role
+    /// around the call, and the snapshot is exactly as it began afterwards —
+    /// with one evidence line naming the override.
+    #[test]
+    fn the_four_guest_restore_overrides_to_the_recorded_original_then_reverts() {
+        let dir = tempfile::tempdir().expect("temp report dir");
+        let mut ctx = four_guest_ctx(dir.path(), Ok(healthy_status("client")));
+        let probe = RestoreProbe::new(Ok(()));
+        let stage = "live_extended_soak_validation";
+        let calls = std::rc::Rc::new(Cell::new(0usize));
+        let role_at_call = std::rc::Rc::new(std::cell::RefCell::new(None::<NodeRole>));
+        let stage_seen = std::rc::Rc::new(std::cell::RefCell::new(String::new()));
+        let probe_calls = calls.clone();
+        let role_for_restore = role_at_call.clone();
+        let stage_seen_for_restore = stage_seen.clone();
+        let restored = restore_with_live_roles(
+            &mut ctx,
+            stage,
+            &|_ctx, _alias| Ok("client".to_owned()),
+            &move |ctx: &mut OrchestrationContext, stage: &str| {
+                probe_calls.set(probe_calls.get() + 1);
+                *role_for_restore.borrow_mut() = Some(candidate_role(ctx));
+                *stage_seen_for_restore.borrow_mut() = stage.to_owned();
+                Ok(())
+            },
+        );
+        assert_eq!(restored, Ok(()));
+        assert_eq!(calls.get(), 1, "the restore must run exactly once");
+        assert_eq!(
+            &*stage_seen.borrow(),
+            stage,
+            "the stage name must reach the restorer"
+        );
+        assert_eq!(
+            *role_at_call.borrow(),
+            Some(NodeRole::Aux),
+            "the restore must see the RECORDED ORIGINAL role, not the stale snapshot"
+        );
+        assert_eq!(probe.calls.get(), 0, "the behaviour double must not probe");
+        assert_eq!(
+            candidate_role(&ctx),
+            NodeRole::BlindExit,
+            "the override must be reverted after the restore"
+        );
+        // During the restore the snapshot carried the RECORDED ORIGINAL, not
+        // the stale blind_exit and not a guess.
+        let log = std::fs::read_to_string(dir.path().join("logs").join(format!("{stage}.log")))
+            .expect("the stage log must exist");
+        let line = log
+            .lines()
+            .find(|line| line.contains("restore_live_role_override alias=aux-1"))
+            .expect("the override must be recorded as evidence");
+        assert!(line.contains("snapshot=blind_exit"), "{line}");
+        assert!(line.contains("live=client"), "{line}");
+        assert!(line.contains("mint_as=aux"), "{line}");
+    }
+
+    /// The five-guest shape: the live daemon still holds blind_exit, so the
+    /// snapshot is already honest and the restore must mint it UNTOUCHED —
+    /// no override, no evidence line, snapshot unchanged.
+    #[test]
+    fn a_matching_blind_exit_live_role_keeps_the_snapshot_and_writes_no_override_line() {
+        let dir = tempfile::tempdir().expect("temp report dir");
+        let mut ctx = four_guest_ctx(dir.path(), Ok(healthy_status("blind_exit")));
+        let calls = std::rc::Rc::new(Cell::new(0usize));
+        let probe_calls = calls.clone();
+        let restored = restore_with_live_roles(
+            &mut ctx,
+            "live_extended_soak_validation",
+            &|_ctx, _alias| Ok(PROMOTED_BLIND_EXIT_ROLE.to_owned()),
+            &move |_ctx: &mut OrchestrationContext, _stage: &str| {
+                probe_calls.set(probe_calls.get() + 1);
+                Ok(())
+            },
+        );
+        assert_eq!(restored, Ok(()));
+        assert_eq!(calls.get(), 1);
+        assert_eq!(candidate_role(&ctx), NodeRole::BlindExit);
+        // A Keep decision writes no override line at all (the log file may
+        // not even exist in this offline fixture).
+        if let Ok(log) = std::fs::read_to_string(
+            dir.path()
+                .join("logs")
+                .join("live_extended_soak_validation.log"),
+        ) {
+            assert!(
+                !log.contains("restore_live_role_override"),
+                "a Keep decision must not write an override line: {log}"
+            );
+        }
+    }
+
+    /// Fail-closed: a live role the mint table refuses (admin here) means NO
+    /// restore call at all, an untouched snapshot, and an Err naming the
+    /// disagreement.
+    #[test]
+    fn a_refused_live_role_never_reaches_the_restore_and_keeps_the_snapshot() {
+        for live_role in ["admin", ""] {
+            let dir = tempfile::tempdir().expect("temp report dir");
+            let mut ctx = four_guest_ctx(dir.path(), Ok(healthy_status(live_role)));
+            let calls = std::rc::Rc::new(Cell::new(0usize));
+            let probe_calls = calls.clone();
+            let restored = restore_with_live_roles(
+                &mut ctx,
+                "live_extended_soak_validation",
+                &move |_ctx, _alias| Ok(live_role.to_owned()),
+                &move |_ctx: &mut OrchestrationContext, _stage: &str| {
+                    probe_calls.set(probe_calls.get() + 1);
+                    Ok(())
+                },
+            );
+            let error = restored.expect_err("a foreign live role must refuse the restore");
+            assert!(error.contains("signed-state restore:"), "{error}");
+            assert!(error.contains("blind_exit"), "{error}");
+            assert!(error.contains(live_role), "{error}");
+            assert_eq!(calls.get(), 0, "the restore must not run");
+            assert_eq!(candidate_role(&ctx), NodeRole::BlindExit);
+        }
+    }
+
+    /// Fail-closed on the probe itself: an uncollectable status or a status
+    /// without a node_role field refuses BEFORE the restore, with the
+    /// candidate named.
+    #[test]
+    fn an_unprobeable_candidate_refuses_before_the_restore() {
+        for aux_status in [
+            Err("ssh refused".to_owned()),
+            Ok("state=Active generation=7".to_owned()),
+        ] {
+            let dir = tempfile::tempdir().expect("temp report dir");
+            let mut ctx = four_guest_ctx(dir.path(), aux_status);
+            let calls = std::rc::Rc::new(Cell::new(0usize));
+            let probe_calls = calls.clone();
+            let restored = restore_with_live_roles(
+                &mut ctx,
+                "live_extended_soak_validation",
+                &|ctx, alias| probe_live_daemon_role(ctx, alias),
+                &move |_ctx: &mut OrchestrationContext, _stage: &str| {
+                    probe_calls.set(probe_calls.get() + 1);
+                    Ok(())
+                },
+            );
+            let error = restored.expect_err("an unprobeable candidate must refuse");
+            assert!(error.contains("aux-1"), "{error}");
+            assert!(error.contains("unknown live role"), "{error}");
+            assert_eq!(calls.get(), 0, "the restore must not run");
+            assert_eq!(candidate_role(&ctx), NodeRole::BlindExit);
+        }
+    }
+
+    /// A failed restore surfaces its error VERBATIM and the override is
+    /// still reverted — the snapshot ends exactly as it began on the Err
+    /// path too.
+    #[test]
+    fn a_failed_restore_surfaces_verbatim_and_still_reverts_the_override() {
+        let dir = tempfile::tempdir().expect("temp report dir");
+        let mut ctx = four_guest_ctx(dir.path(), Ok(healthy_status("client")));
+        let restored = restore_with_live_roles(
+            &mut ctx,
+            "live_extended_soak_validation",
+            &|_ctx, _alias| Ok("client".to_owned()),
+            &|_ctx: &mut OrchestrationContext, _stage: &str| {
+                Err("bundle verifier mismatch".to_owned())
+            },
+        );
+        assert_eq!(restored, Err("bundle verifier mismatch".to_owned()));
+        assert_eq!(
+            candidate_role(&ctx),
+            NodeRole::BlindExit,
+            "the Err path must revert the override too"
+        );
     }
 }

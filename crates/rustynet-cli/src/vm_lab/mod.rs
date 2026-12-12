@@ -1956,6 +1956,15 @@ pub struct VmLabOrchestrateLiveLabConfig {
     /// commit, see `host_cross_build::validate_prebuilt_dir`); aliases NOT
     /// listed still build on the guest. Empty (the default) changes nothing.
     pub prebuilt_node_binaries: Vec<(String, PathBuf)>,
+    /// `--prebuilt-node-binaries-aarch64 <alias>=<dir>` (repeatable): the
+    /// aarch64 counterpart of `prebuilt_node_binaries` — each dir must hold
+    /// aarch64 Linux ELF binaries (e_machine 0xB7, loader
+    /// /lib/ld-linux-aarch64.so.1) and be listed for an aarch64 Linux `--node`
+    /// alias (the node's probed `uname -m` must agree). Every check the x86_64
+    /// list passes applies unchanged; an alias may appear in at most ONE of
+    /// the two lists (each node ships exactly one architecture). Empty (the
+    /// default) changes nothing.
+    pub prebuilt_node_binaries_aarch64: Vec<(String, PathBuf)>,
     /// `--prebuilt-glibc-floor <ver>`: glibc ceiling for the prebuilt
     /// binaries; `None` means `host_cross_build::DEFAULT_PREBUILT_GLIBC_FLOOR`.
     pub prebuilt_glibc_floor: Option<String>,
@@ -18730,6 +18739,114 @@ fn deploy_windows_anchor_service(
     ))
 }
 
+/// The reviewed PowerShell exercise body for the Windows anchor
+/// bundle-pull live validation, as a pure `node_id` -> script function so
+/// the controls stay unit-assertable. The body fail-closes
+/// (`$ErrorActionPreference=Stop`) and asserts every control before
+/// emitting `status=pass`. Each pull mints a fresh single-use pull token
+/// ON the anchor through the deployed trust CLI
+/// (`WINDOWS_RUSTYNETD_CLI_PATH anchor mint-pull-token --key-path`);
+/// the key file is never read by this script, and a wrong-token probe
+/// keeps its fixed 32-byte ASCII literal. The minted stdout is
+/// shape-gated in-script (`v1.<32 hex>.<issued>.<expires>.<64 hex>`)
+/// before it is put on the wire.
+fn windows_anchor_bundle_pull_exercise_script(node_id: &str) -> String {
+    format!(
+        "$ErrorActionPreference='Stop'; \
+         $rn='{WINDOWS_RUSTYNETD_EXE_PATH}'; \
+         $cli='{WINDOWS_RUSTYNETD_CLI_PATH}'; \
+         $addr_host='127.0.0.1'; $addr_port={WINDOWS_ANCHOR_BUNDLE_PULL_PORT}; \
+         $token_path='{WINDOWS_ANCHOR_BUNDLE_PULL_TOKEN_PATH}'; \
+         $snap='{WINDOWS_ANCHOR_MEMBERSHIP_SNAPSHOT_PATH}'; \
+         $node='{node_id}'; \
+         function Pull([byte[]]$req){{ \
+           $cli=New-Object System.Net.Sockets.TcpClient; \
+           $cli.Connect($addr_host,$addr_port); \
+           $st=$cli.GetStream(); $st.Write($req,0,$req.Length); \
+           $ms=New-Object System.IO.MemoryStream; \
+           $buf=New-Object 'System.Byte[]' 4096; \
+           $cli.ReceiveTimeout=5000; \
+           while($true){{ \
+             try{{ $n=$st.Read($buf,0,$buf.Length) }}catch{{ break }}; \
+             if($n -le 0){{break}}; \
+             $ms.Write($buf,0,$n); \
+           }}; \
+           $cli.Close(); \
+           return ,$ms.ToArray(); \
+         }}; \
+         function SplitResp([byte[]]$resp){{ \
+           $idx=-1; \
+           for($i=0;$i -lt $resp.Length;$i++){{ if($resp[$i] -eq 10){{$idx=$i;break}} }}; \
+           if($idx -lt 0){{ return @{{header=$resp; body=(New-Object 'System.Byte[]' 0)}} }}; \
+           $he=$idx; if($he -gt 0 -and $resp[$he-1] -eq 13){{$he--}}; \
+           $header=$resp[0..([math]::Max($he-1,0))]; if($he -eq 0){{$header=New-Object 'System.Byte[]' 0}}; \
+           $bs=$idx+1; \
+           if($bs -lt $resp.Length){{ $body=$resp[$bs..($resp.Length-1)] }} else {{ $body=New-Object 'System.Byte[]' 0 }}; \
+           return @{{header=$header; body=$body}}; \
+         }}; \
+         function Sha256Hex([byte[]]$b){{ \
+           $h=[System.Security.Cryptography.SHA256]::Create(); \
+           $d=$h.ComputeHash($b); \
+           return (-join($d|%{{$_.ToString('x2')}})); \
+         }}; \
+         function Contains([byte[]]$hay,[byte[]]$needle){{ \
+           if($needle.Length -eq 0 -or $needle.Length -gt $hay.Length){{return $false}}; \
+           for($i=0;$i -le ($hay.Length-$needle.Length);$i++){{ \
+             $m=$true; for($j=0;$j -lt $needle.Length;$j++){{ if($hay[$i+$j] -ne $needle[$j]){{$m=$false;break}} }}; \
+             if($m){{return $true}}; \
+           }}; \
+           return $false; \
+         }}; \
+         $subchecks=New-Object 'System.Collections.Generic.List[object]'; \
+         $mintOut=(& $cli anchor mint-pull-token --key-path $token_path 2>&1 | Out-String); \
+         if($LASTEXITCODE -ne 0){{throw \"anchor mint-pull-token failed: $mintOut\"}}; \
+         $tokenTrim=($mintOut.TrimEnd(\"`r\",\"`n\")); \
+         if($tokenTrim -notmatch '^v1\\.[0-9a-f]{{32}}\\.[0-9]{{1,10}}\\.[0-9]{{1,10}}\\.[0-9a-f]{{64}}$'){{throw 'anchor mint-pull-token did not print a v1 pull token'}}; \
+         $tokenBytes=[System.Text.Encoding]::ASCII.GetBytes($tokenTrim); \
+         $snapBytes=[IO.File]::ReadAllBytes($snap); \
+         $snapDigest=Sha256Hex $snapBytes; \
+         $req=New-Object 'System.Byte[]' ($tokenBytes.Length+1); \
+         [Array]::Copy($tokenBytes,$req,$tokenBytes.Length); $req[$tokenBytes.Length]=10; \
+         $resp=Pull $req; $sp=SplitResp $resp; \
+         $headerStr=[System.Text.Encoding]::ASCII.GetString($sp.header); \
+         if(-not $headerStr.StartsWith('OK ')){{throw \"loopback pull header not OK: $headerStr\"}}; \
+         $bodyDigest=Sha256Hex $sp.body; \
+         if($bodyDigest -ne $snapDigest){{throw \"loopback pull body digest mismatch: body=$bodyDigest snapshot=$snapDigest\"}}; \
+         $subchecks.Add(@{{name='validate_windows_anchor_bundle_pull_loopback';status='pass';detail=\"bundle_digest=$snapDigest bytes=$($sp.body.Length)\"}}); \
+         $wrong=[System.Text.Encoding]::ASCII.GetBytes('ABCDEFGHIJKLMNOPQRSTUVWXYZ012345'+\"`n\"); \
+         $wr=Pull $wrong; $wsp=SplitResp $wr; $wh=[System.Text.Encoding]::ASCII.GetString($wsp.header); \
+         if($wh.StartsWith('OK ')){{throw \"wrong token unexpectedly served: $wh\"}}; \
+         $short=[System.Text.Encoding]::ASCII.GetBytes('tooshort'+\"`n\"); \
+         $shr=Pull $short; $ssp=SplitResp $shr; $sh=[System.Text.Encoding]::ASCII.GetString($ssp.header); \
+         if($sh.StartsWith('OK ')){{throw \"short token unexpectedly served: $sh\"}}; \
+         $subchecks.Add(@{{name='validate_windows_anchor_bundle_pull_token_gate';status='pass';detail=\"wrong_header=$wh short_header=$sh\"}}); \
+         $lanExit=0; $lanOut=''; \
+         try{{ \
+           $lanOut=(& $rn anchor-bundle-pull-bind-check --addr '0.0.0.0:51822' --allow-lan false --expect reject 2>&1 | Out-String); \
+           $lanExit=$LASTEXITCODE; \
+         }}catch{{ $lanOut=$_.Exception.Message; $lanExit=1 }}; \
+         if($lanExit -ne 0){{throw \"LAN bind validator command failed: $lanOut\"}}; \
+         if($lanOut -notmatch 'loopback'){{throw \"LAN refusal did not cite the loopback-only rule: $lanOut\"}}; \
+         $lanReport=($lanOut | ConvertFrom-Json); \
+         if($lanReport.status -ne 'pass' -or $lanReport.actual -ne 'reject' -or $lanReport.expected -ne 'reject'){{throw \"LAN bind validator did not reject as expected: $lanOut\"}}; \
+         $subchecks.Add(@{{name='validate_windows_anchor_bundle_pull_lan_refused';status='pass';detail=\"lan_bind_refused exit=$lanExit\"}}); \
+         $mintOut2=(& $cli anchor mint-pull-token --key-path $token_path 2>&1 | Out-String); \
+         if($LASTEXITCODE -ne 0){{throw \"anchor mint-pull-token (hygiene re-pull) failed: $mintOut2\"}}; \
+         $tokenTrim2=($mintOut2.TrimEnd(\"`r\",\"`n\")); \
+         if($tokenTrim2 -notmatch '^v1\\.[0-9a-f]{{32}}\\.[0-9]{{1,10}}\\.[0-9]{{1,10}}\\.[0-9a-f]{{64}}$'){{throw 'anchor mint-pull-token did not print a v1 pull token'}}; \
+         $tokenBytes2=[System.Text.Encoding]::ASCII.GetBytes($tokenTrim2); \
+         $req2=New-Object 'System.Byte[]' ($tokenBytes2.Length+1); \
+         [Array]::Copy($tokenBytes2,$req2,$tokenBytes2.Length); $req2[$tokenBytes2.Length]=10; \
+         $resp2=Pull $req2; $sp2=SplitResp $resp2; \
+         if(Contains $sp2.header $tokenBytes2){{throw 'served header leaked the minted pull token'}}; \
+         if(Contains $sp2.body $tokenBytes2){{throw 'served body leaked the minted pull token'}}; \
+         $thumb=(Sha256Hex $tokenBytes2).Substring(0,16); \
+         $subchecks.Add(@{{name='validate_windows_anchor_bundle_pull_secrets_hygiene';status='pass';detail=\"raw_token_in_served_bytes=false token_thumbprint=$thumb\"}}); \
+         $report=[ordered]@{{schema_version=1;stage='live_windows_anchor_bundle_pull';status='pass';platform='windows';node_id=$node;bundle_pull_addr='{WINDOWS_ANCHOR_BUNDLE_PULL_ADDR}';snapshot_path=$snap;subchecks=$subchecks}}; \
+         Write-Output ($report|ConvertTo-Json -Depth 8)"
+    )
+}
+
 /// Drive the LIVE Windows anchor bundle-pull proof — the Windows analogue of
 /// `exercise_macos_anchor_bundle_pull_live` (mod.rs:10758). Runs the
 /// PowerShell body over the normal post-bootstrap SSH transport, presents the
@@ -18788,90 +18905,7 @@ fn exercise_windows_anchor_bundle_pull_live(
     // mutates host state: it calls the daemon's typed bind validator (no
     // listener start, no backend construction) and requires a reject verdict
     // whose reason cites the loopback-only rule.
-    let exercise_script = format!(
-        "$ErrorActionPreference='Stop'; \
-         $rn='{WINDOWS_RUSTYNETD_EXE_PATH}'; \
-         $addr_host='127.0.0.1'; $addr_port={WINDOWS_ANCHOR_BUNDLE_PULL_PORT}; \
-         $token_path='{WINDOWS_ANCHOR_BUNDLE_PULL_TOKEN_PATH}'; \
-         $snap='{WINDOWS_ANCHOR_MEMBERSHIP_SNAPSHOT_PATH}'; \
-         $node='{node_id}'; \
-         function Pull([byte[]]$req){{ \
-           $cli=New-Object System.Net.Sockets.TcpClient; \
-           $cli.Connect($addr_host,$addr_port); \
-           $st=$cli.GetStream(); $st.Write($req,0,$req.Length); \
-           $ms=New-Object System.IO.MemoryStream; \
-           $buf=New-Object 'System.Byte[]' 4096; \
-           $cli.ReceiveTimeout=5000; \
-           while($true){{ \
-             try{{ $n=$st.Read($buf,0,$buf.Length) }}catch{{ break }}; \
-             if($n -le 0){{break}}; \
-             $ms.Write($buf,0,$n); \
-           }}; \
-           $cli.Close(); \
-           return ,$ms.ToArray(); \
-         }}; \
-         function SplitResp([byte[]]$resp){{ \
-           $idx=-1; \
-           for($i=0;$i -lt $resp.Length;$i++){{ if($resp[$i] -eq 10){{$idx=$i;break}} }}; \
-           if($idx -lt 0){{ return @{{header=$resp; body=(New-Object 'System.Byte[]' 0)}} }}; \
-           $he=$idx; if($he -gt 0 -and $resp[$he-1] -eq 13){{$he--}}; \
-           $header=$resp[0..([math]::Max($he-1,0))]; if($he -eq 0){{$header=New-Object 'System.Byte[]' 0}}; \
-           $bs=$idx+1; \
-           if($bs -lt $resp.Length){{ $body=$resp[$bs..($resp.Length-1)] }} else {{ $body=New-Object 'System.Byte[]' 0 }}; \
-           return @{{header=$header; body=$body}}; \
-         }}; \
-         function Sha256Hex([byte[]]$b){{ \
-           $h=[System.Security.Cryptography.SHA256]::Create(); \
-           $d=$h.ComputeHash($b); \
-           return (-join($d|%{{$_.ToString('x2')}})); \
-         }}; \
-         function Contains([byte[]]$hay,[byte[]]$needle){{ \
-           if($needle.Length -eq 0 -or $needle.Length -gt $hay.Length){{return $false}}; \
-           for($i=0;$i -le ($hay.Length-$needle.Length);$i++){{ \
-             $m=$true; for($j=0;$j -lt $needle.Length;$j++){{ if($hay[$i+$j] -ne $needle[$j]){{$m=$false;break}} }}; \
-             if($m){{return $true}}; \
-           }}; \
-           return $false; \
-         }}; \
-         $subchecks=New-Object 'System.Collections.Generic.List[object]'; \
-         $tokenRaw=(Get-Content -LiteralPath $token_path -Raw); \
-         $tokenTrim=$tokenRaw.TrimEnd(\"`r\",\"`n\"); \
-         $tokenBytes=[System.Text.Encoding]::ASCII.GetBytes($tokenTrim); \
-         $snapBytes=[IO.File]::ReadAllBytes($snap); \
-         $snapDigest=Sha256Hex $snapBytes; \
-         $req=New-Object 'System.Byte[]' ($tokenBytes.Length+1); \
-         [Array]::Copy($tokenBytes,$req,$tokenBytes.Length); $req[$tokenBytes.Length]=10; \
-         $resp=Pull $req; $sp=SplitResp $resp; \
-         $headerStr=[System.Text.Encoding]::ASCII.GetString($sp.header); \
-         if(-not $headerStr.StartsWith('OK ')){{throw \"loopback pull header not OK: $headerStr\"}}; \
-         $bodyDigest=Sha256Hex $sp.body; \
-         if($bodyDigest -ne $snapDigest){{throw \"loopback pull body digest mismatch: body=$bodyDigest snapshot=$snapDigest\"}}; \
-         $subchecks.Add(@{{name='validate_windows_anchor_bundle_pull_loopback';status='pass';detail=\"bundle_digest=$snapDigest bytes=$($sp.body.Length)\"}}); \
-         $wrong=[System.Text.Encoding]::ASCII.GetBytes('ABCDEFGHIJKLMNOPQRSTUVWXYZ012345'+\"`n\"); \
-         $wr=Pull $wrong; $wsp=SplitResp $wr; $wh=[System.Text.Encoding]::ASCII.GetString($wsp.header); \
-         if($wh.StartsWith('OK ')){{throw \"wrong token unexpectedly served: $wh\"}}; \
-         $short=[System.Text.Encoding]::ASCII.GetBytes('tooshort'+\"`n\"); \
-         $shr=Pull $short; $ssp=SplitResp $shr; $sh=[System.Text.Encoding]::ASCII.GetString($ssp.header); \
-         if($sh.StartsWith('OK ')){{throw \"short token unexpectedly served: $sh\"}}; \
-         $subchecks.Add(@{{name='validate_windows_anchor_bundle_pull_token_gate';status='pass';detail=\"wrong_header=$wh short_header=$sh\"}}); \
-         $lanExit=0; $lanOut=''; \
-         try{{ \
-           $lanOut=(& $rn anchor-bundle-pull-bind-check --addr '0.0.0.0:51822' --allow-lan false --expect reject 2>&1 | Out-String); \
-           $lanExit=$LASTEXITCODE; \
-         }}catch{{ $lanOut=$_.Exception.Message; $lanExit=1 }}; \
-         if($lanExit -ne 0){{throw \"LAN bind validator command failed: $lanOut\"}}; \
-         if($lanOut -notmatch 'loopback'){{throw \"LAN refusal did not cite the loopback-only rule: $lanOut\"}}; \
-         $lanReport=($lanOut | ConvertFrom-Json); \
-         if($lanReport.status -ne 'pass' -or $lanReport.actual -ne 'reject' -or $lanReport.expected -ne 'reject'){{throw \"LAN bind validator did not reject as expected: $lanOut\"}}; \
-         $subchecks.Add(@{{name='validate_windows_anchor_bundle_pull_lan_refused';status='pass';detail=\"lan_bind_refused exit=$lanExit\"}}); \
-         $resp2=Pull $req; $sp2=SplitResp $resp2; \
-         if(Contains $sp2.header $tokenBytes){{throw 'served header leaked the raw token'}}; \
-         if(Contains $sp2.body $tokenBytes){{throw 'served body leaked the raw token'}}; \
-         $thumb=(Sha256Hex $tokenBytes).Substring(0,16); \
-         $subchecks.Add(@{{name='validate_windows_anchor_bundle_pull_secrets_hygiene';status='pass';detail=\"raw_token_in_served_bytes=false token_thumbprint=$thumb\"}}); \
-         $report=[ordered]@{{schema_version=1;stage='live_windows_anchor_bundle_pull';status='pass';platform='windows';node_id=$node;bundle_pull_addr='{WINDOWS_ANCHOR_BUNDLE_PULL_ADDR}';snapshot_path=$snap;subchecks=$subchecks}}; \
-         Write-Output ($report|ConvertTo-Json -Depth 8)"
-    );
+    let exercise_script = windows_anchor_bundle_pull_exercise_script(node_id.as_str());
     let report_body = capture_remote_shell_command_for_target(
         &target,
         None,
@@ -23295,6 +23329,36 @@ pub(crate) fn evaluate_linux_exit_demotion_residue_artifact(
     ))
 }
 
+/// Upper bound on the producer-supplied reason quoted in a verdict.
+const IPV6_PROBE_REASON_MAX_CHARS: usize = 240;
+
+/// The producer's `probe_not_attempted_reason`, flattened to one line of
+/// printable ASCII and clipped (it comes from the guest), or a fixed phrase
+/// when an older producer did not report one. Diagnostic only: the caller has
+/// already decided the verdict from `probe_attempted`.
+fn linux_ipv6_probe_not_attempted_reason(report: &Value) -> String {
+    let raw = report
+        .get("probe_not_attempted_reason")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let flattened = raw
+        .chars()
+        .map(|c| if c.is_ascii_graphic() { c } else { ' ' })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let clipped: String = flattened
+        .chars()
+        .take(IPV6_PROBE_REASON_MAX_CHARS)
+        .collect();
+    if clipped.is_empty() {
+        "not reported by this producer".to_owned()
+    } else {
+        clipped
+    }
+}
+
 /// Linux IPv6 tunnel-leak artefact validator. Companion of the daemon-side
 /// `rustynetd linux-ipv6-leak-capture` producer
 /// (`crates/rustynetd/src/linux_ipv6_leak.rs`).
@@ -23340,10 +23404,13 @@ pub(crate) fn evaluate_linux_ipv6_leak_artifact(
     })?;
 
     if !require_json_bool(&report, "probe_attempted")? {
-        return Err(
-            "linux IPv6 leak artifact reports the active probe/capture never executed (tcpdump/`ping -6` missing); a never-run probe must not count as fail-closed — inconclusive, failing closed"
-                .to_owned(),
-        );
+        // Quote the producer's own reason (which step did not run) instead of
+        // guessing one: katana-xnet-1551 blamed missing tooling on a guest
+        // whose bootstrap had just confirmed tcpdump and ping present.
+        let reason = linux_ipv6_probe_not_attempted_reason(&report);
+        return Err(format!(
+            "linux IPv6 leak artifact reports the active probe/capture never executed (reason: {reason}); a never-run probe must not count as fail-closed — inconclusive, failing closed"
+        ));
     }
     let leaked = require_json_u64(&report, "leaked_datagram_count")?;
     if leaked > 0 {
@@ -30588,7 +30655,9 @@ fn summarize_live_lab_report(
         // literal `fail` here made `ops live-lab diagnose` (and the diff)
         // report `pass` for a run whose only non-pass was a `not_proven`
         // stage, while the run summary of the same run said `fail`.
-        if crate::live_lab_run_matrix::is_failure_status(status) {
+        // ...and `timed_out` / `aborted`: every blocking non-pass, or a run
+        // whose only non-pass is a stage the watchdog ended reads `pass`.
+        if crate::live_lab_run_matrix::is_blocking_non_pass_status(status) {
             first_failed_stage = Some(name.to_string());
             key_log_path = Some(resolve_report_relative_path(
                 log_path,
@@ -41920,12 +41989,12 @@ fn kept_after() {}\n\
         RuntimePaths as _, ServiceManager as _, UtmReadinessInputs, VmController, VmGuestExecMode,
         VmGuestPlatform, VmInventoryEntry, VmLabCommandOverallStatus, VmLabDiscoverLocalUtmConfig,
         VmLabStageOutcome, VmLabStageStatus, VmLabValidateLiveLabProfileConfig,
-        VmLabWriteLiveLabProfileConfig, VmRemoteShell, VmServiceManager, WindowsSshReadinessProbe,
-        alias_to_host_map, append_unique_stage_outcomes_collect_new,
-        authorized_keys_fingerprint_supported, authorized_keys_render_fields,
-        build_assignment_refresh_env, build_local_source_extract_script,
-        build_local_source_presync_cleanup_script, build_remote_argv_script,
-        build_remote_argv_script_for_target, build_repo_sync_script,
+        VmLabWriteLiveLabProfileConfig, VmRemoteShell, VmServiceManager,
+        WINDOWS_RUSTYNETD_CLI_PATH, WindowsSshReadinessProbe, alias_to_host_map,
+        append_unique_stage_outcomes_collect_new, authorized_keys_fingerprint_supported,
+        authorized_keys_render_fields, build_assignment_refresh_env,
+        build_local_source_extract_script, build_local_source_presync_cleanup_script,
+        build_remote_argv_script, build_remote_argv_script_for_target, build_repo_sync_script,
         build_repo_sync_script_for_target, build_ssh_powershell_encoded_invocation,
         build_suite_command, build_utm_readiness, build_vendored_cargo_config,
         build_vm_lab_topology, build_windows_local_source_extract_result_script,
@@ -41966,9 +42035,9 @@ fn kept_after() {}\n\
         selected_nodes_readiness_with_libvirt, should_skip_local_source_path,
         ssh_auth_probe_command, summarize_live_lab_report,
         transition_local_utm_vm_with_process_probe, validate_collected_os_version,
-        validate_live_lab_run_artifacts, windows_bootstrap_helper_script_local_path,
-        windows_diagnostics_helper_script_local_path, windows_helper_script_remote_path,
-        windows_relay_service_install_helper_script_local_path,
+        validate_live_lab_run_artifacts, windows_anchor_bundle_pull_exercise_script,
+        windows_bootstrap_helper_script_local_path, windows_diagnostics_helper_script_local_path,
+        windows_helper_script_remote_path, windows_relay_service_install_helper_script_local_path,
         windows_relay_service_uninstall_helper_script_local_path,
         windows_service_host_smoke_helper_script_local_path,
         windows_service_install_helper_script_local_path,
@@ -42585,10 +42654,18 @@ fn kept_after() {}\n\
         // snapshot merge: 98 stage sources (the 96 above plus the QH-87
         // negative_control_rogue_anchor_bundle.rs and QH-88
         // negative_control_wire_forgery.rs stages from development).
+        // Re-measured 2026-11-17: 99 stage sources (cross_network/nat_witness.rs,
+        // the fail-closed parsers of the NAT enforcement witness inputs).
+        // Re-measured 2026-11-18: 100 stage sources (cross_network/nat_bracket.rs,
+        // the steps that wrap a scenario run so a NAT profile can be proven).
+        // Re-measured 2026-11-18: 101 stage sources (cross_network/scenario/
+        // relay_three_party.rs, the relay stage as a three-party claim).
+        // Re-measured 2026-11-18: 102 stage sources (cross_network/
+        // nat_diagnostic.rs, the diagnostic file a NOT PROVEN NAT cell leaves).
         // Bump this number deliberately when a stage source is added or removed.
         assert_eq!(
-            files_scanned, 98,
-            "expected exactly 98 stage sources under the scan root; found \
+            files_scanned, 102,
+            "expected exactly 102 stage sources under the scan root; found \
              {files_scanned} — the tree moved, or the walk went blind. Re-measure \
              and pin the new count on purpose."
         );
@@ -45696,6 +45773,52 @@ fn execute(&self, ctx: &mut OrchestrationContext) -> StageOutcome {
     }
 
     #[test]
+    fn windows_anchor_bundle_pull_exercise_script_mints_instead_of_reading_the_key() {
+        let script = windows_anchor_bundle_pull_exercise_script("windows-client-1");
+        // The pull token is minted ON the anchor through the deployed
+        // trust CLI; the key file is never read by this script.
+        assert!(
+            script.contains("$cli anchor mint-pull-token --key-path $token_path"),
+            "mint present: {}",
+            &script[..400]
+        );
+        assert!(script.contains(WINDOWS_RUSTYNETD_CLI_PATH));
+        assert!(
+            !script.contains("Get-Content"),
+            "no key-file read may remain in the exercise script"
+        );
+        // The minted stdout is shape-gated before it goes on the wire
+        // (format! collapses the doubled braces).
+        assert!(script.contains("^v1\\.[0-9a-f]{32}\\.[0-9]{1,10}\\.[0-9]{1,10}\\.[0-9a-f]{64}$"));
+        // The validated node id is interpolated.
+        assert!(script.contains("$node='windows-client-1'"));
+    }
+
+    #[test]
+    fn windows_anchor_bundle_pull_exercise_script_mints_fresh_before_hygiene_re_pull() {
+        let script = windows_anchor_bundle_pull_exercise_script("windows-client-1");
+        let first_mint = script.find("anchor mint-pull-token").expect("first mint");
+        let loopback_req = script.find("$req=New-Object").expect("loopback request");
+        let second_mint = script.find("$mintOut2=").expect("hygiene re-pull mint");
+        let req2 = script.find("$req2=New-Object").expect("fresh request line");
+        let resp2 = script.find("$resp2=Pull $req2").expect("re-pull uses req2");
+        let leak_check = script
+            .find("leaked the minted pull token")
+            .expect("leak check");
+        // Ordering proves the single-use discipline: loopback mint →
+        // loopback pull, then a SECOND mint builds $req2 (never a
+        // reuse of $req) before the hygiene re-pull.
+        assert!(first_mint < loopback_req, "mint before loopback pull");
+        assert!(second_mint < req2, "second mint builds req2");
+        assert!(req2 < resp2, "re-pull sends the fresh request");
+        assert!(resp2 < leak_check, "served bytes scanned for minted token");
+        assert!(
+            !script.contains("$resp2=Pull $req;"),
+            "hygiene re-pull must not reuse the spent loopback token"
+        );
+    }
+
+    #[test]
     fn windows_relay_service_uninstall_helper_selection_uses_canonical_script_path() {
         assert!(
             windows_relay_service_uninstall_helper_script_local_path().ends_with(Path::new(
@@ -47815,6 +47938,47 @@ directory = "vendor"
         assert_eq!(summary.key_log_path.as_deref(), Some(np_log.as_path()));
 
         let _ = fs::remove_dir_all(report_dir);
+    }
+
+    /// A stage the watchdog ended is recorded `timed_out`, not `fail`. The
+    /// summary must still say `fail` and name it (and the same for an
+    /// `aborted` row). MUTANT: use the `fail | not_proven` predicate here
+    /// again and these runs read `pass` with no failed stage.
+    #[test]
+    fn summarize_live_lab_report_counts_a_timed_out_or_aborted_stage_as_the_failure() {
+        for status in ["timed_out", "aborted"] {
+            let report_dir = write_temp_report_dir();
+            let log = report_dir.join("logs/live_exit_handoff.log");
+            fs::write(
+                &log,
+                format!("[stage:live_exit_handoff] {status} (rust --node engine)\nwatchdog\n"),
+            )
+            .expect("log should write");
+            fs::write(
+                report_dir.join("state/stages.tsv"),
+                format!(
+                    "preflight\thard\tpass\t0\t{dir}/logs/preflight.log\tverify local prerequisites\t2026-04-03T20:00:00Z\t2026-04-03T20:00:01Z\n\
+                     live_exit_handoff\thard\t{status}\t124\t{log}\twatchdog\t2026-04-03T20:00:02Z\t2026-04-03T20:00:03Z\n\
+                     cleanup\thard\tpass\t0\t{dir}/logs/cleanup.log\tcleanup\t2026-04-03T20:00:04Z\t2026-04-03T20:00:05Z\n",
+                    dir = report_dir.display(),
+                    log = log.display()
+                ),
+            )
+            .expect("stages should write");
+            fs::write(report_dir.join("failure_digest.md"), "# digest\n")
+                .expect("digest should write");
+
+            let summary = summarize_live_lab_report(report_dir.as_path(), false, 5)
+                .expect("summary should build");
+            assert_eq!(summary.overall_status, "fail", "{status}");
+            assert_eq!(
+                summary.first_failed_stage.as_deref(),
+                Some("live_exit_handoff"),
+                "{status}"
+            );
+            assert_eq!(summary.key_log_path.as_deref(), Some(log.as_path()));
+            let _ = fs::remove_dir_all(report_dir);
+        }
     }
 
     #[test]
@@ -51023,6 +51187,43 @@ EF63D4C9-0E3D-4155-95C2-E758316CC8BA stopping debian-headless-3
         assert!(
             err.contains("never executed") && err.contains("inconclusive"),
             "unexpected error: {err}"
+        );
+        // An older producer without a reason is named as such, never as a
+        // guessed cause.
+        assert!(
+            err.contains("reason: not reported by this producer"),
+            "unexpected error: {err}"
+        );
+        assert!(!err.contains("missing"), "a guessed cause leaked: {err}");
+    }
+
+    /// katana-xnet-1551, katana-aux-1: the verdict must quote the step the
+    /// producer says did not run, flattened and clipped, and still fail.
+    #[test]
+    fn evaluate_linux_ipv6_leak_artifact_quotes_the_producer_reason_and_still_fails() {
+        let mut payload = reviewed_linux_ipv6_leak_artifact();
+        payload["probe_attempted"] = serde_json::Value::Bool(false);
+        payload["probe_not_attempted_reason"] = serde_json::Value::String(
+            "tcpdump_exited_early: tcpdump: ens3: No such device\nexists\u{7}".to_owned(),
+        );
+        let err =
+            super::evaluate_linux_ipv6_leak_artifact("katana-aux-1", payload.to_string().as_str())
+                .expect_err("a never-run probe must fail closed whatever its reason");
+        assert!(
+            err.contains("(reason: tcpdump_exited_early: tcpdump: ens3: No such device exists)"),
+            "unexpected error: {err}"
+        );
+        assert!(err.contains("inconclusive"), "unexpected error: {err}");
+        // A reason never turns the never-run probe into a pass, even with an
+        // otherwise clean posture.
+        payload["probe_not_attempted_reason"] = serde_json::Value::String("x".repeat(5000));
+        let err =
+            super::evaluate_linux_ipv6_leak_artifact("katana-aux-1", payload.to_string().as_str())
+                .expect_err("still inconclusive");
+        assert!(
+            err.len() < 600,
+            "the reason must be clipped: {} chars",
+            err.len()
         );
     }
 
@@ -57027,6 +57228,7 @@ EF63D4C9-0E3D-4155-95C2-E758316CC8BA stopping debian-headless-3
             linux_backend: None,
             lab_throwaway_release_manifest: false,
             prebuilt_node_binaries: Vec::new(),
+            prebuilt_node_binaries_aarch64: Vec::new(),
             prebuilt_glibc_floor: None,
             skip_stages: Vec::new(),
         }
@@ -57816,6 +58018,79 @@ EF63D4C9-0E3D-4155-95C2-E758316CC8BA stopping debian-headless-3
             "{md}"
         );
         assert!(!md.contains("no failed stage recorded"), "{md}");
+        fs::remove_dir_all(&tmp).ok();
+    }
+
+    /// Both digests name a stage the watchdog ended. The JSON digest filtered
+    /// on the literal `fail | not_proven` and the Markdown one on the failure
+    /// predicate, so a `timed_out` stage was in neither. MUTANT: either
+    /// filter back and this test fails.
+    #[test]
+    fn a_timed_out_stage_is_named_by_both_failure_digests() {
+        let unique = super::unique_suffix();
+        let tmp = std::env::temp_dir().join(format!("rustynet-rust-timedout-{unique}.dir"));
+        let state = tmp.join("state");
+        let logs = tmp.join("logs");
+        fs::create_dir_all(&state).expect("tmp state dir");
+        fs::create_dir_all(&logs).expect("tmp logs dir");
+        let pass_log = logs.join("preflight.log");
+        let timed_out_log = logs.join("live_exit_handoff.log");
+        fs::write(&pass_log, "[stage:preflight] pass\n").expect("pass log");
+        fs::write(
+            &timed_out_log,
+            "[stage:live_exit_handoff] timed_out (rust --node engine)\nwatchdog: 900 s\n",
+        )
+        .expect("timed_out log");
+        fs::write(
+            state.join("stages.tsv"),
+            format!(
+                "preflight\thard\tpass\t0\t{}\tok\t2026-01-01T00:00:00Z\t2026-01-01T00:00:01Z\n\
+                 live_exit_handoff\thard\ttimed_out\t124\t{}\twatchdog: 900 s\t2026-01-01T00:00:02Z\t2026-01-01T00:00:03Z\n",
+                pass_log.display(),
+                timed_out_log.display()
+            ),
+        )
+        .expect("write stages.tsv");
+        let node_targets = vec![(
+            "debian-1".to_owned(),
+            "debian@10.0.0.1".to_owned(),
+            "exit".to_owned(),
+            "linux".to_owned(),
+        )];
+        super::write_rust_native_run_summary(
+            &tmp,
+            &node_targets,
+            &std::collections::HashMap::new(),
+            "net-test",
+            super::orchestrator::evidence::RunTally {
+                passed: 1,
+                failed: 1,
+                ..Default::default()
+            },
+            2,
+            100,
+            "2026-01-01T00:00:00Z",
+            "working-tree",
+            None,
+            &std::collections::HashMap::new(),
+            None,
+        )
+        .expect("run summary must write");
+        super::write_rust_native_failure_digest(&tmp, "rust-test", "net-test", "fail")
+            .expect("digest");
+        let digest: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(tmp.join("failure_digest.json")).expect("digest json"),
+        )
+        .expect("digest is json");
+        assert_eq!(digest["failed_stage_count"], 1);
+        assert_eq!(digest["first_failure"]["stage"], "live_exit_handoff");
+        assert_eq!(digest["first_failure"]["status"], "timed_out");
+        let markdown = fs::read_to_string(tmp.join("failure_digest.md")).expect("digest md");
+        assert!(
+            markdown.contains("- first_failed_stage: `live_exit_handoff`")
+                && markdown.contains("- status: `timed_out`"),
+            "{markdown}"
+        );
         fs::remove_dir_all(&tmp).ok();
     }
 

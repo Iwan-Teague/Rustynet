@@ -1223,6 +1223,21 @@ impl RelayTransport {
         Ok(transport)
     }
 
+    /// The source address a LIVE session's hello came from, for the
+    /// observed-address request (`crate::observed_address`). `None` for an
+    /// unknown session and for one whose token has expired, whether or not
+    /// the cleanup task has removed it yet.
+    pub fn live_session_hello_source(
+        &self,
+        session_id: &SessionId,
+        now_unix: u64,
+    ) -> Option<SocketAddr> {
+        self.sessions
+            .get(session_id)
+            .filter(|session| session.expires_at_unix > now_unix)
+            .map(|session| session.hello_source_addr)
+    }
+
     pub fn set_max_total_sessions(&mut self, max_total_sessions: usize) -> Result<(), String> {
         if max_total_sessions == 0 {
             return Err("max total relay sessions must be greater than 0".to_owned());
@@ -1810,7 +1825,14 @@ impl RelayTransport {
             return Err(RelayForwardError::SessionExpired);
         };
 
-        let Some(session) = self.sessions.get(&session_id) else {
+        // Fetch the session ONCE for the expiry check and the RLY-09 phases
+        // below (efficiency review 2026-12-12, EFF-4). The expired arm does
+        // not use `session` after the check, so its mutable borrow of
+        // `self.sessions` has ended (non-lexical lifetimes) by the time
+        // `remove_session` takes `&mut self`; a missing session still fails
+        // closed with `SessionNotFound`, an expired one is still removed and
+        // reported `SessionExpired`, in the same order as before.
+        let Some(session) = self.sessions.get_mut(&session_id) else {
             return Err(RelayForwardError::SessionNotFound);
         };
         if session.expires_at_unix <= now_unix {
@@ -1818,14 +1840,13 @@ impl RelayTransport {
             return Err(RelayForwardError::SessionExpired);
         }
 
+        // One monotonic read stamps this frame's activity on BOTH sessions
+        // (EFF-5): both writes record the same event. Taken after the rate
+        // limiter, where the first write used to read the clock, so the peer
+        // stamp can only be nanoseconds EARLIER than a second read would
+        // give — idle eviction is never delayed by it.
+        let frame_seen_at;
         {
-            // The entry was confirmed above and nothing removes it before
-            // this point; a `None` still fails closed with the same error a
-            // missing session always gets.
-            let session = self
-                .sessions
-                .get_mut(&session_id)
-                .ok_or(RelayForwardError::SessionNotFound)?;
             // RLY-09: three strictly ordered phases. (1) Decide, WITHOUT
             // mutating anything, whether this source tuple is authorised and
             // whether it would claim the first-packet bind. (2) Spend rate
@@ -1850,7 +1871,8 @@ impl RelayTransport {
             }
 
             // Update last_packet_at
-            session.last_packet_at = Instant::now();
+            frame_seen_at = Instant::now();
+            session.last_packet_at = frame_seen_at;
         }
 
         // Resolve the paired session id. Fast path: the cached id on the
@@ -1912,7 +1934,7 @@ impl RelayTransport {
         let Some(peer_addr) = peer_session.bound_peer_addr else {
             return Ok(None);
         };
-        peer_session.last_packet_at = Instant::now();
+        peer_session.last_packet_at = frame_seen_at;
         // Forward payload as-is — never inspected, never copied: the caller
         // sends the same received bytes to the returned target.
         Ok(Some(RelayForwardTarget {
@@ -4404,6 +4426,126 @@ mod tests {
         assert_eq!(err, RelayForwardError::SessionExpired);
         assert!(!transport.has_session(sid_a));
         assert!(transport.has_session(sid_b));
+    }
+
+    /// EFF-4 (efficiency review 2026-12-12): `forward_packet` now fetches the
+    /// session once. An id the transport does not hold must still fail closed
+    /// with `SessionNotFound` and must buy no state: no session is added,
+    /// removed or touched, and no rate bucket is created for anyone.
+    #[test]
+    fn forward_packet_unknown_session_is_not_found_and_changes_nothing() {
+        let (sk, _) = make_test_keypair();
+        let mut transport = make_transport(&sk);
+        let sid_a = accept_hello_from(
+            &mut transport,
+            &sk,
+            "node-a",
+            "node-b",
+            observed_addr([198, 51, 100, 21], 40_200),
+        );
+        let sid_b = accept_hello_from(
+            &mut transport,
+            &sk,
+            "node-b",
+            "node-a",
+            observed_addr([203, 0, 113, 32], 41_200),
+        );
+        let sessions_before: Vec<(SessionId, Option<SocketAddr>, Instant)> = [sid_a, sid_b]
+            .iter()
+            .map(|sid| {
+                let session = transport.sessions.get(sid).expect("session should exist");
+                (*sid, session.bound_peer_addr, session.last_packet_at)
+            })
+            .collect();
+        let session_count = transport.sessions.len();
+        let bucket_count = transport.rate_limiter.bucket_count();
+
+        let mut unknown_bytes = [0u8; 16];
+        unknown_bytes[0] = 0xEE;
+        let unknown = SessionId::from(unknown_bytes);
+        assert!(!transport.has_session(unknown));
+        let err = transport
+            .forward_packet(unknown, b"stray", observed_addr([198, 51, 100, 21], 51_900))
+            .expect_err("an unknown session must not forward");
+        assert_eq!(err, RelayForwardError::SessionNotFound);
+
+        assert_eq!(transport.sessions.len(), session_count);
+        assert_eq!(
+            transport.rate_limiter.bucket_count(),
+            bucket_count,
+            "an unknown session must not create a rate bucket"
+        );
+        for (sid, bound, seen) in sessions_before {
+            let session = transport.sessions.get(&sid).expect("session should exist");
+            assert_eq!(session.bound_peer_addr, bound, "bind must be untouched");
+            assert_eq!(session.last_packet_at, seen, "activity must be untouched");
+        }
+    }
+
+    /// EFF-4 source pin: RLY-15's fail-closed clock check must stay the FIRST
+    /// fallible step of `forward_packet`, ahead of the (now single) session
+    /// lookup, so an unusable clock reports `SessionExpired` for every id,
+    /// known or not. The failing branch needs a pre-1970 host clock, so like
+    /// `no_consumer_substitutes_a_value_for_an_unavailable_clock` this pins the
+    /// source order instead.
+    #[test]
+    fn forward_packet_checks_the_clock_before_the_session_lookup() {
+        let source = include_str!("transport.rs").replace("\r\n", "\n");
+        let start = source
+            .find(&format!("pub fn {}(", "forward_packet"))
+            .expect("forward_packet must exist");
+        let body = &source[start..];
+        let clock = body
+            .find(&format!("{}()", "now_unix_checked"))
+            .expect("forward_packet must read the checked clock");
+        let lookup = body
+            .find(&format!("self.sessions.{}(&session_id)", "get_mut"))
+            .expect("forward_packet must look the session up");
+        assert!(
+            clock < lookup,
+            "the RLY-15 clock check must precede the session lookup in forward_packet"
+        );
+    }
+
+    /// EFF-5: one monotonic read stamps a forwarded frame on BOTH sessions.
+    /// The shared stamp is taken during the call, never before it, so idle
+    /// eviction can only ever see the activity as at least this fresh.
+    #[test]
+    fn forward_packet_stamps_both_sessions_with_one_activity_time() {
+        let (sk, _) = make_test_keypair();
+        let mut transport = make_transport(&sk);
+        let sid_a = accept_hello_from(
+            &mut transport,
+            &sk,
+            "node-a",
+            "node-b",
+            observed_addr([198, 51, 100, 22], 40_300),
+        );
+        let sid_b = accept_hello_from(
+            &mut transport,
+            &sk,
+            "node-b",
+            "node-a",
+            observed_addr([203, 0, 113, 33], 41_300),
+        );
+        // Bind both source tuples (the first packet of each side binds).
+        let _ =
+            transport.forward_packet(sid_a, b"bind-a", observed_addr([198, 51, 100, 22], 51_910));
+        let _ =
+            transport.forward_packet(sid_b, b"bind-b", observed_addr([203, 0, 113, 33], 51_911));
+
+        let before = Instant::now();
+        let target = transport
+            .forward_packet(sid_a, b"frame", observed_addr([198, 51, 100, 22], 51_910))
+            .expect("a paired, bound session forwards")
+            .expect("the paired peer is bound");
+        let after = Instant::now();
+        assert_eq!(target.peer_session_id, sid_b);
+
+        let stamp_a = transport.sessions.get(&sid_a).expect("a").last_packet_at;
+        let stamp_b = transport.sessions.get(&sid_b).expect("b").last_packet_at;
+        assert_eq!(stamp_a, stamp_b, "both sides record the same forward event");
+        assert!(stamp_a >= before && stamp_a <= after);
     }
 
     // ── Session cleanup ───────────────────────────────────────────────────────

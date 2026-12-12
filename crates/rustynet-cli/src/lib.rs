@@ -75,6 +75,10 @@ mod live_lab_stage_triage;
 /// rather than shelling out to `cargo run … ops read-cross-network-report-fields`
 /// — a subprocess built without the `vm-lab` feature lacks that verb, which
 /// silently turned passing assertions into a FAIL.
+/// The NAT enforcement witness judge, which the report validator below calls.
+#[cfg(feature = "vm-lab")]
+#[allow(dead_code)]
+mod ops_cross_network_nat_witness;
 #[cfg(feature = "vm-lab")]
 #[allow(dead_code)]
 mod ops_cross_network_reports;

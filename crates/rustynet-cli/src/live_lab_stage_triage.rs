@@ -675,8 +675,20 @@ pub fn append_stubs_for_failed_stages(
 /// recording needs an unfilled stub `<run_id>::<stage>`, this module is the
 /// only writer of stubs, and it had skipped the row. The gate could not be
 /// satisfied by any tool (second review of the hard-problems series, HIGH-1).
+///
+/// `timed_out` too: the stage ran and the watchdog ended it. The run log says
+/// `fail` for it (the stage outcome is `Failed`), so the launch gate asks for
+/// a remedy exactly as for a failed stage, while its row in `stages.tsv` says
+/// `timed_out`; without a stub that remedy could not be recorded either (the
+/// same lock as HIGH-1, for the watchdog's status).
+///
+/// NOT `aborted`: that row is synthesized for a stage that was planned and
+/// never ran (the run died first). There is nothing to triage in it, the run
+/// log has no failure line for it, and one stub per stage of every killed run
+/// would have to be filled before the next launch.
 fn needs_triage_stub(status: &str) -> bool {
     crate::live_lab_run_matrix::is_failure_status(status)
+        || crate::live_lab_run_matrix::is_timed_out_status(status)
 }
 
 /// Every record for a stage, oldest first — the read path behind
@@ -1585,6 +1597,39 @@ mod tests {
             "kernel backend is opaque by design: rerun on the userspace backend",
         )
         .expect("a not_proven stage's stub accepts a remedy");
+        let _ = fs::remove_file(&path);
+    }
+
+    /// A stage the watchdog ended gets its stub (a remedy can be recorded for
+    /// it); a stage that never ran does not. MUTANT: take `timed_out` out of
+    /// `needs_triage_stub` and this test fails.
+    #[test]
+    fn a_timed_out_stage_gets_a_triage_stub_and_an_aborted_one_does_not() {
+        for status in ["timed_out", "timeout", " Timed_Out "] {
+            assert!(needs_triage_stub(status), "{status:?}");
+        }
+        for status in ["aborted", "abort", "running", "not_run"] {
+            assert!(!needs_triage_stub(status), "{status:?}");
+        }
+        let path = temp_ledger("timed_out_stub");
+        let rows = vec![
+            node_row("live_exit_handoff", "timed_out", "debian"),
+            node_row("extended_soak", "aborted", "debian"),
+            node_row("preflight", "pass", "debian"),
+        ];
+        assert_eq!(
+            append_stubs_for_failed_stages(path.as_path(), &rows).expect("stub"),
+            1,
+            "the timed-out stage, and only it"
+        );
+        let loaded = load_ledger(path.as_path()).expect("load");
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].stage, "live_exit_handoff");
+        assert_eq!(
+            loaded[0].stub_id,
+            stub_id("livelab-1784216363-17b11ab", "live_exit_handoff")
+        );
+        assert!(loaded[0].is_unfilled());
         let _ = fs::remove_file(&path);
     }
 

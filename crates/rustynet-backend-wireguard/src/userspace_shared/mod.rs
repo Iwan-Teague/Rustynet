@@ -2245,6 +2245,85 @@ mod tests {
         let _ = fs::remove_file(private_key_path);
     }
 
+    /// A FAILED shutdown must still leave nothing behind. The reviewer's
+    /// concern (2026-11-17, item10 follow-up): `shutdown` takes the runtime
+    /// handle out before the shutdown result is known, so after a failed
+    /// shutdown every peer operation answers as if the backend were down —
+    /// the PF-1 sweep then treats the backend as holding no peer. That is
+    /// only safe if the worker thread (engine, TUN device, authoritative
+    /// socket) is REALLY gone: `RunningUserspaceRuntime::shutdown` joins the
+    /// worker before returning, and the worker's Shutdown handler always
+    /// exits its loop (the reply carries the error, `handle_request` returns
+    /// false), so the engine state is dropped on every failure path. This
+    /// test arms the test TUN's exit-table failure so the shutdown fails on
+    /// a real production path (the Shutdown request's `set_exit_mode(Off)`)
+    /// and pins the teardown: the failure is reported, no TUN device handle
+    /// stays live, the interface cleanup still ran, and the worker's
+    /// authoritative socket is gone (the listen port is rebindable). A future
+    /// change that lets the worker survive a failed shutdown fails this test
+    /// on the live-handle and port assertions.
+    #[cfg(not(target_os = "android"))]
+    #[test]
+    fn linux_userspace_shared_backend_failed_shutdown_still_tears_the_worker_down() {
+        let private_key_path = write_private_key([21; 32]);
+        let listen_port = free_listen_port();
+        let tun_lifecycle = TestTunLifecycle::new();
+        let tun_state = tun_lifecycle.state();
+        let mut backend =
+            backend_with_test_tun_lifecycle(private_key_path.as_path(), listen_port, tun_lifecycle);
+
+        backend
+            .start(runtime_context())
+            .expect("backend should start successfully");
+        backend
+            .configure_peer(sample_peer("peer-a", backend_loopback_addr(41002)))
+            .expect("peer should configure");
+
+        // The shutdown's `set_exit_mode(Off)` now fails on the test TUN's
+        // delete-table step, so `shutdown` returns Err on a real production
+        // path (the worker still exits: it replies with the error and its
+        // request handler returns false).
+        tun_state.set_exit_mode_behavior(TestExitModeBehavior::FailOnDeleteTable {
+            message: "injected exit-table teardown failure".to_owned(),
+        });
+        let err = backend
+            .shutdown()
+            .expect_err("the injected exit-table failure must fail the shutdown");
+        assert!(
+            err.message.contains("injected exit-table teardown failure"),
+            "the shutdown failure must be reported, not swallowed: {err}"
+        );
+
+        // The backend is down for every peer operation afterwards (the
+        // desired state was cleared during shutdown), and nothing succeeds
+        // against the torn-down backend.
+        let remove_err = backend
+            .remove_peer(&NodeId::new("peer-a").expect("valid node id"))
+            .expect_err("a peer operation after a failed shutdown must be refused");
+        assert_eq!(remove_err.kind, BackendErrorKind::InvalidInput);
+
+        // The engine and its device are really gone: no TUN handle stays
+        // live and the interface cleanup still ran on the failed path.
+        let snapshot = tun_state.snapshot();
+        assert_eq!(
+            snapshot.live_handles, 0,
+            "no TUN device handle may survive a failed shutdown"
+        );
+        assert_eq!(
+            snapshot.cleanup_calls, 1,
+            "the interface cleanup must still run after a failed shutdown"
+        );
+        assert!(backend.authoritative_transport_identity().is_none());
+
+        // The worker thread is really gone: its authoritative socket died
+        // with it, so the listen port is free again.
+        let rebound = UdpSocket::bind(SocketAddr::from(([0, 0, 0, 0], listen_port)))
+            .expect("listen port should be released after a failed shutdown");
+        drop(rebound);
+
+        let _ = fs::remove_file(private_key_path);
+    }
+
     #[cfg(not(target_os = "android"))]
     #[test]
     fn linux_userspace_shared_backend_round_trip_rejects_configured_peer_endpoint() {

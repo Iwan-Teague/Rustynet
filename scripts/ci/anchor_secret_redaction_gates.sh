@@ -28,14 +28,24 @@ fi
 # OI-20 gate hygiene: pattern 1 KEEPS ` token=` — the daemon's anchor
 # emissions are often multi-line log:: macro calls whose format string
 # sits on the line after `log::info!(`, which the single-line log-macro
-# pattern below cannot see. The ONLY tolerated match is the
-# negative-witness fixture in live_linux_anchor_test.rs (a #[test]
-# literal journal line `... token=ABCDEFGHIJKLMNOPQRSTUVWXYZ123456`
-# fed to validate_bundle_pull_log_redaction to prove it FAILS CLOSED on
-# leaky lines): that fixture is exempted below by EXACT CONTENT in its
-# EXACT FILE (never by line number), and every exemption prints a note.
-ANCHOR_REDACTION_FIXTURE_PATH='crates/rustynet-cli/src/bin/live_linux_anchor_test.rs'
-ANCHOR_REDACTION_FIXTURE_LINE='"Jul 01 anchor_bundle_pull: peer=relay-1 token=ABCDEFGHIJKLMNOPQRSTUVWXYZ123456";'
+# pattern below cannot see. The ONLY tolerated matches are the
+# negative-witness fixtures listed in anchor_exempt_fixtures below (test
+# literals — a #[test] journal line `... token=...` fed to a redaction or
+# journal validator to prove it FAILS CLOSED on leaky lines): each is
+# exempted by EXACT CONTENT in its EXACT FILE (never by line number), and
+# every exemption prints a note.
+# Negative-witness fixtures: test literals that feed a LEAKY line to a
+# redaction/journal validator to prove the validator FAILS on it. Each is
+# exempted by EXACT CONTENT in its EXACT FILE (never by line number), and
+# every exemption prints a note; any other pattern-1 match still fails the
+# gate. `path|trimmed line` entries (a trimmed line contains no `|`).
+anchor_exempt_fixtures=(
+  'crates/rustynet-cli/src/bin/live_linux_anchor_test.rs|"Jul 01 anchor_bundle_pull: peer=relay-1 token=ABCDEFGHIJKLMNOPQRSTUVWXYZ123456";'
+  'crates/rustynet-cli/src/bin/live_linux_anchor_test.rs|let leaky = format!("Jul 01 anchor_bundle_pull: served token={SAMPLE_PULL_TOKEN}");'
+  'crates/rustynet-cli/src/vm_lab/orchestrator/role_validation/anchor.rs|&format!("anchor_bundle_pull: request rejected token={INVALID_TOKEN_PROBE}"),'
+  'crates/rustynet-cli/src/vm_lab/orchestrator/role_validation/anchor.rs|evaluate_bundle_pull_journal(&format!("anchor_bundle_pull: x {served}"), &secrets),'
+  'crates/rustynet-cli/src/vm_lab/orchestrator/role_validation/anchor.rs|evaluate_bundle_pull_journal("anchor_bundle_pull: listening addr=x", &secrets),'
+)
 anchor_pattern1_status=0
 anchor_matches=$(rg -n 'anchor_bundle_pull:.*(raw_token|token_material| token=|secret|presented|expected)' crates/rustynetd/src crates/rustynet-cli/src) || anchor_pattern1_status=$?
 if [ "$anchor_pattern1_status" -ne 0 ] && [ "$anchor_pattern1_status" -ne 1 ]; then
@@ -49,10 +59,17 @@ if [ "$anchor_pattern1_status" -eq 0 ]; then
     anchor_file="${anchor_match%%:*}"
     anchor_text="${anchor_match#*:*:}"
     anchor_trimmed="$(printf '%s' "$anchor_text" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
-    if [ "$anchor_file" = "$ANCHOR_REDACTION_FIXTURE_PATH" ] && [ "$anchor_trimmed" = "$ANCHOR_REDACTION_FIXTURE_LINE" ]; then
-      echo "note: pattern 1 exempted the negative-witness fixture literal by exact content in $ANCHOR_REDACTION_FIXTURE_PATH (test input proving fail-closed redaction, not an emission)"
-      continue
-    fi
+    anchor_exempted=0
+    for anchor_fixture in "${anchor_exempt_fixtures[@]}"; do
+      anchor_fixture_file="${anchor_fixture%%|*}"
+      anchor_fixture_line="${anchor_fixture#*|}"
+      if [ "$anchor_file" = "$anchor_fixture_file" ] && [ "$anchor_trimmed" = "$anchor_fixture_line" ]; then
+        echo "note: pattern 1 exempted the negative-witness fixture literal by exact content in $anchor_fixture_file (test input proving fail-closed redaction, not an emission)"
+        anchor_exempted=1
+        break
+      fi
+    done
+    if [ "$anchor_exempted" -eq 1 ]; then continue; fi
     anchor_unexempted+="$anchor_match"$'\n'
   done <<<"$anchor_matches"
   if [ -n "$anchor_unexempted" ]; then
@@ -63,7 +80,7 @@ if [ "$anchor_pattern1_status" -eq 0 ]; then
 fi
 
 anchor_pattern2_status=0
-anchor_pattern2_matches=$(rg -n 'log::(info|warn|error|debug|trace)!\([^;]*(presented_token|expected_token|bundle_pull_token| token=|enrollment token written|--token)' crates/rustynetd/src crates/rustynet-cli/src) || anchor_pattern2_status=$?
+anchor_pattern2_matches=$(rg -n 'log::(info|warn|error|debug|trace)!\([^;]*(presented_token|presented|expected_token|bundle_pull_token|pull_key| token=|enrollment token written|--token)' crates/rustynetd/src crates/rustynet-cli/src) || anchor_pattern2_status=$?
 if [ "$anchor_pattern2_status" -eq 0 ]; then
   printf '%s\n' "$anchor_pattern2_matches"
   echo "log macro appears to include sensitive token material" >&2
@@ -87,8 +104,26 @@ run_anchor_test_filter() {
   }
 }
 
-run_anchor_test_filter "-p rustynetd 'daemon::tests::anchor_bundle_pull_response_is_token_gated'" -p rustynetd 'daemon::tests::anchor_bundle_pull_response_is_token_gated' -- --nocapture
-run_anchor_test_filter "-p rustynetd 'daemon::tests::anchor_bundle_pull_response_path_exercises_existing_helpers'" -p rustynetd 'daemon::tests::anchor_bundle_pull_response_path_exercises_existing_helpers' -- --nocapture
+# Fail closed BEFORE running a filtered test if the named test does not
+# even exist in the tree: a renamed or deleted gate test must fail the
+# gate with a clear reason (run_required_test would also catch the
+# 0-passed case, but the existence probe names the actual drift).
+require_daemon_test_exists() {
+  local anchor_test_name="$1"
+  if ! rg -q "fn ${anchor_test_name}\\(" crates/rustynetd/src/daemon.rs; then
+    echo "anchor gate: test ${anchor_test_name} does not exist in crates/rustynetd/src/daemon.rs (renamed or deleted — update the gate to the real current test name)" >&2
+    exit 1
+  fi
+}
+
+# The two bundle-pull listener tests below are the REAL redaction witness:
+# the first proves an accepted token exchange never logs the token or the
+# key, the second proves a refused/forged token logs only the refusal
+# variant and no secret (see daemon.rs).
+require_daemon_test_exists anchor_bundle_pull_accepts_a_token_once_and_never_the_key_itself
+require_daemon_test_exists anchor_bundle_pull_forged_tokens_record_nothing_and_do_not_block_a_real_one
+run_anchor_test_filter "-p rustynetd 'daemon::tests::anchor_bundle_pull_accepts_a_token_once_and_never_the_key_itself'" -p rustynetd 'daemon::tests::anchor_bundle_pull_accepts_a_token_once_and_never_the_key_itself' -- --nocapture
+run_anchor_test_filter "-p rustynetd 'daemon::tests::anchor_bundle_pull_forged_tokens_record_nothing_and_do_not_block_a_real_one'" -p rustynetd 'daemon::tests::anchor_bundle_pull_forged_tokens_record_nothing_and_do_not_block_a_real_one' -- --nocapture
 # `anchor_bundle_pull_token_thumbprint_is_trimmed_digest_prefix` was DELETED
 # here: AQ-44/6b08be403 removed the thumbprint tests, so the filter ran 0
 # tests and passed vacuously. The inverted AQ-44/E8 probe above now asserts

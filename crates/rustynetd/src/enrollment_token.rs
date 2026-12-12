@@ -163,6 +163,10 @@ pub enum EnrollmentTokenError {
     /// our clock by more than a tolerable skew. Rejected to stop a
     /// time-shifted attacker minting tokens with extended lifetime.
     IssuedInFuture { drift_secs: u64 },
+    /// The token id is in the daemon's revocation set (S2) and its
+    /// retention window has not elapsed. Revocation outlives expiry:
+    /// an expired-but-revoked id still refuses.
+    Revoked,
 }
 
 impl std::fmt::Display for EnrollmentTokenError {
@@ -191,6 +195,9 @@ impl std::fmt::Display for EnrollmentTokenError {
                 f,
                 "enrollment token issued_at is {drift_secs}s in the future; rejecting"
             ),
+            EnrollmentTokenError::Revoked => {
+                write!(f, "enrollment token has been revoked")
+            }
         }
     }
 }
@@ -301,6 +308,24 @@ pub fn mint_token_with_clock(
     Ok((token, encoded))
 }
 
+/// Test-only: mint with a FIXED token id and the real tag derivation.
+/// Used by consume-path tests to exercise ids that share an 8-hex
+/// display prefix (review fix F2 sibling tests).
+#[cfg(test)]
+pub(crate) fn mint_token_with_fixed_id_for_tests(
+    secret: &[u8; ENROLLMENT_SECRET_LEN],
+    token_id: [u8; TOKEN_ID_LEN],
+    issued_at_unix: u64,
+    expires_at_unix: u64,
+) -> EnrollmentToken {
+    EnrollmentToken {
+        token_id,
+        issued_at_unix,
+        expires_at_unix,
+        tag: compute_tag(secret, &token_id, issued_at_unix, expires_at_unix),
+    }
+}
+
 /// Encode a token as URL-safe base64 (no padding).
 pub fn encode_token(token: &EnrollmentToken) -> String {
     let mut buf = Vec::with_capacity(TOKEN_BINARY_LEN);
@@ -402,7 +427,7 @@ impl std::fmt::Debug for ConsumedTokenLedger {
 /// stored bare token ids with no expiry. They are never auto-pruned —
 /// conservative, since pruning an entry that is still unexpired would
 /// let a replayed token be consumed twice.
-const NO_EXPIRY_RECORDED: u64 = u64::MAX;
+pub(crate) const NO_EXPIRY_RECORDED: u64 = u64::MAX;
 
 impl ConsumedTokenLedger {
     pub fn new() -> Self {
@@ -507,7 +532,7 @@ const MAX_LEDGER_FILE_BYTES: u64 = 1024 * 1024;
 /// state directory redirect the daemon's read at an arbitrary target file
 /// (same control as `key_material::validate_secret_file_security` and the
 /// macOS runtime ACL evaluator).
-fn ensure_regular_file_no_symlink(path: &Path) -> Result<(), EnrollmentSpoolError> {
+pub(crate) fn ensure_regular_file_no_symlink(path: &Path) -> Result<(), EnrollmentSpoolError> {
     let meta =
         std::fs::symlink_metadata(path).map_err(|err| EnrollmentSpoolError::Io(err.to_string()))?;
     if meta.file_type().is_symlink() {
@@ -528,8 +553,22 @@ fn ensure_regular_file_no_symlink(path: &Path) -> Result<(), EnrollmentSpoolErro
 /// `Err(Corrupt)` on any structural mismatch.
 pub fn load_ledger(path: &std::path::Path) -> Result<ConsumedTokenLedger, EnrollmentSpoolError> {
     use std::fs;
-    if !path.exists() {
-        return Ok(ConsumedTokenLedger::new());
+    // `Path::exists()` is false not only for ENOENT but also for a dangling
+    // symlink and for EACCES/ENOTDIR anywhere on the path; reading the
+    // ledger as EMPTY in those cases would forget consumed tokens and
+    // admit a replay. Only a PROVABLY absent path (ENOENT on the link
+    // itself, seen through symlink_metadata) returns the empty ledger;
+    // anything else refuses (review fix B2, consumed-token ledger).
+    match fs::symlink_metadata(path) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(ConsumedTokenLedger::new());
+        }
+        Err(_) => {
+            return Err(EnrollmentSpoolError::Corrupt(
+                "enrollment state file path cannot be inspected; refusing to treat it as absent",
+            ));
+        }
+        Ok(_) => {}
     }
     // ENR-08: gate permissions and size before reading, mirroring `load_secret`.
     //
@@ -1041,6 +1080,20 @@ pub fn verify_and_consume_token_with_now(
     ledger: &mut ConsumedTokenLedger,
     now_unix: u64,
 ) -> Result<EnrollmentToken, EnrollmentTokenError> {
+    verify_and_consume_token_with_now_and_revocation(encoded, secret, ledger, None, now_unix)
+}
+
+/// Verify-and-consume with an optional revocation set (S2). Consultation
+/// order is tag -> future -> expiry -> REVOKED -> consumed, so a
+/// revoked-and-expired token refuses as revoked (revocation outlives
+/// expiry inside the retention window).
+pub fn verify_and_consume_token_with_now_and_revocation(
+    encoded: &str,
+    secret: &[u8; ENROLLMENT_SECRET_LEN],
+    ledger: &mut ConsumedTokenLedger,
+    revocation: Option<&crate::enrollment_revocation::EnrollmentTokenRevocationSet>,
+    now_unix: u64,
+) -> Result<EnrollmentToken, EnrollmentTokenError> {
     let token = decode_token(encoded)?;
     // Recompute and constant-time compare the tag. Do this BEFORE any
     // expiry/replay check so a tampered token never even reaches the
@@ -1063,6 +1116,11 @@ pub fn verify_and_consume_token_with_now(
         return Err(EnrollmentTokenError::Expired {
             expired_secs_ago: now_unix - token.expires_at_unix,
         });
+    }
+    if let Some(revocation) = revocation {
+        if revocation.is_revoked(&token.token_id, now_unix) {
+            return Err(EnrollmentTokenError::Revoked);
+        }
     }
     if ledger.was_consumed(&token.token_id) {
         return Err(EnrollmentTokenError::AlreadyConsumed);
@@ -1147,6 +1205,48 @@ mod tests {
 
     fn deterministic_secret(byte: u8) -> [u8; ENROLLMENT_SECRET_LEN] {
         [byte; ENROLLMENT_SECRET_LEN]
+    }
+
+    #[test]
+    fn verify_refuses_a_token_whose_id_is_in_the_revocation_set() {
+        let secret = deterministic_secret(11);
+        let mut ledger = ConsumedTokenLedger::new();
+        let (token, encoded) =
+            mint_token_with_clock(&secret, 600, 1_700_000_000).expect("mint succeeds");
+        let mut set = crate::enrollment_revocation::EnrollmentTokenRevocationSet::new();
+        set.add_revocation(&token.token_id, 1_700_000_100, Some(token.expires_at_unix));
+        let err = verify_and_consume_token_with_now_and_revocation(
+            &encoded,
+            &secret,
+            &mut ledger,
+            Some(&set),
+            1_700_000_300,
+        )
+        .expect_err("revoked token must refuse");
+        assert!(matches!(err, EnrollmentTokenError::Revoked), "{err}");
+        assert_eq!(
+            ledger.consumed_count(),
+            0,
+            "refused token must not be recorded as consumed"
+        );
+    }
+
+    #[test]
+    fn verify_without_a_set_still_consumes_normally() {
+        let secret = deterministic_secret(12);
+        let mut ledger = ConsumedTokenLedger::new();
+        let (_, encoded) =
+            mint_token_with_clock(&secret, 600, 1_700_000_000).expect("mint succeeds");
+        let verified = verify_and_consume_token_with_now_and_revocation(
+            &encoded,
+            &secret,
+            &mut ledger,
+            None,
+            1_700_000_300,
+        )
+        .expect("verification succeeds without a set");
+        assert!(verified.expires_at_unix > 1_700_000_300);
+        assert_eq!(ledger.consumed_count(), 1);
     }
 
     #[test]
@@ -1623,6 +1723,81 @@ mod tests {
             matches!(err, EnrollmentSpoolError::Corrupt(_)),
             "rejection must be a structural Corrupt error, got {err:?}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_ledger_rejects_a_dangling_symlink() {
+        // A dangling symlink makes Path::exists() false, which used to
+        // return an EMPTY ledger: every consumed id forgotten, replay
+        // admitted. It must refuse instead.
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let link = dir.path().join("dangling.ledger");
+        std::os::unix::fs::symlink(dir.path().join("never-written-target"), &link)
+            .expect("create symlink");
+        let err = load_ledger(&link).expect_err("dangling symlink must be refused");
+        assert!(
+            matches!(err, EnrollmentSpoolError::Corrupt(_)),
+            "rejection must be a structural Corrupt error, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn load_ledger_refuses_when_the_parent_is_a_regular_file() {
+        // ENOTDIR: the ledger path's parent is a regular file, so
+        // Path::exists() is false and the ledger used to silently read
+        // as empty instead of refusing.
+        use tempfile::TempDir;
+        let dir = TempDir::new().expect("tempdir");
+        let parent = dir.path().join("not-a-directory");
+        std::fs::write(&parent, "regular file").expect("write parent file");
+        let path = parent.join("enrollment.ledger");
+        let err = load_ledger(&path).expect_err("ledger under a regular-file parent must refuse");
+        assert!(
+            matches!(err, EnrollmentSpoolError::Corrupt(_)),
+            "rejection must be a structural Corrupt error, got {err:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_ledger_refuses_when_the_parent_is_unreadable() {
+        use std::os::unix::fs::PermissionsExt;
+        use tempfile::TempDir;
+        let dir = TempDir::new().expect("tempdir");
+        let parent = dir.path().join("sealed");
+        std::fs::create_dir(&parent).expect("mkdir");
+        let path = parent.join("enrollment.ledger");
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o000))
+            .expect("chmod parent");
+        // An unprivileged process cannot stat the ledger (EACCES) and
+        // the load must refuse rather than read it as empty. As root
+        // the mode is bypassed: probe first and skip explicitly.
+        let probe = parent.join("probe");
+        if std::fs::write(&probe, b"probe").is_ok() {
+            let _ = std::fs::remove_file(&probe);
+            std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700))
+                .expect("restore parent");
+            eprintln!("skipping: process privileges bypass mode 0o000 (running as root)");
+            return;
+        }
+        let err = load_ledger(&path).expect_err("ledger under an unreadable parent must refuse");
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700))
+            .expect("restore parent");
+        assert!(
+            matches!(err, EnrollmentSpoolError::Corrupt(_)),
+            "rejection must be a structural Corrupt error, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn absent_ledger_still_returns_empty_and_writes_nothing() {
+        use tempfile::TempDir;
+        let dir = TempDir::new().expect("tempdir");
+        let path = dir.path().join("missing.ledger");
+        let loaded = load_ledger(&path).expect("absent ok");
+        assert_eq!(loaded.consumed_count(), 0);
+        assert!(!path.exists(), "an absent-path load must write nothing");
     }
 
     #[test]

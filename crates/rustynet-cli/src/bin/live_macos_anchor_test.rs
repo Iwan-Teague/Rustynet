@@ -42,9 +42,10 @@ use std::time::Duration;
 
 use live_lab_bin_support as live_lab_support;
 use live_lab_support::{
-    LiveLabPlatform, Logger, RemoteShellHost, create_workspace, ensure_pinned_known_hosts_file,
-    ensure_safe_token, git_head_commit, load_home_known_hosts_path, new_remote_shell_host,
-    repo_root, require_command, seed_known_hosts, unix_now, verify_passwordless_sudo, write_file,
+    LiveLabPlatform, Logger, REMOTE_RUSTYNET_BIN, RemoteShellHost, create_workspace,
+    ensure_pinned_known_hosts_file, ensure_safe_token, git_head_commit, load_home_known_hosts_path,
+    new_remote_shell_host, repo_root, require_command, seed_known_hosts, unix_now,
+    verify_passwordless_sudo, write_file,
 };
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -174,15 +175,14 @@ fn run() -> Result<(), String> {
     Ok(())
 }
 
-/// Control 1 + verify-before-serve: pull the bundle with the correct
-/// token and assert the served body equals the on-disk membership
-/// snapshot byte-for-byte (digest-checked).
+/// Control 1 + verify-before-serve: pull the bundle with a fresh
+/// single-use pull token and assert the served body equals the on-disk
+/// membership snapshot byte-for-byte (digest-checked).
 fn validate_bundle_pull_loopback(
     shell: &dyn RemoteShellHost,
     config: &Config,
 ) -> Result<String, String> {
     let _ = parse_addr(&config.anchor_bundle_pull_addr)?;
-    let token = read_anchor_token(shell, config)?;
     let snapshot = shell
         .read_file(config.membership_snapshot_path.as_str())
         .map_err(|err| {
@@ -191,13 +191,19 @@ fn validate_bundle_pull_loopback(
                 config.membership_snapshot_path
             )
         })?;
-    let mut request = token.clone();
-    request.push(b'\n');
-    let (header, body) = pull_with_retry(shell, &config.anchor_bundle_pull_addr, &request)?;
+    // One fresh mint per attempt: the listener accepts a pull token
+    // exactly once, so an attempt that died in transport must re-mint.
+    let (header, body) = pull_with_retry(shell, &config.anchor_bundle_pull_addr, &|| {
+        mint_pull_request_line(shell, config)
+    })?;
     if !header.starts_with(b"OK ") {
+        // A hostile endpoint can echo the freshly minted pull token in
+        // a refusal header; this error reaches the report JSON, so the
+        // text carries only a redacted description, never the raw bytes.
         return Err(format!(
-            "unexpected bundle-pull header: {:?}",
-            String::from_utf8_lossy(&header)
+            "unexpected bundle-pull header: len={} thumbprint={}",
+            header.len(),
+            anchor_token_thumbprint(&header)
         ));
     }
     if body != snapshot {
@@ -208,10 +214,15 @@ fn validate_bundle_pull_loopback(
         ));
     }
     let digest = sha256_hex(&snapshot);
+    // The token is spent by the time this success summary is built, but
+    // the header bytes are still endpoint-controlled (only the `OK `
+    // prefix is gated), so the summary carries the redacted form. No
+    // assertion needs the raw text (the digest pins the payload).
     Ok(format!(
-        "bundle_digest={digest} bundle_bytes={} header={}",
+        "bundle_digest={digest} bundle_bytes={} header_len={} header_thumbprint={}",
         body.len(),
-        String::from_utf8_lossy(&header)
+        header.len(),
+        anchor_token_thumbprint(&header)
     ))
 }
 
@@ -230,9 +241,14 @@ fn validate_token_gate(shell: &dyn RemoteShellHost, config: &Config) -> Result<S
         .map_err(|err| format!("wrong-token probe failed: {err}"))?;
     let wrong_header = first_line_bytes(&wrong_response);
     if wrong_header != b"ERR unauthorized" {
+        // A hostile endpoint saw the loopback's minted token earlier on
+        // the wire and can plant it in ANY response header, including
+        // this probe's refusal; the error reaches the report JSON, so
+        // the text carries only a redacted description.
         return Err(format!(
-            "wrong token was not rejected: header={:?}",
-            String::from_utf8_lossy(wrong_header)
+            "wrong token was not rejected: len={} thumbprint={}",
+            wrong_header.len(),
+            anchor_token_thumbprint(wrong_header)
         ));
     }
     // Too-short token (< 32 bytes). The daemon refuses to serve.
@@ -246,15 +262,23 @@ fn validate_token_gate(shell: &dyn RemoteShellHost, config: &Config) -> Result<S
         .map_err(|err| format!("short-token probe failed: {err}"))?;
     let short_header = first_line_bytes(&short_response);
     if short_header.starts_with(b"OK ") {
+        // Same redaction rule as the wrong-token refusal above: the
+        // only gate on this header is `!starts_with(OK )`, so its raw
+        // bytes are attacker-chosen and must not reach the report.
         return Err(format!(
-            "short token was unexpectedly served: header={:?}",
-            String::from_utf8_lossy(short_header)
+            "short token was unexpectedly served: len={} thumbprint={}",
+            short_header.len(),
+            anchor_token_thumbprint(short_header)
         ));
     }
+    // `wrong_header` passed the exact-equality gate above, so it is the
+    // constant `ERR unauthorized` and safe to echo verbatim;
+    // `short_header` passed only the non-OK gate, so it stays redacted.
     Ok(format!(
-        "wrong_token_rejected=true wrong_header={} short_token_rejected=true short_header={}",
+        "wrong_token_rejected=true wrong_header={} short_token_rejected=true short_header_len={} short_header_thumbprint={}",
         String::from_utf8_lossy(wrong_header),
-        String::from_utf8_lossy(short_header)
+        short_header.len(),
+        anchor_token_thumbprint(short_header)
     ))
 }
 
@@ -321,74 +345,149 @@ fn validate_lan_bind_refused(
     ))
 }
 
-/// Control 5: re-pull with the correct token and assert the served
-/// bytes (header + body) never contain the raw token. The daemon logs
-/// only the token thumbprint (enforced in `daemon.rs`); this is the
-/// request-side proof that the secret never round-trips in the served
-/// payload.
+/// Control 5: re-pull with a fresh single-use pull token and assert
+/// the served bytes (header + body) never contain the minted token.
+/// A one-use token that round-trips through the served payload would
+/// be replayable within its short validity window; this is the
+/// request-side proof that the secret never round-trips.
 fn validate_secrets_hygiene(
     shell: &dyn RemoteShellHost,
     config: &Config,
 ) -> Result<String, String> {
-    let token = read_anchor_token(shell, config)?;
-    let mut request = token.clone();
-    request.push(b'\n');
-    let (header, body) = pull_with_retry(shell, &config.anchor_bundle_pull_addr, &request)?;
-    if contains_subslice(&header, &token) {
-        return Err("served bundle-pull header leaked the raw token".to_owned());
+    // Every attempt presents a FRESHLY minted single-use token, exactly
+    // like the loopback pull: a spent token must never be re-presented,
+    // because once the listener has consumed it a lost reply would make
+    // the retry serve only a refusal. Every minted line is recorded so
+    // the leak scan covers each of them, and the subcheck fails unless
+    // the final attempt was an actual successful serve — refusal bytes
+    // would pass the leak scan trivially and prove nothing.
+    let minted: std::cell::RefCell<Vec<Vec<u8>>> = std::cell::RefCell::new(Vec::new());
+    let (header, body) = pull_with_retry(shell, &config.anchor_bundle_pull_addr, &|| {
+        let token = mint_pull_request_line(shell, config)?;
+        minted.borrow_mut().push(token.clone());
+        Ok(token)
+    })?;
+    if !header.starts_with(b"OK ") {
+        // Redact: the raw served header can carry anything a hostile
+        // endpoint likes (including a token-shaped string), and this
+        // text flows into the report JSON. Describe it by length and
+        // the same thumbprint the summary already uses for tokens.
+        return Err(format!(
+            "secrets-hygiene scan had no successful serve to scan (unexpected bundle-pull header: len={} thumbprint={}); \
+             refusal bytes cannot prove the token never round-trips",
+            header.len(),
+            anchor_token_thumbprint(&header)
+        ));
     }
-    if contains_subslice(&body, &token) {
-        return Err("served bundle-pull body leaked the raw token".to_owned());
+    let minted = minted.into_inner();
+    for token in &minted {
+        debug_assert!(token.last() == Some(&b'\n'));
+        // Scan for the BARE token (the wire line is the bare token plus
+        // the one `\n` the gate appends, so this covers both forms).
+        let bare = &token[..token.len() - 1];
+        if contains_subslice(&header, bare) {
+            return Err("served bundle-pull header leaked the minted pull token".to_owned());
+        }
+        if contains_subslice(&body, bare) {
+            return Err("served bundle-pull body leaked the minted pull token".to_owned());
+        }
     }
-    let thumbprint = anchor_token_thumbprint(&token);
+    let thumbprint = minted
+        .last()
+        .map(|token| anchor_token_thumbprint(token))
+        .unwrap_or_else(|| "none".to_owned());
     Ok(format!(
-        "raw_token_in_served_bytes=false token_thumbprint={thumbprint}"
+        "raw_token_in_served_bytes=false attempts_scanned={} token_thumbprint={thumbprint}",
+        minted.len()
     ))
 }
 
 // ── helpers ──────────────────────────────────────────────────────────
 
-/// Read the anchor bundle-pull token from the remote host and validate
-/// the printable-ASCII + length>=32 shape the daemon enforces.
-fn read_anchor_token(shell: &dyn RemoteShellHost, config: &Config) -> Result<Vec<u8>, String> {
-    let raw = shell
-        .read_file(config.anchor_token_path.as_str())
-        .map_err(|err| {
-            format!(
-                "read anchor token at {} failed: {err}",
-                config.anchor_token_path
-            )
-        })?;
-    let trimmed: Vec<u8> = raw
-        .into_iter()
-        .filter(|b| !matches!(b, b'\r' | b'\n'))
+/// Mint one single-use bundle-pull pull token ON the anchor and return
+/// the request line (`<token>\n`). The anchor's own `rustynet anchor
+/// mint-pull-token` verb runs there, with the anchor's clock and its
+/// key file — the key never leaves the anchor for this flow. The
+/// token's stdout is never put into an error text.
+///
+/// (The mint helper is copied verbatim from `live_linux_anchor_test.rs`
+/// like the other Phase-29 helpers; macOS and Windows mint through the
+/// same deployed CLI path, `REMOTE_RUSTYNET_BIN`.)
+fn mint_pull_request_line(shell: &dyn RemoteShellHost, config: &Config) -> Result<Vec<u8>, String> {
+    let argv = [
+        REMOTE_RUSTYNET_BIN,
+        "anchor",
+        "mint-pull-token",
+        "--key-path",
+        config.anchor_token_path.as_str(),
+    ];
+    let status = shell
+        .run_argv(&argv, &[], &[])
+        .map_err(|err| format!("anchor mint-pull-token run_argv failed: {err}"))?;
+    if !status.is_success() {
+        return Err(format!(
+            "anchor mint-pull-token exited {} (stderr: {})",
+            status.code,
+            String::from_utf8_lossy(&status.stderr).trim()
+        ));
+    }
+    let token: Vec<u8> = status
+        .stdout
+        .iter()
+        .copied()
+        .filter(|byte| !matches!(byte, b'\r' | b'\n'))
         .collect();
-    if trimmed.is_empty() {
-        return Err("invalid token material shape: empty token".to_owned());
+    bundle_pull_request_line_from_mint_stdout(&token)
+}
+
+/// Pure shape gate shared with the linux client: accept exactly
+/// `v1.<32 hex>.<issued>.<expires>.<64 hex>` and return it with one
+/// trailing `\n`. Anything else (the key itself, a usage text) is not
+/// sent to the listener.
+fn bundle_pull_request_line_from_mint_stdout(token: &[u8]) -> Result<Vec<u8>, String> {
+    let lower_hex = |field: &[u8], len: usize| {
+        field.len() == len
+            && field
+                .iter()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    };
+    let unix_time =
+        |field: &[u8]| (1..=20).contains(&field.len()) && field.iter().all(u8::is_ascii_digit);
+    let fields: Vec<&[u8]> = token.split(|byte| *byte == b'.').collect();
+    let well_formed = matches!(
+        fields.as_slice(),
+        [version, id, issued, expires, tag]
+            if *version == b"v1"
+                && lower_hex(id, 32)
+                && unix_time(issued)
+                && unix_time(expires)
+                && lower_hex(tag, 64)
+    );
+    if !well_formed {
+        return Err("anchor mint-pull-token did not print a v1 pull token".to_owned());
     }
-    if !trimmed.iter().all(|b| matches!(b, 0x20..=0x7e)) {
-        return Err("invalid token material shape: contains non-printable bytes".to_owned());
-    }
-    if trimmed.len() < 32 {
-        return Err("invalid token material length".to_owned());
-    }
-    Ok(trimmed)
+    let mut line = token.to_vec();
+    line.push(b'\n');
+    Ok(line)
 }
 
 /// Probe the bundle-pull listener up to 3 times (2s between attempts) to
 /// tolerate the daemon being briefly between restart cycles, then split
-/// the response into header + body.
+/// the response into header + body. Each attempt presents a freshly
+/// minted pull token from `mint_request` (single-use tokens: a spent
+/// token must never be retried).
 fn pull_with_retry(
     shell: &dyn RemoteShellHost,
     addr: &str,
-    request: &[u8],
+    mint_request: &dyn Fn() -> Result<Vec<u8>, String>,
 ) -> Result<(Vec<u8>, Vec<u8>), String> {
     let max_attempts = 3u32;
     let mut attempt = 0u32;
     loop {
         attempt += 1;
+        let request = mint_request()?;
         let response = shell
-            .tcp_send_recv(addr, request, Duration::from_secs(5))
+            .tcp_send_recv(addr, &request, Duration::from_secs(5))
             .map_err(|err| format!("bundle-pull tcp probe failed: {err}"))?;
         match split_response(&response) {
             Ok((header, body)) => return Ok((header.to_vec(), body.to_vec())),
@@ -766,11 +865,35 @@ mod tests {
         (host, cfg)
     }
 
+    /// A well-shaped single-use pull token (matches the `v1.<32 hex>.
+    /// <issued>.<expires>.<64 hex>` grammar the listener verifies).
+    const SAMPLE_PULL_TOKEN: &str = "v1.abababababababababababababababab.1800000000.1800000060.cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd";
+
+    /// Program the mock's `rustynet anchor mint-pull-token --key-path`
+    /// run to print `token` (the macOS bundle-pull helpers mint on the
+    /// anchor before every pull).
+    fn program_mint(host: &MockShellHost, cfg: &Config, token: &[u8]) {
+        host.program_run_response(
+            &[
+                REMOTE_RUSTYNET_BIN,
+                "anchor",
+                "mint-pull-token",
+                "--key-path",
+                cfg.anchor_token_path.as_str(),
+            ],
+            ok_status(token),
+        );
+    }
+
+    fn sample_request_line() -> Vec<u8> {
+        format!("{SAMPLE_PULL_TOKEN}\n").into_bytes()
+    }
+
     #[test]
     fn loopback_pull_matches_snapshot_byte_for_byte() {
-        let token = b"0123456789abcdef0123456789abcdef".to_vec();
         let snapshot = b"\x00\x01SIGNED-MEMBERSHIP-SNAPSHOT-BYTES\xff".to_vec();
-        let (host, cfg) = programmed_host(&token, &snapshot);
+        let (host, cfg) = programmed_host(b"unused-key", &snapshot);
+        program_mint(&host, &cfg, SAMPLE_PULL_TOKEN.as_bytes());
         let mut framed = format!("OK {}\n", snapshot.len()).into_bytes();
         framed.extend_from_slice(&snapshot);
         host.program_tcp_response(&cfg.anchor_bundle_pull_addr, framed);
@@ -780,13 +903,51 @@ mod tests {
             summary.contains(&sha256_hex(&snapshot)),
             "summary: {summary}"
         );
+        // The wire payload is exactly the minted token line — not the
+        // key material.
+        let tcp_log = host.tcp_log();
+        assert_eq!(tcp_log.len(), 1);
+        assert_eq!(tcp_log[0].payload, sample_request_line());
+        let run_log = host.run_log();
+        assert!(
+            run_log
+                .iter()
+                .any(|inv| inv.argv.contains(&"mint-pull-token".to_string()))
+        );
+    }
+
+    #[test]
+    fn loopback_pull_mints_again_on_retry() {
+        let snapshot = b"SNAPSHOT".to_vec();
+        let (host, cfg) = programmed_host(b"unused-key", &snapshot);
+        // First probe answers empty (listener not ready) → retry; the
+        // retried attempt must present a freshly minted token.
+        host.program_tcp_response(&cfg.anchor_bundle_pull_addr, Vec::new());
+        program_mint(&host, &cfg, SAMPLE_PULL_TOKEN.as_bytes());
+        let mut framed = format!("OK {}\n", snapshot.len()).into_bytes();
+        framed.extend_from_slice(&snapshot);
+        host.program_tcp_response(&cfg.anchor_bundle_pull_addr, framed);
+        program_mint(&host, &cfg, SAMPLE_PULL_TOKEN.as_bytes());
+
+        let summary = validate_bundle_pull_loopback(&host, &cfg).expect("retry passes");
+        assert!(
+            summary.contains(&sha256_hex(&snapshot)),
+            "summary: {summary}"
+        );
+        let mint_count = host
+            .run_log()
+            .iter()
+            .filter(|inv| inv.argv.contains(&"mint-pull-token".to_string()))
+            .count();
+        assert_eq!(mint_count, 2, "one mint per attempt");
+        assert_eq!(host.tcp_log().len(), 2);
     }
 
     #[test]
     fn loopback_pull_fails_on_body_mismatch() {
-        let token = b"0123456789abcdef0123456789abcdef".to_vec();
         let snapshot = b"REAL-SNAPSHOT".to_vec();
-        let (host, cfg) = programmed_host(&token, &snapshot);
+        let (host, cfg) = programmed_host(b"unused-key", &snapshot);
+        program_mint(&host, &cfg, SAMPLE_PULL_TOKEN.as_bytes());
         let mut framed = b"OK 7\n".to_vec();
         framed.extend_from_slice(b"TAMPERD"); // 7 bytes, wrong content
         host.program_tcp_response(&cfg.anchor_bundle_pull_addr, framed);
@@ -794,6 +955,50 @@ mod tests {
         let err =
             validate_bundle_pull_loopback(&host, &cfg).expect_err("body mismatch must fail closed");
         assert!(err.contains("byte-for-byte"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn mint_pull_request_line_rejects_non_token_stdout() {
+        let cases: Vec<(&str, Vec<u8>)> = vec![
+            ("the raw authority key itself", b"a".repeat(64)),
+            (
+                "a CLI usage text",
+                b"usage: rustynet anchor <verb> [flags]".to_vec(),
+            ),
+            ("empty stdout", Vec::new()),
+            (
+                "uppercase hex tag",
+                format!(
+                    "v1.{}.1800000000.1800000060.{}",
+                    "a".repeat(32),
+                    "C".repeat(64)
+                )
+                .into_bytes(),
+            ),
+            (
+                "an unknown token version",
+                format!(
+                    "v2.{}.1800000000.1800000060.{}",
+                    "a".repeat(32),
+                    "c".repeat(64)
+                )
+                .into_bytes(),
+            ),
+            (
+                "a non-numeric issued time",
+                format!("v1.{}.issued.1800000060.{}", "a".repeat(32), "c".repeat(64)).into_bytes(),
+            ),
+        ];
+        for (what, stdout) in cases {
+            let err = bundle_pull_request_line_from_mint_stdout(&stdout).expect_err(what);
+            assert!(
+                err.contains("did not print a v1 pull token"),
+                "{what}: got {err}"
+            );
+        }
+        let line = bundle_pull_request_line_from_mint_stdout(SAMPLE_PULL_TOKEN.as_bytes())
+            .expect("sample token accepted");
+        assert_eq!(line, sample_request_line());
     }
 
     #[test]
@@ -854,32 +1059,422 @@ mod tests {
 
     #[test]
     fn secrets_hygiene_passes_when_token_absent_from_served_bytes() {
-        let token = b"0123456789abcdef0123456789abcdef".to_vec();
         let snapshot = b"SIGNED-SNAPSHOT-NO-TOKEN".to_vec();
-        let (host, cfg) = programmed_host(&token, &snapshot);
+        let (host, cfg) = programmed_host(b"unused-key", &snapshot);
+        program_mint(&host, &cfg, SAMPLE_PULL_TOKEN.as_bytes());
         let mut framed = format!("OK {}\n", snapshot.len()).into_bytes();
         framed.extend_from_slice(&snapshot);
         host.program_tcp_response(&cfg.anchor_bundle_pull_addr, framed);
         let summary = validate_secrets_hygiene(&host, &cfg).expect("hygiene passes");
         assert!(summary.contains("raw_token_in_served_bytes=false"));
-        assert!(summary.contains(&anchor_token_thumbprint(&token)));
+        assert!(summary.contains(&anchor_token_thumbprint(&sample_request_line())));
     }
 
     #[test]
     fn secrets_hygiene_fails_if_served_body_leaks_token() {
-        let token = b"0123456789abcdef0123456789abcdef".to_vec();
-        // Pathological server that echoes the token into the body.
+        // Pathological server that echoes the minted token into the body.
         let mut snapshot = b"LEAK:".to_vec();
-        snapshot.extend_from_slice(&token);
-        let (host, cfg) = programmed_host(&token, &snapshot);
+        snapshot.extend_from_slice(SAMPLE_PULL_TOKEN.as_bytes());
+        let (host, cfg) = programmed_host(b"unused-key", &snapshot);
+        program_mint(&host, &cfg, SAMPLE_PULL_TOKEN.as_bytes());
         let mut framed = format!("OK {}\n", snapshot.len()).into_bytes();
         framed.extend_from_slice(&snapshot);
         host.program_tcp_response(&cfg.anchor_bundle_pull_addr, framed);
-        let err =
-            validate_secrets_hygiene(&host, &cfg).expect_err("token leak in body must fail closed");
+        let err = validate_secrets_hygiene(&host, &cfg)
+            .expect_err("minted token leak in body must fail closed");
         assert!(
-            err.contains("leaked the raw token"),
+            err.contains("leaked the minted pull token"),
             "unexpected error: {err}"
+        );
+    }
+
+    /// Grammar-valid mint tokens (the shape gate enforces
+    /// `v1.<32 lower hex>.<issued>.<expires>.<64 lower hex>`), distinct
+    /// so a stale/cached token can never satisfy the fresh-mint assert.
+    const SPENT_MINT_TOKEN: &str = "v1.bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.1800000000.1800000060.dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
+    const FRESH_MINT_TOKEN: &str = "v1.ffffffffffffffffffffffffffffffff.1800000000.1800000060.cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+
+    #[test]
+    fn secrets_hygiene_mints_fresh_per_attempt_and_fails_without_ok_serve() {
+        // First pull returns nothing (forces a retry); the retry serves an
+        // ERR refusal because the FIRST token was already spent. The scan
+        // must mint a fresh token per attempt (never re-present the spent
+        // one) and must fail: refusal bytes pass the leak scan trivially,
+        // so a refusal verdict cannot prove the token never round-trips.
+        let snapshot = b"SIGNED-SNAPSHOT-NO-TOKEN".to_vec();
+        let (host, cfg) = programmed_host(b"unused-key", &snapshot);
+        program_mint(&host, &cfg, SPENT_MINT_TOKEN.as_bytes());
+        program_mint(&host, &cfg, FRESH_MINT_TOKEN.as_bytes());
+        host.program_tcp_response(&cfg.anchor_bundle_pull_addr, Vec::new());
+        host.program_tcp_response(&cfg.anchor_bundle_pull_addr, b"ERR unauthorized\n".to_vec());
+        let err = validate_secrets_hygiene(&host, &cfg)
+            .expect_err("a refusal verdict must not be reported as a proven-hygienic serve");
+        assert!(
+            err.contains("no successful serve"),
+            "unexpected error: {err}"
+        );
+        let mint_count = host
+            .run_log()
+            .iter()
+            .filter(|run| run.argv.contains(&"mint-pull-token".to_owned()))
+            .count();
+        assert_eq!(mint_count, 2, "each attempt must mint its own fresh token");
+    }
+
+    #[test]
+    fn secrets_hygiene_scans_the_success_after_a_retry() {
+        // First pull returns nothing (forces a retry); the retry succeeds.
+        // The scan must cover BOTH minted tokens and report how many
+        // attempts it scanned, thumbprinting the last one.
+        let snapshot = b"SIGNED-SNAPSHOT-NO-TOKEN".to_vec();
+        let (host, cfg) = programmed_host(b"unused-key", &snapshot);
+        program_mint(&host, &cfg, SPENT_MINT_TOKEN.as_bytes());
+        program_mint(&host, &cfg, FRESH_MINT_TOKEN.as_bytes());
+        host.program_tcp_response(&cfg.anchor_bundle_pull_addr, Vec::new());
+        let mut framed = format!("OK {}\n", snapshot.len()).into_bytes();
+        framed.extend_from_slice(&snapshot);
+        host.program_tcp_response(&cfg.anchor_bundle_pull_addr, framed);
+        let summary = validate_secrets_hygiene(&host, &cfg).expect("hygiene passes");
+        assert!(summary.contains("raw_token_in_served_bytes=false"));
+        assert!(summary.contains("attempts_scanned=2"), "summary: {summary}");
+        assert!(
+            summary.contains(&anchor_token_thumbprint(
+                &format!("{FRESH_MINT_TOKEN}\n").into_bytes()
+            )),
+            "summary must thumbprint the LAST minted token: {summary}"
+        );
+        let mint_count = host
+            .run_log()
+            .iter()
+            .filter(|run| run.argv.contains(&"mint-pull-token".to_owned()))
+            .count();
+        assert_eq!(mint_count, 2, "each attempt must mint its own fresh token");
+    }
+
+    #[test]
+    fn secrets_hygiene_scans_every_minted_token_not_just_the_last() {
+        // Attempt 1 mints a token the listener consumes/loses (empty
+        // reply — that token is spent and never retried); attempt 2 is
+        // served with an OK header whose BODY echoes attempt 1's token.
+        // The leak scan covers EVERY minted token, so a success whose
+        // payload carries an EARLIER attempt's token must still fail
+        // closed: a scan limited to the last minted token would call
+        // this hygienic.
+        let snapshot = b"SIGNED-SNAPSHOT-NO-TOKEN".to_vec();
+        let (host, cfg) = programmed_host(b"unused-key", &snapshot);
+        program_mint(&host, &cfg, SPENT_MINT_TOKEN.as_bytes());
+        program_mint(&host, &cfg, FRESH_MINT_TOKEN.as_bytes());
+        host.program_tcp_response(&cfg.anchor_bundle_pull_addr, Vec::new());
+        let mut body = b"LEAKED-EARLIER-ATTEMPT-TOKEN:".to_vec();
+        body.extend_from_slice(SPENT_MINT_TOKEN.as_bytes());
+        let mut framed = format!("OK {}\n", body.len()).into_bytes();
+        framed.extend_from_slice(&body);
+        host.program_tcp_response(&cfg.anchor_bundle_pull_addr, framed);
+        let err = validate_secrets_hygiene(&host, &cfg).expect_err(
+            "the served body echoed attempt 1's token: the scan covers every minted token",
+        );
+        assert!(
+            err.contains("leaked the minted pull token"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn secrets_hygiene_scans_the_ok_header_of_the_success_too() {
+        // Attempt 1's token goes spent (empty reply forces the retry);
+        // the OK header of attempt 2's serve echoes attempt 1's token
+        // (the body is clean): the header scan must run, so the subcheck
+        // must fail closed even though the verdict line says OK.
+        let snapshot = b"SIGNED-SNAPSHOT-NO-TOKEN".to_vec();
+        let (host, cfg) = programmed_host(b"unused-key", &snapshot);
+        program_mint(&host, &cfg, SPENT_MINT_TOKEN.as_bytes());
+        program_mint(&host, &cfg, FRESH_MINT_TOKEN.as_bytes());
+        host.program_tcp_response(&cfg.anchor_bundle_pull_addr, Vec::new());
+        let mut framed = format!("OK {} {}\n", snapshot.len(), SPENT_MINT_TOKEN).into_bytes();
+        framed.extend_from_slice(&snapshot);
+        host.program_tcp_response(&cfg.anchor_bundle_pull_addr, framed);
+        let err = validate_secrets_hygiene(&host, &cfg)
+            .expect_err("the OK header echoed attempt 1's token: the header scan must run");
+        assert!(
+            err.contains("header leaked the minted pull token"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn secrets_hygiene_fails_closed_when_a_mint_fails() {
+        // A mint that FAILS inside the subcheck must abort it with the
+        // mint error (`?`), never present an empty or stale request line
+        // and scan whatever the listener then serves: even with a clean
+        // OK serve queued behind it, the failed mint is the verdict.
+        let snapshot = b"SIGNED-SNAPSHOT-NO-TOKEN".to_vec();
+        let (host, cfg) = programmed_host(b"unused-key", &snapshot);
+        host.program_default_run_response(fail_status(b"key file missing"));
+        let mut framed = format!("OK {}\n", snapshot.len()).into_bytes();
+        framed.extend_from_slice(&snapshot);
+        host.program_tcp_response(&cfg.anchor_bundle_pull_addr, framed);
+        let err = validate_secrets_hygiene(&host, &cfg)
+            .expect_err("a failed mint must abort the subcheck");
+        assert!(
+            err.contains("mint-pull-token exited"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            host.tcp_log().is_empty(),
+            "the subcheck must stop before any pull attempt: {:?}",
+            host.tcp_log()
+        );
+    }
+
+    #[test]
+    fn secrets_hygiene_refusal_error_redacts_the_served_header() {
+        // A hostile endpoint can put a token-shaped string into its
+        // refusal header; the OK-header gate's error flows into the
+        // report JSON, so the error text must carry only the redacted
+        // description (length + thumbprint), never the raw bytes.
+        let snapshot = b"SIGNED-SNAPSHOT-NO-TOKEN".to_vec();
+        let (host, cfg) = programmed_host(b"unused-key", &snapshot);
+        program_mint(&host, &cfg, SAMPLE_PULL_TOKEN.as_bytes());
+        let refusal = format!("ERR serve {}\n", SAMPLE_PULL_TOKEN).into_bytes();
+        host.program_tcp_response(&cfg.anchor_bundle_pull_addr, refusal);
+        let err = validate_secrets_hygiene(&host, &cfg)
+            .expect_err("a refusal verdict must fail the subcheck");
+        assert!(
+            err.contains("no successful serve"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            !err.contains(SAMPLE_PULL_TOKEN),
+            "error text must not carry the raw served header: {err}"
+        );
+    }
+
+    #[test]
+    fn loopback_pull_fails_on_same_length_body_flip() {
+        // A body of the SAME LENGTH as the snapshot but with one flipped
+        // byte must still fail: the comparison is byte-for-byte, not a
+        // length-only (or fuzzy) equality. The earlier mismatch test used
+        // a differently-sized body, which a length-only mutant survives.
+        let snapshot = b"REAL-SNAPSHOT".to_vec();
+        let (host, cfg) = programmed_host(b"unused-key", &snapshot);
+        program_mint(&host, &cfg, SAMPLE_PULL_TOKEN.as_bytes());
+        let mut framed = format!("OK {}\n", snapshot.len()).into_bytes();
+        framed.extend_from_slice(b"REAL-SNAPSHPT");
+        host.program_tcp_response(&cfg.anchor_bundle_pull_addr, framed);
+        let err = validate_bundle_pull_loopback(&host, &cfg)
+            .expect_err("a one-byte flip in an equal-length body must fail");
+        assert!(err.contains("byte-for-byte"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn loopback_pull_rejects_non_ok_header() {
+        // Any header that is not exactly `OK <len>` must be refused: an
+        // ERR verdict, an empty header, and lookalike success headers
+        // (different verb, different case) must all fail closed. The
+        // OKAY/ok cases carry a byte-perfect body so ONLY the header
+        // check can refuse them — dropping the check returns Ok.
+        let snapshot = b"REAL-SNAPSHOT".to_vec();
+        let cases: Vec<(&str, Vec<u8>)> = vec![
+            ("ERR verdict", b"ERR unauthorized\n".to_vec()),
+            ("empty header", b"\n".to_vec()),
+            (
+                "OKAY verb",
+                [b"OKAY 13\n".to_vec(), snapshot.clone()].concat(),
+            ),
+            (
+                "lowercase ok",
+                [b"ok 13\n".to_vec(), snapshot.clone()].concat(),
+            ),
+        ];
+        for (label, response) in cases {
+            let (host, cfg) = programmed_host(b"unused-key", &snapshot);
+            program_mint(&host, &cfg, SAMPLE_PULL_TOKEN.as_bytes());
+            host.program_tcp_response(&cfg.anchor_bundle_pull_addr, response);
+            let err = validate_bundle_pull_loopback(&host, &cfg)
+                .expect_err("{label}: a non-OK header must be refused, not accepted");
+            assert!(
+                err.contains("unexpected bundle-pull header"),
+                "{label}: unexpected error: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn loopback_pull_refusal_header_redacts_token_shaped_bytes() {
+        // A hostile endpoint on the loopback path can echo the freshly
+        // minted, not-yet-consumed pull token in a refusal header; the
+        // OK-gate error flows into the report JSON, so it must carry
+        // only the redacted description (exact length + thumbprint of
+        // the served header), never the raw bytes.
+        let snapshot = b"REAL-SNAPSHOT".to_vec();
+        let (host, cfg) = programmed_host(b"unused-key", &snapshot);
+        program_mint(&host, &cfg, SAMPLE_PULL_TOKEN.as_bytes());
+        let refusal_header = format!("ERR serve {SAMPLE_PULL_TOKEN}");
+        host.program_tcp_response(
+            &cfg.anchor_bundle_pull_addr,
+            format!("{refusal_header}\n").into_bytes(),
+        );
+        let err = validate_bundle_pull_loopback(&host, &cfg)
+            .expect_err("a token-echoing refusal must be refused");
+        assert!(
+            err.contains("unexpected bundle-pull header"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            err.contains(&format!(
+                "len={} thumbprint={}",
+                refusal_header.len(),
+                anchor_token_thumbprint(refusal_header.as_bytes())
+            )),
+            "error must carry the exact redacted description: {err}"
+        );
+        assert!(
+            !err.contains(SAMPLE_PULL_TOKEN),
+            "error text must not carry the token-echoing served header: {err}"
+        );
+    }
+
+    #[test]
+    fn loopback_pull_success_summary_redacts_the_header() {
+        // Even on a successful serve the header bytes are endpoint-
+        // controlled (only the `OK ` prefix is gated), so the summary
+        // reports the redacted form; the digest still pins the payload.
+        let snapshot = b"REAL-SNAPSHOT".to_vec();
+        let (host, cfg) = programmed_host(b"unused-key", &snapshot);
+        program_mint(&host, &cfg, SAMPLE_PULL_TOKEN.as_bytes());
+        let mut framed = format!("OK {}\n", snapshot.len()).into_bytes();
+        framed.extend_from_slice(&snapshot);
+        host.program_tcp_response(&cfg.anchor_bundle_pull_addr, framed);
+        let summary = validate_bundle_pull_loopback(&host, &cfg).expect("loopback pull passes");
+        assert!(
+            summary.contains(&format!(
+                "header_len={} header_thumbprint={}",
+                format!("OK {}", snapshot.len()).len(),
+                anchor_token_thumbprint(format!("OK {}", snapshot.len()).as_bytes())
+            )),
+            "summary must carry the redacted header description: {summary}"
+        );
+        assert!(!summary.contains("header=OK"), "got: {summary}");
+    }
+
+    #[test]
+    fn token_gate_probes_redact_token_shaped_header_bytes() {
+        // The token-gate probes are fabricated constants, but the
+        // RESPONSE headers are endpoint-controlled: a hostile endpoint
+        // that saw the loopback's minted token earlier on the wire can
+        // plant it in any probe reply. Every probe path that reaches
+        // the report must therefore carry only the redacted form.
+        let snapshot = b"SIGNED-SNAPSHOT-NO-TOKEN".to_vec();
+        // Case 1: the wrong-token probe is "not rejected" by a header
+        // that echoes the minted token -> Err must redact.
+        let (host, cfg) = programmed_host(b"unused-key", &snapshot);
+        let wrong_echo = format!("ERR serve {SAMPLE_PULL_TOKEN}");
+        host.program_tcp_response(
+            &cfg.anchor_bundle_pull_addr,
+            format!("{wrong_echo}\n").into_bytes(),
+        );
+        let err = validate_token_gate(&host, &cfg)
+            .expect_err("a wrong-token acceptance must fail the subcheck");
+        assert!(
+            err.contains("wrong token was not rejected")
+                && err.contains(&format!(
+                    "len={} thumbprint={}",
+                    wrong_echo.len(),
+                    anchor_token_thumbprint(wrong_echo.as_bytes())
+                )),
+            "error must carry the exact redacted description: {err}"
+        );
+        assert!(
+            !err.contains(SAMPLE_PULL_TOKEN),
+            "error must not carry the echoed token: {err}"
+        );
+        // Case 2: the short-token probe is "unexpectedly served" by an
+        // OK header that echoes the minted token -> Err must redact.
+        let (host, cfg) = programmed_host(b"unused-key", &snapshot);
+        host.program_tcp_response(&cfg.anchor_bundle_pull_addr, b"ERR unauthorized\n".to_vec());
+        let served_echo = format!("OK serve {SAMPLE_PULL_TOKEN}");
+        host.program_tcp_response(
+            &cfg.anchor_bundle_pull_addr,
+            format!("{served_echo}\n").into_bytes(),
+        );
+        let err = validate_token_gate(&host, &cfg)
+            .expect_err("a short-token serve must fail the subcheck");
+        assert!(
+            err.contains("short token was unexpectedly served")
+                && err.contains(&format!(
+                    "len={} thumbprint={}",
+                    served_echo.len(),
+                    anchor_token_thumbprint(served_echo.as_bytes())
+                )),
+            "error must carry the exact redacted description: {err}"
+        );
+        assert!(
+            !err.contains(SAMPLE_PULL_TOKEN),
+            "error must not carry the echoed token: {err}"
+        );
+        // Case 3: both gates pass, but the short-token header is still
+        // arbitrary non-OK bytes -> the summary redacts it while the
+        // equality-gated wrong_header stays verbatim.
+        let (host, cfg) = programmed_host(b"unused-key", &snapshot);
+        host.program_tcp_response(&cfg.anchor_bundle_pull_addr, b"ERR unauthorized\n".to_vec());
+        let short_echo = format!("ERR serve {SAMPLE_PULL_TOKEN}");
+        host.program_tcp_response(
+            &cfg.anchor_bundle_pull_addr,
+            format!("{short_echo}\n").into_bytes(),
+        );
+        let summary = validate_token_gate(&host, &cfg).expect("both probes rejected");
+        assert!(
+            summary.contains("wrong_header=ERR unauthorized"),
+            "the equality-gated constant header stays verbatim: {summary}"
+        );
+        assert!(
+            summary.contains(&format!(
+                "short_header_len={} short_header_thumbprint={}",
+                short_echo.len(),
+                anchor_token_thumbprint(short_echo.as_bytes())
+            )),
+            "summary must carry the redacted short_header: {summary}"
+        );
+        assert!(
+            !summary.contains(SAMPLE_PULL_TOKEN),
+            "summary must not carry the echoed token: {summary}"
+        );
+    }
+
+    #[test]
+    fn mint_pull_request_line_refuses_failing_run_even_with_token_stdout() {
+        // A failing mint run whose stdout HAPPENS to carry a well-formed
+        // token (e.g. a backend that logs the token before dying) must
+        // still be refused: a non-zero exit is an error naming the mint
+        // (`mint-pull-token exited`), and the error text must not carry
+        // the token bytes. (The check's ORDER relative to the shape gate
+        // is NOT pinned here: this stdout is well-formed, so a mutant
+        // that runs the shape gate first still reaches the exit check
+        // and produces the same refusal.)
+        let (host, cfg) = programmed_host(b"unused-key", b"snap");
+        host.program_run_response(
+            &[
+                REMOTE_RUSTYNET_BIN,
+                "anchor",
+                "mint-pull-token",
+                "--key-path",
+                cfg.anchor_token_path.as_str(),
+            ],
+            RemoteExitStatus {
+                code: 3,
+                stdout: SAMPLE_PULL_TOKEN.as_bytes().to_vec(),
+                stderr: b"backend hsm busy".to_vec(),
+            },
+        );
+        let err = mint_pull_request_line(&host, &cfg)
+            .expect_err("a non-zero mint exit must refuse even with token stdout");
+        assert!(
+            err.contains("mint-pull-token exited"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            !err.contains(SAMPLE_PULL_TOKEN),
+            "error must not carry the minted token: {err}"
         );
     }
 

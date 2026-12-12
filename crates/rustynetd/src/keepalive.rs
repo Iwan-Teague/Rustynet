@@ -18,6 +18,13 @@
 //! re-creates the mapping). Symmetric/unknown NATs stay pinned at their
 //! prior and only ever learn DOWNWARD.
 //!
+//! Relay-session estimators created through
+//! [`KeepaliveEstimator::new_relay_session_clamped`] cap that ceiling
+//! strictly below the relay client's idle-sweep timeout
+//! (`min(50s, timeout - 2)`, saturating), so the sweep can never close the
+//! window the keepalive is probing inside; every other session type keeps
+//! the unconditional 50s ceiling.
+//!
 //! Pure module: no clocks, no I/O, no daemon types.
 
 #![forbid(unsafe_code)]
@@ -73,17 +80,57 @@ pub struct KeepaliveEstimator {
     survivals_at_operating: u8,
     /// NAT-class gate (see [`KeepalivePrior::raise_enabled`]).
     raise_enabled: bool,
+    /// Upper bound this estimator may ever emit. `new` pins the
+    /// unconditional [`KEEPALIVE_CEILING_SECS`]; the relay-session
+    /// constructor clamps it strictly below the relay client's idle-sweep
+    /// timeout (see [`Self::new_relay_session_clamped`]).
+    ceiling_secs: u16,
 }
 
 impl KeepaliveEstimator {
     pub fn new(prior: KeepalivePrior) -> Self {
+        Self::new_with_ceiling(prior, KEEPALIVE_CEILING_SECS)
+    }
+
+    /// Same estimator under an explicit ceiling. The ceiling binds every
+    /// emitted gap (`next_gap`, raise commits) and the cold-start operating
+    /// interval, failing toward the SHORTER gap; raises stop once the next
+    /// step would not fit under it.
+    pub fn new_with_ceiling(prior: KeepalivePrior, ceiling_secs: u16) -> Self {
         Self {
-            operating_secs: prior.prior_interval_secs(),
+            operating_secs: prior.prior_interval_secs().min(ceiling_secs),
             confirmed_safe_secs: 0,
             failed_low_secs: 0,
             survivals_at_operating: 0,
             raise_enabled: prior.raise_enabled(),
+            ceiling_secs,
         }
+    }
+
+    /// Ceiling for an estimator running behind the relay client's idle
+    /// sweep: `min(KEEPALIVE_CEILING_SECS, idle_timeout - 2)`, saturating.
+    /// The sweep (`RelayClient::cleanup_idle_sessions`) drops sessions idle
+    /// longer than the timeout (strict `elapsed >`) and runs AFTER the
+    /// keepalive loop in the same daemon pass, so an estimator gap at or
+    /// above the timeout has it drop every relay session nothing touched —
+    /// the session is re-established on a NEW token and relay port, and the
+    /// sweep records no loss, so the estimator never learns back down. The
+    /// 2s margin is two reconcile ticks of headroom for the keepalive to
+    /// reset `last_activity` inside the sweep window. Degenerate timeouts
+    /// (timeout - 2 underflowing to 0, or landing below the 10s floor) fail
+    /// toward the SHORTER gap: the ceiling saturates toward 0 rather than
+    /// ever reaching the timeout. With the production default (30s) the
+    /// ceiling is 28s, and the cold-start 25s prior stays the effective
+    /// cadence — identical to today's observed behaviour.
+    pub fn new_relay_session_clamped(idle_timeout_secs: u64) -> Self {
+        let ceiling_secs = Self::clamped_ceiling_for_idle_timeout(idle_timeout_secs);
+        Self::new_with_ceiling(KeepalivePrior::RelaySession, ceiling_secs)
+    }
+
+    /// `min(KEEPALIVE_CEILING_SECS, idle_timeout - 2)`, saturating: no
+    /// underflow on a 0s/1s timeout, and the result always fits `u16`.
+    pub fn clamped_ceiling_for_idle_timeout(idle_timeout_secs: u64) -> u16 {
+        (u64::from(KEEPALIVE_CEILING_SECS)).min(idle_timeout_secs.saturating_sub(2)) as u16
     }
 
     pub fn operating_secs(&self) -> u16 {
@@ -98,9 +145,9 @@ impl KeepaliveEstimator {
         if self.raise_allowed() {
             self.operating_secs
                 .saturating_add(KEEPALIVE_RAISE_STEP_SECS)
-                .min(KEEPALIVE_CEILING_SECS)
+                .min(self.ceiling_secs)
         } else {
-            self.operating_secs
+            self.operating_secs.min(self.ceiling_secs)
         }
     }
 
@@ -120,7 +167,7 @@ impl KeepaliveEstimator {
             self.operating_secs = self
                 .operating_secs
                 .saturating_add(KEEPALIVE_RAISE_STEP_SECS)
-                .min(KEEPALIVE_CEILING_SECS);
+                .min(self.ceiling_secs);
             self.survivals_at_operating = 0;
         }
     }
@@ -137,17 +184,21 @@ impl KeepaliveEstimator {
             self.failed_low_secs.min(gap_secs)
         };
         let base_interval_failed = gap_secs <= self.operating_secs;
-        // Retreat to the confirmed-safe watermark (floor-clamped).
+        // Retreat to the confirmed-safe watermark (floor-clamped). The
+        // per-estimator ceiling clamps last and wins over the floor: a
+        // degenerate idle timeout keeps even post-loss gaps under the sweep.
         self.operating_secs = self
             .operating_secs
             .min(self.confirmed_safe_secs)
-            .max(KEEPALIVE_FLOOR_SECS);
+            .max(KEEPALIVE_FLOOR_SECS)
+            .min(self.ceiling_secs);
         if base_interval_failed {
             // The base interval itself failed, not a probe: step down.
             self.operating_secs = self
                 .operating_secs
                 .saturating_sub(KEEPALIVE_RAISE_STEP_SECS)
-                .max(KEEPALIVE_FLOOR_SECS);
+                .max(KEEPALIVE_FLOOR_SECS)
+                .min(self.ceiling_secs);
         }
         self.survivals_at_operating = 0;
     }
@@ -158,7 +209,7 @@ impl KeepaliveEstimator {
             && self
                 .operating_secs
                 .saturating_add(KEEPALIVE_RAISE_STEP_SECS)
-                <= KEEPALIVE_CEILING_SECS
+                <= self.ceiling_secs
             && (self.failed_low_secs == 0
                 || self
                     .operating_secs
@@ -286,6 +337,165 @@ mod tests {
         survive_cycles(&mut greedy, 200);
         assert_eq!(greedy.operating_secs(), KEEPALIVE_CEILING_SECS);
         assert_eq!(greedy.next_gap(), KEEPALIVE_CEILING_SECS);
+    }
+
+    /// The relay client's idle sweep (`RelayClient::cleanup_idle_sessions`,
+    /// relay_client.rs) drops sessions whose `last_activity` is older than
+    /// the configured `relay_session_idle_timeout_secs` (daemon.rs
+    /// `DEFAULT_RELAY_SESSION_IDLE_TIMEOUT_SECS` = 30, strict `elapsed >`),
+    /// and the daemon runs that sweep AFTER the adaptive keepalive loop in
+    /// the same pass. An estimator gap at or above the timeout therefore has
+    /// the sweep drop every relay session nothing touched — between the
+    /// keepalives the idle window always closes first — and the session is
+    /// re-established on a NEW token and relay port; the sweep records no
+    /// loss, so the estimator never learns back down. The relay estimator's
+    /// ceiling is clamped strictly below the idle timeout; this pins that
+    /// property at the estimator level.
+    #[test]
+    fn relay_session_estimator_never_probes_at_or_above_the_idle_timeout() {
+        let idle_timeout_secs = 30u64; // daemon.rs DEFAULT_RELAY_SESSION_IDLE_TIMEOUT_SECS
+        let mut estimator = KeepaliveEstimator::new_relay_session_clamped(idle_timeout_secs);
+        // 20 survivals: enough to climb from the 25s prior through the 30s
+        // probe to the 35s probe (>= 17) that pre-fix escapes the sweep.
+        for cycle in 0..20u32 {
+            let gap = estimator.next_gap();
+            assert!(
+                u64::from(gap) < idle_timeout_secs,
+                "cycle {cycle}: next_gap {gap}s reaches the relay idle sweep \
+                 timeout ({idle_timeout_secs}s): the sweep would drop every \
+                 untouched session and re-establish it on a new token before \
+                 this keepalive fires"
+            );
+            estimator.on_survival(gap);
+        }
+    }
+
+    /// The clamp honours the CONFIGURED idle timeout (not a copy of the
+    /// default): ceiling = min(KEEPALIVE_CEILING_SECS, timeout - 2),
+    /// saturating — the 2s margin is two reconcile ticks. Degenerate
+    /// timeouts (timeout - 2 underflowing to 0, or below the floor) fail
+    /// toward the SHORTER gap: the ceiling saturates toward 0, never a gap
+    /// at or above the timeout, and no arithmetic panics.
+    #[test]
+    fn relay_session_estimator_ceiling_clamps_to_the_configured_idle_timeout() {
+        // (configured idle timeout, shortest gap the clamp may still emit)
+        for (idle_timeout_secs, max_gap) in [(10u64, 8u16), (3, 1), (0, 0)] {
+            let mut estimator = KeepaliveEstimator::new_relay_session_clamped(idle_timeout_secs);
+            for cycle in 0..40u32 {
+                let gap = estimator.next_gap();
+                if idle_timeout_secs == 0 {
+                    // No positive gap can satisfy `gap < 0`: the clamp
+                    // saturates to the shortest possible gap (0 — keepalive
+                    // every pass). Only no-panic and the saturation itself
+                    // are assertable here.
+                    assert_eq!(gap, 0, "cycle {cycle}: timeout 0 must saturate to gap 0");
+                } else {
+                    assert!(
+                        gap <= max_gap && u64::from(gap) < idle_timeout_secs,
+                        "cycle {cycle}: next_gap {gap}s escaped the clamp for \
+                         idle timeout {idle_timeout_secs}s (max {max_gap}s)"
+                    );
+                }
+                estimator.on_survival(gap);
+            }
+            // A recorded loss must not push the emitted gap back out of the
+            // clamp either (the loss path floor-clamps to 10s internally).
+            estimator.on_binding_loss(estimator.next_gap());
+            let gap = estimator.next_gap();
+            if idle_timeout_secs == 0 {
+                assert_eq!(gap, 0);
+            } else {
+                assert!(
+                    u64::from(gap) < idle_timeout_secs,
+                    "after a loss: next_gap {gap}s escaped the clamp for idle \
+                     timeout {idle_timeout_secs}s"
+                );
+            }
+        }
+    }
+
+    /// The 50-second cap itself, pinned BY VALUE. For any configured idle
+    /// timeout of 52s or above the clamp returns exactly
+    /// [`KEEPALIVE_CEILING_SECS`] — 52s is the boundary where the cap starts
+    /// to bind, pinned from both sides (51 still clamps to 49 and 50 to 48)
+    /// — and after enough survivals the estimator's emitted gaps climb to
+    /// exactly 50s and stop there, for every large timeout including
+    /// `u64::MAX`. Without the `.min(KEEPALIVE_CEILING_SECS)` term the
+    /// ceiling would be `timeout - 2` (58s for a 60s timeout, and a
+    /// truncated u16 for `u64::MAX`), and the emitted gaps would climb past
+    /// the cap.
+    #[test]
+    fn relay_session_clamped_ceiling_pins_the_50s_cap_by_value_for_large_timeouts() {
+        // Direct value pins on the ceiling function: min(50, timeout - 2).
+        assert_eq!(
+            KeepaliveEstimator::clamped_ceiling_for_idle_timeout(52),
+            KEEPALIVE_CEILING_SECS
+        );
+        assert_eq!(
+            KeepaliveEstimator::clamped_ceiling_for_idle_timeout(60),
+            KEEPALIVE_CEILING_SECS
+        );
+        assert_eq!(
+            KeepaliveEstimator::clamped_ceiling_for_idle_timeout(u64::MAX),
+            KEEPALIVE_CEILING_SECS
+        );
+        // The boundary where the cap starts to bind, pinned from both sides.
+        assert_eq!(
+            KeepaliveEstimator::clamped_ceiling_for_idle_timeout(51),
+            KEEPALIVE_CEILING_SECS - 1
+        );
+        assert_eq!(
+            KeepaliveEstimator::clamped_ceiling_for_idle_timeout(50),
+            KEEPALIVE_CEILING_SECS - 2
+        );
+
+        // Behavioural: with enough survivals the maximum emitted gap is
+        // exactly the 50s cap — reached and then held — for a 52s, 60s and
+        // u64::MAX configured idle timeout alike.
+        for idle_timeout_secs in [52u64, 60, u64::MAX] {
+            let mut estimator = KeepaliveEstimator::new_relay_session_clamped(idle_timeout_secs);
+            // Cold start is the 25s RelaySession prior under every ceiling.
+            assert_eq!(
+                estimator.next_gap(),
+                25,
+                "idle timeout {idle_timeout_secs}: cold start must stay the \
+                 25s RelaySession prior"
+            );
+            survive_cycles(&mut estimator, 200);
+            assert_eq!(
+                estimator.operating_secs(),
+                KEEPALIVE_CEILING_SECS,
+                "idle timeout {idle_timeout_secs}: the emitted gaps must park \
+                 at the 50s cap, not climb past it"
+            );
+            assert_eq!(
+                estimator.next_gap(),
+                KEEPALIVE_CEILING_SECS,
+                "idle timeout {idle_timeout_secs}: the maximum emitted gap \
+                 must be exactly the 50s cap"
+            );
+        }
+    }
+
+    /// Non-relay estimators keep the unconditional 50s ceiling: the clamp is
+    /// opt-in at the relay creation site only. Guard against the
+    /// over-clamping mutant (clamping every session type): the easy-NAT
+    /// estimator must still climb its full 25 -> 50 ladder.
+    #[test]
+    fn non_relay_estimator_still_climbs_to_the_unclamped_ceiling() {
+        let mut easy = KeepaliveEstimator::new(KeepalivePrior::DirectEasyNat);
+        survive_cycles(&mut easy, 200);
+        assert_eq!(easy.operating_secs(), KEEPALIVE_CEILING_SECS);
+        assert_eq!(easy.next_gap(), KEEPALIVE_CEILING_SECS);
+        // The default constructor is unchanged for every prior: cold starts
+        // and pure-survival ceilings stay byte-identical.
+        let mut relay = KeepaliveEstimator::new(KeepalivePrior::RelaySession);
+        survive_cycles(&mut relay, 200);
+        assert_eq!(relay.operating_secs(), KEEPALIVE_CEILING_SECS);
+        assert_eq!(relay.next_gap(), KEEPALIVE_CEILING_SECS);
+        let mut hard = KeepaliveEstimator::new(KeepalivePrior::DirectHardOrUnknownNat);
+        survive_cycles(&mut hard, 200);
+        assert_eq!(hard.operating_secs(), 15);
     }
 
     #[test]

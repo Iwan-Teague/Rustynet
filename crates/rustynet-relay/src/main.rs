@@ -46,7 +46,7 @@
 mod daemon {
     use std::collections::{BTreeMap, BTreeSet, HashMap};
     use std::fs;
-    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+    use std::net::{IpAddr, Ipv6Addr, SocketAddr};
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
@@ -71,6 +71,9 @@ mod daemon {
     use rustynet_relay::blind_relay_listener::{
         AddressValidationKeyRing, BlindListenerOpenError, BlindNoopObserver, BlindRejectReason,
         BlindRelayListener, BlindRelayListenerConfig, BlindRelayListenerLimits,
+    };
+    use rustynet_relay::observed_address::{
+        ObservedAddressGate, RELAY_OBSERVED_ADDR_REQUEST_MSG_TYPE, limiter_ip,
     };
     use rustynet_relay::session::SessionId;
     use rustynet_relay::transport::{
@@ -574,6 +577,9 @@ mod daemon {
         /// critical section is sync-only. **Never hold this guard across an
         /// `.await` point.**
         blind_listener: Mutex<Option<BlindRelayListener>>,
+        /// Decision state (two limiters, counters) for the observed-address
+        /// request. A sync mutex, never held across an `.await`.
+        observed_address_gate: Mutex<ObservedAddressGate>,
     }
 
     /// Locks `transport`, recovering from mutex poisoning rather than
@@ -846,6 +852,7 @@ mod daemon {
                 next_port: Arc::new(RwLock::new(config.port_range_start)),
                 forward_stats: Arc::new(ForwardStats::default()),
                 blind_listener: Mutex::new(blind_listener),
+                observed_address_gate: Mutex::new(ObservedAddressGate::new()),
             })
         }
 
@@ -1083,6 +1090,9 @@ mod daemon {
                     }
                     self.handle_hello_v2(data, from_addr).await
                 }
+                Some(RELAY_OBSERVED_ADDR_REQUEST_MSG_TYPE) => {
+                    self.handle_observed_address_request(data, from_addr).await
+                }
                 other => {
                     self.pre_auth_stats
                         .unknown_type_refusals_total
@@ -1092,6 +1102,40 @@ mod daemon {
                         other.unwrap_or_default()
                     ))
                 }
+            }
+        }
+
+        /// A node with a live session asks which public address its packets
+        /// arrive from. Every refusal is silence (counted in the gate): the
+        /// rules, their order and the wire format are in
+        /// `rustynet_relay::observed_address`.
+        async fn handle_observed_address_request(
+            &self,
+            data: &[u8],
+            from_addr: SocketAddr,
+        ) -> Result<(), String> {
+            // A clock that cannot be read makes every session look expired.
+            let now_unix = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(u64::MAX, |elapsed| elapsed.as_secs());
+            let decision = {
+                let transport = lock_transport(&self.transport);
+                let mut gate = self
+                    .observed_address_gate
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                gate.handle(data, from_addr, Instant::now(), |session_id| {
+                    transport.live_session_hello_source(&SessionId::from(*session_id), now_unix)
+                })
+            };
+            match decision {
+                Ok(reply) => self
+                    .control_socket
+                    .send_to(&reply, from_addr)
+                    .await
+                    .map(|_| ())
+                    .map_err(|err| format!("observed-address reply send failed: {err}")),
+                Err(_) => Ok(()),
             }
         }
 
@@ -1596,21 +1640,15 @@ mod daemon {
     /// one key, and the mapping never merges two different /64s (or any
     /// two distinct IPv4 addresses with each other).
     fn pre_auth_limiter_key(ip: IpAddr) -> IpAddr {
-        // Canonicalise first: an IPv4-mapped address becomes a plain IPv4
-        // address, so it keys like every other IPv4 source.
-        let ip = ip.to_canonical();
+        // The canonicalisation and the NAT64 unwrap are the SHARED helper
+        // (`observed_address::limiter_ip`), the same one the observed-address
+        // gate charges under — only the exact well-known /96 unwraps, so the
+        // two limiters can never drift apart on where that line sits.
+        let ip = limiter_ip(ip);
         match ip {
             IpAddr::V4(_) => ip,
             IpAddr::V6(v6) => {
                 let seg = v6.segments();
-                // NAT64 well-known prefix 64:ff9b::/96: `to_canonical` does
-                // not touch it (it is not v4-mapped), so unwrap the embedded
-                // IPv4 address here or every NAT64 client on the internet
-                // would share the single key `64:ff9b:0:0::`.
-                if seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2] == 0 && seg[3] == 0 {
-                    let embedded = (u32::from(seg[6]) << 16) | u32::from(seg[7]);
-                    return IpAddr::V4(Ipv4Addr::from(embedded));
-                }
                 IpAddr::V6(Ipv6Addr::new(seg[0], seg[1], seg[2], seg[3], 0, 0, 0, 0))
             }
         }
@@ -3636,10 +3674,10 @@ mod daemon {
             build_blind_listener_config, build_windows_relay_service_hardening_report,
             evaluate_windows_relay_service_hardening, http_request_path,
             is_blind_relay_hello_v2_frame, load_control_verifier_key, parse_relay_hello,
-            parse_relay_id_arg, parse_windows_image_path_argv, record_forward, render_health_json,
-            render_metrics, run_hello_limiter_audit_command, select_relay_host_entry,
-            serialize_blind_relay_addr_validation_response, serialize_relay_reject,
-            serve_health_endpoint, should_prune_on_forward_error,
+            parse_relay_id_arg, parse_windows_image_path_argv, pre_auth_limiter_key,
+            record_forward, render_health_json, render_metrics, run_hello_limiter_audit_command,
+            select_relay_host_entry, serialize_blind_relay_addr_validation_response,
+            serialize_relay_reject, serve_health_endpoint, should_prune_on_forward_error,
         };
         use rustynet_control::roles::RoleCapability;
         use rustynet_relay::transport::{
@@ -5964,6 +6002,38 @@ mod daemon {
             );
         }
 
+        /// Only the exact well-known /96 unwraps. `64:ff9b::1:0:0:1` has a
+        /// non-zero segment 4, so it is some other translator's prefix, not
+        /// NAT64's shared one: it must key by its own /64 (here `64:ff9b::`),
+        /// never by the IPv4 bits it happens to carry. The real /96 still
+        /// unwraps to the embedded IPv4 address.
+        #[test]
+        fn pre_auth_limiter_key_unwraps_only_the_well_known_nat64_prefix() {
+            assert_eq!(
+                pre_auth_limiter_key("64:ff9b::198.51.100.7".parse().expect("ip")),
+                IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7)),
+                "the real 64:ff9b::/96 keys on the embedded IPv4 address"
+            );
+            assert_eq!(
+                pre_auth_limiter_key("64:ff9b::1:0:0:1".parse().expect("ip")),
+                IpAddr::V6(Ipv6Addr::new(0x0064, 0xff9b, 0, 0, 0, 0, 0, 0)),
+                "segment 4 non-zero: outside the well-known /96, so the key is \
+                 the address's own /64"
+            );
+            assert_eq!(
+                pre_auth_limiter_key("64:ff9b:0:1::5".parse().expect("ip")),
+                IpAddr::V6(Ipv6Addr::new(0x0064, 0xff9b, 0, 1, 0, 0, 0, 0)),
+                "segment 3 non-zero: outside the well-known /96, so the key is \
+                 the address's own /64"
+            );
+            assert_eq!(
+                pre_auth_limiter_key("64:ff9b::1:198.51.100.7".parse().expect("ip")),
+                IpAddr::V6(Ipv6Addr::new(0x0064, 0xff9b, 0, 0, 0, 0, 0, 0)),
+                "segment 5 non-zero (64:ff9b:0:0:0:1:c633:6407): outside the \
+                 well-known /96, so the key is the address's own /64"
+            );
+        }
+
         /// RSA-0087 reachability witness: the control bind accepts the
         /// dual-stack wildcard `[::]` (Linux `bindv6only=0` then delivers
         /// IPv4 senders as `::ffff:a.b.c.d`), so limiter keying MUST handle
@@ -7088,6 +7158,174 @@ mod daemon {
                 daemon.allocated_sockets.read().await.len(),
                 2,
                 "one dataplane port per admitted hello, regardless of dialect"
+            );
+            fs::remove_dir_all(dir).expect("test dir should be removed");
+        }
+
+        /// The observed-address pair through the real dispatch: a node with
+        /// a live session is told the tuple its request came from; a wrong
+        /// session id, a wrong length and a second request inside the
+        /// interval get no datagram back; the session survives all of it.
+        #[tokio::test]
+        async fn relay_dispatch_answers_an_observed_address_request_for_a_live_session() {
+            use crate::daemon::lock_transport;
+            use rustynet_relay::observed_address::{
+                RELAY_OBSERVED_ADDR_REPLY_MSG_TYPE, RELAY_OBSERVED_ADDR_REQUEST_MSG_TYPE,
+            };
+
+            let dir = restricted_temp_dir("observed-address-dispatch");
+            let daemon = build_test_daemon(&dir).await;
+            let relay_id = parse_relay_id_arg("relay-test-1").expect("relay id should parse");
+            let signing_key = SigningKey::from_bytes(&[7u8; 32]);
+            let client = UdpSocket::bind("127.0.0.1:0").await.expect("client bind");
+            let peer = client.local_addr().expect("client addr");
+
+            let hello = make_signed_hello(&signing_key, relay_id, "node-obs", "peer-obs");
+            daemon
+                .handle_control_packet(&relay_hello_v1_wire_bytes(&hello), peer)
+                .await
+                .expect("first contact must be admitted");
+            let challenge = recv_relay_reply(&client).await;
+            assert_eq!(challenge[0], RELAY_HELLO_CHALLENGE_MSG_TYPE);
+            let retry = RelayHello {
+                node_id: hello.node_id.clone(),
+                peer_node_id: hello.peer_node_id.clone(),
+                session_token: hello.session_token.clone(),
+                addr_validation_artifact: Some(AddressValidationArtifact::from_bytes(
+                    challenge[1..33].try_into().expect("32 bytes"),
+                )),
+            };
+            daemon
+                .handle_control_packet(&relay_hello_v1_wire_bytes(&retry), peer)
+                .await
+                .expect("challenge retry must be admitted");
+            let ack = recv_relay_reply(&client).await;
+            assert_eq!(ack.len(), 19);
+            let session_id: [u8; 16] = ack[1..17].try_into().expect("16 bytes");
+
+            let request = |session: [u8; 16], nonce: u8| {
+                let mut out = vec![RELAY_OBSERVED_ADDR_REQUEST_MSG_TYPE];
+                out.extend_from_slice(&session);
+                out.extend_from_slice(&[nonce; 16]);
+                out
+            };
+            let silent = async |packet: Vec<u8>, from: SocketAddr| {
+                daemon
+                    .handle_control_packet(&packet, from)
+                    .await
+                    .expect("a refused request is silence, not an error");
+                let mut buf = [0u8; 128];
+                assert!(
+                    tokio::time::timeout(Duration::from_millis(150), client.recv_from(&mut buf))
+                        .await
+                        .is_err(),
+                    "a refused request must get no datagram back"
+                );
+            };
+
+            // Refusals first, so none of them can ride on an earlier answer.
+            silent(request([0xee; 16], 1), peer).await;
+            silent(request(session_id, 1)[..20].to_vec(), peer).await;
+
+            daemon
+                .handle_control_packet(&request(session_id, 0x5a), peer)
+                .await
+                .expect("a live session's request is answered");
+            let reply = recv_relay_reply(&client).await;
+            let mut expected = vec![RELAY_OBSERVED_ADDR_REPLY_MSG_TYPE];
+            expected.extend_from_slice(&session_id);
+            expected.extend_from_slice(&[0x5a; 16]);
+            expected.extend_from_slice(&[4, 127, 0, 0, 1]);
+            expected.extend_from_slice(&peer.port().to_be_bytes());
+            assert_eq!(reply, expected);
+
+            // A second request inside the interval.
+            silent(request(session_id, 0x5b), peer).await;
+
+            let stats = daemon
+                .observed_address_gate
+                .lock()
+                .expect("gate lock")
+                .stats();
+            assert_eq!(
+                (
+                    stats.answered,
+                    stats.unknown_session,
+                    stats.malformed,
+                    stats.session_rate_limited
+                ),
+                (1, 1, 1, 1)
+            );
+            // The session is untouched by all of the above.
+            assert!(
+                lock_transport(&daemon.transport)
+                    .live_session_hello_source(&SessionId::from(session_id), 0)
+                    .is_some()
+            );
+            // ...and is not "live" once its token has expired.
+            assert!(
+                lock_transport(&daemon.transport)
+                    .live_session_hello_source(&SessionId::from(session_id), u64::MAX)
+                    .is_none()
+            );
+            fs::remove_dir_all(dir).expect("test dir should be removed");
+        }
+
+        /// 0x0c is the observed-address REPLY type. Sent to the relay it is
+        /// not a request: it falls to the unknown-type arm, is counted there
+        /// and answered with nothing.
+        #[tokio::test]
+        async fn relay_dispatch_refuses_an_observed_address_reply_sent_to_the_relay() {
+            use crate::daemon::log_control_packet_error;
+            use rustynet_relay::observed_address::RELAY_OBSERVED_ADDR_REPLY_MSG_TYPE;
+
+            let dir = restricted_temp_dir("observed-address-reply-to-relay");
+            let daemon = build_test_daemon(&dir).await;
+            let client = UdpSocket::bind("127.0.0.1:0").await.expect("client bind");
+            let peer = client.local_addr().expect("client addr");
+            let before = daemon
+                .pre_auth_stats
+                .unknown_type_refusals_total
+                .load(Ordering::Relaxed);
+            let mut frame = vec![RELAY_OBSERVED_ADDR_REPLY_MSG_TYPE];
+            frame.extend_from_slice(&[0x11; 39]);
+            let err = daemon
+                .handle_control_packet(&frame, peer)
+                .await
+                .expect_err("a reply type sent to the relay is an unknown type");
+            assert_eq!(err, "unknown message type: 0x0c");
+            assert_eq!(
+                daemon
+                    .pre_auth_stats
+                    .unknown_type_refusals_total
+                    .load(Ordering::Relaxed),
+                before + 1
+            );
+            // The error goes to the budgeted log path, never to the wire.
+            log_control_packet_error(
+                &daemon.pre_auth_notice_budget,
+                &daemon.pre_auth_stats,
+                peer,
+                &err,
+                Instant::now(),
+            )
+            .await;
+            let mut buf = [0u8; 64];
+            assert!(
+                tokio::time::timeout(Duration::from_millis(150), client.recv_from(&mut buf))
+                    .await
+                    .is_err(),
+                "nothing may be sent back"
+            );
+            let gate = daemon
+                .observed_address_gate
+                .lock()
+                .expect("gate lock")
+                .stats();
+            assert_eq!(
+                gate,
+                Default::default(),
+                "the gate must not have been reached"
             );
             fs::remove_dir_all(dir).expect("test dir should be removed");
         }

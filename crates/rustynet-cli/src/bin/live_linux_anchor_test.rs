@@ -833,18 +833,20 @@ fn validate_lex_min_anchor_authority(
 
 /// Track B Phase 29 — validate the loopback bundle-pull listener
 /// returns the signed-membership snapshot byte-for-byte to a
-/// caller presenting the correct authority token.
+/// caller presenting a fresh single-use pull token.
 ///
 /// The trait covers each step end-to-end:
-///   1. read the authority token from disk via `read_file`
-///   2. validate token shape locally (ASCII printable, length >= 32)
-///   3. read the membership snapshot via `read_file` for the
+///   1. mint a fresh one-use pull token ON the anchor via the
+///      anchor's `rustynet anchor mint-pull-token --key-path` verb
+///      (once per attempt: a token is spent by the attempt that
+///      carries it, so a retried pull must re-mint)
+///   2. read the membership snapshot via `read_file` for the
 ///      byte-equality comparison
-///   4. TCP-probe the listener via `tcp_send_recv` with
-///      `token + "\n"` as the request payload
-///   5. assert the response begins with `OK ` and the body matches
+///   3. TCP-probe the listener via `tcp_send_recv` with
+///      `<pull token>\n` as the request payload
+///   4. assert the response begins with `OK ` and the body matches
 ///      the snapshot byte-for-byte
-///   6. compute the SHA-256 digest of the snapshot in-process
+///   5. compute the SHA-256 digest of the snapshot in-process
 ///      (sha2 is already a CLI dependency for trust-evidence
 ///      handling) so the helper does not depend on `sha256sum`
 ///      vs `shasum -a 256` vs `Get-FileHash` availability
@@ -853,7 +855,6 @@ fn validate_bundle_pull_loopback(
     config: &Config,
 ) -> Result<String, String> {
     let _ = parse_nc_addr(&config.anchor_bundle_pull_addr)?;
-    let token = read_anchor_token(shell, config)?;
     let snapshot = shell
         .read_file(config.membership_snapshot_path.as_str())
         .map_err(|err| {
@@ -862,16 +863,18 @@ fn validate_bundle_pull_loopback(
                 config.membership_snapshot_path
             )
         })?;
-    let mut request = token.clone();
-    request.push(b'\n');
     // Retry the TCP probe up to 3 times with a 2s sleep between attempts.
     // An empty response means the listener wasn't ready (port not yet bound
     // or daemon briefly between restart cycles) — not a hard failure.
+    // Each attempt mints a fresh pull token: the listener accepts a pull
+    // token exactly once, so an attempt that died in transport may already
+    // have spent the previous token's single use.
     let max_attempts = 3u32;
     let sleep_secs = 2u64;
     let mut attempt = 0u32;
     let (header_vec, body_vec) = loop {
         attempt += 1;
+        let request = mint_pull_request_line(shell, config)?;
         let response = shell
             .tcp_send_recv(
                 &config.anchor_bundle_pull_addr,
@@ -890,9 +893,14 @@ fn validate_bundle_pull_loopback(
         }
     };
     if !header_vec.starts_with(b"OK ") {
+        // Redact: the raw served header can carry anything a hostile
+        // endpoint likes (including a token-shaped string), and this
+        // text flows into the report JSON. Describe it by length and
+        // the same thumbprint the macOS client uses for tokens.
         return Err(format!(
-            "anchor bundle-pull loopback: unexpected header {:?}",
-            String::from_utf8_lossy(&header_vec)
+            "anchor bundle-pull loopback: unexpected header len={} thumbprint={}",
+            header_vec.len(),
+            anchor_token_thumbprint(&header_vec)
         ));
     }
     if body_vec != snapshot.as_slice() {
@@ -928,9 +936,14 @@ fn validate_invalid_token_rejected(
         .map_err(|err| format!("invalid token rejection: tcp probe failed: {err}"))?;
     let header = first_line_bytes(&response);
     if header != b"ERR unauthorized" {
+        // Redact: a hostile endpoint saw the probe on the wire and can
+        // echo it back inside the refusal header; this error reaches
+        // the report JSON, so the text carries only a length and the
+        // same thumbprint the macOS client uses, never the raw bytes.
         return Err(format!(
-            "invalid token was not rejected: header={:?}",
-            String::from_utf8_lossy(header)
+            "invalid token was not rejected: len={} thumbprint={}",
+            header.len(),
+            anchor_token_thumbprint(header)
         ));
     }
     Ok("invalid_token_rejected=true".to_owned())
@@ -941,14 +954,18 @@ fn validate_invalid_token_rejected(
 /// journal either.
 const INVALID_TOKEN_PROBE: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZ012345";
 
-/// What the anchor's `anchor_bundle_pull:` journal lines prove. Since AQ-44
+/// What the anchor's bundle-pull journal lines prove. Since AQ-44
 /// (6b08be403) the serve loop keeps no per-flow logs: a served pull writes
-/// nothing, and a failure writes one identity-free reason line
-/// (`anchor_bundle_pull: request rejected reason=...`) with no peer address
-/// and no client pseudonym; the token thumbprint is gone entirely.
+/// nothing, and a failure writes one identity-free reason line with no peer
+/// address and no client pseudonym; the token thumbprint is gone entirely.
+/// With the item-11 single-use pull tokens the failure line moved to the
+/// listener tag (`anchor_listeners: bundle-pull token refused (<Reason>)`),
+/// so both tags are scanned: the old `anchor_bundle_pull:` lines remain
+/// covered for journals that still carry them.
 #[derive(Debug, PartialEq, Eq)]
 enum BundlePullJournalVerdict {
-    /// A raw token (the served one or the probe) appears in a line.
+    /// A raw secret (the key, the minted pull token or the probe) appears
+    /// in a line.
     TokenLeaked,
     /// A per-flow line (a served line, a peer address or a token thumbprint)
     /// appears, which AQ-44 removed.
@@ -963,7 +980,7 @@ enum BundlePullJournalVerdict {
 fn evaluate_bundle_pull_journal(body: &str, secrets: &[&str]) -> BundlePullJournalVerdict {
     let lines: Vec<&str> = body
         .lines()
-        .filter(|line| line.contains("anchor_bundle_pull:"))
+        .filter(|line| line.contains("anchor_bundle_pull:") || line.contains("anchor_listeners:"))
         .collect();
     if lines.iter().any(|line| {
         secrets
@@ -979,10 +996,10 @@ fn evaluate_bundle_pull_journal(body: &str, secrets: &[&str]) -> BundlePullJourn
     }) {
         return BundlePullJournalVerdict::PerFlowLine((*line).to_owned());
     }
-    if lines
-        .iter()
-        .any(|line| line.contains("anchor_bundle_pull: request rejected"))
-    {
+    if lines.iter().any(|line| {
+        line.contains("anchor_bundle_pull: request rejected")
+            || line.contains("anchor_listeners: bundle-pull token refused")
+    }) {
         return BundlePullJournalVerdict::Clean;
     }
     BundlePullJournalVerdict::NotYetVisible
@@ -990,9 +1007,12 @@ fn evaluate_bundle_pull_journal(body: &str, secrets: &[&str]) -> BundlePullJourn
 
 /// Track B Phase 29, updated for AQ-44 — Linux-only assertion that the
 /// daemon's journal keeps the anchor's bundle-pull traffic out of the logs:
-/// no raw token (served or probe) and no per-flow line at all. The
-/// invalid-token probe's identity-free rejection line is the positive control
-/// that the journal was readable and covers the window. On macOS / Windows the
+/// no raw secret (the key, a minted pull token, or the probe) and no
+/// per-flow line at all. The invalid-token probe's identity-free rejection
+/// line — now the listener-tag `anchor_listeners: bundle-pull token refused`
+/// line, with the old `anchor_bundle_pull:` form still covered — is the
+/// positive control that the journal was readable and covers the window.
+/// On macOS / Windows the
 /// helper returns a `log_redaction_check=skipped` summary because journalctl
 /// is Linux-only; the per-platform log surface (`log show`, `Get-WinEvent`) is
 /// a separate substage tracked outside Phase 29.
@@ -1006,10 +1026,19 @@ fn validate_bundle_pull_log_redaction(
             config.platform.as_str()
         ));
     }
+    // The KEY is read so its bytes can be scanned for in the journal —
+    // it is never sent. The pull token the clients now send is minted
+    // here purely for the same scan (it never goes on the wire from
+    // this substage): a journal line carrying the minted token would
+    // let anyone replay it within its short validity window.
     let token = read_anchor_token(shell, config)?;
     let token_str = std::str::from_utf8(&token)
         .map_err(|err| format!("anchor token bytes not utf-8: {err}"))?;
-    let secrets = [token_str.trim(), INVALID_TOKEN_PROBE];
+    let minted = mint_pull_request_line(shell, config)
+        .map_err(|err| format!("anchor mint-pull-token (journal scan probe) failed: {err}"))?;
+    let minted_str = std::str::from_utf8(minted.trim_ascii())
+        .map_err(|err| format!("minted pull token bytes not utf-8: {err}"))?;
+    let secrets = [token_str.trim(), minted_str, INVALID_TOKEN_PROBE];
     // journald indexes entries asynchronously after the daemon writes them.
     // On a loaded system the entry may not appear immediately after the TCP
     // roundtrip. Retry up to 3 times with a 1 s sleep between attempts so
@@ -1019,7 +1048,8 @@ fn validate_bundle_pull_log_redaction(
     for attempt in 1..=max_attempts {
         // The trait's `run_argv` drives `journalctl` in argv-only form
         // (no shell composition), then the Rust side filters lines for
-        // the `anchor_bundle_pull:` tag and judges them locally.
+        // the `anchor_bundle_pull:` / `anchor_listeners:` tags and
+        // judges them locally.
         let logs = shell
             .run_argv(
                 &[
@@ -1132,9 +1162,10 @@ fn start_inflight_bundle_pull(
     config: &Config,
 ) -> Result<String, String> {
     let addr = parse_nc_addr(&config.anchor_bundle_pull_addr)?;
-    let token = read_anchor_token(shell, config)?;
-    let token_str = std::str::from_utf8(&token)
-        .map_err(|err| format!("anchor token bytes not utf-8: {err}"))?;
+    // Mint ON the anchor, once: the pull fires a moment later in the
+    // background job and the staged file now holds a short-lived
+    // single-use pull token — never the long-lived key material.
+    let token = mint_pull_request_line(shell, config)?;
     let work_dir = remote_scratch_dir(config.platform, "rustynet-anchor-inflight");
     // Create the scratch dir before writing the token into it.
     // write_file uses `install -m <mode> -- src dst` which requires
@@ -1211,7 +1242,6 @@ fn start_inflight_bundle_pull(
             // We embed paths via `ps_quote_str` so a path with an
             // apostrophe (defense-in-depth) stays balanced inside
             // the single-quoted PowerShell literals.
-            let _ = token_str; // string form not needed on Windows
             let script = format!(
                 "$ErrorActionPreference='Stop'; \
                  $work = '{work}'; \
@@ -1334,7 +1364,6 @@ fn finish_inflight_bundle_pull(
         format!("read in-flight response failed: {err}")
     })?;
     let (header, body) = split_bundle_pull_response(&response)?;
-    let header_text = String::from_utf8_lossy(header).into_owned();
     let bytes = body.len();
     cleanup_remote_dir(shell, config, work_dir);
     // The in-flight pull races the revocation's membership-snapshot rewrite.
@@ -1353,15 +1382,27 @@ fn finish_inflight_bundle_pull(
     // real defect and still fails. The strict guarantee that pulls are forbidden
     // AFTER revocation settles is asserted separately by
     // `wait_for_bundle_pull_fail_closed`.
-    if header.starts_with(b"OK ") {
-        Ok(format!("served header={header_text} bytes={bytes}"))
+    //
+    // The raw header text only reaches the summary when it is EXACTLY one of
+    // those two validated shapes (`OK <1..=10 decimal digits>` or the constant
+    // revocation refusal): a hostile endpoint can echo the in-flight pull
+    // token inside any other header line, and this text lands in the report
+    // JSON, so anything else is described only by length and thumbprint.
+    if let Some(ok_text) = validated_ok_header_text(header) {
+        Ok(format!("served header={ok_text} bytes={bytes}"))
     } else if header == b"ERR forbidden after revocation" {
         Ok(format!(
-            "forbidden_clean header={header_text} (in-flight pull lost the race to the revocation snapshot write; daemon fail-closed correctly)"
+            "forbidden_clean header={} (in-flight pull lost the race to the revocation snapshot write; daemon fail-closed correctly)",
+            String::from_utf8_lossy(header)
         ))
     } else {
+        // A hostile endpoint can echo the in-flight pull token in a
+        // garbage header; this error reaches the report JSON, so the
+        // text carries only a redacted description, never the raw bytes.
         Err(format!(
-            "in-flight bundle-pull returned an unexpected header (neither a valid OK bundle nor the clean revocation fail-closed): {header_text:?}"
+            "in-flight bundle-pull returned an unexpected header (neither a valid OK bundle nor the clean revocation fail-closed): len={} thumbprint={}",
+            header.len(),
+            anchor_token_thumbprint(header)
         ))
     }
 }
@@ -1369,17 +1410,23 @@ fn finish_inflight_bundle_pull(
 /// Track B Phase 29 — probe the bundle-pull listener until it
 /// returns a non-`OK` header (i.e. fail-closed after revocation).
 /// The helper preserves the original 30-attempt × 2-second cap
-/// and emits the same `fail_closed_header=…` summary so the
-/// substage's evidence payload is unchanged.
+/// and emits the same `fail_closed_header` summary (redacted to
+/// length + thumbprint: the fresh single-use mint inside the loop
+/// must never reach the report bytes) so the substage's evidence
+/// payload keeps its shape.
 fn wait_for_bundle_pull_fail_closed(
     shell: &dyn RemoteShellHost,
     config: &Config,
 ) -> Result<String, String> {
     let _ = parse_nc_addr(&config.anchor_bundle_pull_addr)?;
-    let token = read_anchor_token(shell, config)?;
-    let mut request = token;
-    request.push(b'\n');
+    // A fresh mint per attempt: a pull token is single-use and
+    // short-lived, so each probe must present a newly minted one.
+    // Before revocation a token still verifies, so the listener's
+    // `OK` response stays meaningful (proving the payload itself is
+    // not what revocation turns off); after revocation every attempt
+    // fails closed regardless of how fresh the token is.
     for attempt in 0..30u32 {
+        let request = mint_pull_request_line(shell, config)?;
         let response = shell
             .tcp_send_recv(
                 &config.anchor_bundle_pull_addr,
@@ -1389,14 +1436,131 @@ fn wait_for_bundle_pull_fail_closed(
             .unwrap_or_default();
         let header = first_line_bytes(&response);
         if !header.starts_with(b"OK ") {
-            let header_text = String::from_utf8_lossy(header).into_owned();
+            // The mint inside this loop is fresh and single-use; a
+            // hostile endpoint can echo it in the non-OK header, and
+            // this summary lands in the report JSON, so it carries only
+            // a redacted description, never the raw bytes.
             return Ok(format!(
-                "fail_closed_header={header_text} attempts={attempt}"
+                "fail_closed_header len={} thumbprint={} attempts={attempt}",
+                header.len(),
+                anchor_token_thumbprint(header)
             ));
         }
         std::thread::sleep(Duration::from_secs(2));
     }
     Err("bundle-pull still accepted after anchor.bundle_pull revocation".to_owned())
+}
+
+/// AQ-68 opt-in value (`RUSTYNET_ALLOW_PLAINTEXT_ENROLLMENT_SECRET=1`,
+/// built from the canonical rustynetd constant) for enrollment CLI
+/// invocations that must read the enrollment secret from a staged
+/// plaintext file. `rustynetd`'s enrollment-secret custody guard
+/// refuses `--secret <path>` enrollment subcommands unless the
+/// operator opts in via that env var (see
+/// `rustynetd::enrollment_secret_custody`). The other live-lab
+/// programs already ship the opt-in this way
+/// (`live_linux_secrets_not_in_logs_test.rs`,
+/// `live_linux_enrollment_restart_test.rs`,
+/// `negative_control_enrollment_replay.rs`); this helper applies the
+/// same pattern to the anchor enrollment-endpoint validation so the
+/// stage stops failing with an empty captured error (the CLI prints
+/// its errors to stdout, so the run_argv stderr channel is empty).
+fn plaintext_enrollment_opt_in() -> &'static str {
+    static OPT_IN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    OPT_IN.get_or_init(|| {
+        format!(
+            "{}=1",
+            rustynetd::enrollment_secret_custody::ALLOW_PLAINTEXT_ENROLLMENT_SECRET_ENV
+        )
+    })
+}
+
+/// Build the argv for one `rustynet enrollment ...` invocation on the
+/// enrollee host. On Linux the AQ-68 plaintext-secret opt-in
+/// (see [`plaintext_enrollment_opt_in`]) is prefixed as
+/// `env <OPT_IN> /usr/local/bin/rustynet enrollment ...`; macOS and
+/// Windows keep the historical argv untouched so those platforms'
+/// custody flows are not silently weakened by this test binary.
+fn enrollment_cli_argv<'a>(platform: AnchorPlatform, tail: &[&'a str]) -> Vec<&'a str> {
+    let mut argv: Vec<&'a str> = match platform {
+        AnchorPlatform::Linux => vec![
+            "env",
+            plaintext_enrollment_opt_in(),
+            REMOTE_RUSTYNET_BIN,
+            "enrollment",
+        ],
+        AnchorPlatform::Macos | AnchorPlatform::Windows => vec![REMOTE_RUSTYNET_BIN, "enrollment"],
+    };
+    argv.extend_from_slice(tail);
+    argv
+}
+
+/// Stable rejection phrases the enrollment CLI prints (to STDOUT) for
+/// the substage's negative steps, pinned from the CLI verify/admit
+/// paths at the base commit:
+///   * step 6 wrong secret -> enrollment_token::Error Display
+///     "enrollment token HMAC tag mismatch" (rustynetd
+///     enrollment_token.rs TagMismatch, surfaced by the CLI Verify
+///     branch)
+///   * step 7 bogus token -> enrollment_token::Error Display
+///     "malformed enrollment token" (decode of "not-a-token" fails)
+///   * step 8 wrong-token admit -> the CLI's "enrollment token
+///     rejected" wrap around token decode / verify_and_consume
+///   * step 10 non-anchor approver admit -> membership
+///     SignerNotAuthorized Display "signer is not authorized"
+///     (reached via apply_signed_update with quorum 1)
+const WRONG_SECRET_VERIFY_REJECTION: &str = "enrollment token HMAC tag mismatch";
+const BOGUS_TOKEN_VERIFY_REJECTION: &str = "malformed enrollment token";
+const WRONG_TOKEN_ADMIT_REJECTION: &str = "enrollment token rejected";
+const NON_ANCHOR_APPROVER_ADMIT_REJECTION: &str = "signer is not authorized";
+
+/// Assert that a negative enrollment step was rejected for the RIGHT
+/// reason. Three properties, each named in the returned error when
+/// violated:
+///   1. the enrollment command exited non-zero;
+///   2. the combined output does NOT carry the AQ-68 enrollment-
+///      secret custody refusal (the env-var name or the stable words
+///      "refusing plaintext enrollment secret") — a custody refusal
+///      would mean the negative step failed because the harness
+///      never opted into plaintext-secret custody, not because the
+///      enrollee rejected the request;
+///   3. the combined output DOES carry the step's expected rejection
+///      phrase.
+///
+/// Both stdout and stderr are inspected: the rustynet CLI prints its
+/// errors to stdout (the main.rs error path uses println!), so a
+/// stderr-only check would be vacuous — the POSIX shell backend
+/// separates the streams and the CLI's stderr stays empty.
+fn assert_negative_enrollment_rejection(
+    step: &str,
+    status: &live_lab_support::RemoteExitStatus,
+    expected_rejection: &str,
+) -> Result<(), String> {
+    if status.is_success() {
+        return Err(format!(
+            "{step}: enrollment command unexpectedly succeeded (exit 0); \
+             expected rejection containing {expected_rejection:?}"
+        ));
+    }
+    let mut combined = String::from_utf8_lossy(&status.stdout).into_owned();
+    combined.push_str(&String::from_utf8_lossy(&status.stderr));
+    if combined.contains("refusing plaintext enrollment secret")
+        || combined
+            .contains(rustynetd::enrollment_secret_custody::ALLOW_PLAINTEXT_ENROLLMENT_SECRET_ENV)
+    {
+        return Err(format!(
+            "{step}: output carries the AQ-68 enrollment-secret custody refusal \
+             instead of the expected rejection {expected_rejection:?}; \
+             combined output: {combined}"
+        ));
+    }
+    if !combined.contains(expected_rejection) {
+        return Err(format!(
+            "{step}: rejection output does not contain the expected phrase \
+             {expected_rejection:?}; combined output: {combined}"
+        ));
+    }
+    Ok(())
 }
 
 /// Track B Phase 29 — drive the full enrollment-endpoint contract
@@ -1463,6 +1627,12 @@ fn validate_anchor_enrollment_endpoint(
         // node ID ("<enrollee_node_id>-live-test") when the enrollee is pre-enrolled
         // so the positive admit has a fresh ID to work with. The enrollment MECHANISM
         // (token minting, rejection paths, signed log append) is identical either way.
+        // EVERY admit of this substage (steps 8, 10 and 11) must carry the effective
+        // ID, the negative ones included: `enrollment admit` refuses a node_id that is
+        // already in the snapshot BEFORE it reads the token or checks the approver, so
+        // a negative admit that carried the pre-enrolled ID would be rejected for the
+        // wrong reason (katana-xnet-1600: step 8 got "membership snapshot already
+        // contains node_id ...; refusing to admit" and never reached the token check).
         let pre_enrolled =
             pre_status.contains("active_nodes=") && pre_status.contains(enrollee_node_id);
         let effective_enrollee_node_id: String = if pre_enrolled {
@@ -1478,15 +1648,16 @@ fn validate_anchor_enrollment_endpoint(
         // 5. mint a fresh enrollment token (positive).
         let token = run_argv_capture_stdout(
             shell,
-            &[
-                REMOTE_RUSTYNET_BIN,
-                "enrollment",
-                "mint",
-                "--secret",
-                config.enrollment_secret_path.as_str(),
-                "--ttl",
-                "300",
-            ],
+            &enrollment_cli_argv(
+                config.platform,
+                &[
+                    "mint",
+                    "--secret",
+                    config.enrollment_secret_path.as_str(),
+                    "--ttl",
+                    "300",
+                ],
+            ),
         )?
         .trim()
         .to_owned();
@@ -1494,46 +1665,44 @@ fn validate_anchor_enrollment_endpoint(
         // 6. negative verify: wrong secret MUST fail.
         let wrong_secret_verify = shell
             .run_argv(
-                &[
-                    REMOTE_RUSTYNET_BIN,
-                    "enrollment",
-                    "verify",
-                    "--secret",
-                    &wrong_secret_path,
-                    "--token",
-                    &token,
-                ],
+                &enrollment_cli_argv(
+                    config.platform,
+                    &["verify", "--secret", &wrong_secret_path, "--token", &token],
+                ),
                 &[],
                 &[],
             )
             .map_err(|err| format!("wrong-secret verify run failed: {err}"))?;
-        if wrong_secret_verify.is_success() {
-            return Err(
-                "wrong-secret enrollment token verification unexpectedly succeeded".to_owned(),
-            );
-        }
+        assert_negative_enrollment_rejection(
+            "step 6 (wrong-secret verify)",
+            &wrong_secret_verify,
+            WRONG_SECRET_VERIFY_REJECTION,
+        )?;
 
         // 7. negative verify: bogus token MUST fail.
         let bogus_verify = shell
             .run_argv(
-                &[
-                    REMOTE_RUSTYNET_BIN,
-                    "enrollment",
-                    "verify",
-                    "--secret",
-                    config.enrollment_secret_path.as_str(),
-                    "--ledger",
-                    config.enrollment_ledger_path.as_str(),
-                    "--token",
-                    "not-a-token",
-                ],
+                &enrollment_cli_argv(
+                    config.platform,
+                    &[
+                        "verify",
+                        "--secret",
+                        config.enrollment_secret_path.as_str(),
+                        "--ledger",
+                        config.enrollment_ledger_path.as_str(),
+                        "--token",
+                        "not-a-token",
+                    ],
+                ),
                 &[],
                 &[],
             )
             .map_err(|err| format!("bogus-token verify run failed: {err}"))?;
-        if bogus_verify.is_success() {
-            return Err("bogus enrollment token unexpectedly verified".to_owned());
-        }
+        assert_negative_enrollment_rejection(
+            "step 7 (bogus-token verify)",
+            &bogus_verify,
+            BOGUS_TOKEN_VERIFY_REJECTION,
+        )?;
 
         // 8. negative admit: wrong-secret token MUST be rejected by admit.
         // Using an explicitly bad token string rather than a missing --token,
@@ -1541,59 +1710,63 @@ fn validate_anchor_enrollment_endpoint(
         // absent (Err(_) => CliCommand::Help in parse_command).
         let wrong_token_admit = shell
             .run_argv(
-                &[
-                    REMOTE_RUSTYNET_BIN,
-                    "enrollment",
-                    "admit",
-                    "--token",
-                    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
-                    "--pubkey",
-                    &pubkey_b64,
-                    "--node-id",
-                    enrollee_node_id,
-                    "--owner",
-                    enrollee_node_id,
-                    "--roles",
-                    "client",
-                    "--secret",
-                    config.enrollment_secret_path.as_str(),
-                    "--ledger",
-                    config.enrollment_ledger_path.as_str(),
-                    "--snapshot",
-                    config.membership_snapshot_path.as_str(),
-                    "--log",
-                    config.membership_log_path.as_str(),
-                    "--signing-key",
-                    config.owner_signing_key_path.as_str(),
-                    "--signing-key-passphrase",
-                    &passphrase_path,
-                    "--approver-id",
-                    owner_approver_id,
-                    "--output",
-                    &signed_update_path,
-                    "--apply",
-                ],
+                &enrollment_cli_argv(
+                    config.platform,
+                    &[
+                        "admit",
+                        "--token",
+                        "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                        "--pubkey",
+                        &pubkey_b64,
+                        "--node-id",
+                        effective_enrollee_node_id.as_str(),
+                        "--owner",
+                        effective_enrollee_node_id.as_str(),
+                        "--roles",
+                        "client",
+                        "--secret",
+                        config.enrollment_secret_path.as_str(),
+                        "--ledger",
+                        config.enrollment_ledger_path.as_str(),
+                        "--snapshot",
+                        config.membership_snapshot_path.as_str(),
+                        "--log",
+                        config.membership_log_path.as_str(),
+                        "--signing-key",
+                        config.owner_signing_key_path.as_str(),
+                        "--signing-key-passphrase",
+                        &passphrase_path,
+                        "--approver-id",
+                        owner_approver_id,
+                        "--output",
+                        &signed_update_path,
+                        "--apply",
+                    ],
+                ),
                 &[],
                 &[],
             )
             .map_err(|err| format!("wrong-token admit run failed: {err}"))?;
-        if wrong_token_admit.is_success() {
-            return Err("wrong-token enrollment admit unexpectedly succeeded".to_owned());
-        }
+        assert_negative_enrollment_rejection(
+            "step 8 (wrong-token admit)",
+            &wrong_token_admit,
+            WRONG_TOKEN_ADMIT_REJECTION,
+        )?;
 
         // 9. mint a fresh token for the negative-approver test (the
         //    original script reused the same secret/ttl).
         let bad_approver_token = run_argv_capture_stdout(
             shell,
-            &[
-                REMOTE_RUSTYNET_BIN,
-                "enrollment",
-                "mint",
-                "--secret",
-                config.enrollment_secret_path.as_str(),
-                "--ttl",
-                "300",
-            ],
+            &enrollment_cli_argv(
+                config.platform,
+                &[
+                    "mint",
+                    "--secret",
+                    config.enrollment_secret_path.as_str(),
+                    "--ttl",
+                    "300",
+                ],
+            ),
         )?
         .trim()
         .to_owned();
@@ -1601,81 +1774,85 @@ fn validate_anchor_enrollment_endpoint(
         // 10. negative admit: non-anchor approver MUST fail.
         let bad_approver_admit = shell
             .run_argv(
-                &[
-                    REMOTE_RUSTYNET_BIN,
-                    "enrollment",
-                    "admit",
-                    "--token",
-                    &bad_approver_token,
-                    "--pubkey",
-                    &pubkey_b64,
-                    "--node-id",
-                    enrollee_node_id,
-                    "--owner",
-                    enrollee_node_id,
-                    "--roles",
-                    "client",
-                    "--secret",
-                    config.enrollment_secret_path.as_str(),
-                    "--ledger",
-                    config.enrollment_ledger_path.as_str(),
-                    "--snapshot",
-                    config.membership_snapshot_path.as_str(),
-                    "--log",
-                    config.membership_log_path.as_str(),
-                    "--signing-key",
-                    config.owner_signing_key_path.as_str(),
-                    "--signing-key-passphrase",
-                    &passphrase_path,
-                    "--approver-id",
-                    "rustynet-live-negative-approver",
-                    "--output",
-                    &bad_approver_path,
-                    "--apply",
-                ],
+                &enrollment_cli_argv(
+                    config.platform,
+                    &[
+                        "admit",
+                        "--token",
+                        &bad_approver_token,
+                        "--pubkey",
+                        &pubkey_b64,
+                        "--node-id",
+                        effective_enrollee_node_id.as_str(),
+                        "--owner",
+                        effective_enrollee_node_id.as_str(),
+                        "--roles",
+                        "client",
+                        "--secret",
+                        config.enrollment_secret_path.as_str(),
+                        "--ledger",
+                        config.enrollment_ledger_path.as_str(),
+                        "--snapshot",
+                        config.membership_snapshot_path.as_str(),
+                        "--log",
+                        config.membership_log_path.as_str(),
+                        "--signing-key",
+                        config.owner_signing_key_path.as_str(),
+                        "--signing-key-passphrase",
+                        &passphrase_path,
+                        "--approver-id",
+                        "rustynet-live-negative-approver",
+                        "--output",
+                        &bad_approver_path,
+                        "--apply",
+                    ],
+                ),
                 &[],
                 &[],
             )
             .map_err(|err| format!("bad-approver admit run failed: {err}"))?;
-        if bad_approver_admit.is_success() {
-            return Err("non-anchor approver enrollment admit unexpectedly succeeded".to_owned());
-        }
+        assert_negative_enrollment_rejection(
+            "step 10 (non-anchor approver admit)",
+            &bad_approver_admit,
+            NON_ANCHOR_APPROVER_ADMIT_REJECTION,
+        )?;
 
         // 11. positive admit: must succeed.
         let positive_admit = shell
             .run_argv(
-                &[
-                    REMOTE_RUSTYNET_BIN,
-                    "enrollment",
-                    "admit",
-                    "--token",
-                    &token,
-                    "--pubkey",
-                    &pubkey_b64,
-                    "--node-id",
-                    effective_enrollee_node_id.as_str(),
-                    "--owner",
-                    effective_enrollee_node_id.as_str(),
-                    "--roles",
-                    "client",
-                    "--secret",
-                    config.enrollment_secret_path.as_str(),
-                    "--ledger",
-                    config.enrollment_ledger_path.as_str(),
-                    "--snapshot",
-                    config.membership_snapshot_path.as_str(),
-                    "--log",
-                    config.membership_log_path.as_str(),
-                    "--signing-key",
-                    config.owner_signing_key_path.as_str(),
-                    "--signing-key-passphrase",
-                    &passphrase_path,
-                    "--approver-id",
-                    owner_approver_id,
-                    "--output",
-                    &signed_update_path,
-                    "--apply",
-                ],
+                &enrollment_cli_argv(
+                    config.platform,
+                    &[
+                        "admit",
+                        "--token",
+                        &token,
+                        "--pubkey",
+                        &pubkey_b64,
+                        "--node-id",
+                        effective_enrollee_node_id.as_str(),
+                        "--owner",
+                        effective_enrollee_node_id.as_str(),
+                        "--roles",
+                        "client",
+                        "--secret",
+                        config.enrollment_secret_path.as_str(),
+                        "--ledger",
+                        config.enrollment_ledger_path.as_str(),
+                        "--snapshot",
+                        config.membership_snapshot_path.as_str(),
+                        "--log",
+                        config.membership_log_path.as_str(),
+                        "--signing-key",
+                        config.owner_signing_key_path.as_str(),
+                        "--signing-key-passphrase",
+                        &passphrase_path,
+                        "--approver-id",
+                        owner_approver_id,
+                        "--output",
+                        &signed_update_path,
+                        "--apply",
+                    ],
+                ),
                 &[],
                 &[],
             )
@@ -1714,10 +1891,91 @@ fn validate_anchor_enrollment_endpoint(
         ))
     })();
 
+    // The enrollment CLI steps above ran as ROOT (the Linux ssh backend
+    // sudo-wraps every argv) against the DAEMON's stores: every admit
+    // opens/creates the daemon ledger lock before the token is decoded,
+    // and the consuming admits atomically replace the ledger, journal,
+    // revocation and membership snapshot/log files (a temp file + rename
+    // carries the creator's ownership). The lab daemon runs as the
+    // unprivileged `rustynetd` user (systemd StateDirectory
+    // /var/lib/rustynet 0700), so a root-owned store is unreadable and
+    // un-lockable for it: its IPC `enrollment consume` then fails with
+    // "enrollment ledger lock failed" (katana-xnet-1602
+    // live_enrollment_restart_validation) and the anchor-enrollment
+    // startup journal sweep refuses the listener, so a drop-in-restarted
+    // daemon never binds 127.0.0.1:51831 (katana-xnet-1602
+    // negative_control_enrollment_token_replay). Hand the stores back
+    // to the daemon before leaving the node.
+    let restored = restore_daemon_store_ownership(shell, config);
+
     // Always clean up the scratch dir so plaintext passphrase /
-    // negative-test signed records do not linger on the remote.
+    // negative-test signed records do not linger on the remote, also when
+    // the ownership restore above failed.
     cleanup_remote_dir(shell, config, &work_dir);
-    result
+    // The substage's own failure wins; a failed restore fails a passing one.
+    result.and_then(|summary| restored.map(|()| summary))
+}
+
+/// Restore `rustynetd:rustynetd` ownership on the daemon-owned
+/// enrollment/membership store files that this substage's ROOT-run CLI
+/// steps create or atomically replace. Explicit paths only — never a
+/// recursive sweep of `/var/lib/rustynet` (the installed keys under
+/// `keys/` keep their bootstrap ownership). Absent sibling stores (no
+/// revocation events yet) are skipped. A chown failure fails the
+/// substage: leaving a root-owned store behind silently breaks every
+/// later daemon-side ledger-lock acquisition.
+fn restore_daemon_store_ownership(
+    shell: &dyn RemoteShellHost,
+    config: &Config,
+) -> Result<(), String> {
+    if config.platform != AnchorPlatform::Linux {
+        return Ok(());
+    }
+    let ledger = config.enrollment_ledger_path.as_str();
+    let store_paths = [
+        ledger.to_owned(),
+        format!("{ledger}.lock"),
+        sibling_enrollment_store_path(ledger, "journal"),
+        sibling_enrollment_store_path(ledger, "revoked"),
+        config.membership_snapshot_path.as_str().to_owned(),
+        config.membership_log_path.as_str().to_owned(),
+    ];
+    let script = "for p do\n\
+                  \x20 if [ -e \"$p\" ]; then chown rustynetd:rustynetd -- \"$p\" || exit 1; fi\n\
+                  done";
+    let mut argv: Vec<&str> = Vec::with_capacity(store_paths.len() + 4);
+    argv.extend(["sh", "-c", script, "restore-daemon-store-ownership"]);
+    argv.extend(store_paths.iter().map(String::as_str));
+    let status = shell
+        .run_argv(&argv, &[], &[])
+        .map_err(|err| format!("daemon store ownership restore failed: {err}"))?;
+    if !status.is_success() {
+        return Err(format!(
+            "daemon store ownership restore exited {}: {}",
+            status.code,
+            String::from_utf8_lossy(&status.stderr).trim()
+        ));
+    }
+    Ok(())
+}
+
+/// Mirror of rustynetd's `sibling_store_path`: the journal / revocation
+/// stores live beside the ledger as `<stem>-<suffix>.<ext>`.
+fn sibling_enrollment_store_path(ledger_path: &str, suffix: &str) -> String {
+    let path = std::path::Path::new(ledger_path);
+    let stem = path
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or("enrollment");
+    let base = format!("{stem}-{suffix}");
+    let file_name = match path.extension().and_then(|ext| ext.to_str()) {
+        Some(ext) => format!("{base}.{ext}"),
+        None => base,
+    };
+    match path.parent() {
+        Some(parent) => parent.join(file_name).display().to_string(),
+        None => file_name,
+    }
 }
 
 fn validate_anchor_downgrade_revocation(
@@ -1820,6 +2078,86 @@ fn read_anchor_token(shell: &dyn RemoteShellHost, config: &Config) -> Result<Vec
     Ok(trimmed)
 }
 
+/// Deployed path of the `rustynet` CLI on a Windows anchor guest.
+/// Mirrors `WINDOWS_RUSTYNETD_CLI_PATH` (`vm_lab/mod.rs`): the trust +
+/// daemon-control CLI, which carries the `anchor mint-pull-token` verb
+/// the bundle-pull clients mint through.
+const WINDOWS_RUSTYNET_CLI_PATH: &str = r"C:\Program Files\RustyNet\rustynet.exe";
+
+/// The `rustynet` CLI binary the `anchor mint-pull-token` verb runs
+/// through on each platform — the same installers that place the key
+/// file deploy it.
+fn remote_rustynet_cli_path(platform: AnchorPlatform) -> &'static str {
+    match platform {
+        AnchorPlatform::Linux | AnchorPlatform::Macos => REMOTE_RUSTYNET_BIN,
+        AnchorPlatform::Windows => WINDOWS_RUSTYNET_CLI_PATH,
+    }
+}
+
+/// Mint one bundle-pull token ON the anchor and return the request line
+/// (`<token>\n`). The anchor's own `rustynet anchor mint-pull-token`
+/// runs there, with the anchor's clock and its key file: the listener
+/// judges a token's times against that same clock, and the key never
+/// leaves the anchor for this. The token's stdout is never put into an
+/// error text.
+fn mint_pull_request_line(shell: &dyn RemoteShellHost, config: &Config) -> Result<Vec<u8>, String> {
+    let argv = [
+        remote_rustynet_cli_path(config.platform),
+        "anchor",
+        "mint-pull-token",
+        "--key-path",
+        config.anchor_token_path.as_str(),
+    ];
+    let status = shell
+        .run_argv(&argv, &[], &[])
+        .map_err(|err| format!("anchor mint-pull-token run_argv failed: {err}"))?;
+    if !status.is_success() {
+        return Err(format!(
+            "anchor mint-pull-token exited {} (stderr: {})",
+            status.code,
+            String::from_utf8_lossy(&status.stderr).trim()
+        ));
+    }
+    let token: Vec<u8> = status
+        .stdout
+        .iter()
+        .copied()
+        .filter(|byte| !matches!(byte, b'\r' | b'\n'))
+        .collect();
+    bundle_pull_request_line_from_mint_stdout(&token)
+}
+
+/// Pure shape gate shared by every mint caller: accept exactly
+/// `v1.<32 hex>.<issued>.<expires>.<64 hex>` and return it with one
+/// trailing `\n`. Anything else (the key itself, a usage text) is not
+/// sent to the listener.
+fn bundle_pull_request_line_from_mint_stdout(token: &[u8]) -> Result<Vec<u8>, String> {
+    let lower_hex = |field: &[u8], len: usize| {
+        field.len() == len
+            && field
+                .iter()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    };
+    let unix_time =
+        |field: &[u8]| (1..=20).contains(&field.len()) && field.iter().all(u8::is_ascii_digit);
+    let fields: Vec<&[u8]> = token.split(|byte| *byte == b'.').collect();
+    let well_formed = matches!(
+        fields.as_slice(),
+        [version, id, issued, expires, tag]
+            if *version == b"v1"
+                && lower_hex(id, 32)
+                && unix_time(issued)
+                && unix_time(expires)
+                && lower_hex(tag, 64)
+    );
+    if !well_formed {
+        return Err("anchor mint-pull-token did not print a v1 pull token".to_owned());
+    }
+    let mut line = token.to_vec();
+    line.push(b'\n');
+    Ok(line)
+}
+
 /// Hex-encode the SHA-256 digest of `bytes`. Used by the bundle-pull
 /// loopback summary.
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -1832,6 +2170,14 @@ fn sha256_hex(bytes: &[u8]) -> String {
         let _ = write!(hex, "{byte:02x}");
     }
     hex
+}
+
+/// First 16 hex chars of the SHA-256 digest — the same token-thumbprint
+/// scheme the macOS client uses (`anchor_token_thumbprint` there), so
+/// error and summary texts can describe opaque bytes without embedding
+/// them. Copied verbatim like the other shared Phase-29 helpers.
+fn anchor_token_thumbprint(token: &[u8]) -> String {
+    sha256_hex(token)[..16].to_owned()
 }
 
 /// Generate a random 32-byte URL-safe-base64 (no padding) string.
@@ -1874,6 +2220,20 @@ fn split_bundle_pull_response(response: &[u8]) -> Result<(&[u8], &[u8]), String>
         &[][..]
     };
     Ok((header, body))
+}
+
+/// Return the header text only when the header is EXACTLY the success
+/// bundle-header shape `OK ` followed by 1..=10 ASCII decimal digits and
+/// nothing else (a bundle length up to 9999999999 bytes). Any other bytes —
+/// including an `OK `-prefixed line with a non-digit or overlong length —
+/// yield `None`, so callers never echo attacker-chosen bytes into report
+/// strings; they fall back to the redacted len + thumbprint description.
+fn validated_ok_header_text(header: &[u8]) -> Option<String> {
+    let digits = header.strip_prefix(b"OK ")?;
+    if digits.is_empty() || digits.len() > 10 || !digits.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    String::from_utf8(header.to_vec()).ok()
 }
 
 /// Return the bytes of the first line (excluding the trailing
@@ -3506,19 +3866,42 @@ mod tests {
         }
     }
 
+    /// A well-shaped single-use pull token (matches the `v1.<32 hex>.
+    /// <issued>.<expires>.<64 hex>` grammar the listener verifies).
+    const SAMPLE_PULL_TOKEN: &str = "v1.abababababababababababababababab.1800000000.1800000060.cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd";
+
+    /// Program the mock's `rustynet anchor mint-pull-token --key-path`
+    /// run to print `token`. Every bundle-pull helper now mints on the
+    /// anchor before it pulls, so the tests program this first.
+    fn program_mint(shell: &MockShellHost, cfg: &super::Config, token: &[u8]) {
+        shell.program_run_response(
+            &[
+                super::remote_rustynet_cli_path(cfg.platform),
+                "anchor",
+                "mint-pull-token",
+                "--key-path",
+                cfg.anchor_token_path.as_str(),
+            ],
+            ok_response(token),
+        );
+    }
+
+    fn mint_run_seen(log: &[super::live_lab_support::testing::MockRunInvocation]) -> bool {
+        log.iter()
+            .any(|inv| inv.argv.len() >= 3 && inv.argv[2] == "mint-pull-token")
+    }
+
     #[test]
     fn validate_bundle_pull_loopback_drives_trait_calls() {
         let shell = MockShellHost::new();
         let cfg = mock_config_for_test(super::AnchorPlatform::Linux);
-        // 32-byte ASCII printable token — passes the shape check.
-        let token: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ123456";
         let snapshot: &[u8] = b"\x00\x01\x02snapshot-bytes";
-        shell
-            .write_file(cfg.anchor_token_path.as_str(), token, 0o600)
-            .unwrap();
         shell
             .write_file(cfg.membership_snapshot_path.as_str(), snapshot, 0o644)
             .unwrap();
+        // The pull token is minted ON the anchor via its CLI verb —
+        // the key file is never read or staged by the helper itself.
+        program_mint(&shell, &cfg, SAMPLE_PULL_TOKEN.as_bytes());
         let mut response = b"OK 12345\n".to_vec();
         response.extend_from_slice(snapshot);
         shell.program_tcp_response(&cfg.anchor_bundle_pull_addr, response);
@@ -3533,19 +3916,59 @@ mod tests {
         let tcp_log = shell.tcp_log();
         assert_eq!(tcp_log.len(), 1);
         assert_eq!(tcp_log[0].addr, cfg.anchor_bundle_pull_addr);
-        let mut expected_payload = token.to_vec();
+        let mut expected_payload = SAMPLE_PULL_TOKEN.as_bytes().to_vec();
         expected_payload.push(b'\n');
         assert_eq!(tcp_log[0].payload, expected_payload);
+        // The only remote run before the probe is the mint itself.
+        let log = shell.run_log();
+        assert_eq!(log.len(), 1);
+        assert!(mint_run_seen(&log), "mint runs on the anchor: {log:?}");
+        assert!(
+            !log.iter()
+                .any(|inv| inv.argv.first() == Some(&"cat".to_string())),
+            "no key-file cat: {log:?}"
+        );
+    }
+
+    #[test]
+    fn validate_bundle_pull_loopback_mints_again_on_retry() {
+        let shell = MockShellHost::new();
+        let cfg = mock_config_for_test(super::AnchorPlatform::Linux);
+        let snapshot: &[u8] = b"snapshot";
+        shell
+            .write_file(cfg.membership_snapshot_path.as_str(), snapshot, 0o644)
+            .unwrap();
+        // First probe answers EMPTY (listener not ready), so the
+        // helper retries — and a retried pull must mint a FRESH token
+        // because the listener accepts a token once.
+        shell.program_tcp_response(&cfg.anchor_bundle_pull_addr, Vec::new());
+        program_mint(&shell, &cfg, SAMPLE_PULL_TOKEN.as_bytes());
+        let mut response = b"OK 8\n".to_vec();
+        response.extend_from_slice(snapshot);
+        shell.program_tcp_response(&cfg.anchor_bundle_pull_addr, response);
+        program_mint(&shell, &cfg, SAMPLE_PULL_TOKEN.as_bytes());
+
+        let summary = super::validate_bundle_pull_loopback(&shell, &cfg).expect("loopback ok");
+        assert!(summary.contains("bundle_bytes=8"), "got: {summary}");
+        let log = shell.run_log();
+        let mint_count = log
+            .iter()
+            .filter(|inv| inv.argv.contains(&"mint-pull-token".to_string()))
+            .count();
+        assert_eq!(mint_count, 2, "one mint per attempt: {log:?}");
+        let tcp_log = shell.tcp_log();
+        assert_eq!(tcp_log.len(), 2, "two probes: {tcp_log:?}");
+        let mut expected_payload = SAMPLE_PULL_TOKEN.as_bytes().to_vec();
+        expected_payload.push(b'\n');
+        assert_eq!(tcp_log[0].payload, expected_payload);
+        assert_eq!(tcp_log[1].payload, expected_payload);
     }
 
     #[test]
     fn validate_bundle_pull_loopback_fails_when_body_does_not_match_snapshot() {
         let shell = MockShellHost::new();
         let cfg = mock_config_for_test(super::AnchorPlatform::Linux);
-        let token: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ123456";
-        shell
-            .write_file(cfg.anchor_token_path.as_str(), token, 0o600)
-            .unwrap();
+        program_mint(&shell, &cfg, SAMPLE_PULL_TOKEN.as_bytes());
         shell
             .write_file(cfg.membership_snapshot_path.as_str(), b"expected", 0o644)
             .unwrap();
@@ -3554,6 +3977,205 @@ mod tests {
         shell.program_tcp_response(&cfg.anchor_bundle_pull_addr, response);
         let err = super::validate_bundle_pull_loopback(&shell, &cfg).expect_err("body mismatch");
         assert!(err.contains("byte-for-byte"), "got: {err}");
+    }
+
+    #[test]
+    fn validate_bundle_pull_loopback_fails_on_same_length_body_flip() {
+        // A body of the SAME LENGTH as the snapshot but with one flipped
+        // byte must still fail: the comparison is byte-for-byte, not a
+        // length-only (or fuzzy) equality. The earlier mismatch test used
+        // a differently-sized body, which a length-only mutant survives.
+        let shell = MockShellHost::new();
+        let cfg = mock_config_for_test(super::AnchorPlatform::Linux);
+        program_mint(&shell, &cfg, SAMPLE_PULL_TOKEN.as_bytes());
+        shell
+            .write_file(cfg.membership_snapshot_path.as_str(), b"expected", 0o644)
+            .unwrap();
+        let mut response = format!("OK {}\n", b"expected".len()).into_bytes();
+        response.extend_from_slice(b"expecteD");
+        shell.program_tcp_response(&cfg.anchor_bundle_pull_addr, response);
+        let err = super::validate_bundle_pull_loopback(&shell, &cfg)
+            .expect_err("a one-byte flip in an equal-length body must fail");
+        assert!(err.contains("byte-for-byte"), "got: {err}");
+    }
+
+    #[test]
+    fn validate_bundle_pull_loopback_rejects_non_ok_header() {
+        // Any header that is not exactly `OK <len>` must be refused: an
+        // ERR verdict, an empty header, and lookalike success headers
+        // (different verb, different case) must all fail closed. The
+        // OKAY/ok cases carry a byte-perfect body so ONLY the header
+        // check can refuse them — dropping the check returns Ok.
+        let snapshot = b"expected".to_vec();
+        let cases: Vec<(&str, Vec<u8>)> = vec![
+            ("ERR verdict", b"ERR unauthorized\n".to_vec()),
+            ("empty header", b"\n".to_vec()),
+            (
+                "OKAY verb",
+                [b"OKAY 8\n".to_vec(), snapshot.clone()].concat(),
+            ),
+            (
+                "lowercase ok",
+                [b"ok 8\n".to_vec(), snapshot.clone()].concat(),
+            ),
+        ];
+        for (label, response) in cases {
+            let shell = MockShellHost::new();
+            let cfg = mock_config_for_test(super::AnchorPlatform::Linux);
+            program_mint(&shell, &cfg, SAMPLE_PULL_TOKEN.as_bytes());
+            shell
+                .write_file(cfg.membership_snapshot_path.as_str(), &snapshot, 0o644)
+                .unwrap();
+            shell.program_tcp_response(&cfg.anchor_bundle_pull_addr, response);
+            let err = super::validate_bundle_pull_loopback(&shell, &cfg)
+                .expect_err("{label}: a non-OK header must be refused, not accepted");
+            assert!(
+                err.contains("unexpected header"),
+                "{label}: unexpected error: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_bundle_pull_loopback_refusal_error_redacts_the_header() {
+        // A hostile endpoint can put a token-shaped string into its
+        // refusal header; the OK-header gate's error flows into the
+        // report JSON, so the error text must carry only the redacted
+        // description (length + thumbprint), never the raw bytes.
+        let shell = MockShellHost::new();
+        let cfg = mock_config_for_test(super::AnchorPlatform::Linux);
+        program_mint(&shell, &cfg, SAMPLE_PULL_TOKEN.as_bytes());
+        shell
+            .write_file(cfg.membership_snapshot_path.as_str(), b"expected", 0o644)
+            .unwrap();
+        shell.program_tcp_response(
+            &cfg.anchor_bundle_pull_addr,
+            format!("ERR serve {}\n", SAMPLE_PULL_TOKEN).into_bytes(),
+        );
+        let err = super::validate_bundle_pull_loopback(&shell, &cfg)
+            .expect_err("a refusal verdict must fail the loopback pull");
+        assert!(err.contains("unexpected header"), "got: {err}");
+        assert!(
+            !err.contains(SAMPLE_PULL_TOKEN),
+            "error text must not carry the raw served header: {err}"
+        );
+    }
+
+    #[test]
+    fn mint_pull_request_line_refuses_failing_run_even_with_token_stdout() {
+        // A failing mint run whose stdout HAPPENS to carry a well-formed
+        // token (e.g. a backend that logs the token before dying) must
+        // still be refused: a non-zero exit is an error naming the mint
+        // (`mint-pull-token exited`), and the error text must not carry
+        // the token bytes. (The check's ORDER relative to the shape gate
+        // is NOT pinned here: this stdout is well-formed, so a mutant
+        // that runs the shape gate first still reaches the exit check
+        // and produces the same refusal.)
+        let shell = MockShellHost::new();
+        let cfg = mock_config_for_test(super::AnchorPlatform::Linux);
+        shell.program_run_response(
+            &[
+                super::remote_rustynet_cli_path(cfg.platform),
+                "anchor",
+                "mint-pull-token",
+                "--key-path",
+                cfg.anchor_token_path.as_str(),
+            ],
+            RemoteExitStatus {
+                code: 3,
+                stdout: SAMPLE_PULL_TOKEN.as_bytes().to_vec(),
+                stderr: b"backend hsm busy".to_vec(),
+            },
+        );
+        let err = super::mint_pull_request_line(&shell, &cfg)
+            .expect_err("a non-zero mint exit must refuse even with token stdout");
+        assert!(
+            err.contains("mint-pull-token exited"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            !err.contains(SAMPLE_PULL_TOKEN),
+            "error must not carry the minted token: {err}"
+        );
+    }
+
+    #[test]
+    fn mint_pull_request_line_rejects_non_token_stdout() {
+        let cases: Vec<(&str, Vec<u8>)> = vec![
+            ("the raw authority key itself", b"a".repeat(64)),
+            (
+                "a CLI usage text",
+                b"usage: rustynet anchor <verb> [flags]".to_vec(),
+            ),
+            ("empty stdout", Vec::new()),
+            (
+                "an over-long issued time (21 digits)",
+                format!(
+                    "v1.{}.{}.1800000060.{}",
+                    "a".repeat(32),
+                    "1".repeat(21),
+                    "c".repeat(64)
+                )
+                .into_bytes(),
+            ),
+            (
+                "an extra field",
+                format!("{SAMPLE_PULL_TOKEN}.1800000000").into_bytes(),
+            ),
+            (
+                "uppercase hex id",
+                format!(
+                    "v1.{}.1800000000.1800000060.{}",
+                    "A".repeat(32),
+                    "c".repeat(64)
+                )
+                .into_bytes(),
+            ),
+            (
+                "uppercase hex tag",
+                format!(
+                    "v1.{}.1800000000.1800000060.{}",
+                    "a".repeat(32),
+                    "C".repeat(64)
+                )
+                .into_bytes(),
+            ),
+            (
+                "a non-numeric issued time",
+                format!("v1.{}.issued.1800000060.{}", "a".repeat(32), "c".repeat(64)).into_bytes(),
+            ),
+            (
+                "a missing expires time",
+                format!("v1.{},{}", "a".repeat(32), "c".repeat(64)).into_bytes(),
+            ),
+            (
+                "an unknown token version",
+                format!(
+                    "v2.{}.1800000000.1800000060.{}",
+                    "a".repeat(32),
+                    "c".repeat(64)
+                )
+                .into_bytes(),
+            ),
+        ];
+        for (what, stdout) in cases {
+            let err = super::bundle_pull_request_line_from_mint_stdout(&stdout).expect_err(what);
+            assert!(
+                err.contains("did not print a v1 pull token"),
+                "{what}: got {err}"
+            );
+        }
+        // The well-shaped token passes and gains exactly one `\n`.
+        let line = super::bundle_pull_request_line_from_mint_stdout(SAMPLE_PULL_TOKEN.as_bytes())
+            .expect("sample token accepted");
+        assert_eq!(line, format!("{SAMPLE_PULL_TOKEN}\n").into_bytes());
+        // A CRLF-contaminated stdout is rejected by the gate (the run
+        // wrapper strips \r\n before handing the bytes over).
+        let crlf = format!("{SAMPLE_PULL_TOKEN}\r\n");
+        assert!(
+            super::bundle_pull_request_line_from_mint_stdout(crlf.as_bytes()).is_err(),
+            "raw CRLF bytes must not pass the gate"
+        );
     }
 
     #[test]
@@ -3577,6 +4199,43 @@ mod tests {
         let err = super::validate_invalid_token_rejected(&shell, &cfg)
             .expect_err("listener accepted bad token");
         assert!(err.contains("not rejected"), "got: {err}");
+        // Redaction: the served header is described by length + thumbprint,
+        // never echoed raw.
+        assert!(err.contains("len=4"), "got: {err}");
+        assert!(
+            err.contains(&anchor_token_thumbprint(b"OK 1")),
+            "got: {err}"
+        );
+        assert!(!err.contains("OK 1"), "got: {err}");
+    }
+
+    #[test]
+    fn validate_invalid_token_rejected_error_redacts_echoed_probe() {
+        // A hostile endpoint saw the 32-character probe on the wire and can
+        // echo it back as the refusal header; the error reaches the report
+        // JSON, so it must carry len=32 and the probe thumbprint and never
+        // the raw probe string.
+        let shell = MockShellHost::new();
+        let cfg = mock_config_for_test(super::AnchorPlatform::Linux);
+        shell.program_tcp_response(
+            &cfg.anchor_bundle_pull_addr,
+            format!("{INVALID_TOKEN_PROBE}\n").into_bytes(),
+        );
+        let err = super::validate_invalid_token_rejected(&shell, &cfg)
+            .expect_err("echoed probe must be rejected and redacted");
+        assert!(err.contains("not rejected"), "got: {err}");
+        assert!(
+            err.contains(&format!("len={}", INVALID_TOKEN_PROBE.len())),
+            "got: {err}"
+        );
+        assert!(
+            err.contains(&anchor_token_thumbprint(INVALID_TOKEN_PROBE.as_bytes())),
+            "got: {err}"
+        );
+        assert!(
+            !err.contains(INVALID_TOKEN_PROBE),
+            "raw probe must not reach the error: {err}"
+        );
     }
 
     #[test]
@@ -3601,6 +4260,8 @@ mod tests {
         shell
             .write_file(cfg.anchor_token_path.as_str(), token, 0o600)
             .unwrap();
+        // The helper mints once (for the scan) before journalctl.
+        program_mint(&shell, &cfg, SAMPLE_PULL_TOKEN.as_bytes());
         // AQ-44: a served pull logs nothing; the probe's identity-free
         // rejection line is the positive control.
         let log_payload = "Jul 01 anchor_bundle_pull: listening addr=127.0.0.1:51822 tls=false\n\
@@ -3622,8 +4283,9 @@ mod tests {
         assert!(summary.contains("per_flow_lines=0"), "got: {summary}");
         assert!(summary.contains("raw_token_leaked=false"), "got: {summary}");
         let log = shell.run_log();
-        assert_eq!(log.len(), 1);
-        assert_eq!(log[0].argv[0], "journalctl");
+        assert_eq!(log.len(), 2, "mint + journalctl");
+        assert!(mint_run_seen(&log), "mint runs first: {log:?}");
+        assert_eq!(log[1].argv[0], "journalctl");
     }
 
     #[test]
@@ -3634,6 +4296,7 @@ mod tests {
         shell
             .write_file(cfg.anchor_token_path.as_str(), token, 0o600)
             .unwrap();
+        program_mint(&shell, &cfg, SAMPLE_PULL_TOKEN.as_bytes());
         let leaky =
             "Jul 01 anchor_bundle_pull: peer=relay-1 token=ABCDEFGHIJKLMNOPQRSTUVWXYZ123456";
         shell.program_run_response(
@@ -3653,6 +4316,127 @@ mod tests {
     }
 
     #[test]
+    fn validate_bundle_pull_log_redaction_fails_when_journal_leaks_minted_token() {
+        let shell = MockShellHost::new();
+        let cfg = mock_config_for_test(super::AnchorPlatform::Linux);
+        let token: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ123456";
+        shell
+            .write_file(cfg.anchor_token_path.as_str(), token, 0o600)
+            .unwrap();
+        program_mint(&shell, &cfg, SAMPLE_PULL_TOKEN.as_bytes());
+        // The minted one-use token is now on the secret list too: a
+        // journal line carrying it is a replayable leak.
+        let leaky = format!("Jul 01 anchor_bundle_pull: served token={SAMPLE_PULL_TOKEN}");
+        shell.program_run_response(
+            &[
+                "journalctl",
+                "-u",
+                "rustynetd",
+                "--since",
+                "10 minutes ago",
+                "--no-pager",
+            ],
+            ok_response(leaky.as_bytes()),
+        );
+        let err = super::validate_bundle_pull_log_redaction(&shell, &cfg)
+            .expect_err("must fail closed on leaked minted token");
+        assert!(err.contains("leaked raw token material"), "got: {err}");
+    }
+
+    // Item 11: the refusal moved to the listener tag; the journal scan must
+    // treat `anchor_listeners: bundle-pull token refused` as the positive
+    // control, and a refusal line that echoes the minted token is a leak.
+    #[test]
+    fn bundle_pull_journal_listener_refusal_verdicts() {
+        let secrets = [SAMPLE_PULL_TOKEN, super::INVALID_TOKEN_PROBE];
+        assert_eq!(
+            super::evaluate_bundle_pull_journal(
+                "Jul 01 anchor_listeners: bundle-pull token refused (bad mac)",
+                &secrets
+            ),
+            super::BundlePullJournalVerdict::Clean
+        );
+        assert_eq!(
+            super::evaluate_bundle_pull_journal(
+                &format!("Jul 01 anchor_listeners: refused token={SAMPLE_PULL_TOKEN}"),
+                &secrets
+            ),
+            super::BundlePullJournalVerdict::TokenLeaked
+        );
+        assert!(matches!(
+            super::evaluate_bundle_pull_journal(
+                "Jul 01 anchor_listeners: bundle-pull token refused (bad mac) peer=10.0.0.5:40000",
+                &secrets
+            ),
+            super::BundlePullJournalVerdict::PerFlowLine(_)
+        ));
+    }
+
+    #[test]
+    fn bundle_pull_journal_clean_needs_tag_and_phrase() {
+        // The Clean verdict is pinned to the EXACT tag+phrase literals the
+        // anchor emits today; none of the components alone may grant it.
+        let secrets = [SAMPLE_PULL_TOKEN, super::INVALID_TOKEN_PROBE];
+        // The refusal PHRASE under a different tag: not the listener
+        // refusal control (some other component's log line).
+        assert_eq!(
+            super::evaluate_bundle_pull_journal(
+                "Jul 01 anchor_bundle_pull: bundle-pull token refused (bad mac)",
+                &secrets
+            ),
+            super::BundlePullJournalVerdict::NotYetVisible,
+            "the refusal phrase alone must not be a Clean verdict"
+        );
+        // The listener tag with a DIFFERENT phrase: not the refusal line.
+        assert_eq!(
+            super::evaluate_bundle_pull_journal(
+                "Jul 01 anchor_listeners: listener reloaded",
+                &secrets
+            ),
+            super::BundlePullJournalVerdict::NotYetVisible,
+            "the listener tag alone must not be a Clean verdict"
+        );
+        // The phrase embedded in a longer, different word: not a refusal.
+        assert_eq!(
+            super::evaluate_bundle_pull_journal(
+                "Jul 01 anchor_listeners: bundle-pull token unrefused (warm-up)",
+                &secrets
+            ),
+            super::BundlePullJournalVerdict::NotYetVisible,
+            "a longer word containing the phrase must not be a Clean verdict"
+        );
+    }
+
+    #[test]
+    fn validate_bundle_pull_log_redaction_passes_on_listener_refusal_line() {
+        let shell = MockShellHost::new();
+        let cfg = mock_config_for_test(super::AnchorPlatform::Linux);
+        let token: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ123456";
+        shell
+            .write_file(cfg.anchor_token_path.as_str(), token, 0o600)
+            .unwrap();
+        program_mint(&shell, &cfg, SAMPLE_PULL_TOKEN.as_bytes());
+        let log_payload =
+            "Jul 01 anchor_listeners: bundle-pull token refused (state error: anchor bundle-pull token rejected)"
+                .to_owned();
+        shell.program_run_response(
+            &[
+                "journalctl",
+                "-u",
+                "rustynetd",
+                "--since",
+                "10 minutes ago",
+                "--no-pager",
+            ],
+            ok_response(log_payload.as_bytes()),
+        );
+        let summary =
+            super::validate_bundle_pull_log_redaction(&shell, &cfg).expect("redaction ok");
+        assert!(summary.contains("rejection_logged=true"), "got: {summary}");
+        assert!(summary.contains("per_flow_lines=0"), "got: {summary}");
+    }
+
+    #[test]
     fn validate_bundle_pull_log_redaction_retries_when_rejection_line_missing_first_attempt() {
         let shell = MockShellHost::new();
         let cfg = mock_config_for_test(super::AnchorPlatform::Linux);
@@ -3660,6 +4444,7 @@ mod tests {
         shell
             .write_file(cfg.anchor_token_path.as_str(), token, 0o600)
             .unwrap();
+        program_mint(&shell, &cfg, SAMPLE_PULL_TOKEN.as_bytes());
         let empty_log = "";
         let good_log = "Jul 01 anchor_bundle_pull: request rejected reason=state error: anchor bundle-pull token rejected".to_owned();
         let jctl_argv = &[
@@ -3681,10 +4466,11 @@ mod tests {
         assert!(summary.contains("per_flow_lines=0"), "got: {summary}");
         assert!(summary.contains("raw_token_leaked=false"), "got: {summary}");
         let log = shell.run_log();
-        assert_eq!(log.len(), 3, "journalctl + sleep + journalctl");
-        assert_eq!(log[0].argv[0], "journalctl");
-        assert_eq!(log[1].argv[0], "sleep");
-        assert_eq!(log[2].argv[0], "journalctl");
+        assert_eq!(log.len(), 4, "mint + journalctl + sleep + journalctl");
+        assert!(mint_run_seen(&log), "mint runs first: {log:?}");
+        assert_eq!(log[1].argv[0], "journalctl");
+        assert_eq!(log[2].argv[0], "sleep");
+        assert_eq!(log[3].argv[0], "journalctl");
     }
 
     #[test]
@@ -3695,6 +4481,7 @@ mod tests {
         shell
             .write_file(cfg.anchor_token_path.as_str(), token, 0o600)
             .unwrap();
+        program_mint(&shell, &cfg, SAMPLE_PULL_TOKEN.as_bytes());
         let empty_log = "";
         let jctl_argv = &[
             "journalctl",
@@ -3713,7 +4500,7 @@ mod tests {
             .expect_err("should fail after all retries");
         assert!(err.contains("no rejection line"), "got: {err}");
         let log = shell.run_log();
-        assert_eq!(log.len(), 5, "3× journalctl + 2× sleep");
+        assert_eq!(log.len(), 6, "mint + 3× journalctl + 2× sleep");
     }
 
     #[test]
@@ -3782,10 +4569,9 @@ mod tests {
     fn start_inflight_bundle_pull_stages_token_and_emits_scratch_dir() {
         let shell = MockShellHost::new();
         let cfg = mock_config_for_test(super::AnchorPlatform::Linux);
-        let token: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ123456";
-        shell
-            .write_file(cfg.anchor_token_path.as_str(), token, 0o600)
-            .unwrap();
+        // The helper mints on the anchor; the staged file holds the
+        // MINTED one-use token, never the key material itself.
+        program_mint(&shell, &cfg, SAMPLE_PULL_TOKEN.as_bytes());
         let body = "set -eu; \
                 work=\"$1\"; tok=\"$2\"; addr_host=\"$3\"; addr_port=\"$4\"; \
                 chmod 700 \"$work\"; \
@@ -3800,7 +4586,8 @@ mod tests {
         // argv cannot be predicted to pre-program the `mkdir -p` step.
         // Drive every command to success via the default response so
         // the helper runs end-to-end, then assert on the recorded argv
-        // sequence: `mkdir -p <work>` followed by the `sh -c` launcher.
+        // sequence: mint, then `mkdir -p <work>`, then the `sh -c`
+        // launcher.
         shell.program_default_run_response(ok_response(b""));
         let work_dir = super::start_inflight_bundle_pull(&shell, &cfg)
             .expect("helper succeeds when all commands return success");
@@ -3811,16 +4598,18 @@ mod tests {
         let log = shell.run_log();
         assert_eq!(
             log.len(),
-            2,
-            "expected mkdir then sh launcher: {:?}",
+            3,
+            "expected mint then mkdir then sh launcher: {:?}",
             log.iter().map(|inv| inv.argv.clone()).collect::<Vec<_>>()
         );
-        // First command stages the scratch dir.
-        let mkdir_argv: Vec<&str> = log[0].argv.iter().map(String::as_str).collect();
+        // First command mints the pull token on the anchor.
+        assert!(mint_run_seen(&log), "mint runs first: {log:?}");
+        // Second command stages the scratch dir.
+        let mkdir_argv: Vec<&str> = log[1].argv.iter().map(String::as_str).collect();
         assert_eq!(mkdir_argv, ["mkdir", "-p", work_dir.as_str()]);
-        // Second command launches the background nc bundle-pull.
+        // Third command launches the background nc bundle-pull.
         // argv is [sh, -c, <body>, --, <work>, <tok>, host, port].
-        let argv: Vec<&str> = log[1].argv.iter().map(String::as_str).collect();
+        let argv: Vec<&str> = log[2].argv.iter().map(String::as_str).collect();
         assert_eq!(argv[0], "sh");
         assert_eq!(argv[1], "-c");
         assert_eq!(argv[2], body);
@@ -3829,31 +4618,98 @@ mod tests {
         assert_eq!(argv[5], format!("{work_dir}/token"));
         assert_eq!(argv[6], "127.0.0.1");
         assert_eq!(argv[7], "51822");
-        // Confirm the token was staged via write_file before the run.
+        // Confirm the MINTED token (with its trailing newline) was
+        // staged via write_file before the launcher ran — not the key.
         let token_remote_path = format!("{work_dir}/token");
         let staged = shell.read_file(&token_remote_path).expect("token staged");
-        assert_eq!(staged, token);
+        assert_eq!(staged, format!("{SAMPLE_PULL_TOKEN}\n").into_bytes());
     }
 
     #[test]
     fn wait_for_bundle_pull_fail_closed_returns_summary_on_first_err_header() {
         let shell = MockShellHost::new();
         let cfg = mock_config_for_test(super::AnchorPlatform::Linux);
-        let token: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ123456";
-        shell
-            .write_file(cfg.anchor_token_path.as_str(), token, 0o600)
-            .unwrap();
+        // The mint happens INSIDE the probe loop, once per attempt.
+        program_mint(&shell, &cfg, SAMPLE_PULL_TOKEN.as_bytes());
         shell.program_tcp_response(
             &cfg.anchor_bundle_pull_addr,
             b"ERR forbidden after revocation\n".to_vec(),
         );
         let summary =
             super::wait_for_bundle_pull_fail_closed(&shell, &cfg).expect("fail-closed detected");
+        // The summary is the evidence payload, so it must carry the
+        // redacted header description (exact length + exact thumbprint
+        // of the constant refusal line), never the raw bytes.
+        let refusal_line = b"ERR forbidden after revocation";
         assert!(
-            summary.starts_with("fail_closed_header=ERR forbidden after revocation"),
+            summary.starts_with(&format!(
+                "fail_closed_header len={} thumbprint={} attempts=0",
+                refusal_line.len(),
+                super::anchor_token_thumbprint(refusal_line)
+            )),
             "got: {summary}"
         );
         assert!(summary.contains("attempts=0"), "got: {summary}");
+        assert_eq!(shell.run_log().len(), 1, "one mint for the one attempt");
+    }
+
+    #[test]
+    fn wait_for_bundle_pull_fail_closed_summary_redacts_token_shaped_header() {
+        // The probe loop mints a FRESH single-use token per attempt; a
+        // hostile endpoint can echo that not-yet-consumed token in its
+        // non-OK header, and the summary lands in the report JSON, so it
+        // must carry only the redacted description, never the raw bytes.
+        let shell = MockShellHost::new();
+        let cfg = mock_config_for_test(super::AnchorPlatform::Linux);
+        program_mint(&shell, &cfg, SAMPLE_PULL_TOKEN.as_bytes());
+        let echoed_header = format!("ERR serve {SAMPLE_PULL_TOKEN}");
+        shell.program_tcp_response(
+            &cfg.anchor_bundle_pull_addr,
+            format!("{echoed_header}\n").into_bytes(),
+        );
+        let summary =
+            super::wait_for_bundle_pull_fail_closed(&shell, &cfg).expect("fail-closed detected");
+        assert!(
+            summary.contains(&format!(
+                "fail_closed_header len={} thumbprint={} attempts=0",
+                echoed_header.len(),
+                super::anchor_token_thumbprint(echoed_header.as_bytes())
+            )),
+            "summary must carry the exact redacted description: {summary}"
+        );
+        assert!(
+            !summary.contains(SAMPLE_PULL_TOKEN),
+            "summary must not carry the echoed token: {summary}"
+        );
+        assert_eq!(shell.run_log().len(), 1, "one mint for the one attempt");
+    }
+
+    #[test]
+    fn wait_for_bundle_pull_fail_closed_mints_per_attempt() {
+        let shell = MockShellHost::new();
+        let cfg = mock_config_for_test(super::AnchorPlatform::Linux);
+        // Attempt 0: the token still verifies, so the listener serves
+        // an `OK` (revocation has not landed yet) and the helper sleeps
+        // 2 s before retrying. Attempt 1 mints AGAIN and gets the
+        // fail-closed rejection: a fresh token proves the listener, not
+        // a stale payload, is what revocation turns off.
+        program_mint(&shell, &cfg, SAMPLE_PULL_TOKEN.as_bytes());
+        shell.program_tcp_response(&cfg.anchor_bundle_pull_addr, b"OK 3\nabc".to_vec());
+        program_mint(&shell, &cfg, SAMPLE_PULL_TOKEN.as_bytes());
+        shell.program_tcp_response(
+            &cfg.anchor_bundle_pull_addr,
+            b"ERR forbidden after revocation\n".to_vec(),
+        );
+        let summary =
+            super::wait_for_bundle_pull_fail_closed(&shell, &cfg).expect("fail-closed detected");
+        assert!(summary.contains("attempts=1"), "got: {summary}");
+        let log = shell.run_log();
+        let mint_count = log
+            .iter()
+            .filter(|inv| inv.argv.contains(&"mint-pull-token".to_string()))
+            .count();
+        assert_eq!(mint_count, 2, "one fresh mint per attempt: {log:?}");
+        assert_eq!(shell.tcp_log().len(), 2);
     }
 
     #[test]
@@ -3890,6 +4746,80 @@ mod tests {
         assert!(
             err.contains("no programmed response") || err.contains("systemd-creds"),
             "got: {err}"
+        );
+    }
+
+    #[test]
+    fn restore_daemon_store_ownership_repairs_expected_linux_paths() {
+        let shell = MockShellHost::new();
+        let cfg = mock_config_for_test(super::AnchorPlatform::Linux);
+        shell.program_default_run_response(ok_response(b""));
+        super::restore_daemon_store_ownership(&shell, &cfg).expect("restore ok");
+        let log = shell.run_log();
+        assert_eq!(log.len(), 1, "exactly one restore run_argv");
+        let argv = &log[0].argv;
+        assert_eq!(argv[0], "sh");
+        assert_eq!(argv[1], "-c");
+        assert!(
+            argv[2].contains("chown rustynetd:rustynetd"),
+            "got: {}",
+            argv[2]
+        );
+        assert_eq!(argv[3], "restore-daemon-store-ownership");
+        assert_eq!(
+            &argv[4..],
+            &[
+                "/var/lib/rustynet/rustynetd.enrollment.ledger",
+                "/var/lib/rustynet/rustynetd.enrollment.ledger.lock",
+                "/var/lib/rustynet/rustynetd.enrollment-journal.ledger",
+                "/var/lib/rustynet/rustynetd.enrollment-revoked.ledger",
+                "/var/lib/rustynet/membership.snapshot",
+                "/var/lib/rustynet/membership.log",
+            ]
+        );
+    }
+
+    #[test]
+    fn restore_daemon_store_ownership_is_noop_off_linux() {
+        let shell = MockShellHost::new();
+        let cfg = mock_config_for_test(super::AnchorPlatform::Macos);
+        super::restore_daemon_store_ownership(&shell, &cfg).expect("noop ok");
+        assert!(shell.run_log().is_empty(), "no remote command off Linux");
+    }
+
+    #[test]
+    fn restore_daemon_store_ownership_fails_closed_on_chown_error() {
+        let shell = MockShellHost::new();
+        let cfg = mock_config_for_test(super::AnchorPlatform::Linux);
+        shell.program_default_run_response(fail_response(
+            1,
+            b"chown: changing ownership: Operation not permitted",
+        ));
+        let err = super::restore_daemon_store_ownership(&shell, &cfg)
+            .expect_err("chown failure surfaced");
+        assert!(err.contains("exited 1"), "got: {err}");
+        assert!(err.contains("Operation not permitted"), "got: {err}");
+    }
+
+    #[test]
+    fn sibling_enrollment_store_path_matches_daemon_naming() {
+        assert_eq!(
+            super::sibling_enrollment_store_path(
+                "/var/lib/rustynet/rustynetd.enrollment.ledger",
+                "journal"
+            ),
+            "/var/lib/rustynet/rustynetd.enrollment-journal.ledger"
+        );
+        assert_eq!(
+            super::sibling_enrollment_store_path(
+                "/var/lib/rustynet/rustynetd.enrollment.ledger",
+                "revoked"
+            ),
+            "/var/lib/rustynet/rustynetd.enrollment-revoked.ledger"
+        );
+        assert_eq!(
+            super::sibling_enrollment_store_path("/tmp/x/ledger", "journal"),
+            "/tmp/x/ledger-journal"
         );
     }
 
@@ -4087,9 +5017,121 @@ mod tests {
         shell.program_run_response(&["rm", "-rf", "--", work_dir], ok_response(b""));
         let summary = super::finish_inflight_bundle_pull(&shell, &cfg, work_dir)
             .expect("clean revocation fail-closed is a valid in-flight outcome");
+        // The header passed the exact-equality gate, so the constant text
+        // may be echoed verbatim; pin the whole summary.
+        assert_eq!(
+            summary,
+            "forbidden_clean header=ERR forbidden after revocation (in-flight pull lost the race to the revocation snapshot write; daemon fail-closed correctly)"
+        );
+    }
+
+    #[test]
+    fn finish_inflight_bundle_pull_accepts_ten_digit_ok_len() {
+        // Boundary of the validated `OK <1..=10 digits>` shape: a 10-digit
+        // bundle length is still a real `OK <len>` header and must be
+        // summarised, not redacted away.
+        let shell = MockShellHost::new();
+        let cfg = mock_config_for_test(super::AnchorPlatform::Linux);
+        let work_dir = "/tmp/rustynet-anchor-inflight-ok10";
+        shell
+            .write_file(&format!("{work_dir}/status"), b"0\n", 0o600)
+            .unwrap();
+        shell
+            .write_file(&format!("{work_dir}/response"), b"OK 1234567890\n", 0o600)
+            .unwrap();
+        shell.program_run_response(&["rm", "-rf", "--", work_dir], ok_response(b""));
+        let summary = super::finish_inflight_bundle_pull(&shell, &cfg, work_dir)
+            .expect("10-digit OK len is a valid bundle header shape");
+        assert_eq!(summary, "served header=OK 1234567890 bytes=0");
+    }
+
+    #[test]
+    fn finish_inflight_bundle_pull_rejects_ok_header_with_non_digit_suffix() {
+        // `OK `-prefixed headers that are not exactly `OK <digits>` are not
+        // real bundle headers: they must take the redacted error branch,
+        // never a success, and the raw suffix must not reach the text.
+        for (name, header_line) in [
+            ("digit-prefixed garbage", "OK 8abc".to_owned()),
+            ("token echo", format!("OK {SAMPLE_PULL_TOKEN}")),
+        ] {
+            let shell = MockShellHost::new();
+            let cfg = mock_config_for_test(super::AnchorPlatform::Linux);
+            let work_dir = "/tmp/rustynet-anchor-inflight-ok-junk";
+            shell
+                .write_file(&format!("{work_dir}/status"), b"0\n", 0o600)
+                .unwrap();
+            shell
+                .write_file(
+                    &format!("{work_dir}/response"),
+                    format!("{header_line}\n").as_bytes(),
+                    0o600,
+                )
+                .unwrap();
+            shell.program_run_response(&["rm", "-rf", "--", work_dir], ok_response(b""));
+            let err = super::finish_inflight_bundle_pull(&shell, &cfg, work_dir).expect_err(name);
+            assert!(err.contains("unexpected header"), "got: {err}");
+            assert!(
+                err.contains(&format!("len={}", header_line.len())),
+                "must carry the header length: {err}"
+            );
+            assert!(
+                err.contains(&anchor_token_thumbprint(header_line.as_bytes())),
+                "must carry the header thumbprint: {err}"
+            );
+            assert!(
+                !err.contains(header_line.as_str()),
+                "raw header bytes must not reach the error: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn finish_inflight_bundle_pull_rejects_ok_header_with_empty_len() {
+        // `OK ` with no digits at all is not a bundle header.
+        let shell = MockShellHost::new();
+        let cfg = mock_config_for_test(super::AnchorPlatform::Linux);
+        let work_dir = "/tmp/rustynet-anchor-inflight-ok-empty";
+        shell
+            .write_file(&format!("{work_dir}/status"), b"0\n", 0o600)
+            .unwrap();
+        shell
+            .write_file(&format!("{work_dir}/response"), b"OK \n", 0o600)
+            .unwrap();
+        shell.program_run_response(&["rm", "-rf", "--", work_dir], ok_response(b""));
+        let err = super::finish_inflight_bundle_pull(&shell, &cfg, work_dir)
+            .expect_err("empty OK len must fail");
+        assert!(err.contains("unexpected header"), "got: {err}");
         assert!(
-            summary.starts_with("forbidden_clean header=ERR forbidden after revocation"),
-            "got: {summary}"
+            !err.contains("served header"),
+            "empty-len header must never summarise as success: {err}"
+        );
+    }
+
+    #[test]
+    fn finish_inflight_bundle_pull_rejects_ok_header_with_overlong_len() {
+        // 11 digits exceeds the validated 1..=10 shape: fail closed with
+        // the redacted description.
+        let shell = MockShellHost::new();
+        let cfg = mock_config_for_test(super::AnchorPlatform::Linux);
+        let work_dir = "/tmp/rustynet-anchor-inflight-ok-long";
+        let header_line = "OK 12345678901";
+        shell
+            .write_file(&format!("{work_dir}/status"), b"0\n", 0o600)
+            .unwrap();
+        shell
+            .write_file(
+                &format!("{work_dir}/response"),
+                format!("{header_line}\n").as_bytes(),
+                0o600,
+            )
+            .unwrap();
+        shell.program_run_response(&["rm", "-rf", "--", work_dir], ok_response(b""));
+        let err = super::finish_inflight_bundle_pull(&shell, &cfg, work_dir)
+            .expect_err("overlong OK len must fail");
+        assert!(err.contains("unexpected header"), "got: {err}");
+        assert!(
+            !err.contains(header_line),
+            "raw header bytes must not reach the error: {err}"
         );
     }
 
@@ -4097,17 +5139,19 @@ mod tests {
     fn finish_inflight_bundle_pull_rejects_unexpected_header() {
         // Any header that is neither a valid OK bundle nor the exact clean
         // revocation fail-closed indicates a real defect (truncation, wrong
-        // error, garbage) and must still fail.
+        // error, garbage) and must still fail — redacted, so the raw bytes
+        // never reach the error text.
         let shell = MockShellHost::new();
         let cfg = mock_config_for_test(super::AnchorPlatform::Linux);
         let work_dir = "/tmp/rustynet-anchor-inflight-garbage";
+        let raw_header = b"ERR something else entirely";
         shell
             .write_file(&format!("{work_dir}/status"), b"0\n", 0o600)
             .unwrap();
         shell
             .write_file(
                 &format!("{work_dir}/response"),
-                b"ERR something else entirely\n",
+                format!("{}\n", String::from_utf8_lossy(raw_header)).as_bytes(),
                 0o600,
             )
             .unwrap();
@@ -4115,6 +5159,152 @@ mod tests {
         let err = super::finish_inflight_bundle_pull(&shell, &cfg, work_dir)
             .expect_err("unexpected header must fail");
         assert!(err.contains("unexpected header"), "got: {err}");
+        assert!(
+            err.contains(&format!("len={}", raw_header.len())),
+            "must carry the header length: {err}"
+        );
+        assert!(
+            err.contains(&anchor_token_thumbprint(raw_header)),
+            "must carry the header thumbprint: {err}"
+        );
+        assert!(
+            !err.contains(String::from_utf8_lossy(raw_header).as_ref()),
+            "raw header bytes must not reach the error: {err}"
+        );
+    }
+
+    #[test]
+    fn finish_inflight_bundle_pull_error_redacts_token_shaped_header() {
+        // The in-flight pull presents a fresh single-use token; a hostile
+        // endpoint can echo it in a garbage response header, and this
+        // error reaches the report JSON, so it must carry only the
+        // redacted description (exact length + thumbprint of the served
+        // header), never the raw bytes.
+        let shell = MockShellHost::new();
+        let cfg = mock_config_for_test(super::AnchorPlatform::Linux);
+        let work_dir = "/tmp/rustynet-anchor-inflight-token-echo";
+        let echoed_header = format!("ERR serve {SAMPLE_PULL_TOKEN}");
+        shell
+            .write_file(&format!("{work_dir}/status"), b"0\n", 0o600)
+            .unwrap();
+        shell
+            .write_file(
+                &format!("{work_dir}/response"),
+                &format!("{echoed_header}\n").into_bytes(),
+                0o600,
+            )
+            .unwrap();
+        shell.program_run_response(&["rm", "-rf", "--", work_dir], ok_response(b""));
+        let err = super::finish_inflight_bundle_pull(&shell, &cfg, work_dir)
+            .expect_err("a token-echoing garbage header must fail");
+        assert!(err.contains("unexpected header"), "got: {err}");
+        assert!(
+            err.contains(&format!(
+                "len={} thumbprint={}",
+                echoed_header.len(),
+                super::anchor_token_thumbprint(echoed_header.as_bytes())
+            )),
+            "error must carry the exact redacted description: {err}"
+        );
+        assert!(
+            !err.contains(SAMPLE_PULL_TOKEN),
+            "error must not carry the echoed token: {err}"
+        );
+    }
+
+    #[test]
+    fn finish_inflight_bundle_pull_rejects_near_miss_forbidden_header_and_redacts() {
+        // The clean-revocation text is accepted only by EXACT equality with the
+        // constant. A header that merely starts with it can carry an echoed
+        // in-flight pull token; it must take the redacted error branch and
+        // never reach the summary raw. This pins the exact-equality gate: a
+        // `starts_with` loosening would echo the token into the report JSON.
+        for (name, separator) in [("space", " "), ("colon", ":"), ("glued", "")] {
+            let shell = MockShellHost::new();
+            let cfg = mock_config_for_test(super::AnchorPlatform::Linux);
+            let work_dir = "/tmp/rustynet-anchor-inflight-near-miss";
+            let header = format!("ERR forbidden after revocation{separator}{SAMPLE_PULL_TOKEN}");
+            shell
+                .write_file(&format!("{work_dir}/status"), b"0\n", 0o600)
+                .unwrap();
+            shell
+                .write_file(
+                    &format!("{work_dir}/response"),
+                    &format!("{header}\n").into_bytes(),
+                    0o600,
+                )
+                .unwrap();
+            shell.program_run_response(&["rm", "-rf", "--", work_dir], ok_response(b""));
+            let err = super::finish_inflight_bundle_pull(&shell, &cfg, work_dir).expect_err(name);
+            assert!(err.contains("unexpected header"), "{name}: got: {err}");
+            assert!(
+                err.contains(&format!(
+                    "len={} thumbprint={}",
+                    header.len(),
+                    super::anchor_token_thumbprint(header.as_bytes())
+                )),
+                "{name}: error must carry the exact redacted description: {err}"
+            );
+            assert!(
+                !err.contains(SAMPLE_PULL_TOKEN),
+                "{name}: error must not carry the echoed token: {err}"
+            );
+            assert!(
+                !err.contains("forbidden_clean"),
+                "{name}: a near-miss must not be reported as the clean revocation outcome: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn finish_inflight_bundle_pull_error_len_counts_raw_header_bytes() {
+        // A non-UTF-8 served header: the redacted description must count the
+        // RAW bytes (3), not a lossy rendering (two U+FFFD of 3 bytes each
+        // plus `A` is 7), and the thumbprint must be over the raw bytes.
+        let raw: &[u8] = &[0xff, 0xfe, b'A'];
+        let shell = MockShellHost::new();
+        let cfg = mock_config_for_test(super::AnchorPlatform::Linux);
+        let work_dir = "/tmp/rustynet-anchor-inflight-raw-len";
+        let mut response = raw.to_vec();
+        response.push(b'\n');
+        shell
+            .write_file(&format!("{work_dir}/status"), b"0\n", 0o600)
+            .unwrap();
+        shell
+            .write_file(&format!("{work_dir}/response"), &response, 0o600)
+            .unwrap();
+        shell.program_run_response(&["rm", "-rf", "--", work_dir], ok_response(b""));
+        let err = super::finish_inflight_bundle_pull(&shell, &cfg, work_dir)
+            .expect_err("a non-UTF-8 header must fail");
+        assert!(
+            err.contains(&format!(
+                "len=3 thumbprint={}",
+                super::anchor_token_thumbprint(raw)
+            )),
+            "len and thumbprint must be over the raw bytes: {err}"
+        );
+        assert!(!err.contains("len=7"), "got: {err}");
+    }
+
+    #[test]
+    fn validate_invalid_token_rejected_error_len_counts_raw_header_bytes() {
+        // Same raw-byte length rule for the invalid-token probe refusal.
+        let raw: &[u8] = &[0xff, 0xfe, b'A'];
+        let shell = MockShellHost::new();
+        let cfg = mock_config_for_test(super::AnchorPlatform::Linux);
+        let mut response = raw.to_vec();
+        response.push(b'\n');
+        shell.program_tcp_response(&cfg.anchor_bundle_pull_addr, response);
+        let err = super::validate_invalid_token_rejected(&shell, &cfg)
+            .expect_err("a non-UTF-8 refusal header must fail");
+        assert!(
+            err.contains(&format!(
+                "len=3 thumbprint={}",
+                super::anchor_token_thumbprint(raw)
+            )),
+            "len and thumbprint must be over the raw bytes: {err}"
+        );
+        assert!(!err.contains("len=7"), "got: {err}");
     }
 
     #[test]
@@ -4345,5 +5535,689 @@ mod tests {
             "argv must include Stop-Job: {:?}",
             log[0].argv[4]
         );
+    }
+
+    // ─── AQ-68: enrollment CLI plaintext-secret opt-in ─────────────
+
+    #[test]
+    fn enrollment_cli_argv_prefixes_linux_with_aq68_opt_in() {
+        let argv = super::enrollment_cli_argv(
+            super::AnchorPlatform::Linux,
+            &[
+                "mint",
+                "--secret",
+                "/var/lib/rustynet/keys/enrollment.secret",
+                "--ttl",
+                "300",
+            ],
+        );
+        assert_eq!(
+            argv,
+            vec![
+                "env",
+                "RUSTYNET_ALLOW_PLAINTEXT_ENROLLMENT_SECRET=1",
+                "/usr/local/bin/rustynet",
+                "enrollment",
+                "mint",
+                "--secret",
+                "/var/lib/rustynet/keys/enrollment.secret",
+                "--ttl",
+                "300",
+            ]
+        );
+    }
+
+    #[test]
+    fn enrollment_cli_argv_keeps_macos_argv_unchanged() {
+        let argv = super::enrollment_cli_argv(
+            super::AnchorPlatform::Macos,
+            &[
+                "verify",
+                "--secret",
+                "/etc/rustynet/enrollment.secret",
+                "--token",
+                "tok",
+            ],
+        );
+        assert_eq!(
+            argv,
+            vec![
+                "/usr/local/bin/rustynet",
+                "enrollment",
+                "verify",
+                "--secret",
+                "/etc/rustynet/enrollment.secret",
+                "--token",
+                "tok",
+            ]
+        );
+    }
+
+    #[test]
+    fn enrollment_cli_argv_keeps_windows_argv_unchanged() {
+        let argv = super::enrollment_cli_argv(
+            super::AnchorPlatform::Windows,
+            &["admit", "--token", "tok", "--apply"],
+        );
+        assert_eq!(
+            argv,
+            vec![
+                "/usr/local/bin/rustynet",
+                "enrollment",
+                "admit",
+                "--token",
+                "tok",
+                "--apply",
+            ]
+        );
+    }
+
+    #[test]
+    fn plaintext_enrollment_opt_in_matches_rustynetd_constant() {
+        assert_eq!(
+            super::plaintext_enrollment_opt_in(),
+            format!(
+                "{}=1",
+                rustynetd::enrollment_secret_custody::ALLOW_PLAINTEXT_ENROLLMENT_SECRET_ENV
+            )
+        );
+    }
+
+    /// Negative-step labels understood by [`EnrollmentFakeShell`]'s
+    /// canned rejection responses and its `negative_override` hook.
+    const ENROLLMENT_STEP_WRONG_SECRET_VERIFY: &str = "step-6-wrong-secret-verify";
+    const ENROLLMENT_STEP_BOGUS_TOKEN_VERIFY: &str = "step-7-bogus-token-verify";
+    const ENROLLMENT_STEP_WRONG_TOKEN_ADMIT: &str = "step-8-wrong-token-admit";
+    const ENROLLMENT_STEP_NON_ANCHOR_APPROVER_ADMIT: &str = "step-10-non-anchor-approver-admit";
+
+    /// Purpose-built recording fake for the enrollment-endpoint
+    /// substage. `MockShellHost` keys canned responses on exact argv,
+    /// but this substage mints tokens at runtime (the minted token
+    /// string is fed back into the verify/admit argv) and derives
+    /// work-dir paths from pid/timestamp, so exact-argv programming
+    /// cannot express the flow. The fake classifies each `run_argv`
+    /// by argv CONTENT and answers with well-shaped responses while
+    /// recording every invocation for order/prefix assertions. Like
+    /// the real CLI, rejection errors are printed to STDOUT with a
+    /// non-zero exit code.
+    struct EnrollmentFakeShell {
+        runs: std::sync::Mutex<Vec<Vec<String>>>,
+        files: std::sync::Mutex<std::collections::BTreeMap<String, Vec<u8>>>,
+        /// Node ids the fake membership snapshot holds. Like the real CLI,
+        /// `enrollment admit` refuses an id that is in this set, a successful
+        /// positive admit adds its `--node-id`, and `membership status`
+        /// lists the set.
+        enrolled_ids: std::sync::Mutex<Vec<String>>,
+        mint_calls: std::sync::Mutex<u32>,
+        /// Replace the canned response of ONE negative step with
+        /// `(code, stdout, stderr)` — used to probe the substage's
+        /// rejection assertions from the tests.
+        negative_override: Option<(&'static str, i32, String, String)>,
+    }
+
+    impl EnrollmentFakeShell {
+        fn new() -> Self {
+            Self {
+                runs: std::sync::Mutex::new(Vec::new()),
+                files: std::sync::Mutex::new(std::collections::BTreeMap::new()),
+                enrolled_ids: std::sync::Mutex::new(Vec::new()),
+                mint_calls: std::sync::Mutex::new(0),
+                negative_override: None,
+            }
+        }
+
+        /// The enrollee is already a member when the substage starts: the
+        /// live lab's bootstrap pre-enrolls every node.
+        fn with_pre_enrolled(node_id: &str) -> Self {
+            Self {
+                enrolled_ids: std::sync::Mutex::new(vec![node_id.to_owned()]),
+                ..Self::new()
+            }
+        }
+
+        fn with_negative_override(
+            step: &'static str,
+            code: i32,
+            stdout: &str,
+            stderr: &str,
+        ) -> Self {
+            Self {
+                negative_override: Some((step, code, stdout.to_owned(), stderr.to_owned())),
+                ..Self::new()
+            }
+        }
+
+        /// The enrollment invocations that carry the AQ-68 opt-in
+        /// prefix, in run order.
+        fn opt_in_enrollment_runs(&self) -> Vec<Vec<String>> {
+            self.runs
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|argv| {
+                    argv.len() > 4
+                        && argv[0] == "env"
+                        && argv[1] == super::plaintext_enrollment_opt_in()
+                        && argv[2] == super::REMOTE_RUSTYNET_BIN
+                        && argv[3] == "enrollment"
+                })
+                .cloned()
+                .collect()
+        }
+    }
+
+    fn enrollment_flag<'a>(argv: &[&'a str], flag: &str) -> Option<&'a str> {
+        argv.iter()
+            .position(|arg| *arg == flag)
+            .and_then(|index| argv.get(index + 1))
+            .copied()
+    }
+
+    impl super::live_lab_support::RemoteShellHost for EnrollmentFakeShell {
+        fn read_file(
+            &self,
+            remote_path: &str,
+        ) -> Result<Vec<u8>, super::live_lab_support::RemoteShellError> {
+            self.files
+                .lock()
+                .unwrap()
+                .get(remote_path)
+                .cloned()
+                .ok_or_else(|| super::live_lab_support::RemoteShellError::Transport {
+                    message: format!("fake: no such file {remote_path}"),
+                })
+        }
+
+        fn write_file(
+            &self,
+            remote_path: &str,
+            bytes: &[u8],
+            _mode_octal: u16,
+        ) -> Result<(), super::live_lab_support::RemoteShellError> {
+            self.files
+                .lock()
+                .unwrap()
+                .insert(remote_path.to_owned(), bytes.to_vec());
+            Ok(())
+        }
+
+        fn stat(
+            &self,
+            _remote_path: &str,
+        ) -> Result<super::live_lab_support::RemoteStat, super::live_lab_support::RemoteShellError>
+        {
+            Ok(super::live_lab_support::RemoteStat {
+                size: 0,
+                mode_octal: 0o600,
+                owner_uid_or_sid: "0".to_owned(),
+                group_gid_or_sid: "0".to_owned(),
+            })
+        }
+
+        fn tcp_send_recv(
+            &self,
+            _addr: &str,
+            _payload: &[u8],
+            _timeout: std::time::Duration,
+        ) -> Result<Vec<u8>, super::live_lab_support::RemoteShellError> {
+            Err(super::live_lab_support::RemoteShellError::Unsupported {
+                message: "fake: tcp_send_recv not used by the enrollment substage".to_owned(),
+            })
+        }
+
+        fn run_argv(
+            &self,
+            argv: &[&str],
+            _env: &[(&str, &str)],
+            _stdin: &[u8],
+        ) -> Result<RemoteExitStatus, super::live_lab_support::RemoteShellError> {
+            self.runs
+                .lock()
+                .unwrap()
+                .push(argv.iter().map(|arg| arg.to_string()).collect());
+            // Non-rustynet plumbing (mkdir / systemd-creds / chmod /
+            // rm) always succeeds.
+            match argv[0] {
+                "systemd-creds" | "chmod" | "mkdir" | "rm" => return Ok(ok_response(b"")),
+                _ => {}
+            }
+            // Membership status, in the real CLI's one-line shape: the
+            // active node ids are listed comma-joined after `active_nodes=`.
+            if argv.len() >= 3 && argv[0] == super::REMOTE_RUSTYNET_BIN && argv[1] == "membership" {
+                let active = self.enrolled_ids.lock().unwrap().join(",");
+                let stdout = format!(
+                    "membership status: network_id=lab epoch=1 quorum_threshold=1 \
+                     active_nodes={active} state_root=00\n"
+                );
+                return Ok(RemoteExitStatus {
+                    code: 0,
+                    stdout: stdout.into_bytes(),
+                    stderr: Vec::new(),
+                });
+            }
+            // Strip the AQ-68 `env <OPT_IN>` prefix when present so
+            // classification sees the historical argv shape.
+            let tail: &[&str] = if argv[0] == "env" { &argv[3..] } else { argv };
+            if tail.first() != Some(&"enrollment") {
+                return Ok(ok_response(b""));
+            }
+            let sub = tail.get(1).copied().unwrap_or("");
+            // Mint pops FIFO tokens; the token string flows back into
+            // the later verify/admit argv.
+            if sub == "mint" {
+                let mint = {
+                    let mut counter = self.mint_calls.lock().unwrap();
+                    *counter += 1;
+                    *counter
+                };
+                let token = if mint == 1 { "TOKEN-A" } else { "TOKEN-B" };
+                return Ok(ok_response(format!("{token}\n").as_bytes()));
+            }
+            // Like the real CLI, `admit` refuses a node id the snapshot
+            // already holds BEFORE it looks at the token or the approver
+            // (katana-xnet-1600 printed exactly this for step 8).
+            if sub == "admit" {
+                if let Some(node_id) = enrollment_flag(tail, "--node-id") {
+                    if self
+                        .enrolled_ids
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .any(|enrolled| enrolled == node_id)
+                    {
+                        return Ok(RemoteExitStatus {
+                            code: 1,
+                            stdout: format!(
+                                "error [generic_failure (1)]: membership snapshot already \
+                                 contains node_id {node_id}; refusing to admit\n"
+                            )
+                            .into_bytes(),
+                            stderr: Vec::new(),
+                        });
+                    }
+                }
+            }
+            // Negative steps: canned CLI-shaped rejections (errors on
+            // stdout, exit 1), unless the test overrode one.
+            let step = if sub == "verify" {
+                if enrollment_flag(tail, "--secret")
+                    .is_some_and(|secret| secret.ends_with("wrong.secret"))
+                {
+                    Some(ENROLLMENT_STEP_WRONG_SECRET_VERIFY)
+                } else {
+                    Some(ENROLLMENT_STEP_BOGUS_TOKEN_VERIFY)
+                }
+            } else if sub == "admit" {
+                if enrollment_flag(tail, "--token")
+                    .is_some_and(|token| token.starts_with("AAAAAAAAAAAAAAAAAAAAAAAA"))
+                {
+                    Some(ENROLLMENT_STEP_WRONG_TOKEN_ADMIT)
+                } else if enrollment_flag(tail, "--approver-id")
+                    == Some("rustynet-live-negative-approver")
+                {
+                    Some(ENROLLMENT_STEP_NON_ANCHOR_APPROVER_ADMIT)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some(step) = step {
+                if let Some((label, code, stdout, stderr)) = &self.negative_override {
+                    if *label == step {
+                        return Ok(RemoteExitStatus {
+                            code: *code,
+                            stdout: stdout.clone().into_bytes(),
+                            stderr: stderr.clone().into_bytes(),
+                        });
+                    }
+                }
+                let stdout = match step {
+                    ENROLLMENT_STEP_WRONG_SECRET_VERIFY => {
+                        "error [2]: enrollment token HMAC tag mismatch\n"
+                    }
+                    ENROLLMENT_STEP_BOGUS_TOKEN_VERIFY => {
+                        "error [2]: malformed enrollment token: base64 decode failed\n"
+                    }
+                    ENROLLMENT_STEP_WRONG_TOKEN_ADMIT => {
+                        "error [2]: enrollment token rejected: malformed enrollment token\n"
+                    }
+                    _ => {
+                        "error [2]: apply_signed_update failed: signer is not authorized: rustynet-live-negative-approver\n"
+                    }
+                };
+                return Ok(RemoteExitStatus {
+                    code: 1,
+                    stdout: stdout.as_bytes().to_vec(),
+                    stderr: Vec::new(),
+                });
+            }
+            // Positive admit (step 11): the node joins the fake snapshot.
+            if let Some(node_id) = enrollment_flag(tail, "--node-id") {
+                self.enrolled_ids.lock().unwrap().push(node_id.to_owned());
+            }
+            Ok(ok_response(b"admitted\n"))
+        }
+    }
+
+    #[test]
+    fn validate_anchor_enrollment_endpoint_prefixes_and_orders_every_enrollment_command() {
+        let shell = EnrollmentFakeShell::new();
+        let cfg = mock_config_for_test(super::AnchorPlatform::Linux);
+        super::validate_anchor_enrollment_endpoint(&shell, &cfg).expect("scenario ok");
+        let runs = shell.runs.lock().unwrap().clone();
+        // Exactly seven enrollment invocations, in substage order:
+        // mint, verify(wrong secret), verify(bogus token), admit(wrong
+        // token), mint, admit(bad approver), admit(positive).
+        let opt_in_runs = shell.opt_in_enrollment_runs();
+        let subcommands: Vec<&str> = opt_in_runs.iter().map(|argv| argv[4].as_str()).collect();
+        assert_eq!(
+            subcommands,
+            vec![
+                "mint", "verify", "verify", "admit", "mint", "admit", "admit"
+            ],
+            "seven enrollment commands must run in substage order"
+        );
+        // The wrong-secret verify (2nd enrollment run) must carry the
+        // staged wrong.secret path from the work dir.
+        assert!(
+            opt_in_runs[1]
+                .iter()
+                .any(|arg| arg.ends_with("/wrong.secret")),
+            "step 6 must verify against the staged wrong secret: {:?}",
+            opt_in_runs[1]
+        );
+        // The non-anchor approver admit (6th enrollment run) names the
+        // negative approver.
+        assert!(
+            opt_in_runs[5]
+                .iter()
+                .any(|arg| arg == "rustynet-live-negative-approver"),
+            "step 10 must use the non-anchor approver id: {:?}",
+            opt_in_runs[5]
+        );
+        // No enrollment invocation may bypass the opt-in prefix on
+        // Linux (i.e. run the rustynet binary bare).
+        let bare = runs.iter().filter(|argv| {
+            argv.first().map(String::as_str) == Some(super::REMOTE_RUSTYNET_BIN)
+                && argv.get(1).map(String::as_str) == Some("enrollment")
+        });
+        assert_eq!(
+            bare.count(),
+            0,
+            "on Linux every enrollment command needs the AQ-68 env prefix"
+        );
+    }
+
+    #[test]
+    fn validate_anchor_enrollment_endpoint_positive_scenario_summary_unchanged() {
+        let shell = EnrollmentFakeShell::new();
+        let cfg = mock_config_for_test(super::AnchorPlatform::Linux);
+        let summary =
+            super::validate_anchor_enrollment_endpoint(&shell, &cfg).expect("scenario ok");
+        assert_eq!(
+            summary,
+            "enrollee=enrollee-1 host=debian@enrollee.invalid pre_enrolled=false \
+             admitted=true wrong_secret_rejected=true bogus_token_rejected=true \
+             wrong_token_rejected=true non_anchor_approver_rejected=true"
+        );
+    }
+
+    /// The `--node-id` and `--owner` values of every `admit` run, in run
+    /// order (steps 8, 10 and 11 of the enrollment substage).
+    fn admit_identities(shell: &EnrollmentFakeShell) -> Vec<(Option<String>, Option<String>)> {
+        shell
+            .opt_in_enrollment_runs()
+            .iter()
+            .filter(|argv| argv[4] == "admit")
+            .map(|argv| {
+                let argv: Vec<&str> = argv.iter().map(String::as_str).collect();
+                (
+                    enrollment_flag(&argv, "--node-id").map(str::to_owned),
+                    enrollment_flag(&argv, "--owner").map(str::to_owned),
+                )
+            })
+            .collect()
+    }
+
+    /// Regression for katana-xnet-1600 (step 8). The live lab's bootstrap
+    /// pre-enrolls the enrollee, and `enrollment admit` refuses a node id
+    /// the snapshot already holds BEFORE it looks at the token or at the
+    /// approver, so the two negative admits (steps 8 and 10) must carry
+    /// the same synthetic `<id>-live-test` identity as the positive admit
+    /// (step 11). With the pre-enrolled id they were rejected for the
+    /// wrong reason: step 8 printed "membership snapshot already contains
+    /// node_id ...; refusing to admit" and never reached the token check.
+    #[test]
+    fn validate_anchor_enrollment_endpoint_uses_the_live_test_id_for_every_admit_when_pre_enrolled()
+    {
+        let shell = EnrollmentFakeShell::with_pre_enrolled("enrollee-1");
+        let cfg = mock_config_for_test(super::AnchorPlatform::Linux);
+        let summary = super::validate_anchor_enrollment_endpoint(&shell, &cfg)
+            .expect("a pre-enrolled enrollee must still reach every rejection");
+        assert!(summary.contains("pre_enrolled=true"), "{summary}");
+        let admits = admit_identities(&shell);
+        assert_eq!(
+            admits.len(),
+            3,
+            "steps 8, 10 and 11 are the three admits: {admits:?}"
+        );
+        for (index, (node_id, owner)) in admits.iter().enumerate() {
+            assert_eq!(
+                node_id.as_deref(),
+                Some("enrollee-1-live-test"),
+                "admit #{index} must use the synthetic node id: {admits:?}"
+            );
+            assert_eq!(
+                owner.as_deref(),
+                Some("enrollee-1-live-test"),
+                "admit #{index} must name the synthetic id as owner: {admits:?}"
+            );
+        }
+    }
+
+    /// The other branch: an enrollee that is not a member yet is admitted
+    /// under its own id by all three admits (nothing is renamed).
+    #[test]
+    fn validate_anchor_enrollment_endpoint_keeps_the_plain_id_for_every_admit_when_not_enrolled() {
+        let shell = EnrollmentFakeShell::new();
+        let cfg = mock_config_for_test(super::AnchorPlatform::Linux);
+        let summary = super::validate_anchor_enrollment_endpoint(&shell, &cfg)
+            .expect("a fresh enrollee scenario ok");
+        assert!(summary.contains("pre_enrolled=false"), "{summary}");
+        let admits = admit_identities(&shell);
+        assert_eq!(admits.len(), 3, "{admits:?}");
+        for (index, (node_id, owner)) in admits.iter().enumerate() {
+            assert_eq!(
+                node_id.as_deref(),
+                Some("enrollee-1"),
+                "admit #{index}: {admits:?}"
+            );
+            assert_eq!(
+                owner.as_deref(),
+                Some("enrollee-1"),
+                "admit #{index}: {admits:?}"
+            );
+        }
+    }
+
+    /// The fake's duplicate refusal is what makes the regression test above
+    /// bite: an admit that names a pre-enrolled id gets the real CLI's
+    /// refusal, which carries no rejection phrase of the negative steps.
+    #[test]
+    fn enrollment_fake_refuses_an_admit_of_a_pre_enrolled_node_id() {
+        use super::live_lab_support::RemoteShellHost;
+        let shell = EnrollmentFakeShell::with_pre_enrolled("enrollee-1");
+        let status = shell
+            .run_argv(
+                &super::enrollment_cli_argv(
+                    super::AnchorPlatform::Linux,
+                    &["admit", "--token", "T", "--node-id", "enrollee-1"],
+                ),
+                &[],
+                &[],
+            )
+            .expect("fake run");
+        assert_ne!(status.code, 0);
+        let out = String::from_utf8_lossy(&status.stdout).into_owned();
+        assert!(
+            out.contains("membership snapshot already contains node_id enrollee-1"),
+            "{out}"
+        );
+        for phrase in [
+            super::WRONG_TOKEN_ADMIT_REJECTION,
+            super::NON_ANCHOR_APPROVER_ADMIT_REJECTION,
+        ] {
+            assert!(!out.contains(phrase), "{phrase:?} must not appear: {out}");
+        }
+    }
+
+    /// Shared four-mode probe for one negative step: (1) non-zero
+    /// exit + custody-refusal output must Err naming the custody
+    /// leak; (2) non-zero exit WITHOUT the expected words must Err
+    /// naming the missing phrase; (3) exit 0 must Err naming the
+    /// unexpected success; (4) non-zero + expected words (the canned
+    /// default response) must let the whole scenario finish Ok.
+    fn probe_negative_step(step: &'static str, step_label: &str, expected_phrase: &str) {
+        let cfg = mock_config_for_test(super::AnchorPlatform::Linux);
+
+        // (1) custody refusal text in the output.
+        let custody_output = "refusing plaintext enrollment secret at \
+             /var/lib/rustynet/keys/enrollment.secret: set \
+             RUSTYNET_ALLOW_PLAINTEXT_ENROLLMENT_SECRET=1";
+        let shell = EnrollmentFakeShell::with_negative_override(step, 1, custody_output, "");
+        let err =
+            super::validate_anchor_enrollment_endpoint(&shell, &cfg).expect_err("custody leak");
+        assert!(err.contains(step_label), "must name the step: {err}");
+        assert!(
+            err.to_ascii_lowercase().contains("custody"),
+            "must name the custody property: {err}"
+        );
+
+        // (2) non-zero without the expected rejection words.
+        let shell =
+            EnrollmentFakeShell::with_negative_override(step, 1, "some unrelated failure", "");
+        let err = super::validate_anchor_enrollment_endpoint(&shell, &cfg)
+            .expect_err("missing expected words");
+        assert!(err.contains(step_label), "must name the step: {err}");
+        assert!(
+            err.contains(expected_phrase),
+            "must name the expected phrase {expected_phrase:?}: {err}"
+        );
+
+        // (3) the negative command succeeded.
+        let shell = EnrollmentFakeShell::with_negative_override(step, 0, "", "");
+        let err =
+            super::validate_anchor_enrollment_endpoint(&shell, &cfg).expect_err("unexpected ok");
+        assert!(err.contains(step_label), "must name the step: {err}");
+        assert!(
+            err.contains("unexpectedly succeeded"),
+            "must name the unexpected-success property: {err}"
+        );
+
+        // (4) non-zero + expected words: canned default response, so
+        // the whole scenario must still finish Ok.
+        let shell = EnrollmentFakeShell::new();
+        super::validate_anchor_enrollment_endpoint(&shell, &cfg)
+            .expect("non-zero + expected words must pass the substage");
+    }
+
+    #[test]
+    fn negative_step6_wrong_secret_rejection_assertions() {
+        probe_negative_step(
+            ENROLLMENT_STEP_WRONG_SECRET_VERIFY,
+            "step 6",
+            "enrollment token HMAC tag mismatch",
+        );
+    }
+
+    #[test]
+    fn negative_step7_bogus_token_rejection_assertions() {
+        probe_negative_step(
+            ENROLLMENT_STEP_BOGUS_TOKEN_VERIFY,
+            "step 7",
+            "malformed enrollment token",
+        );
+    }
+
+    #[test]
+    fn negative_step8_wrong_token_rejection_assertions() {
+        probe_negative_step(
+            ENROLLMENT_STEP_WRONG_TOKEN_ADMIT,
+            "step 8",
+            "enrollment token rejected",
+        );
+    }
+
+    #[test]
+    fn negative_step10_non_anchor_approver_rejection_assertions() {
+        probe_negative_step(
+            ENROLLMENT_STEP_NON_ANCHOR_APPROVER_ADMIT,
+            "step 10",
+            "signer is not authorized",
+        );
+    }
+
+    fn rejection_status(code: i32, stdout: &str, stderr: &str) -> RemoteExitStatus {
+        RemoteExitStatus {
+            code,
+            stdout: stdout.as_bytes().to_vec(),
+            stderr: stderr.as_bytes().to_vec(),
+        }
+    }
+
+    #[test]
+    fn rejection_assertion_flags_custody_refusal_words_without_env_name() {
+        let status = rejection_status(
+            1,
+            "error [2]: refusing plaintext enrollment secret at /x \
+             enrollment token rejected",
+            "",
+        );
+        let err = super::assert_negative_enrollment_rejection(
+            "step 8",
+            &status,
+            "enrollment token rejected",
+        )
+        .expect_err("custody words must be flagged");
+        assert!(err.to_ascii_lowercase().contains("custody"), "{err}");
+    }
+
+    #[test]
+    fn rejection_assertion_flags_env_name_without_custody_words() {
+        let status = rejection_status(
+            1,
+            "error [2]: plaintext load failed (allowed via \
+             RUSTYNET_ALLOW_PLAINTEXT_ENROLLMENT_SECRET) enrollment token rejected",
+            "",
+        );
+        let err = super::assert_negative_enrollment_rejection(
+            "step 8",
+            &status,
+            "enrollment token rejected",
+        )
+        .expect_err("env var name must be flagged");
+        assert!(err.to_ascii_lowercase().contains("custody"), "{err}");
+    }
+
+    #[test]
+    fn rejection_assertion_reads_stderr_as_well_as_stdout() {
+        // Rejection phrase on stderr only is accepted.
+        let status = rejection_status(1, "", "signer is not authorized: x");
+        super::assert_negative_enrollment_rejection("step 10", &status, "signer is not authorized")
+            .expect("phrase on stderr must be accepted");
+        // Custody refusal on stderr only is flagged.
+        let status = rejection_status(
+            1,
+            "enrollment token rejected",
+            "refusing plaintext enrollment secret at /x",
+        );
+        let err = super::assert_negative_enrollment_rejection(
+            "step 8",
+            &status,
+            "enrollment token rejected",
+        )
+        .expect_err("custody refusal on stderr must be flagged");
+        assert!(err.to_ascii_lowercase().contains("custody"), "{err}");
     }
 }

@@ -405,22 +405,29 @@ const BUNDLE_PULL_PROBE_RETRY_SLEEP: Duration = Duration::from_secs(2);
 ///
 /// Fail-closed is preserved: the final attempt propagates whichever error it
 /// hit — a listener that is genuinely down for the whole budget still fails.
+///
+/// `mint_request` is called once per attempt: the listener accepts a pull
+/// token once, and an attempt that died in transport may already have spent
+/// its token, so a retry never re-sends the same request.
 fn probe_bundle_pull_response(
     shell: &dyn RemoteShellHost,
     addr: &str,
-    request: &[u8],
+    mint_request: &dyn Fn() -> Result<Vec<u8>, String>,
     attempts: u32,
     retry_sleep: Duration,
 ) -> Result<(Vec<u8>, Vec<u8>), String> {
     let mut attempt = 0u32;
     loop {
         attempt += 1;
-        let outcome = match shell.tcp_send_recv(addr, request, Duration::from_secs(5)) {
-            Ok(response) => split_bundle_pull_response(&response)
-                .map(|(header, body)| (header.to_vec(), body.to_vec())),
-            Err(err) => Err(format!(
-                "anchor bundle-pull loopback: tcp probe failed: {err}"
-            )),
+        let outcome = match mint_request() {
+            Ok(request) => match shell.tcp_send_recv(addr, &request, Duration::from_secs(5)) {
+                Ok(response) => split_bundle_pull_response(&response)
+                    .map(|(header, body)| (header.to_vec(), body.to_vec())),
+                Err(err) => Err(format!(
+                    "anchor bundle-pull loopback: tcp probe failed: {err}"
+                )),
+            },
+            Err(err) => Err(err),
         };
         match outcome {
             Ok(pair) => return Ok(pair),
@@ -434,12 +441,72 @@ fn probe_bundle_pull_response(
     }
 }
 
+/// Mint one bundle-pull token ON the anchor and return the request line
+/// (`<token>\n`). The anchor's own `rustynet anchor mint-pull-token` runs
+/// there, as root, with the anchor's clock and its key file: the listener
+/// judges a token's times against that same clock, and the key never leaves
+/// the anchor for this. The token's stdout is never put into an error text.
+fn mint_pull_request_line(
+    shell: &dyn RemoteShellHost,
+    params: &AnchorRuntimeParams,
+) -> Result<Vec<u8>, String> {
+    let (program, _, _) = anchor_list_invocation(params.platform)?;
+    let argv = [
+        program,
+        "anchor",
+        "mint-pull-token",
+        "--key-path",
+        params.anchor_token_path.as_str(),
+    ];
+    let status = shell
+        .run_argv(&argv, &[], &[])
+        .map_err(|err| format!("anchor mint-pull-token run_argv failed: {err}"))?;
+    if status.code != 0 {
+        return Err(format!(
+            "anchor mint-pull-token exited {} (stderr: {})",
+            status.code,
+            output_snippet(&status.stderr)
+        ));
+    }
+    let token: Vec<u8> = status
+        .stdout
+        .iter()
+        .copied()
+        .filter(|byte| !matches!(byte, b'\r' | b'\n'))
+        .collect();
+    // `v1.<32 hex>.<issued>.<expires>.<64 hex>`, exactly. Anything else (the
+    // key itself, a usage text) is not sent to the listener.
+    let lower_hex = |field: &[u8], len: usize| {
+        field.len() == len
+            && field
+                .iter()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    };
+    let unix_time =
+        |field: &[u8]| (1..=20).contains(&field.len()) && field.iter().all(u8::is_ascii_digit);
+    let fields: Vec<&[u8]> = token.split(|byte| *byte == b'.').collect();
+    let well_formed = matches!(
+        fields.as_slice(),
+        [version, id, issued, expires, tag]
+            if *version == b"v1"
+                && lower_hex(id, 32)
+                && unix_time(issued)
+                && unix_time(expires)
+                && lower_hex(tag, 64)
+    );
+    if !well_formed {
+        return Err("anchor mint-pull-token did not print a v1 pull token".to_owned());
+    }
+    let mut line = token;
+    line.push(b'\n');
+    Ok(line)
+}
+
 pub fn validate_bundle_pull_loopback(
     shell: &dyn RemoteShellHost,
     params: &AnchorRuntimeParams,
 ) -> Result<String, String> {
     let _ = parse_nc_addr(&params.anchor_bundle_pull_addr)?;
-    let token = read_anchor_token(shell, params)?;
     let snapshot = shell
         .read_file(params.membership_snapshot_path.as_str())
         .map_err(|err| {
@@ -448,19 +515,23 @@ pub fn validate_bundle_pull_loopback(
                 params.membership_snapshot_path
             )
         })?;
-    let mut request = token.clone();
-    request.push(b'\n');
     let (header_vec, body_vec) = probe_bundle_pull_response(
         shell,
         &params.anchor_bundle_pull_addr,
-        &request,
+        &|| mint_pull_request_line(shell, params),
         BUNDLE_PULL_PROBE_ATTEMPTS,
         BUNDLE_PULL_PROBE_RETRY_SLEEP,
     )?;
     if !header_vec.starts_with(b"OK ") {
+        // Redact: a hostile or buggy endpoint can plant anything in the
+        // served header line — including a minted pull token — and this
+        // error reaches the lab report JSON. Describe the raw header
+        // bytes by length plus the same token thumbprint the live bins
+        // use, never the bytes themselves.
         return Err(format!(
-            "anchor bundle-pull loopback: unexpected header {:?}",
-            String::from_utf8_lossy(&header_vec)
+            "anchor bundle-pull loopback: unexpected header len={} thumbprint={}",
+            header_vec.len(),
+            anchor_token_thumbprint(&header_vec)
         ));
     }
     if body_vec != snapshot.as_slice() {
@@ -495,9 +566,13 @@ pub fn validate_invalid_token_rejected(
         .map_err(|err| format!("invalid token rejection: tcp probe failed: {err}"))?;
     let header = first_line_bytes(&response);
     if header != b"ERR unauthorized" {
+        // Same redaction as the loopback check above: this refusal
+        // header is served bytes too and the error reaches the report
+        // JSON. Length plus token thumbprint, never the raw bytes.
         return Err(format!(
-            "invalid token was not rejected: header={:?}",
-            String::from_utf8_lossy(header)
+            "invalid token was not rejected: len={} thumbprint={}",
+            header.len(),
+            anchor_token_thumbprint(header)
         ));
     }
     Ok("invalid_token_rejected=true".to_owned())
@@ -508,14 +583,18 @@ pub fn validate_invalid_token_rejected(
 /// journal either.
 const INVALID_TOKEN_PROBE: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZ012345";
 
-/// What the anchor's `anchor_bundle_pull:` journal lines prove. Since AQ-44
+/// What the anchor's bundle-pull journal lines prove. Since AQ-44
 /// (6b08be403) the serve loop keeps no per-flow logs: a served pull writes
-/// nothing, and a failure writes one identity-free reason line
-/// (`anchor_bundle_pull: request rejected reason=...`) with no peer address
-/// and no client pseudonym; the token thumbprint is gone entirely.
+/// nothing, and a failure writes one identity-free reason line with no peer
+/// address and no client pseudonym; the token thumbprint is gone entirely.
+/// With the item-11 single-use pull tokens the failure line moved to the
+/// listener tag (`anchor_listeners: bundle-pull token refused (<Reason>)`),
+/// so both tags are scanned: the old `anchor_bundle_pull:` lines remain
+/// covered for journals that still carry them.
 #[derive(Debug, PartialEq, Eq)]
 enum BundlePullJournalVerdict {
-    /// A raw token (the served one or the probe) appears in a line.
+    /// A raw secret (the key, the minted pull token or the probe) appears
+    /// in a line.
     TokenLeaked,
     /// A per-flow line (a served line, a peer address or a token thumbprint)
     /// appears, which AQ-44 removed.
@@ -530,7 +609,7 @@ enum BundlePullJournalVerdict {
 fn evaluate_bundle_pull_journal(body: &str, secrets: &[&str]) -> BundlePullJournalVerdict {
     let lines: Vec<&str> = body
         .lines()
-        .filter(|line| line.contains("anchor_bundle_pull:"))
+        .filter(|line| line.contains("anchor_bundle_pull:") || line.contains("anchor_listeners:"))
         .collect();
     if lines.iter().any(|line| {
         secrets
@@ -546,20 +625,24 @@ fn evaluate_bundle_pull_journal(body: &str, secrets: &[&str]) -> BundlePullJourn
     }) {
         return BundlePullJournalVerdict::PerFlowLine((*line).to_owned());
     }
-    if lines
-        .iter()
-        .any(|line| line.contains("anchor_bundle_pull: request rejected"))
-    {
+    if lines.iter().any(|line| {
+        line.contains("anchor_bundle_pull: request rejected")
+            || line.contains("anchor_listeners: bundle-pull token refused")
+    }) {
         return BundlePullJournalVerdict::Clean;
     }
     BundlePullJournalVerdict::NotYetVisible
 }
 
 /// Linux-only assertion that the daemon's journal keeps the anchor's
-/// bundle-pull traffic out of the logs: no raw token (served or probe), and
-/// no per-flow line at all (AQ-44). The invalid-token probe's identity-free
-/// rejection line is the positive control that the journal was readable and
-/// covers the window, so an unreadable or empty journal cannot pass. On any
+/// bundle-pull traffic out of the logs: no raw secret (the key, a minted
+/// pull token, or the probe), and no per-flow line at all (AQ-44). One
+/// fresh pull token is minted on the anchor for the scan: with the item-11
+/// single-use tokens the minted token, not the key file, is the material a
+/// misbehaving client is most likely to echo. The invalid-token probe's
+/// identity-free rejection line is the positive control that the journal
+/// was readable and covers the window, so an unreadable or empty journal
+/// cannot pass. On any
 /// other platform this returns `Err`: a validator that cannot look must not
 /// answer "pass" (I4, NodeEngineAuditConsolidation_2026-09-08 §2-C). Whether
 /// the substage is covered on macOS/Windows is the CALLER's explicit coverage
@@ -579,7 +662,12 @@ pub fn validate_bundle_pull_log_redaction(
     let token = read_anchor_token(shell, params)?;
     let token_str = std::str::from_utf8(&token)
         .map_err(|err| format!("anchor token bytes not utf-8: {err}"))?;
-    let secrets = [token_str.trim(), INVALID_TOKEN_PROBE];
+    // Mint one fresh pull token on the anchor for the leak scan: under the
+    // item-11 single-use tokens the minted token is the material a client
+    // might echo into a log; the listener must refuse it silently.
+    let minted = mint_pull_request_line(shell, params)?;
+    let minted_str = String::from_utf8_lossy(&minted);
+    let secrets = [token_str.trim(), INVALID_TOKEN_PROBE, minted_str.trim()];
     // journald indexes entries asynchronously after the daemon writes
     // them; retry up to 3 times with a 1s sleep. Leak and per-flow checks
     // run on every attempt (no retry for either).
@@ -678,6 +766,16 @@ fn sha256_hex(bytes: &[u8]) -> String {
         let _ = write!(hex, "{byte:02x}");
     }
     hex
+}
+
+/// First 16 hex chars of the SHA-256 digest of `bytes` — the same
+/// token-thumbprint scheme the live bins use (`anchor_token_thumbprint`
+/// there), so error texts can describe opaque served bytes without
+/// embedding them. Mirrored rather than shared because the bin helpers
+/// are not library-visible; a unit test below pins this definition to
+/// the documented form.
+fn anchor_token_thumbprint(bytes: &[u8]) -> String {
+    sha256_hex(bytes)[..16].to_owned()
 }
 
 /// Split a bundle-pull response into the header line and body bytes. The
@@ -943,6 +1041,81 @@ mod tests {
 
     // ── End-to-end advertisement check over the in-process mock shell ──
 
+    const SAMPLE_PULL_TOKEN: &str = "v1.abababababababababababababababab.1800000000.1800000060.\
+         cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd";
+
+    /// Program one `anchor mint-pull-token` run on the anchor.
+    fn program_mint(
+        mock: &MockShellHost,
+        params: &AnchorRuntimeParams,
+        response: RemoteExitStatus,
+    ) {
+        let (prog, _, _) = anchor_list_invocation(params.platform).unwrap();
+        mock.program_run_response(
+            &[
+                prog,
+                "anchor",
+                "mint-pull-token",
+                "--key-path",
+                params.anchor_token_path.as_str(),
+            ],
+            response,
+        );
+    }
+
+    #[test]
+    fn mint_pull_request_line_is_the_anchors_token_and_nothing_else() {
+        let params = linux_params();
+        let mock = MockShellHost::new();
+        program_mint(&mock, &params, ok(&format!("{SAMPLE_PULL_TOKEN}\n")));
+        let line = mint_pull_request_line(&mock, &params).expect("mint");
+        assert_eq!(line, format!("{SAMPLE_PULL_TOKEN}\n").into_bytes());
+
+        // The key itself, a usage text, a token with a stray field, an
+        // over-long line: none is sent.
+        let long = format!("{SAMPLE_PULL_TOKEN}ab");
+        let extra = format!("{SAMPLE_PULL_TOKEN}.x");
+        let upper = SAMPLE_PULL_TOKEN.replace("abab", "ABAB");
+        let no_time = SAMPLE_PULL_TOKEN.replace(".1800000000.", "..");
+        let no_expiry = SAMPLE_PULL_TOKEN.replace(".1800000060.", "..");
+        let other_version = SAMPLE_PULL_TOKEN.replacen("v1.", "v2.", 1);
+        for stdout in [
+            "abcdefghijklmnopqrstuvwxyz012345\n",
+            "usage: rustynet anchor ...\n",
+            "",
+            long.as_str(),
+            extra.as_str(),
+            "v1.ab cd.1.2.ef\n",
+            upper.as_str(),
+            no_time.as_str(),
+            no_expiry.as_str(),
+            other_version.as_str(),
+        ] {
+            let mock = MockShellHost::new();
+            program_mint(&mock, &params, ok(stdout));
+            let err = mint_pull_request_line(&mock, &params).expect_err("not a token");
+            assert_eq!(err, "anchor mint-pull-token did not print a v1 pull token");
+        }
+
+        // A failed mint fails the probe, and what it printed is not quoted.
+        let mock = MockShellHost::new();
+        program_mint(
+            &mock,
+            &params,
+            RemoteExitStatus {
+                code: 1,
+                stdout: SAMPLE_PULL_TOKEN.as_bytes().to_vec(),
+                stderr: b"key file unreadable".to_vec(),
+            },
+        );
+        let err = mint_pull_request_line(&mock, &params).expect_err("exit 1");
+        assert!(
+            err.contains("exited 1") && err.contains("key file unreadable"),
+            "{err}"
+        );
+        assert!(!err.contains("abab"), "{err}");
+    }
+
     /// Program the `anchor list` argv response for `platform` on `mock`.
     fn program_anchor_list(
         mock: &MockShellHost,
@@ -1134,8 +1307,7 @@ mod tests {
     fn validate_bundle_pull_loopback_passes_when_body_matches_snapshot() {
         let params = linux_params();
         let mock = MockShellHost::new();
-        mock.write_file(&params.anchor_token_path, &[b'a'; 64], 0o600)
-            .unwrap();
+        program_mint(&mock, &params, ok(SAMPLE_PULL_TOKEN));
         let snapshot = b"signed-membership-snapshot-bytes";
         mock.write_file(&params.membership_snapshot_path, snapshot, 0o600)
             .unwrap();
@@ -1154,8 +1326,7 @@ mod tests {
     fn validate_bundle_pull_loopback_fails_when_body_mismatches_snapshot() {
         let params = linux_params();
         let mock = MockShellHost::new();
-        mock.write_file(&params.anchor_token_path, &[b'a'; 64], 0o600)
-            .unwrap();
+        program_mint(&mock, &params, ok(SAMPLE_PULL_TOKEN));
         mock.write_file(&params.membership_snapshot_path, b"real-snapshot", 0o600)
             .unwrap();
         let mut resp = b"OK 5\n".to_vec();
@@ -1174,8 +1345,9 @@ mod tests {
         // now be retried like an empty response.
         let params = linux_params();
         let mock = MockShellHost::new();
-        mock.write_file(&params.anchor_token_path, &[b'a'; 64], 0o600)
-            .unwrap();
+        // One mint per attempt: the retry must not re-send a spent token.
+        program_mint(&mock, &params, ok(SAMPLE_PULL_TOKEN));
+        program_mint(&mock, &params, ok(SAMPLE_PULL_TOKEN));
         let snapshot = b"signed-membership-snapshot-bytes";
         mock.write_file(&params.membership_snapshot_path, snapshot, 0o600)
             .unwrap();
@@ -1195,6 +1367,7 @@ mod tests {
             .expect("transient probe error must retry");
         assert!(summary.contains("bundle_digest="), "got: {summary}");
         assert_eq!(mock.tcp_log().len(), 2, "expected exactly one retry");
+        assert_eq!(mock.run_log().len(), 2, "one mint per attempt");
     }
 
     #[test]
@@ -1214,7 +1387,7 @@ mod tests {
         let err = probe_bundle_pull_response(
             &mock,
             &params.anchor_bundle_pull_addr,
-            b"token\n",
+            &|| Ok(b"token\n".to_vec()),
             3,
             Duration::ZERO,
         )
@@ -1237,7 +1410,7 @@ mod tests {
         let (header, body) = probe_bundle_pull_response(
             &mock,
             &params.anchor_bundle_pull_addr,
-            b"token\n",
+            &|| Ok(b"token\n".to_vec()),
             3,
             Duration::ZERO,
         )
@@ -1270,6 +1443,97 @@ mod tests {
     }
 
     #[test]
+    fn anchor_token_thumbprint_matches_documented_sha256_form() {
+        // The documented definition (live_linux_anchor_test.rs
+        // `anchor_token_thumbprint`): first 16 hex chars of the SHA-256
+        // digest of the raw bytes. Pinned against an independent known
+        // vector — SHA-256("abc") =
+        // ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad.
+        assert_eq!(anchor_token_thumbprint(b"abc"), "ba7816bf8f01cfea");
+        // And equality with the documented form for other inputs.
+        for input in [
+            &b""[..],
+            b"ERR unauthorized",
+            INVALID_TOKEN_PROBE.as_bytes(),
+        ] {
+            assert_eq!(anchor_token_thumbprint(input), sha256_hex(input)[..16]);
+        }
+    }
+
+    #[test]
+    fn validate_invalid_token_rejected_redacts_token_shaped_header() {
+        // A hostile endpoint saw the loopback's minted token on the wire
+        // and can plant it in ANY served header, including this probe's
+        // refusal line. The error reaching the report JSON must describe
+        // the served bytes by length + thumbprint only.
+        let token_shaped = "Zx9Qw2Er8Tt5Yu1Io0Pp3Lk7Jj6Hh4Gf"; // 32 printable chars
+        let params = linux_params();
+        let mock = MockShellHost::new();
+        let mut resp = token_shaped.as_bytes().to_vec();
+        resp.push(b'\n');
+        mock.program_tcp_response(&params.anchor_bundle_pull_addr, resp);
+        let err = validate_invalid_token_rejected(&mock, &params)
+            .expect_err("non-ERR header must fail closed");
+        assert!(err.contains("invalid token was not rejected"), "got: {err}");
+        assert!(err.contains("len=32"), "got: {err}");
+        assert!(
+            err.contains(&anchor_token_thumbprint(token_shaped.as_bytes())),
+            "got: {err}"
+        );
+        assert!(!err.contains(token_shaped), "raw echo survived: {err}");
+    }
+
+    #[test]
+    fn validate_invalid_token_rejected_error_len_and_thumbprint_use_raw_bytes() {
+        // The refusal header carries an invalid-UTF-8 byte on purpose: a
+        // length or thumbprint computed on a lossy rendering would differ
+        // from the raw bytes (U+FFFD is 3 bytes where the raw byte is 1),
+        // so this pins that the S2 call site describes the RAW bytes.
+        let params = linux_params();
+        let mock = MockShellHost::new();
+        let served = b"v1.\xff.bad.actor.refusal\n";
+        mock.program_tcp_response(&params.anchor_bundle_pull_addr, served.to_vec());
+        let err = validate_invalid_token_rejected(&mock, &params)
+            .expect_err("a non-ERR header must fail closed");
+        let header = &served[..served.len() - 1];
+        assert!(err.contains(&format!("len={}", header.len())), "got: {err}");
+        assert!(err.contains(&anchor_token_thumbprint(header)), "got: {err}");
+        assert!(!err.contains("bad.actor"), "raw echo survived: {err}");
+    }
+
+    #[test]
+    fn validate_bundle_pull_loopback_redacts_unexpected_header() {
+        // S1: a header not starting with `OK ` must still fail closed,
+        // but the error must carry a redacted rendering of the served
+        // bytes (length of the raw bytes + thumbprint), never the bytes.
+        // The served line includes an invalid-UTF-8 byte on purpose: a
+        // length computed on the lossy string instead of the raw bytes
+        // would differ (U+FFFD is 3 bytes where the raw byte is 1).
+        let params = linux_params();
+        let mock = MockShellHost::new();
+        program_mint(&mock, &params, ok(SAMPLE_PULL_TOKEN));
+        mock.write_file(
+            &params.membership_snapshot_path,
+            b"signed-membership-snapshot-bytes",
+            0o600,
+        )
+        .unwrap();
+        let served = b"NOPE v1.\xff.bad.actor.served.line\n";
+        mock.program_tcp_response(&params.anchor_bundle_pull_addr, served.to_vec());
+        let err = validate_bundle_pull_loopback(&mock, &params)
+            .expect_err("non-OK header must fail closed");
+        let header = &served[..served.len() - 1];
+        assert!(
+            err.contains("anchor bundle-pull loopback: unexpected header"),
+            "got: {err}"
+        );
+        assert!(err.contains(&format!("len={}", header.len())), "got: {err}");
+        assert!(err.contains(&anchor_token_thumbprint(header)), "got: {err}");
+        assert!(!err.contains("NOPE"), "raw echo survived: {err}");
+        assert!(!err.contains("bad.actor"), "raw echo survived: {err}");
+    }
+
+    #[test]
     fn log_redaction_errs_on_non_linux_instead_of_skipping() {
         // I4: fail-open polarity. Mutation caught: restoring the
         // `Ok("log_redaction_check=skipped …")` arm.
@@ -1293,6 +1557,7 @@ mod tests {
         let journal = "Sep 27 rustynetd[1]: [INFO] anchor_bundle_pull: listening addr=127.0.0.1:51822 tls=false\n\
                        Sep 27 rustynetd[1]: [WARN] anchor_bundle_pull: request rejected reason=state error: anchor bundle-pull token rejected\n"
             .to_owned();
+        program_mint(&mock, &params, ok(SAMPLE_PULL_TOKEN));
         mock.program_run_response(
             &[
                 "journalctl",
@@ -1308,6 +1573,62 @@ mod tests {
         assert!(summary.contains("raw_token_leaked=false"), "got: {summary}");
     }
 
+    // Item 11: the refusal now comes from the listener tag
+    // (`anchor_listeners: bundle-pull token refused (<Reason>)`); the scan
+    // must treat that line as the positive control too.
+    #[test]
+    fn log_redaction_passes_on_listener_refusal_line() {
+        let params = linux_params();
+        let mock = MockShellHost::new();
+        let token = [b'a'; 64];
+        mock.write_file(&params.anchor_token_path, &token, 0o600)
+            .unwrap();
+        let journal = "Sep 27 anchor_listeners: bundle-pull token refused (bad mac)\n".to_owned();
+        program_mint(&mock, &params, ok(SAMPLE_PULL_TOKEN));
+        mock.program_run_response(
+            &[
+                "journalctl",
+                "-u",
+                "rustynetd",
+                "--since",
+                "10 minutes ago",
+                "--no-pager",
+            ],
+            ok(&journal),
+        );
+        let summary = validate_bundle_pull_log_redaction(&mock, &params).expect("must pass");
+        assert!(summary.contains("rejection_logged=true"), "got: {summary}");
+    }
+
+    // Item 11: the minted single-use pull token is a secret too; a journal
+    // that echoes it must fail the leak scan.
+    #[test]
+    fn log_redaction_fails_when_journal_leaks_the_minted_pull_token() {
+        let params = linux_params();
+        let mock = MockShellHost::new();
+        let token = [b'a'; 64];
+        mock.write_file(&params.anchor_token_path, &token, 0o600)
+            .unwrap();
+        let journal = format!(
+            "Jun 04 anchor_listeners: bundle-pull token refused token={SAMPLE_PULL_TOKEN}\n"
+        );
+        program_mint(&mock, &params, ok(SAMPLE_PULL_TOKEN));
+        mock.program_run_response(
+            &[
+                "journalctl",
+                "-u",
+                "rustynetd",
+                "--since",
+                "10 minutes ago",
+                "--no-pager",
+            ],
+            ok(&journal),
+        );
+        let err = validate_bundle_pull_log_redaction(&mock, &params)
+            .expect_err("a minted pull token in the journal must fail");
+        assert!(err.contains("leaked raw token"), "got: {err}");
+    }
+
     #[test]
     fn log_redaction_fails_when_journal_leaks_raw_token() {
         let params = linux_params();
@@ -1317,6 +1638,7 @@ mod tests {
             .unwrap();
         let token_str = std::str::from_utf8(&token).unwrap();
         let journal = format!("Jun 04 anchor_bundle_pull: raw token {token_str} served\n");
+        program_mint(&mock, &params, ok(SAMPLE_PULL_TOKEN));
         mock.program_run_response(
             &[
                 "journalctl",
@@ -1345,6 +1667,7 @@ mod tests {
         let journal = "Sep 27 anchor_bundle_pull: served peer=10.0.0.5:40000 token_thumbprint=ffffffffffffffff\n\
                        Sep 27 anchor_bundle_pull: request rejected reason=state error: anchor bundle-pull token rejected\n"
             .to_owned();
+        program_mint(&mock, &params, ok(SAMPLE_PULL_TOKEN));
         mock.program_run_response(
             &[
                 "journalctl",
@@ -1370,6 +1693,7 @@ mod tests {
         let token = [b'a'; 64];
         mock.write_file(&params.anchor_token_path, &token, 0o600)
             .unwrap();
+        program_mint(&mock, &params, ok(SAMPLE_PULL_TOKEN));
         mock.program_default_run_response(ok(""));
         for _ in 0..3 {
             mock.program_run_response(
@@ -1421,11 +1745,59 @@ mod tests {
             evaluate_bundle_pull_journal("anchor_bundle_pull: listening addr=x", &secrets),
             BundlePullJournalVerdict::NotYetVisible
         );
+        // Item 11: the listener-tag refusal is the new positive control, and
+        // a refusal line that echoes the minted token is still a leak.
+        assert_eq!(
+            evaluate_bundle_pull_journal(
+                "anchor_listeners: bundle-pull token refused (bad mac)",
+                &secrets
+            ),
+            BundlePullJournalVerdict::Clean
+        );
+        assert_eq!(
+            evaluate_bundle_pull_journal(
+                &format!("anchor_listeners: bundle-pull token refused token={served}"),
+                &secrets
+            ),
+            BundlePullJournalVerdict::TokenLeaked
+        );
         // A token in a non-anchor line is out of this check's scope (other
         // gates cover the rest of the journal); an empty secret never matches.
         assert_eq!(
             evaluate_bundle_pull_journal(rejected, &["", INVALID_TOKEN_PROBE]),
             BundlePullJournalVerdict::Clean
+        );
+    }
+
+    #[test]
+    fn bundle_pull_journal_clean_needs_tag_and_phrase() {
+        // The Clean verdict is pinned to the EXACT tag+phrase literals the
+        // anchor emits today; none of the components alone may grant it.
+        let secrets = ["tok_served_0123456789abcdef0123456789", INVALID_TOKEN_PROBE];
+        // The refusal PHRASE under a different tag: not the listener
+        // refusal control (some other component's log line).
+        assert_eq!(
+            evaluate_bundle_pull_journal(
+                "anchor_bundle_pull: bundle-pull token refused (bad mac)",
+                &secrets
+            ),
+            BundlePullJournalVerdict::NotYetVisible,
+            "the refusal phrase alone must not be a Clean verdict"
+        );
+        // The listener tag with a DIFFERENT phrase: not the refusal line.
+        assert_eq!(
+            evaluate_bundle_pull_journal("anchor_listeners: listener reloaded", &secrets),
+            BundlePullJournalVerdict::NotYetVisible,
+            "the listener tag alone must not be a Clean verdict"
+        );
+        // The phrase embedded in a longer, different word: not a refusal.
+        assert_eq!(
+            evaluate_bundle_pull_journal(
+                "anchor_listeners: bundle-pull token unrefused (warm-up)",
+                &secrets
+            ),
+            BundlePullJournalVerdict::NotYetVisible,
+            "a longer word containing the phrase must not be a Clean verdict"
         );
     }
 }

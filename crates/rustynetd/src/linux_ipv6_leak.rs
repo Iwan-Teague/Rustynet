@@ -43,6 +43,8 @@ use crate::killswitch_precedence::{
     ContainedInterfaces, RuleDisposition, nft_chain_rules_in_evaluation_order,
     terminator_is_reachable,
 };
+#[cfg(target_os = "linux")]
+use crate::privileged_helper::PrivilegedCommandProgram;
 use serde::{Deserialize, Serialize};
 #[cfg(target_os = "linux")]
 use std::fs;
@@ -91,6 +93,125 @@ pub struct LinuxIpv6LeakSnapshot {
     /// containment posture.
     #[serde(default)]
     pub probe_attempted: bool,
+    /// When `probe_attempted` is false: which step did not run, as a stable
+    /// code (see [`ProbeNotAttempted`]), plus the clipped tcpdump stderr when
+    /// tcpdump exited on its own. Diagnostic only: the validator's verdict
+    /// does not depend on it, but without it a never-run probe on a lab guest
+    /// cannot be told apart (missing tool, dead capture, unreadable pcap).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probe_not_attempted_reason: Option<String>,
+}
+
+/// Why the active probe/capture did not count as executed. The codes are
+/// stable strings the orchestrator quotes in its inconclusive verdict.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProbeNotAttempted {
+    /// No egress interface was given, so nothing was captured.
+    EgressIfaceEmpty,
+    /// A file already at the pcap path could not be removed before the
+    /// capture started, so it could not be told apart from this run's file.
+    StalePcapNotRemoved,
+    /// `tcpdump` could not be spawned (not on PATH, not executable).
+    TcpdumpSpawnFailed,
+    /// `ping -6` could not be spawned.
+    PingSpawnFailed,
+    /// `tcpdump` had already exited when the probe window closed, or before
+    /// it had armed its savefile (then the ping was not sent).
+    TcpdumpExitedEarly,
+    /// `tcpdump` ran but left no pcap file, or did not arm its savefile (a
+    /// regular file of at least 24 bytes) within the bounded wait (then the
+    /// ping was not sent).
+    PcapMissing,
+    /// Reading the pcap back failed.
+    PcapReadBackFailed,
+}
+
+impl ProbeNotAttempted {
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::EgressIfaceEmpty => "egress_iface_empty",
+            Self::StalePcapNotRemoved => "stale_pcap_not_removed",
+            Self::TcpdumpSpawnFailed => "tcpdump_spawn_failed",
+            Self::PingSpawnFailed => "ping_spawn_failed",
+            Self::TcpdumpExitedEarly => "tcpdump_exited_early",
+            Self::PcapMissing => "pcap_missing",
+            Self::PcapReadBackFailed => "pcap_read_back_failed",
+        }
+    }
+}
+
+/// The first step that did not run, in execution order, or `None` when the
+/// probe and the capture both demonstrably ran. Mirrors the decisions in
+/// [`trusted_capture_text`] and the ping spawn check, so the reason can never
+/// name a step that actually succeeded.
+pub(crate) fn probe_not_attempted(
+    ping_spawned: bool,
+    tcpdump_exited_early: bool,
+    pcap_file_present: bool,
+    read_back_ok: bool,
+) -> Option<ProbeNotAttempted> {
+    if !ping_spawned {
+        Some(ProbeNotAttempted::PingSpawnFailed)
+    } else if tcpdump_exited_early {
+        Some(ProbeNotAttempted::TcpdumpExitedEarly)
+    } else if !pcap_file_present {
+        Some(ProbeNotAttempted::PcapMissing)
+    } else if !read_back_ok {
+        Some(ProbeNotAttempted::PcapReadBackFailed)
+    } else {
+        None
+    }
+}
+
+/// Upper bound on the tcpdump stderr quoted in a reason.
+const REASON_STDERR_MAX_CHARS: usize = 200;
+
+/// `code` alone, or `code: <stderr>` with the stderr flattened to one line of
+/// printable ASCII and clipped, so a guest cannot inject structure into the
+/// JSON consumer's error text.
+pub(crate) fn render_probe_not_attempted_reason(
+    reason: ProbeNotAttempted,
+    tcpdump_stderr: &str,
+) -> String {
+    let flattened: String = tcpdump_stderr
+        .chars()
+        .map(|c| {
+            if c.is_ascii_graphic() || c == ' ' {
+                c
+            } else {
+                ' '
+            }
+        })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let clipped: String = flattened.chars().take(REASON_STDERR_MAX_CHARS).collect();
+    if clipped.is_empty() {
+        reason.code().to_owned()
+    } else {
+        format!("{}: {clipped}", reason.code())
+    }
+}
+
+/// What the probe run produced: capture text, reach, whether it counts as
+/// executed, and when it does not, why.
+struct Ipv6ProbeOutcome {
+    pcap_text: String,
+    reached: bool,
+    attempted: bool,
+    not_attempted_reason: Option<String>,
+}
+
+impl Ipv6ProbeOutcome {
+    fn not_attempted(reason: ProbeNotAttempted, tcpdump_stderr: &str, reached: bool) -> Self {
+        Self {
+            pcap_text: String::new(),
+            reached,
+            attempted: false,
+            not_attempted_reason: Some(render_probe_not_attempted_reason(reason, tcpdump_stderr)),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -114,21 +235,25 @@ pub fn collect_linux_ipv6_leak_snapshot(options: &LinuxIpv6LeakOptions) -> Linux
     let now_unix = current_unix_seconds();
     let disable_stdout = capture_proc_flag("/proc/sys/net/ipv6/conf/all/disable_ipv6");
     let nft_ruleset = capture_nft_ruleset();
-    let (pcap_text, probe_reached, probe_attempted) = run_ipv6_egress_probe_with_capture(
+    let outcome = run_ipv6_egress_probe_with_capture(
         options.egress_iface.as_str(),
         options.probe_target.as_str(),
     );
-    build_linux_ipv6_leak_snapshot(
+    let mut snapshot = build_linux_ipv6_leak_snapshot(
         now_unix,
         options.egress_iface.as_str(),
         options.probe_target.as_str(),
         options.killswitch_table.as_str(),
         disable_stdout.as_str(),
         nft_ruleset.as_str(),
-        pcap_text.as_str(),
-        probe_reached,
-        probe_attempted,
-    )
+        outcome.pcap_text.as_str(),
+        outcome.reached,
+        outcome.attempted,
+    );
+    if !outcome.attempted {
+        snapshot.probe_not_attempted_reason = outcome.not_attempted_reason;
+    }
+    snapshot
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -154,6 +279,7 @@ pub fn build_linux_ipv6_leak_snapshot(
         leaked_datagram_count: count_pcap_datagrams(pcap_text),
         probe_reached_target,
         probe_attempted,
+        probe_not_attempted_reason: None,
     }
 }
 
@@ -500,7 +626,10 @@ fn capture_proc_flag(_path: &str) -> String {
 
 #[cfg(target_os = "linux")]
 fn capture_nft_ruleset() -> String {
-    let output = Command::new("nft").args(["list", "ruleset"]).output();
+    let Ok(nft) = PrivilegedCommandProgram::Nft.resolve_binary() else {
+        return String::new();
+    };
+    let output = Command::new(nft).args(["list", "ruleset"]).output();
     match output {
         Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout).into_owned(),
         _ => String::new(),
@@ -512,27 +641,183 @@ fn capture_nft_ruleset() -> String {
     String::new()
 }
 
-/// Run an outbound IPv6 probe to `target` while capturing the egress
-/// interface. Returns `(tcpdump_text, probe_reached_target, probe_attempted)`.
-/// Argv-only; no shell construction. `probe_attempted` is true only when the
-/// capture tcpdump spawned AND the ping probe actually executed — so a host
-/// missing the tooling (tcpdump/`ping -6` absent) reports `attempted=false`
-/// and the validator fails the run as inconclusive rather than treating a
-/// never-run probe as a clean fail-closed result.
+/// Size of the pcap global header. `tcpdump -w <file> -U` flushes it to the
+/// savefile right after opening it, and it opens the savefile only after the
+/// interface is activated, privileges are dropped and the kernel filter is
+/// attached. A regular file of at least this size at the pcap path is
+/// therefore the earliest outside sign that the capture is armed, provided
+/// only tcpdump can write that path.
+#[cfg(any(target_os = "linux", test))]
+const PCAP_GLOBAL_HEADER_BYTES: u64 = 24;
+
+/// Pause between two looks at the capture.
+#[cfg(any(target_os = "linux", test))]
+const CAPTURE_READY_POLL_MILLIS: u64 = 50;
+
+/// Looks before the probe may start even when the capture is armed at once
+/// (16 x 50 ms = the 800 ms settle time this probe has always given tcpdump),
+/// so the probe never starts earlier than it used to.
+#[cfg(any(target_os = "linux", test))]
+const CAPTURE_READY_MIN_POLLS: u32 = 16;
+
+/// Looks after which an unarmed capture is given up as inconclusive
+/// (200 x 50 ms = 10 s of pauses). The bound is a count of looks, not a
+/// wall-clock deadline, so a clock step cannot shorten or extend it; on a
+/// stalled guest each pause lasts longer, so 10 s is the minimum wall time
+/// of a full wait, not the maximum.
+#[cfg(any(target_os = "linux", test))]
+const CAPTURE_READY_MAX_POLLS: u32 = 200;
+
+/// What the wait for the capture to be armed ended with.
+#[cfg(any(target_os = "linux", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CaptureReadiness {
+    /// tcpdump is running and its savefile carries the pcap header.
+    Ready,
+    /// tcpdump exited before its savefile was armed.
+    ChildExited,
+    /// tcpdump was still running after every look, with no armed savefile.
+    TimedOut,
+}
+
+/// Wait, a bounded number of looks, until the capture is armed.
+///
+/// katana-xnet-1585 (katana-entry-1, `pcap_missing`): the probe used to give
+/// tcpdump a blind 800 ms and then a fixed window; on a slow start tcpdump
+/// was still alive at the end of the window but had not opened its savefile.
+/// The same blind wait had a worse twin: a tcpdump that armed after the last
+/// ping packet (`ping -c 2` sends its second packet about 1 s after the
+/// first) but inside the window left an empty valid pcap, although both
+/// packets had gone out before anything was watching. Waiting for the
+/// savefile closes both.
+///
+/// Only [`CaptureReadiness::Ready`] lets the probe go on. The seams are the
+/// three effects (`child_alive`, `savefile_len`, `pause`), so the decision is
+/// tested without a real tcpdump. `child_alive` is asked before
+/// `savefile_len` on every look, so a dead capture is never reported ready.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn wait_for_capture_ready(
+    mut child_alive: impl FnMut() -> bool,
+    mut savefile_len: impl FnMut() -> Option<u64>,
+    mut pause: impl FnMut(),
+) -> CaptureReadiness {
+    for poll in 1..=CAPTURE_READY_MAX_POLLS {
+        pause();
+        if !child_alive() {
+            return CaptureReadiness::ChildExited;
+        }
+        let armed = savefile_len().is_some_and(|len| len >= PCAP_GLOBAL_HEADER_BYTES);
+        if armed && poll >= CAPTURE_READY_MIN_POLLS {
+            return CaptureReadiness::Ready;
+        }
+    }
+    CaptureReadiness::TimedOut
+}
+
+/// Whether the pcap path is known to be free after trying to remove what was
+/// there: removed, or nothing to remove. Any other error leaves a file this
+/// run did not write, which would pass for its capture: fail closed.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn stale_pcap_cleared(removed: &std::io::Result<()>) -> bool {
+    match removed {
+        Ok(()) => true,
+        Err(err) => err.kind() == std::io::ErrorKind::NotFound,
+    }
+}
+
+/// Length of the savefile when it is a regular file. A symlink, a directory
+/// or a missing path is never an armed savefile.
 #[cfg(target_os = "linux")]
-fn run_ipv6_egress_probe_with_capture(egress_iface: &str, target: &str) -> (String, bool, bool) {
+fn savefile_len(path: &std::path::Path) -> Option<u64> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    meta.file_type().is_file().then_some(meta.len())
+}
+
+/// Which reason a not-ready wait reports: a capture that exited before it
+/// armed is an early exit, an unarmed but live capture is a missing pcap.
+/// Extracted pure so the mapping has a test off a real tcpdump.
+#[cfg(any(target_os = "linux", test))]
+fn readiness_failure_reason(readiness: CaptureReadiness) -> ProbeNotAttempted {
+    match readiness {
+        CaptureReadiness::ChildExited => ProbeNotAttempted::TcpdumpExitedEarly,
+        CaptureReadiness::TimedOut | CaptureReadiness::Ready => ProbeNotAttempted::PcapMissing,
+    }
+}
+
+/// Kill and reap the capture, returning what it wrote to stderr.
+#[cfg(target_os = "linux")]
+fn stop_capture(child: &mut std::process::Child) -> String {
+    use std::io::Read;
+
+    let _ = child.kill();
+    let _ = child.wait();
+    let mut tcpdump_stderr = String::new();
+    if let Some(mut stderr) = child.stderr.take() {
+        let _ = stderr.read_to_string(&mut tcpdump_stderr);
+    }
+    tcpdump_stderr
+}
+
+/// RN-20: resolve `tcpdump` to a validated absolute binary instead of a bare
+/// `PATH` lookup. Hardcoded candidates mirror the system install locations;
+/// every candidate passes the shared root-owned/non-writable/ancestor gauntlet
+/// in `crate::binary_validation` before anything spawns.
+#[cfg(target_os = "linux")]
+fn resolve_tcpdump_binary() -> Result<std::path::PathBuf, String> {
+    crate::binary_validation::resolve_first_valid_candidate(
+        "tcpdump",
+        &["/usr/bin/tcpdump", "/usr/sbin/tcpdump"],
+    )
+}
+
+/// RN-20: resolve `ping` the same way as [`resolve_tcpdump_binary`]. Both
+/// candidates handle usrmerge layouts (`/bin` -> `/usr/bin`); the resolver
+/// skips absent candidates before validating.
+#[cfg(target_os = "linux")]
+fn resolve_ping_binary() -> Result<std::path::PathBuf, String> {
+    crate::binary_validation::resolve_first_valid_candidate("ping", &["/usr/bin/ping", "/bin/ping"])
+}
+
+/// Run an outbound IPv6 probe to `target` while capturing the egress
+/// interface. Argv-only; no shell construction. The outcome counts as
+/// attempted only when the capture tcpdump spawned AND stayed up AND the ping
+/// probe actually executed AND the capture was armed (tcpdump alive, savefile
+/// with the pcap header) before the ping was sent AND the pcap reads back — so
+/// a host missing the
+/// tooling, or a capture that died, reports `attempted=false` with the step
+/// that failed, and the validator fails the run as inconclusive rather than
+/// treating a never-run probe as a clean fail-closed result.
+#[cfg(target_os = "linux")]
+fn run_ipv6_egress_probe_with_capture(egress_iface: &str, target: &str) -> Ipv6ProbeOutcome {
     use std::thread::sleep;
     use std::time::Duration;
 
     if egress_iface.is_empty() {
-        return (String::new(), false, false);
+        return Ipv6ProbeOutcome::not_attempted(ProbeNotAttempted::EgressIfaceEmpty, "", false);
     }
     let pcap_path =
         std::env::temp_dir().join(format!("rustynet-ipv6-leak-{}.pcap", std::process::id()));
     let pcap_str = pcap_path.to_string_lossy().into_owned();
+    // The name is only pid-unique: a file left there (a reused pid) would pass
+    // for this run's savefile and for its readiness sign. Clear it first.
+    if !stale_pcap_cleared(&fs::remove_file(&pcap_path)) {
+        return Ipv6ProbeOutcome::not_attempted(ProbeNotAttempted::StalePcapNotRemoved, "", false);
+    }
     // BPF filter: IPv6 only, excluding link-local + multicast housekeeping.
     let filter = "ip6 and not src net fe80::/10 and not dst net fe80::/10 and not dst net ff00::/8";
-    let spawn = Command::new("tcpdump")
+    // stderr is piped (not discarded) so a capture that dies can say why;
+    // tcpdump writes two short lines there, far below any pipe buffer.
+    let tcpdump = match resolve_tcpdump_binary() {
+        Ok(path) => path,
+        Err(err) => {
+            return Ipv6ProbeOutcome::not_attempted(
+                ProbeNotAttempted::TcpdumpSpawnFailed,
+                &err,
+                false,
+            );
+        }
+    };
+    let spawn = Command::new(&tcpdump)
         .args([
             "-n",
             "-i",
@@ -543,37 +828,70 @@ fn run_ipv6_egress_probe_with_capture(egress_iface: &str, target: &str) -> (Stri
             filter,
         ])
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
         .spawn();
     let mut child = match spawn {
         Ok(child) => child,
-        Err(_) => return (String::new(), false, false),
+        Err(err) => {
+            return Ipv6ProbeOutcome::not_attempted(
+                ProbeNotAttempted::TcpdumpSpawnFailed,
+                &err.to_string(),
+                false,
+            );
+        }
     };
-    // Let tcpdump bind to the interface before probing.
-    sleep(Duration::from_millis(800));
+    // Probe only once tcpdump has opened its savefile (a regular file of at
+    // least the pcap header size; the temp dir is shared, so this is a strong
+    // sign, not a proof against a local user who plants such a file; never
+    // before the old 800 ms). A capture that is not armed in time is
+    // inconclusive and the probe is not sent: nothing would be watching it.
+    let readiness = wait_for_capture_ready(
+        || matches!(child.try_wait(), Ok(None)),
+        || savefile_len(&pcap_path),
+        || sleep(Duration::from_millis(CAPTURE_READY_POLL_MILLIS)),
+    );
+    if readiness != CaptureReadiness::Ready {
+        let tcpdump_stderr = stop_capture(&mut child);
+        let _ = fs::remove_file(&pcap_path);
+        let reason = readiness_failure_reason(readiness);
+        // The stderr is quoted for both: it tells how far tcpdump got.
+        return Ipv6ProbeOutcome::not_attempted(reason, tcpdump_stderr.as_str(), false);
+    }
     // Real outbound IPv6 probe. `ping -6` egresses native IPv6 if the host
     // has a global v6 route; the killswitch must drop it. `Ok(_)` means the
-    // probe tooling executed (attempted), regardless of reachability.
-    let ping_status = Command::new("ping")
-        .args(["-6", "-c", "2", "-W", "2", target])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status();
-    let probe_attempted = ping_status.is_ok();
-    let reached = ping_status.map(|status| status.success()).unwrap_or(false);
+    // probe tooling executed (attempted), regardless of reachability. A
+    // resolution failure counts as not-spawned, exactly like a spawn failure.
+    let ping_status = resolve_ping_binary().ok().map(|ping| {
+        Command::new(&ping)
+            .args(["-6", "-c", "2", "-W", "2", target])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+    });
+    let ping_spawned = matches!(&ping_status, Some(Ok(_)));
+    let reached = matches!(
+        &ping_status,
+        Some(Ok(status)) if status.success()
+    );
     sleep(Duration::from_millis(IPV6_EGRESS_CAPTURE_SECS * 1000 - 800));
     // IPV-05: a capture that never ran must not read as "zero leaked packets".
     // tcpdump still running at this point is the only evidence it was capturing;
     // an exited child (no capture privilege, exhausted bpf devices, bad
     // interface) or an unreadable pcap invalidates the whole probe.
     let exited_early = !matches!(child.try_wait(), Ok(None));
-    let _ = child.kill();
-    let _ = child.wait();
+    let tcpdump_stderr = stop_capture(&mut child);
     let pcap_present = pcap_path.exists();
-    let read_back = Command::new("tcpdump")
-        .args(["-n", "-r", pcap_str.as_str()])
-        .output()
+    // The read-back resolves `tcpdump` again: a resolution failure here is
+    // `None`, which `trusted_capture_text` already treats as untrusted, the
+    // same as an unreadable pcap.
+    let read_back = resolve_tcpdump_binary()
         .ok()
+        .and_then(|tcpdump| {
+            Command::new(&tcpdump)
+                .args(["-n", "-r", pcap_str.as_str()])
+                .output()
+                .ok()
+        })
         .map(|out| {
             (
                 out.status.success(),
@@ -581,10 +899,33 @@ fn run_ipv6_egress_probe_with_capture(egress_iface: &str, target: &str) -> (Stri
             )
         });
     let _ = fs::remove_file(&pcap_path);
-    match trusted_capture_text(exited_early, pcap_present, read_back) {
-        Some(pcap_text) => (pcap_text, reached, probe_attempted),
+    let read_back_ok = matches!(read_back, Some((true, _)));
+    let trusted = trusted_capture_text(exited_early, pcap_present, read_back);
+    match (
+        probe_not_attempted(ping_spawned, exited_early, pcap_present, read_back_ok),
+        trusted,
+    ) {
+        (None, Some(pcap_text)) => Ipv6ProbeOutcome {
+            pcap_text,
+            reached,
+            attempted: true,
+            not_attempted_reason: None,
+        },
         // `attempted = false` makes the validator fail the run as inconclusive.
-        None => (String::new(), reached, false),
+        (Some(reason), _) => Ipv6ProbeOutcome::not_attempted(
+            reason,
+            if reason == ProbeNotAttempted::TcpdumpExitedEarly {
+                tcpdump_stderr.as_str()
+            } else {
+                ""
+            },
+            reached,
+        ),
+        // Unreachable by construction (both decisions read the same three
+        // facts); kept fail-closed rather than trusted.
+        (None, None) => {
+            Ipv6ProbeOutcome::not_attempted(ProbeNotAttempted::PcapReadBackFailed, "", reached)
+        }
     }
 }
 
@@ -612,13 +953,122 @@ pub(crate) fn trusted_capture_text(
 }
 
 #[cfg(not(target_os = "linux"))]
-fn run_ipv6_egress_probe_with_capture(_egress_iface: &str, _target: &str) -> (String, bool, bool) {
-    (String::new(), false, false)
+fn run_ipv6_egress_probe_with_capture(_egress_iface: &str, _target: &str) -> Ipv6ProbeOutcome {
+    Ipv6ProbeOutcome::not_attempted(ProbeNotAttempted::TcpdumpSpawnFailed, "not linux", false)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // RN-20 source audit: the production half must never spawn a bare
+    // `tcpdump`/`ping` program name (a PATH lookup an unprivileged user can
+    // shadow); every spawn resolves through the shared validation gauntlet
+    // first, with absolute hardcoded candidates.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn ipv6_egress_probe_spawns_only_resolved_absolute_binaries() {
+        let source = include_str!("linux_ipv6_leak.rs");
+        let production = source
+            .split("#[cfg(test)]\nmod tests {")
+            .next()
+            .unwrap_or_default();
+        let bare_tcpdump = ["Command::new(", "\"tcpdump\")"].concat();
+        let bare_ping = ["Command::new(", "\"ping\")"].concat();
+        assert!(
+            !production.contains(&bare_tcpdump),
+            "the egress probe must never spawn a PATH-resolved tcpdump (RN-20)"
+        );
+        assert!(
+            !production.contains(&bare_ping),
+            "the egress probe must never spawn a PATH-resolved ping (RN-20)"
+        );
+        assert!(
+            production.matches("resolve_tcpdump_binary()").count() == 3,
+            "tcpdump must be resolved exactly at its definition, the capture \
+             spawn and the pcap read-back (no cross-wired resolver)"
+        );
+        assert!(
+            production.matches("resolve_ping_binary()").count() == 2,
+            "ping must be resolved exactly at its definition and the ping \
+             spawn (no cross-wired resolver)"
+        );
+        assert!(
+            production.contains("resolve_ping_binary()"),
+            "the ping probe must resolve through the validated candidate list"
+        );
+        // RN-20 follow-up (qwen4 review LOW-MEDIUM-4): positively pin the
+        // spawn variables. A mutant that resolves correctly but then spawns a
+        // bare name held in a VARIABLE (no bare-literal match, so the audits
+        // above stay green) must fail these counts: tcpdump spawns exactly
+        // twice (capture + pcap read-back), ping exactly once.
+        assert_eq!(
+            production.matches("Command::new(&tcpdump)").count(),
+            2,
+            "capture and read-back must both spawn the validated tcpdump \
+             variable (no cross-wired or bare-name spawn)"
+        );
+        assert_eq!(
+            production.matches("Command::new(&ping)").count(),
+            1,
+            "the egress probe must spawn the validated ping variable exactly once"
+        );
+        for candidate in [
+            "/usr/bin/tcpdump",
+            "/usr/sbin/tcpdump",
+            "/usr/bin/ping",
+            "/bin/ping",
+        ] {
+            assert!(
+                production.contains(&format!("\"{candidate}\"")),
+                "resolver candidate table must keep the pinned absolute path {candidate}"
+            );
+        }
+    }
+
+    // RN-20 behaviour: the tcpdump/ping resolvers are label-correct, list
+    // every candidate when they fail closed, and resolve to the validated
+    // absolute canonical path where the tools exist.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn egress_probe_resolvers_are_label_correct_and_absolute_or_fail_closed() {
+        match super::resolve_ping_binary() {
+            Ok(path) => {
+                assert!(path.is_absolute(), "resolved ping must be absolute");
+                assert!(
+                    path.file_name().is_some_and(|name| name == "ping"),
+                    "resolved file name must stay ping, got: {}",
+                    path.display()
+                );
+            }
+            Err(err) => {
+                assert!(
+                    err.contains("ping binary not found among candidates"),
+                    "failure must name the label, got: {err}"
+                );
+                assert!(
+                    err.contains("/usr/bin/ping") && err.contains("/bin/ping"),
+                    "failure must list every candidate, got: {err}"
+                );
+            }
+        }
+        match super::resolve_tcpdump_binary() {
+            Ok(path) => {
+                assert!(path.is_absolute(), "resolved tcpdump must be absolute");
+                assert!(
+                    path.file_name().is_some_and(|name| name == "tcpdump"),
+                    "resolved file name must stay tcpdump, got: {}",
+                    path.display()
+                );
+            }
+            Err(err) => {
+                assert!(
+                    err.contains("tcpdump binary not found among candidates"),
+                    "failure must name the label, got: {err}"
+                );
+            }
+        }
+    }
 
     const INET_KILLSWITCH_WITH_TERMINAL_DROP: &str = r#"table inet rustynet_g1 {
     chain killswitch {
@@ -1276,5 +1726,334 @@ mod tests {
         assert_eq!(opts.killswitch_table, DEFAULT_LINUX_KILLSWITCH_TABLE);
         assert_eq!(opts.probe_target, DEFAULT_IPV6_PROBE_TARGET);
         assert_eq!(opts.egress_iface, "");
+    }
+
+    /// katana-xnet-1551, katana-aux-1: the only evidence of a never-run probe
+    /// was a validator message GUESSING "tcpdump/`ping -6` missing", while the
+    /// guest's bootstrap had just confirmed both commands present
+    /// (rn_bootstrap.sh prerequisite check). Each failed step must now name
+    /// itself, in execution order.
+    #[test]
+    fn a_never_run_probe_names_the_step_that_did_not_run() {
+        assert_eq!(probe_not_attempted(true, false, true, true), None);
+        assert_eq!(
+            probe_not_attempted(false, false, true, true),
+            Some(ProbeNotAttempted::PingSpawnFailed)
+        );
+        assert_eq!(
+            probe_not_attempted(true, true, true, true),
+            Some(ProbeNotAttempted::TcpdumpExitedEarly)
+        );
+        assert_eq!(
+            probe_not_attempted(true, false, false, true),
+            Some(ProbeNotAttempted::PcapMissing)
+        );
+        assert_eq!(
+            probe_not_attempted(true, false, true, false),
+            Some(ProbeNotAttempted::PcapReadBackFailed)
+        );
+    }
+
+    /// The reason agrees with the IPV-05 trust decision for every input: a
+    /// trusted capture never carries a reason, an untrusted one always does.
+    #[test]
+    fn the_reason_agrees_with_the_capture_trust_decision() {
+        for exited_early in [false, true] {
+            for pcap_present in [false, true] {
+                for read_back_ok in [false, true] {
+                    let trusted = trusted_capture_text(
+                        exited_early,
+                        pcap_present,
+                        Some((read_back_ok, String::new())),
+                    )
+                    .is_some();
+                    let reason =
+                        probe_not_attempted(true, exited_early, pcap_present, read_back_ok);
+                    assert_eq!(
+                        trusted,
+                        reason.is_none(),
+                        "exited_early={exited_early} pcap_present={pcap_present} read_back_ok={read_back_ok}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_rendered_reason_is_one_clipped_printable_line() {
+        assert_eq!(
+            render_probe_not_attempted_reason(ProbeNotAttempted::PcapMissing, ""),
+            "pcap_missing"
+        );
+        let rendered = render_probe_not_attempted_reason(
+            ProbeNotAttempted::TcpdumpExitedEarly,
+            "tcpdump: ens3: You don't have permission\n\"injected\": true\u{7}\n",
+        );
+        assert_eq!(
+            rendered,
+            "tcpdump_exited_early: tcpdump: ens3: You don't have permission \"injected\": true"
+        );
+        let long = "x".repeat(1000);
+        let rendered =
+            render_probe_not_attempted_reason(ProbeNotAttempted::TcpdumpExitedEarly, &long);
+        assert_eq!(
+            rendered.len(),
+            "tcpdump_exited_early: ".len() + REASON_STDERR_MAX_CHARS
+        );
+    }
+
+    #[test]
+    fn the_reason_reaches_the_json_only_when_the_probe_did_not_run() {
+        let mut snap = build_linux_ipv6_leak_snapshot(
+            1,
+            "ens3",
+            DEFAULT_IPV6_PROBE_TARGET,
+            "rustynet_g1",
+            "0",
+            "",
+            "",
+            false,
+            true,
+        );
+        let json = serde_json::to_string(&snap).expect("serialize");
+        assert!(!json.contains("probe_not_attempted_reason"), "{json}");
+        snap.probe_attempted = false;
+        snap.probe_not_attempted_reason = Some("tcpdump_exited_early".to_owned());
+        let json = serde_json::to_string(&snap).expect("serialize");
+        assert!(
+            json.contains("\"probe_not_attempted_reason\":\"tcpdump_exited_early\""),
+            "{json}"
+        );
+    }
+
+    /// Drives [`wait_for_capture_ready`] with scripted seams: tcpdump dies at
+    /// look `dies_at` (if any) and the savefile reports `len_at(look)`.
+    /// Returns the verdict and the number of pauses taken.
+    fn scripted_capture_wait(
+        dies_at: Option<u32>,
+        len_at: impl Fn(u32) -> Option<u64>,
+    ) -> (CaptureReadiness, u32) {
+        let looks = std::cell::Cell::new(0u32);
+        let verdict = wait_for_capture_ready(
+            || dies_at.is_none_or(|at| looks.get() < at),
+            || len_at(looks.get()),
+            || looks.set(looks.get() + 1),
+        );
+        (verdict, looks.get())
+    }
+
+    /// katana-xnet-1585: a tcpdump that needs more than the old 3 s window to
+    /// open its savefile is waited for, and the probe starts only then.
+    #[test]
+    fn a_slow_capture_is_waited_for_instead_of_reported_missing() {
+        // 70 looks x 50 ms = 3.5 s, past the whole old probe window.
+        let (verdict, looks) = scripted_capture_wait(None, |look| (look >= 70).then_some(24));
+        assert_eq!(verdict, CaptureReadiness::Ready);
+        assert_eq!(looks, 70, "the probe starts at the first armed look");
+    }
+
+    /// A capture armed at once still gets the settle time it always had.
+    #[test]
+    fn an_instant_capture_still_waits_the_old_settle_time() {
+        assert_eq!(
+            u64::from(CAPTURE_READY_MIN_POLLS) * CAPTURE_READY_POLL_MILLIS,
+            800
+        );
+        let (verdict, looks) = scripted_capture_wait(None, |_| Some(24));
+        assert_eq!(verdict, CaptureReadiness::Ready);
+        assert_eq!(looks, CAPTURE_READY_MIN_POLLS);
+    }
+
+    /// Fail closed and bounded: a capture that never arms is given up after
+    /// exactly the maximum number of looks, whatever a clock says.
+    #[test]
+    fn a_capture_that_never_arms_times_out_after_a_bounded_number_of_looks() {
+        let (verdict, looks) = scripted_capture_wait(None, |_| None);
+        assert_eq!(verdict, CaptureReadiness::TimedOut);
+        assert_eq!(looks, CAPTURE_READY_MAX_POLLS);
+        // Armed one look too late is still a timeout.
+        let (verdict, _) =
+            scripted_capture_wait(None, |look| (look > CAPTURE_READY_MAX_POLLS).then_some(24));
+        assert_eq!(verdict, CaptureReadiness::TimedOut);
+    }
+
+    /// An empty or short file, or a path that is not a regular file (the
+    /// length seam answers `None` for a symlink or a directory), is not an
+    /// armed savefile: only the full pcap header counts.
+    #[test]
+    fn a_savefile_without_the_pcap_header_is_not_ready() {
+        for len in [Some(0), Some(PCAP_GLOBAL_HEADER_BYTES - 1), None] {
+            let (verdict, looks) = scripted_capture_wait(None, |_| len);
+            assert_eq!(verdict, CaptureReadiness::TimedOut, "len={len:?}");
+            assert_eq!(looks, CAPTURE_READY_MAX_POLLS);
+        }
+        let (verdict, _) = scripted_capture_wait(None, |_| Some(PCAP_GLOBAL_HEADER_BYTES));
+        assert_eq!(verdict, CaptureReadiness::Ready);
+    }
+
+    /// A dead tcpdump is never ready, whatever lies at the pcap path: a file
+    /// somebody else put there, or the file tcpdump wrote just before dying.
+    #[test]
+    fn a_dead_capture_is_never_ready_even_with_a_savefile_present() {
+        // Dies before any file exists: reported at that look, no more waiting.
+        let (verdict, looks) = scripted_capture_wait(Some(3), |_| None);
+        assert_eq!(verdict, CaptureReadiness::ChildExited);
+        assert_eq!(looks, 3);
+        // A full-size file is there all along (planted, or stale).
+        let (verdict, looks) = scripted_capture_wait(Some(1), |_| Some(4096));
+        assert_eq!(verdict, CaptureReadiness::ChildExited);
+        assert_eq!(looks, 1);
+        // Dies at the very look the savefile appears, during the settle time
+        // and at its last look.
+        for at in [5, CAPTURE_READY_MIN_POLLS, 40] {
+            let (verdict, looks) =
+                scripted_capture_wait(Some(at), |look| (look >= at).then_some(24));
+            assert_eq!(verdict, CaptureReadiness::ChildExited, "at={at}");
+            assert_eq!(looks, at);
+        }
+        // Armed during the settle time, dead before it ends.
+        let (verdict, _) = scripted_capture_wait(Some(10), |look| (look >= 2).then_some(24));
+        assert_eq!(verdict, CaptureReadiness::ChildExited);
+    }
+
+    /// Only "removed" and "nothing there" free the pcap path. Anything else
+    /// leaves a file this run did not write.
+    #[test]
+    fn a_stale_pcap_that_cannot_be_removed_fails_closed() {
+        use std::io::{Error, ErrorKind};
+        assert!(stale_pcap_cleared(&Ok(())));
+        assert!(stale_pcap_cleared(&Err(Error::from(ErrorKind::NotFound))));
+        for kind in [
+            ErrorKind::PermissionDenied,
+            ErrorKind::IsADirectory,
+            ErrorKind::Other,
+        ] {
+            assert!(!stale_pcap_cleared(&Err(Error::from(kind))), "{kind:?}");
+        }
+        assert_eq!(
+            render_probe_not_attempted_reason(ProbeNotAttempted::StalePcapNotRemoved, ""),
+            "stale_pcap_not_removed"
+        );
+    }
+
+    /// The two not-ready waits report two distinct reasons: a capture that
+    /// died before it armed is an early exit, an unarmed live capture is a
+    /// missing pcap. Both render to the codes the orchestrator quotes.
+    #[test]
+    fn a_not_ready_capture_maps_to_the_matching_reason() {
+        assert_eq!(
+            readiness_failure_reason(CaptureReadiness::ChildExited),
+            ProbeNotAttempted::TcpdumpExitedEarly
+        );
+        assert_eq!(
+            readiness_failure_reason(CaptureReadiness::TimedOut),
+            ProbeNotAttempted::PcapMissing
+        );
+        assert_eq!(
+            render_probe_not_attempted_reason(
+                readiness_failure_reason(CaptureReadiness::ChildExited),
+                ""
+            ),
+            "tcpdump_exited_early"
+        );
+        assert_eq!(
+            render_probe_not_attempted_reason(
+                readiness_failure_reason(CaptureReadiness::TimedOut),
+                ""
+            ),
+            "pcap_missing"
+        );
+    }
+
+    /// Short unique scratch path for the real-filesystem `savefile_len` tests
+    /// (the readiness seam that only Linux compiles).
+    #[cfg(target_os = "linux")]
+    fn scratch_path(name: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!(
+            "rustynet-ipv6-leak-test-{}-{}",
+            std::process::id(),
+            name
+        ))
+    }
+
+    /// The readiness sign is the length of a REGULAR file at the pcap path;
+    /// these drive the real `savefile_len` against real filesystem entries,
+    /// which the scripted seams cannot reach.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_regular_file_reports_its_length_as_the_readiness_sign() {
+        let path = scratch_path("reg");
+        let _ = fs::remove_file(&path);
+        fs::write(&path, [0u8; 24]).expect("write scratch savefile");
+        assert_eq!(savefile_len(&path), Some(24));
+        fs::write(&path, [0u8; 0]).expect("truncate scratch savefile");
+        assert_eq!(savefile_len(&path), Some(0));
+        let _ = fs::remove_file(&path);
+    }
+
+    /// A symlink to a regular file is never an armed savefile: the probe must
+    /// look at the link itself, not at what it points at.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_symlink_is_never_an_armed_savefile() {
+        let target = scratch_path("sym-target");
+        let link = scratch_path("sym");
+        let _ = fs::remove_file(&target);
+        let _ = fs::remove_file(&link);
+        fs::write(&target, [0u8; 4096]).expect("write symlink target");
+        std::os::unix::fs::symlink(&target, &link).expect("make symlink");
+        assert_eq!(savefile_len(&link), None, "a symlink is never the sign");
+        let _ = fs::remove_file(&link);
+        let _ = fs::remove_file(&target);
+    }
+
+    /// A directory at the pcap path is never an armed savefile.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_directory_is_never_an_armed_savefile() {
+        let path = scratch_path("dir");
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir(&path).expect("make scratch dir");
+        assert_eq!(savefile_len(&path), None);
+        let _ = fs::remove_dir_all(&path);
+    }
+
+    /// A missing path is never an armed savefile.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_missing_path_is_never_an_armed_savefile() {
+        assert_eq!(savefile_len(&scratch_path("absent")), None);
+    }
+
+    /// The numbers behind the readiness wait are pinned as literals, not only
+    /// through the constants the other tests share with the code: the pcap
+    /// global header is 24 bytes, and an unarmed capture is given up after
+    /// 200 looks of 50 ms (10 s).
+    #[test]
+    fn the_readiness_bounds_are_pinned_to_their_documented_values() {
+        assert_eq!(PCAP_GLOBAL_HEADER_BYTES, 24);
+        assert_eq!(CAPTURE_READY_POLL_MILLIS, 50);
+        assert_eq!(CAPTURE_READY_MIN_POLLS, 16);
+        assert_eq!(CAPTURE_READY_MAX_POLLS, 200);
+        assert_eq!(
+            u64::from(CAPTURE_READY_MAX_POLLS) * CAPTURE_READY_POLL_MILLIS,
+            10_000
+        );
+        // 23 bytes is one short of a pcap header; 24 is exactly one.
+        let (verdict, _) = scripted_capture_wait(None, |_| Some(23));
+        assert_eq!(verdict, CaptureReadiness::TimedOut);
+        let (verdict, _) = scripted_capture_wait(None, |_| Some(24));
+        assert_eq!(verdict, CaptureReadiness::Ready);
+    }
+
+    /// `Ready` never reaches the not-ready mapping in the probe; if it ever
+    /// did, the fallthrough must stay the inconclusive `pcap_missing`, never
+    /// the early-exit reason.
+    #[test]
+    fn a_ready_verdict_never_maps_to_an_early_exit_reason() {
+        assert_eq!(
+            readiness_failure_reason(CaptureReadiness::Ready),
+            ProbeNotAttempted::PcapMissing
+        );
     }
 }

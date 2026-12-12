@@ -290,6 +290,9 @@ mod trust_summary_tests {
             fn run_validator_bin(&self, _: &str, _: &[&str]) -> Result<bool, String> {
                 unreachable!()
             }
+            fn build_validator_bin(&self, _: &str) -> Result<(), String> {
+                unreachable!()
+            }
             fn report_exists(&self, _: &Path) -> bool {
                 unreachable!()
             }

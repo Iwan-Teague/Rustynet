@@ -420,9 +420,11 @@ const REMOTE_MEMBERSHIP_LOG: &str = "/var/lib/rustynet/membership.log";
 
 /// Capture, in the SAME ssh session set as the `ss` listing, everything the
 /// expected-listener-set check judges against: the daemon's own status
-/// (backend + gossip state + node id), the `rustynet0` IPv4, the signed
-/// anchor list, and (optionally) the CS3 gossip scope table. A capture that
-/// cannot run yields empty text, which the evaluator fails closed on.
+/// (backend KIND + gossip state + node id), the `rustynet0` IPv4, the signed
+/// anchor list, (optionally) the CS3 gossip scope table, and the D3 pin
+/// evidence: the custody (`stat`) and content (`cat`) of the root-owned
+/// `/etc/default/rustynetd`. A capture that cannot run yields empty text,
+/// which the evaluator fails closed on.
 fn capture_expected_set_evidence(
     ctx: &LiveLabContext,
     label: &str,
@@ -462,6 +464,24 @@ fn capture_expected_set_evidence(
     } else {
         None
     };
+    let env_file_stat_output = ctx.capture_root_allow_failure(
+        target,
+        &[
+            "stat",
+            "-c",
+            ops_control_surface_expected_set::ENV_FILE_STAT_FORMAT,
+            "--",
+            ops_control_surface_expected_set::DAEMON_ENV_FILE_PATH,
+        ],
+    )?;
+    let env_file_output = ctx.capture_root_allow_failure(
+        target,
+        &[
+            "cat",
+            "--",
+            ops_control_surface_expected_set::DAEMON_ENV_FILE_PATH,
+        ],
+    )?;
     Ok(ExpectedSetCapture {
         target: target.to_owned(),
         evidence: ops_control_surface_expected_set::HostEvidence {
@@ -472,6 +492,8 @@ fn capture_expected_set_evidence(
             anchor_list_output,
             gossip_scope_table_output,
             underlay_probe: None,
+            env_file_stat_output,
+            env_file_output,
         },
     })
 }

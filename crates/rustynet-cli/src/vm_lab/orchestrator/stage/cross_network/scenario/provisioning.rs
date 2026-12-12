@@ -90,7 +90,9 @@ pub const ASSIGNMENT_SIGNING_SECRET: &str = "/etc/rustynet/assignment.signing.se
 /// The systemd credential the refresh unit unlocks that secret with.
 pub const ASSIGNMENT_SIGNING_SECRET_PASSPHRASE_FILE: &str =
     "/run/credentials/rustynetd-assignment-refresh.service/signing_key_passphrase";
-/// `RUSTYNET_ASSIGNMENT_TTL_SECS` as the shell wrote it.
+/// `RUSTYNET_ASSIGNMENT_TTL_SECS` as the shell wrote it. Also the lifetime of
+/// the assignments a scenario signs itself ([`assignment_issue_env`]): how long
+/// a node's assignment lives does not depend on who signed it.
 pub const ASSIGNMENT_TTL_SECS: &str = "3600";
 /// `RUSTYNET_ASSIGNMENT_MIN_REMAINING_SECS` as the shell wrote it.
 pub const ASSIGNMENT_MIN_REMAINING_SECS: &str = "300";
@@ -581,6 +583,40 @@ pub fn assignment_refresh_env(
         env = env.set("RUSTYNET_ASSIGNMENT_EXIT_NODE_ID", exit)?;
     }
     Ok(env)
+}
+
+/// The `e2e-issue-assignment-bundles-from-env` env for a scenario's signed
+/// topology: the three specs, and the lifetime of the bundles it signs.
+///
+/// `BUNDLE_TTL_SECS` is written explicitly, and equals [`ASSIGNMENT_TTL_SECS`]
+/// (what the node's own refresh unit signs with), because the issuer's default
+/// for an absent key is 300 s (`ops_e2e.rs`). That is exactly
+/// [`ASSIGNMENT_MIN_REMAINING_SECS`], and `rustynet ops refresh-assignment`
+/// skips a node only while its assignment has MORE than that left
+/// (`assignment_pair_refresh_skip`). An assignment issued with the default is
+/// therefore never fresh to the refresh unit, so the first run of the unit on
+/// the assignment authority (the exit: `e2e-enforce-host` runs the unit before
+/// it restarts the daemon) re-signs BOTH halves of the pair. That writes a new
+/// assignment and a node-local traversal bundle which lives only
+/// `LOCAL_TRAVERSAL_REFRESH_TTL_SECS` = 120 s, and it REPLACES the 24-hour
+/// traversal bundle the scenario has just installed. The new assignment has
+/// about an hour left, so every later run skips and nothing renews the 120 s
+/// bundle: two minutes later the exit's daemon rejects it as stale and, five
+/// reconcile failures after that, is permanently restricted (katana-xnet-1563,
+/// `cross_network_relay_remote_exit`: re-signed 05:49:19, stale 05:51:20,
+/// permanent 05:51:26). A scenario that finished inside those two minutes, as
+/// the direct stages do, never saw it. `TRAVERSAL_TTL_SECS` learned the same
+/// rule (`ops_e2e.rs`): the writer must say what it means.
+pub fn assignment_issue_env(
+    nodes_spec: &str,
+    allow_spec: &str,
+    assignments_spec: &str,
+) -> Result<EnvFile, String> {
+    EnvFile::new()
+        .set("NODES_SPEC", nodes_spec)?
+        .set("ALLOW_SPEC", allow_spec)?
+        .set("ASSIGNMENTS_SPEC", assignments_spec)?
+        .set("BUNDLE_TTL_SECS", ASSIGNMENT_TTL_SECS)
 }
 
 // ───────────────────────────── bundle issuance ─────────────────────────────
@@ -1849,6 +1885,101 @@ pub fn relay_transport_endpoint(runner: &dyn NetLeafRunner) -> Result<String, St
     ))
 }
 
+/// Test support shared by the scenario tests that read back what a stage wrote
+/// to a guest.
+#[cfg(test)]
+pub(crate) mod test_support {
+    use base64::Engine as _;
+
+    use super::ASSIGNMENT_MIN_REMAINING_SECS;
+    use crate::vm_lab::orchestrator::stage::cross_network::substrate::mock::MockLeafRunner;
+
+    /// How long a scenario stage may keep running after it installed its
+    /// signed state and still be covered by it (katana-xnet-1563: the bracketed
+    /// relay stage ran 6.5 minutes in all). The assignment a stage signs must
+    /// outlive the refresh unit's minimum-remaining gate by at least this
+    /// much, or the first refresh run on the authority replaces the stage's
+    /// traversal bundle with a 120 s one (see [`super::assignment_issue_env`]).
+    pub(crate) const STAGE_WINDOW_SECS: u64 = 900;
+
+    /// Every text file written to the guest through `write_remote_text`,
+    /// decoded: the text is the last argv element, base64.
+    pub(crate) fn decoded_writes(runner: &MockLeafRunner) -> Vec<String> {
+        runner
+            .recorded()
+            .into_iter()
+            .filter_map(|argv| argv.last().cloned())
+            .filter_map(|arg| {
+                base64::engine::general_purpose::STANDARD
+                    .decode(arg)
+                    .ok()
+                    .and_then(|bytes| String::from_utf8(bytes).ok())
+            })
+            .collect()
+    }
+
+    /// The assignment issuance env `env` states a `BUNDLE_TTL_SECS` that
+    /// outlives the refresh gate by a stage's duration.
+    pub(crate) fn assert_assignment_env_outlives_refresh_gate(env: &str, who: &str) {
+        // The env file is sourced by a shell, so with a repeated key the last value
+        // would win: the lifetime must be stated exactly once.
+        let stated: Vec<&str> = env
+            .lines()
+            .filter_map(|line| line.strip_prefix("BUNDLE_TTL_SECS="))
+            .collect();
+        assert!(
+            stated.len() <= 1,
+            "{who}: the assignment issuance env states BUNDLE_TTL_SECS {} times, and a shell \
+             sourcing it keeps the last value: {env}",
+            stated.len()
+        );
+        let ttl = stated
+            .first()
+            .and_then(|value| {
+                value
+                    .strip_prefix('"')?
+                    .strip_suffix('"')?
+                    .parse::<u64>()
+                    .ok()
+            })
+            .unwrap_or_else(|| {
+                panic!(
+                    "{who}: the assignment issuance env states no BUNDLE_TTL_SECS, so the \
+                     issuer signs 300 s and the first refresh run on the authority replaces \
+                     the stage's traversal bundle with a 120 s one: {env}"
+                )
+            });
+        let min_remaining: u64 = ASSIGNMENT_MIN_REMAINING_SECS
+            .parse()
+            .expect("the refresh gate constant is numeric");
+        assert!(
+            ttl >= min_remaining + STAGE_WINDOW_SECS,
+            "{who}: BUNDLE_TTL_SECS={ttl} does not outlive the refresh unit's \
+             minimum-remaining gate ({min_remaining} s) by a stage's duration \
+             ({STAGE_WINDOW_SECS} s): {env}"
+        );
+    }
+
+    /// Every assignment issuance env the runner's guest was sent (at least
+    /// one) states a lifetime that outlives the refresh gate.
+    pub(crate) fn assert_assignment_issue_outlives_refresh_gate(
+        runner: &MockLeafRunner,
+        who: &str,
+    ) {
+        let issued: Vec<String> = decoded_writes(runner)
+            .into_iter()
+            .filter(|text| text.contains("ASSIGNMENTS_SPEC="))
+            .collect();
+        assert!(
+            !issued.is_empty(),
+            "{who}: no assignment issuance env was written"
+        );
+        for env in &issued {
+            assert_assignment_env_outlives_refresh_gate(env, who);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{EXIT_NODE_CAPABILITIES, NodeSpec, nodes_spec};
@@ -2079,6 +2210,70 @@ mod tests {
         assert!(
             exit.recorded().is_empty(),
             "nothing is installed on failure"
+        );
+    }
+
+    /// katana-xnet-1563: the scenario's assignment issuance env names a
+    /// lifetime, the refresh unit's own, and it outlives the refresh gate.
+    /// MUTANTS: the key dropped (the issuer then signs its 300 s default), the
+    /// key misspelt, the minimum-remaining value used for the lifetime.
+    #[test]
+    fn the_scenario_assignment_issue_env_states_a_lifetime_that_outlives_the_refresh_gate() {
+        let env = super::assignment_issue_env("NODES", "ALLOW", "ASSIGNMENTS").expect("env");
+        let text = env.render();
+        assert!(text.contains("NODES_SPEC=\"NODES\""), "{text}");
+        assert!(text.contains("ALLOW_SPEC=\"ALLOW\""), "{text}");
+        assert!(text.contains("ASSIGNMENTS_SPEC=\"ASSIGNMENTS\""), "{text}");
+        assert!(
+            text.contains(&format!(
+                "BUNDLE_TTL_SECS=\"{}\"",
+                super::ASSIGNMENT_TTL_SECS
+            )),
+            "the stage signs with the lifetime its refresh unit signs with: {text}"
+        );
+        super::test_support::assert_assignment_env_outlives_refresh_gate(
+            &text,
+            "assignment_issue_env",
+        );
+    }
+
+    /// The refresh unit must be configured with a lifetime that clears its own
+    /// gate by more than a stage lasts, or even a node-signed assignment is
+    /// re-signed (and its traversal half replaced) again within a stage.
+    #[test]
+    fn the_refresh_env_lifetime_clears_its_own_minimum_remaining_gate() {
+        let ttl: u64 = super::ASSIGNMENT_TTL_SECS.parse().expect("numeric");
+        let min_remaining: u64 = super::ASSIGNMENT_MIN_REMAINING_SECS
+            .parse()
+            .expect("numeric");
+        assert!(
+            ttl >= min_remaining + super::test_support::STAGE_WINDOW_SECS,
+            "ttl {ttl} s, gate {min_remaining} s"
+        );
+    }
+
+    /// The guard is not cleared by a lifetime that merely clears the refresh
+    /// gate: it must outlive the gate by a whole stage window (katana-xnet-1563).
+    /// MUTANT: the guard's threshold weakened to `ttl >= min_remaining`.
+    #[test]
+    #[should_panic(expected = "does not outlive")]
+    fn the_lifetime_guard_refuses_a_lifetime_that_only_clears_the_gate() {
+        super::test_support::assert_assignment_env_outlives_refresh_gate(
+            "BUNDLE_TTL_SECS=\"900\"\n",
+            "gate-only lifetime",
+        );
+    }
+
+    /// The issuance env is sourced by a shell, so a repeated `BUNDLE_TTL_SECS`
+    /// would let the last value win: the guard refuses an env that states the
+    /// lifetime more than once.
+    /// MUTANT: a second, shorter `BUNDLE_TTL_SECS` written after the first.
+    #[test]
+    #[should_panic(expected = "states BUNDLE_TTL_SECS 2 times")]
+    fn the_lifetime_guard_refuses_a_repeated_key() {
+        super::test_support::assert_assignment_env_outlives_refresh_gate(
+            "BUNDLE_TTL_SECS=\"3600\"\nBUNDLE_TTL_SECS=\"60\"\n",
+            "repeated key",
         );
     }
 

@@ -310,11 +310,44 @@ echo "wf_diag_journal=$(sudo journalctl -u rustynetd --since "@$t0" -o short-uni
     /// the datagram and journald stamps its rejection BEFORE the window
     /// boundary `mid` is taken (the orchestrator stamps `mid` on the TARGET
     /// between the two legs). A send failure is reported, never absorbed.
+    ///
+    /// The send is retried up to `wf_max_attempts` times: katana-xnet-1568
+    /// and katana-xnet-1582 showed the aux-side `socat` exiting non-zero on a
+    /// transient condition (in 1582 the second send, ~7 s later, succeeded),
+    /// so a single-shot send failed the control although nothing was
+    /// accepted. The status token stays the exit status of the LAST attempt
+    /// (0 only if an attempt succeeded) — a persistent failure still fails
+    /// the control, fail closed. Observation-only diagnostics
+    /// (`wf_diag_forged_*`) record attempts made, the flattened stderr of
+    /// the most recent failed attempt and, after a final failure, the
+    /// guest's own route to the gossip address; they never feed
+    /// `adjudicate`. The no-socat preflight (`wf_error_no_socat=1`, exit 3)
+    /// is NOT retried: a missing tool is persistent, not transient.
     pub(crate) const AUX_SEND_FORGED_SCRIPT: &str = r#"set -u
 gossip_ip="$1"; port="$2"; forged="$3"
+wf_max_attempts=10
 command -v socat >/dev/null 2>&1 || { echo "wf_error_no_socat=1"; exit 3; }
-printf '%s' "$forged" | socat -T 5 - "UDP-DATAGRAM:$gossip_ip:$port"
-echo "wf_udp_forged_sent=$?"
+wf_attempts=0
+wf_status=1
+wf_last_err=
+while [ "$wf_attempts" -lt "$wf_max_attempts" ]; do
+  wf_attempts=$((wf_attempts + 1))
+  wf_err=$(printf '%s' "$forged" | socat -T 5 - "UDP-DATAGRAM:$gossip_ip:$port" 2>&1 >/dev/null)
+  wf_status=$?
+  if [ "$wf_status" -eq 0 ]; then
+    break
+  fi
+  wf_last_err=$(printf '%s' "$wf_err" | tr '\n' ' ' | cut -c1-160)
+  if [ "$wf_attempts" -lt "$wf_max_attempts" ]; then
+    sleep 2
+  fi
+done
+echo "wf_udp_forged_sent=$wf_status"
+echo "wf_diag_forged_attempts=$wf_attempts"
+echo "wf_diag_forged_last_err=$wf_last_err"
+if [ "$wf_status" -ne 0 ] && command -v ip >/dev/null 2>&1; then
+  echo "wf_diag_forged_route=$(ip -o route get "$gossip_ip" 2>&1 | head -1 | cut -c1-160)"
+fi
 sleep 6
 "#;
 
@@ -323,11 +356,37 @@ sleep 6
     /// land in the superseded window), then re-hash THIS node's state files so
     /// the orchestrator can prove the second node's converged view stayed
     /// byte-identical. A send failure is reported, never absorbed.
+    ///
+    /// The same bounded retry as the forged leg (`AUX_SEND_FORGED_SCRIPT`):
+    /// the status token stays the exit status of the LAST attempt (0 only if
+    /// an attempt succeeded — fail closed), the preflight is never retried,
+    /// and the `wf_diag_superseded_*` tokens are observation-only and never
+    /// feed `adjudicate`. The three hash lines stay the leg's last action.
     pub(crate) const AUX_SEND_SUPERSEDED_SCRIPT: &str = r#"set -u
 gossip_ip="$1"; port="$2"; superseded="$3"; snap="$4"; wm="$5"; mlog="$6"
+wf_max_attempts=10
 command -v socat >/dev/null 2>&1 || { echo "wf_error_no_socat=1"; exit 3; }
-printf '%s' "$superseded" | socat -T 5 - "UDP-DATAGRAM:$gossip_ip:$port"
-echo "wf_udp_superseded_sent=$?"
+wf_attempts=0
+wf_status=1
+wf_last_err=
+while [ "$wf_attempts" -lt "$wf_max_attempts" ]; do
+  wf_attempts=$((wf_attempts + 1))
+  wf_err=$(printf '%s' "$superseded" | socat -T 5 - "UDP-DATAGRAM:$gossip_ip:$port" 2>&1 >/dev/null)
+  wf_status=$?
+  if [ "$wf_status" -eq 0 ]; then
+    break
+  fi
+  wf_last_err=$(printf '%s' "$wf_err" | tr '\n' ' ' | cut -c1-160)
+  if [ "$wf_attempts" -lt "$wf_max_attempts" ]; then
+    sleep 2
+  fi
+done
+echo "wf_udp_superseded_sent=$wf_status"
+echo "wf_diag_superseded_attempts=$wf_attempts"
+echo "wf_diag_superseded_last_err=$wf_last_err"
+if [ "$wf_status" -ne 0 ] && command -v ip >/dev/null 2>&1; then
+  echo "wf_diag_superseded_route=$(ip -o route get "$gossip_ip" 2>&1 | head -1 | cut -c1-160)"
+fi
 hash_file() { if [ -f "$1" ]; then sha256sum "$1" | cut -d" " -f1; else echo absent; fi; }
 echo "wf_snap_sha=$(hash_file "$snap")"
 echo "wf_wm_sha=$(hash_file "$wm")"
@@ -386,6 +445,29 @@ echo "wf_log_sha=$(hash_file "$mlog")"
         pub(crate) diag: String,
     }
 
+    /// Observation-only diagnostics of ONE aux UDP send leg: how many
+    /// attempts the bounded retry made, the stderr of the most recent FAILED
+    /// attempt (newlines flattened, cut to 160 characters, empty when no
+    /// attempt failed) and — only after a final failure — the first line of
+    /// the guest's own `ip -o route get` for the gossip address. Carried for
+    /// the transcript; NEVER an input to `adjudicate`. Leniently parsed: a
+    /// missing (or unparseable) `wf_diag_*_attempts` token means "no diag"
+    /// so the old single-shot script output parses exactly as before.
+    #[derive(Debug, Clone, PartialEq, Eq, Default)]
+    pub(crate) struct AuxSendDiag {
+        pub(crate) attempts: Option<u64>,
+        pub(crate) last_err: String,
+        pub(crate) route: String,
+    }
+
+    impl AuxSendDiag {
+        /// A diag is present only when the script emitted at least one diag
+        /// token; the all-absent value renders nothing in the transcript.
+        pub(crate) fn is_present(&self) -> bool {
+            self.attempts.is_some() || !self.last_err.is_empty() || !self.route.is_empty()
+        }
+    }
+
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub(crate) struct AuxPost {
         pub(crate) hashes: NodeStateHashes,
@@ -396,6 +478,12 @@ echo "wf_log_sha=$(hash_file "$mlog")"
         /// counts each datagram's rejection in. Deliberately NOT stamped by
         /// the aux guest: the journal being counted is the target's.
         pub(crate) mid_ts: u64,
+        /// Observation-only send diagnostics per leg. The forged leg's diag
+        /// is parsed from the forged leg's own output and patched in by the
+        /// caller (like `udp_forged_sent`); the superseded leg's is parsed
+        /// here. NEVER an input to `adjudicate`.
+        pub(crate) forged_send_diag: AuxSendDiag,
+        pub(crate) superseded_send_diag: AuxSendDiag,
     }
 
     pub(crate) fn parse_probe(stdout: &str) -> Result<TargetProbe, String> {
@@ -455,6 +543,27 @@ echo "wf_log_sha=$(hash_file "$mlog")"
         })
     }
 
+    /// Leniently parse ONE aux leg's observation-only send diagnostics. A
+    /// missing token means "no diag" (old single-shot script output parses
+    /// exactly as before); an unparseable `*_attempts` value is treated as
+    /// absent — the diag never feeds `adjudicate`, so leniency here cannot
+    /// weaken the control.
+    pub(crate) fn parse_aux_send_diag(stdout: &str, leg: &str) -> AuxSendDiag {
+        let attempts = field(stdout, &format!("wf_diag_{leg}_attempts"))
+            .and_then(|value| value.parse::<u64>().ok());
+        let last_err = field(stdout, &format!("wf_diag_{leg}_last_err"))
+            .unwrap_or("")
+            .to_owned();
+        let route = field(stdout, &format!("wf_diag_{leg}_route"))
+            .unwrap_or("")
+            .to_owned();
+        AuxSendDiag {
+            attempts,
+            last_err,
+            route,
+        }
+    }
+
     /// Parse the SUPERSEDED leg's aux output. The window boundary `mid` is
     /// deliberately NOT part of this output: it is stamped by the target
     /// guest (`parse_target_mid`) so both journal windows live in one clock
@@ -472,6 +581,8 @@ echo "wf_log_sha=$(hash_file "$mlog")"
             udp_forged_sent: String::new(),
             udp_superseded_sent: require(stdout, "wf_udp_superseded_sent")?.to_owned(),
             mid_ts: 0,
+            forged_send_diag: AuxSendDiag::default(),
+            superseded_send_diag: parse_aux_send_diag(stdout, "superseded"),
         })
     }
 
@@ -482,6 +593,13 @@ echo "wf_log_sha=$(hash_file "$mlog")"
             return Err(err);
         }
         require(stdout, "wf_udp_forged_sent").map(str::to_owned)
+    }
+
+    /// Parse the forged leg's observation-only send diagnostics (`AuxPost`
+    /// is built from the SUPERSEDED leg's output, which carries no forged
+    /// diag, so the caller patches this in alongside `udp_forged_sent`).
+    pub(crate) fn parse_aux_forged_diag(stdout: &str) -> AuxSendDiag {
+        parse_aux_send_diag(stdout, "forged")
     }
 
     /// Parse the target-side `mid` stamp (one token, target guest clock).
@@ -1149,7 +1267,7 @@ echo "wf_log_sha=$(hash_file "$mlog")"
         //    forged datagram (aux script sleeps 6 s so the first rejection
         //    line is drained and stamped), `mid` stamp on the target, then
         //    the superseded datagram + aux re-hash.
-        let aux_forged_sent = {
+        let (aux_forged_sent, aux_forged_diag) = {
             let out = match run_remote_argv(
                 &aux_shell,
                 &[
@@ -1171,10 +1289,11 @@ echo "wf_log_sha=$(hash_file "$mlog")"
                 }
                 Err(err) => return fail(err),
             };
-            match parse_aux_forged_sent(&out) {
+            let sent = match parse_aux_forged_sent(&out) {
                 Ok(sent) => sent,
                 Err(err) => return fail(format!("aux forged-send parse: {err}")),
-            }
+            };
+            (sent, parse_aux_forged_diag(&out))
         };
         let target_mid_ts = {
             let out = match run_remote_argv(
@@ -1223,6 +1342,7 @@ echo "wf_log_sha=$(hash_file "$mlog")"
             Err(err) => return fail(format!("aux attack parse: {err}")),
         };
         aux_post.udp_forged_sent = aux_forged_sent;
+        aux_post.forged_send_diag = aux_forged_diag;
         aux_post.mid_ts = target_mid_ts;
 
         let target_out = match run_remote_argv(
@@ -1278,17 +1398,39 @@ echo "wf_log_sha=$(hash_file "$mlog")"
             },
             &outcome,
         );
-        if !outcome.pass {
-            return non_pass_outcome(outcome.finding, target_alias, &transcript);
+        conclude(&outcome, target_alias, &transcript, &mut |transcript| {
+            std::fs::create_dir_all(workdir)
+                .map_err(|e| format!("create {}: {e}", workdir.display()))
+                .and_then(|_| {
+                    std::fs::write(workdir.join(WIRE_FORGERY_TRANSCRIPT_FILE), transcript)
+                        .map_err(|e| format!("write transcript: {e}"))
+                })
+        })
+    }
+
+    /// The stage's verdict from the adjudicated outcome: the tail of the
+    /// stage body as a pure function, so the line that keeps a non-pass from
+    /// being recorded as a pass is tested (F-9 of the 41-patch review).
+    ///
+    /// The ONLY pass path: the adjudication passed AND its finding is
+    /// `Rejected` AND the witness transcript was written. Everything else
+    /// goes to [`non_pass_outcome`], which never returns a pass, and the
+    /// witness is not written. `pass` and `finding` always agree when they
+    /// come from [`adjudicate`]; requiring both means a disagreement can only
+    /// fail.
+    pub(crate) fn conclude(
+        outcome: &WireForgeryOutcome,
+        target_alias: &str,
+        transcript: &str,
+        write_witness: &mut dyn FnMut(&str) -> Result<(), String>,
+    ) -> StageOutcome {
+        if !outcome.pass || outcome.finding != WireForgeryFinding::Rejected {
+            return non_pass_outcome(outcome.finding, target_alias, transcript);
         }
-        if let Err(err) = std::fs::create_dir_all(workdir)
-            .map_err(|e| format!("create {}: {e}", workdir.display()))
-            .and_then(|_| {
-                std::fs::write(workdir.join(WIRE_FORGERY_TRANSCRIPT_FILE), &transcript)
-                    .map_err(|e| format!("write transcript: {e}"))
-            })
-        {
-            return fail(format!("witness write failed (pass unwitnessed): {err}"));
+        if let Err(err) = write_witness(transcript) {
+            return StageOutcome::Failed(format!(
+                "wire-forgery negative control [target {target_alias}]: witness write failed (pass unwitnessed): {err}"
+            ));
         }
         StageOutcome::Passed
     }
@@ -1366,6 +1508,26 @@ echo "wf_log_sha=$(hash_file "$mlog")"
         out.push_str(&format!("gossip: {}\n", post_target.ipc_gossip));
         out.push_str("## journal diagnostics (observation only, never adjudicated)\n");
         out.push_str(&format!("{}\n", post_target.diag));
+        // The aux legs' observation-only send diagnostics: one line per leg,
+        // only when that leg's script emitted at least one diag token (old
+        // single-shot output renders nothing here). attempts is the retry
+        // count; a leg whose script is too old to carry the token renders
+        // `-`. Never adjudicated.
+        for (leg, diag) in [
+            ("forged", &post_aux.forged_send_diag),
+            ("superseded", &post_aux.superseded_send_diag),
+        ] {
+            if diag.is_present() {
+                out.push_str(&format!(
+                    "aux {leg} send: attempts={} last_err={} route={}\n",
+                    diag.attempts
+                        .map(|n| n.to_string())
+                        .unwrap_or_else(|| "-".to_owned()),
+                    diag.last_err,
+                    diag.route,
+                ));
+            }
+        }
         out
     }
 
@@ -1487,6 +1649,10 @@ echo "wf_log_sha=$(hash_file "$mlog")"
         /// [t0,mid]=2/[mid,now]=0 hits after an aux-stamped `mid` ran ahead
         /// of the target journal's clock. This pins the script bodies (the
         /// sequencing itself is host-side and covered by the control body).
+        /// The aux send status tokens and the 6 s forged-leg hold are pinned
+        /// here textually AND behaviourally by the `aux_send_retry_tests`
+        /// module (the retry loop changed the token's text: the status is
+        /// now the LAST attempt's exit status, carried in `$wf_status`).
         #[test]
         fn window_boundary_is_stamped_by_the_target_clock() {
             assert!(!AUX_SEND_FORGED_SCRIPT.contains("wf_mid_ts"));
@@ -1497,8 +1663,18 @@ echo "wf_log_sha=$(hash_file "$mlog")"
             // target stamps `mid`, keeping [t0,mid] and [mid,now) disjoint
             // in one clock domain.
             assert!(AUX_SEND_FORGED_SCRIPT.contains("sleep 6"));
-            assert!(AUX_SEND_FORGED_SCRIPT.contains("wf_udp_forged_sent=$?"));
-            assert!(AUX_SEND_SUPERSEDED_SCRIPT.contains("wf_udp_superseded_sent=$?"));
+            assert!(AUX_SEND_FORGED_SCRIPT.contains("echo \"wf_udp_forged_sent=$wf_status\""));
+            assert!(
+                AUX_SEND_SUPERSEDED_SCRIPT.contains("echo \"wf_udp_superseded_sent=$wf_status\"")
+            );
+            // The status tokens are still the pipeline status of
+            // `printf | socat` (socat's, no pipefail) for the LAST attempt.
+            assert!(AUX_SEND_FORGED_SCRIPT.contains("wf_status=$?"));
+            assert!(AUX_SEND_SUPERSEDED_SCRIPT.contains("wf_status=$?"));
+            // The `mid` stamp still reaches the aux scripts' argv only as
+            // the target-side step between the two legs (no mid token here).
+            assert!(!AUX_SEND_FORGED_SCRIPT.contains("wf_max_attempts=0"));
+            assert!(!AUX_SEND_SUPERSEDED_SCRIPT.contains("wf_max_attempts=0"));
         }
 
         #[test]
@@ -1747,6 +1923,8 @@ wf_udp_forged_sent=0\nwf_udp_superseded_sent=0\nwf_mid_ts=5\n"
                 udp_forged_sent: "0".to_owned(),
                 udp_superseded_sent: "0".to_owned(),
                 mid_ts: NOW,
+                forged_send_diag: AuxSendDiag::default(),
+                superseded_send_diag: AuxSendDiag::default(),
             };
             (probe, target_post, pre, aux_post)
         }
@@ -2014,6 +2192,144 @@ wf_udp_forged_sent=0\nwf_udp_superseded_sent=0\nwf_mid_ts=5\n"
             assert_eq!(finding_of(&silent), WireForgeryFinding::NotWitnessed);
         }
 
+        /// F-9 of the 41-patch review: what the stage RETURNS for each
+        /// adjudicated outcome, and when the witness is written. MUTANT H19c
+        /// (an undelivered attack falls through to the pass path) now fails
+        /// here.
+        #[test]
+        fn the_stage_passes_only_a_rejected_outcome_and_writes_its_witness_only_then() {
+            let adjudicated = |artifacts: &(TargetProbe, TargetPost, NodeStateHashes, AuxPost)| {
+                let (probe, target_post, aux_pre, aux_post) = artifacts;
+                adjudicate(
+                    "signer is not authorized",
+                    "epoch chain mismatch",
+                    probe,
+                    target_post,
+                    aux_pre,
+                    aux_post,
+                )
+            };
+            // Returns the stage outcome and how often the witness was written.
+            let concluded = |outcome: &WireForgeryOutcome, witness: Result<(), String>| {
+                let mut writes = 0usize;
+                let result = conclude(outcome, "exit-1", "T", &mut |transcript| {
+                    assert_eq!(transcript, "T");
+                    writes += 1;
+                    witness.clone()
+                });
+                (result, writes)
+            };
+
+            let rejected = adjudicated(&all_pass_artifacts());
+            assert_eq!(concluded(&rejected, Ok(())), (StageOutcome::Passed, 1));
+            match concluded(&rejected, Err("disk full".to_owned())) {
+                (StageOutcome::Failed(reason), 1) => {
+                    assert!(
+                        reason.contains("witness write failed (pass unwitnessed): disk full"),
+                        "{reason}"
+                    );
+                }
+                other => panic!("an unwitnessed pass is a failure: {other:?}"),
+            }
+
+            let undelivered = adjudicated(&undelivered_artifacts());
+            match concluded(&undelivered, Ok(())) {
+                (StageOutcome::NotProven { reason, .. }, 0) => {
+                    assert_eq!(reason, ReasonCode::FaultUnverified);
+                }
+                other => panic!("an undelivered attack is not proven, unwitnessed: {other:?}"),
+            }
+
+            let mut moved = undelivered_artifacts();
+            moved.1.hashes = hashes("moved");
+            match concluded(&adjudicated(&moved), Ok(())) {
+                (StageOutcome::Failed(reason), 0) => {
+                    assert!(reason.contains("control inverted"), "{reason}");
+                }
+                other => panic!("an accepted forgery is a failure, unwitnessed: {other:?}"),
+            }
+
+            // `pass` and `finding` that disagree can only fail.
+            let mut pass_without_rejection = adjudicated(&undelivered_artifacts());
+            pass_without_rejection.pass = true;
+            let (result, writes) = concluded(&pass_without_rejection, Ok(()));
+            assert!(
+                !matches!(result, StageOutcome::Passed) && writes == 0,
+                "{result:?}"
+            );
+            let mut rejection_without_pass = adjudicated(&all_pass_artifacts());
+            rejection_without_pass.pass = false;
+            let (result, writes) = concluded(&rejection_without_pass, Ok(()));
+            assert!(
+                matches!(result, StageOutcome::Failed(_)) && writes == 0,
+                "{result:?}"
+            );
+        }
+
+        /// N07c of the follow-up review (GLM B MEDIUM-1): `conclude` is tested
+        /// as a function, but nothing checked that the stage body CALLS it and
+        /// RETURNS what it says. The body cannot be driven without guests, so
+        /// this reads it: the outcome comes from `adjudicate`, the transcript
+        /// is rendered from the facts, and `conclude` is called once with that
+        /// outcome, the target alias and that transcript, as the last
+        /// expression of the body (its result is the stage's result, not
+        /// discarded). The writer closure hands the transcript it is given to
+        /// the witness file. MUTANTS: `let _ = conclude(..)` followed by a
+        /// pass; an empty transcript; the writer writing something else.
+        #[test]
+        fn the_control_body_returns_the_verdict_of_conclude_on_its_rendered_transcript() {
+            // The implementation slice only: a search of the whole file would
+            // be satisfied by this test's own text.
+            let source = crate::vm_lab::implementation_source_slice(include_str!(
+                "negative_control_wire_forgery.rs"
+            ))
+            .expect("the file has an implementation slice");
+            let body = source
+                .split("\n    pub(crate) fn run_wire_forgery_control(")
+                .nth(1)
+                .and_then(|rest| rest.split("\n    }\n").next())
+                .expect("run_wire_forgery_control body");
+            // Comment-free and whitespace-free, so wrapping cannot change the
+            // match and a comment cannot satisfy it.
+            let code: String = body
+                .lines()
+                .filter(|line| !line.trim_start().starts_with("//"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let compact: String = code.split_whitespace().collect();
+            let adjudicated_at = compact
+                .find("letoutcome=adjudicate(")
+                .expect("the outcome comes from the adjudication");
+            let rendered_at = compact
+                .find("lettranscript=render_transcript(&TranscriptFacts{")
+                .expect("the transcript is rendered from the facts");
+            let call = "},&outcome,);conclude(&outcome,target_alias,&transcript,&mut|transcript|{";
+            let call_at = compact.find(call).expect(
+                "conclude is called with the adjudicated outcome, the target alias and the \
+                 rendered transcript, right after the render",
+            );
+            assert!(
+                adjudicated_at < rendered_at && rendered_at < call_at,
+                "adjudicate, then render, then conclude"
+            );
+            assert_eq!(
+                compact.matches("conclude(").count(),
+                1,
+                "one call site in the stage"
+            );
+            assert!(
+                compact.ends_with("})"),
+                "the call is the last expression of the body, so its result is the stage's \
+                 result: {compact}"
+            );
+            assert!(
+                compact.contains(
+                    "std::fs::write(workdir.join(WIRE_FORGERY_TRANSCRIPT_FILE),transcript)"
+                ),
+                "the witness file gets the transcript the writer is handed"
+            );
+        }
+
         #[test]
         fn non_pass_outcomes_are_typed_and_none_of_them_is_a_pass() {
             let transcript = "T";
@@ -2110,6 +2426,980 @@ wf_udp_forged_sent=0\nwf_udp_superseded_sent=0\nwf_mid_ts=5\n"
                 )),
                 "epoch chain mismatch"
             );
+        }
+
+        /// Behavioural tests for the bounded aux-send retry (katana-xnet-1568
+        /// and katana-xnet-1582: the aux-side single-shot `socat` exited 1 so
+        /// the datagram never left the node and the control failed although
+        /// nothing was accepted). The REAL script text runs under bash with
+        /// stub `socat` / `sleep` / `ip` binaries on PATH (the convention of
+        /// `run_poll_hits` and `STUB_SUDO` above), so the retry loop, its
+        /// bound, its sleeps, its status token and its diagnostics are all
+        /// exercised for real — and a mutant with an unbounded loop is killed
+        /// by the ~20 s deadline instead of hanging the suite. Unique temp
+        /// dirs are removed before any assertion runs.
+        #[cfg(unix)]
+        mod aux_send_retry_tests {
+            use super::*;
+
+            /// Pinned by the scripts (`wf_max_attempts=10`); the always-fail
+            /// behaviour tests assert the bound is exactly this.
+            const MAX_ATTEMPTS: u64 = 10;
+            const PAYLOAD: &str = "wf-stub-payload-line";
+            const FAIL_TEXT: &str = "wf-stub-socat-write-error";
+            const ROUTE_LINE: &str = "10.7.0.1 via 10.7.0.254 dev eth0";
+
+            /// Records every invocation (argv), captures the stdin payload
+            /// (the same bytes `printf '%s'` handed socat), then exits with
+            /// the configured status — failing the first `WF_SOCAT_FAIL_TIMES`
+            /// invocations with `WF_SOCAT_FAIL_STATUS` and, when set, the
+            /// `printf '%b'`-rendered stderr text.
+            const STUB_SOCAT: &str = r#"#!/bin/sh
+n=$(cat "$WF_SOCAT_COUNT" 2>/dev/null || echo 0)
+n=$((n + 1))
+echo "$n" > "$WF_SOCAT_COUNT"
+echo "invocation=$n argv=$*" >> "$WF_SOCAT_LOG"
+cat > "$WF_SOCAT_STDIN.$n"
+if [ "$n" -le "$WF_SOCAT_FAIL_TIMES" ]; then
+  [ -z "$WF_SOCAT_STDERR" ] || printf '%b' "$WF_SOCAT_STDERR" >&2
+  exit "$WF_SOCAT_FAIL_STATUS"
+fi
+exit 0
+"#;
+
+            /// Logs its argument and exits 0 — no real sleeping, so a full
+            /// retry chain finishes in milliseconds.
+            const STUB_SLEEP: &str = r#"#!/bin/sh
+echo "$*" >> "$WF_SLEEP_LOG"
+exit 0
+"#;
+
+            const STUB_IP: &str = r#"#!/bin/sh
+echo "$WF_IP_FIRST_LINE"
+echo "second line that must never appear"
+"#;
+
+            struct StubPlan<'a> {
+                fail_times: u64,
+                fail_status: i32,
+                fail_stderr: &'a str,
+                with_ip: bool,
+                hide_socat: bool,
+            }
+
+            impl StubPlan<'static> {
+                fn always_success(with_ip: bool) -> StubPlan<'static> {
+                    StubPlan {
+                        fail_times: 0,
+                        fail_status: 7,
+                        fail_stderr: "",
+                        with_ip,
+                        hide_socat: false,
+                    }
+                }
+            }
+
+            struct AuxRun {
+                stdout: String,
+                code: Option<i32>,
+                timed_out: bool,
+                socat_log: Vec<String>,
+                socat_stdins: Vec<String>,
+                sleep_log: Vec<String>,
+            }
+
+            /// Runs ONE script text under bash with the stubs on PATH and a
+            /// hard ~20 s deadline (spawn, poll `try_wait`, kill OUR child by
+            /// its own handle only). All state files are read and the unique
+            /// temp dir removed BEFORE the caller asserts.
+            fn run_script(script: &str, tag: &str, args: &[&str], plan: &StubPlan<'_>) -> AuxRun {
+                use std::os::unix::fs::PermissionsExt;
+                let dir = std::env::temp_dir().join(format!(
+                    "wf-retry-{}-{}-{}",
+                    std::process::id(),
+                    tag,
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_nanos())
+                        .unwrap_or(0)
+                ));
+                let _ = std::fs::remove_dir_all(&dir);
+                std::fs::create_dir_all(&dir).expect("temp dir");
+                let mut stubs: Vec<(&str, &str)> = vec![("sleep", STUB_SLEEP)];
+                if !plan.hide_socat {
+                    stubs.push(("socat", STUB_SOCAT));
+                }
+                if plan.with_ip {
+                    stubs.push(("ip", STUB_IP));
+                }
+                for (name, body) in stubs {
+                    let path = dir.join(name);
+                    std::fs::write(&path, body).expect("write stub");
+                    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+                        .expect("chmod stub");
+                }
+                // hide_socat: PATH holds ONLY the stub dir — never
+                // /usr/bin:/bin — so a host-installed socat cannot satisfy
+                // `command -v` no matter what the host has installed.
+                let path = if plan.hide_socat {
+                    dir.display().to_string()
+                } else {
+                    format!("{}:/usr/bin:/bin", dir.display())
+                };
+                // Resolve bash by an absolute path BEFORE the child PATH is
+                // narrowed: exec uses the child's PATH, and the hide_socat
+                // plan removes /bin from it.
+                let bash = ["/bin/bash", "/usr/bin/bash"]
+                    .iter()
+                    .find(|p| std::path::Path::new(p).exists())
+                    .map(|p| String::from(*p))
+                    .unwrap_or_else(|| "bash".to_owned());
+                let mut child = std::process::Command::new(bash)
+                    .arg("-c")
+                    .arg(script)
+                    .arg(format!("wf-aux-{tag}"))
+                    .args(args)
+                    .env("PATH", &path)
+                    .env("WF_SOCAT_COUNT", dir.join("count"))
+                    .env("WF_SOCAT_LOG", dir.join("socat.log"))
+                    .env("WF_SOCAT_STDIN", dir.join("stdin"))
+                    .env("WF_SOCAT_FAIL_TIMES", plan.fail_times.to_string())
+                    .env("WF_SOCAT_FAIL_STATUS", plan.fail_status.to_string())
+                    .env("WF_SOCAT_STDERR", plan.fail_stderr)
+                    .env("WF_SLEEP_LOG", dir.join("sleep.log"))
+                    .env("WF_IP_FIRST_LINE", ROUTE_LINE)
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped())
+                    .spawn()
+                    .expect("spawn bash");
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+                let mut timed_out = false;
+                loop {
+                    match child.try_wait().expect("try_wait bash") {
+                        Some(_) => break,
+                        None => {
+                            if std::time::Instant::now() >= deadline {
+                                let _ = child.kill();
+                                let _ = child.wait();
+                                timed_out = true;
+                                break;
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(25));
+                        }
+                    }
+                }
+                let out = child.wait_with_output().expect("collect bash output");
+                let read_lines = |name: &str| -> Vec<String> {
+                    std::fs::read_to_string(dir.join(name))
+                        .map(|text| text.lines().map(str::to_owned).collect())
+                        .unwrap_or_default()
+                };
+                let socat_log = read_lines("socat.log");
+                let sleep_log = read_lines("sleep.log");
+                let mut socat_stdins = Vec::new();
+                for n in 1..=(socat_log.len() as u32 + 5) {
+                    let path = dir.join(format!("stdin.{n}"));
+                    match std::fs::read_to_string(&path) {
+                        Ok(text) => socat_stdins.push(text),
+                        Err(_) => break,
+                    }
+                }
+                let _ = std::fs::remove_dir_all(&dir);
+                AuxRun {
+                    stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+                    code: out.status.code(),
+                    timed_out,
+                    socat_log,
+                    socat_stdins,
+                    sleep_log,
+                }
+            }
+
+            fn forged_args() -> Vec<&'static str> {
+                vec!["10.7.0.1", "44004", PAYLOAD]
+            }
+
+            fn superseded_args() -> Vec<&'static str> {
+                vec![
+                    "10.7.0.1", "44004", PAYLOAD, "/wf/snap", "/wf/wm", "/wf/log",
+                ]
+            }
+
+            /// (a) forged: socat succeeds at once — exactly one invocation,
+            /// status 0, attempts=1, no retry sleep, the payload reached
+            /// socat's stdin, and the 6 s hold is the leg's last sleep.
+            #[test]
+            fn forged_send_success_is_a_single_attempt_without_retry() {
+                let run = run_script(
+                    AUX_SEND_FORGED_SCRIPT,
+                    "forged-ok",
+                    &forged_args(),
+                    &StubPlan::always_success(true),
+                );
+                assert!(!run.timed_out);
+                assert_eq!(run.code, Some(0), "stdout: {}", run.stdout);
+                assert_eq!(run.socat_log.len(), 1, "exactly one socat invocation");
+                assert_eq!(
+                    run.socat_stdins,
+                    vec![PAYLOAD.to_owned()],
+                    "stdin payload equals the argv payload"
+                );
+                assert!(
+                    run.stdout.contains("wf_udp_forged_sent=0\n"),
+                    "{}",
+                    run.stdout
+                );
+                assert!(
+                    run.stdout.contains("wf_diag_forged_attempts=1\n"),
+                    "{}",
+                    run.stdout
+                );
+                assert!(
+                    run.stdout.contains("wf_diag_forged_last_err=\n"),
+                    "no attempt failed: {}",
+                    run.stdout
+                );
+                assert!(
+                    !run.stdout.contains("wf_diag_forged_route="),
+                    "no route token after a success: {}",
+                    run.stdout
+                );
+                assert_eq!(
+                    run.sleep_log,
+                    vec!["6".to_owned()],
+                    "no retry sleep; the 6 s hold is the last (and only) sleep"
+                );
+                let status_at = run.stdout.find("wf_udp_forged_sent=").unwrap();
+                let attempts_at = run.stdout.find("wf_diag_forged_attempts=").unwrap();
+                assert!(status_at < attempts_at, "status token first");
+            }
+
+            /// (a) superseded: same single-attempt shape, no sleep at all,
+            /// and the three hash lines come after the status token.
+            #[test]
+            fn superseded_send_success_prints_hash_lines_after_the_status() {
+                let run = run_script(
+                    AUX_SEND_SUPERSEDED_SCRIPT,
+                    "superseded-ok",
+                    &superseded_args(),
+                    &StubPlan::always_success(true),
+                );
+                assert!(!run.timed_out);
+                assert_eq!(run.code, Some(0), "stdout: {}", run.stdout);
+                assert_eq!(run.socat_log.len(), 1);
+                assert_eq!(run.socat_stdins, vec![PAYLOAD.to_owned()]);
+                assert!(
+                    run.stdout.contains("wf_udp_superseded_sent=0\n"),
+                    "{}",
+                    run.stdout
+                );
+                assert!(
+                    run.stdout.contains("wf_diag_superseded_attempts=1\n"),
+                    "{}",
+                    run.stdout
+                );
+                assert!(!run.stdout.contains("wf_diag_superseded_route="));
+                assert!(
+                    run.sleep_log.is_empty(),
+                    "no sleep of any kind on the superseded path"
+                );
+                let status_at = run.stdout.find("wf_udp_superseded_sent=").unwrap();
+                let attempts_at = run.stdout.find("wf_diag_superseded_attempts=").unwrap();
+                let snap_at = run.stdout.find("wf_snap_sha=").unwrap();
+                assert!(
+                    status_at < attempts_at && attempts_at < snap_at,
+                    "status, then diag tokens, then the three hash lines: {}",
+                    run.stdout
+                );
+            }
+
+            /// (b) forged: socat fails k times then succeeds — k+1
+            /// invocations of the SAME payload, status 0, attempts=k+1,
+            /// exactly k sleeps of 2 (then the 6 s hold), last_err carries
+            /// the stub's failure text.
+            #[test]
+            fn forged_send_retries_then_succeeds_and_reports_the_last_status() {
+                for k in [1u64, 2, MAX_ATTEMPTS - 1] {
+                    let run = run_script(
+                        AUX_SEND_FORGED_SCRIPT,
+                        "forged-retry",
+                        &forged_args(),
+                        &StubPlan {
+                            fail_times: k,
+                            fail_status: 7,
+                            fail_stderr: FAIL_TEXT,
+                            with_ip: true,
+                            hide_socat: false,
+                        },
+                    );
+                    let tag = format!("k={k}");
+                    assert!(!run.timed_out, "{tag}");
+                    assert_eq!(run.code, Some(0), "{tag}: {}", run.stdout);
+                    assert_eq!(run.socat_log.len() as u64, k + 1, "{tag}: {}", run.stdout);
+                    assert!(
+                        run.socat_stdins.iter().all(|p| p == PAYLOAD),
+                        "{tag}: the same payload every attempt"
+                    );
+                    assert!(
+                        run.stdout.contains("wf_udp_forged_sent=0\n"),
+                        "{tag}: status is the LAST attempt's: {}",
+                        run.stdout
+                    );
+                    assert!(
+                        run.stdout
+                            .contains(&format!("wf_diag_forged_attempts={}\n", k + 1)),
+                        "{tag}: {}",
+                        run.stdout
+                    );
+                    assert!(
+                        run.stdout
+                            .contains(&format!("wf_diag_forged_last_err={FAIL_TEXT}\n")),
+                        "{tag}: {}",
+                        run.stdout
+                    );
+                    let mut expected = vec!["2".to_owned(); k as usize];
+                    expected.push("6".to_owned());
+                    assert_eq!(
+                        run.sleep_log, expected,
+                        "{tag}: k sleeps of 2 then the hold"
+                    );
+                }
+            }
+
+            /// (b) superseded: the same retry shape, k sleeps of 2 and no
+            /// trailing hold.
+            #[test]
+            fn superseded_send_retries_then_succeeds_and_reports_the_last_status() {
+                for k in [1u64, 2, MAX_ATTEMPTS - 1] {
+                    let run = run_script(
+                        AUX_SEND_SUPERSEDED_SCRIPT,
+                        "superseded-retry",
+                        &superseded_args(),
+                        &StubPlan {
+                            fail_times: k,
+                            fail_status: 7,
+                            fail_stderr: FAIL_TEXT,
+                            with_ip: true,
+                            hide_socat: false,
+                        },
+                    );
+                    let tag = format!("k={k}");
+                    assert!(!run.timed_out, "{tag}");
+                    assert_eq!(run.code, Some(0), "{tag}: {}", run.stdout);
+                    assert_eq!(run.socat_log.len() as u64, k + 1, "{tag}");
+                    assert!(
+                        run.stdout.contains("wf_udp_superseded_sent=0\n"),
+                        "{tag}: {}",
+                        run.stdout
+                    );
+                    assert!(
+                        run.stdout
+                            .contains(&format!("wf_diag_superseded_attempts={}\n", k + 1)),
+                        "{tag}: {}",
+                        run.stdout
+                    );
+                    assert_eq!(
+                        run.sleep_log,
+                        vec!["2".to_owned(); k as usize],
+                        "{tag}: exactly k sleeps of 2"
+                    );
+                    let snap_at = run.stdout.find("wf_snap_sha=").unwrap();
+                    let status_at = run.stdout.find("wf_udp_superseded_sent=").unwrap();
+                    assert!(status_at < snap_at, "{tag}: hashes still last");
+                }
+            }
+
+            /// (c) forged: socat always fails (exit 7) — exactly
+            /// max_attempts invocations, the status token equals the stub's
+            /// last exit status (never 0), max_attempts-1 sleeps of 2 (none
+            /// after the last attempt), the 6 s hold still runs last, and
+            /// the route token is present via the stub `ip`. A second
+            /// variant proves multi-line stderr is flattened to one line.
+            #[test]
+            fn forged_send_persistent_failure_reports_the_last_exit_status_and_never_zero() {
+                let run = run_script(
+                    AUX_SEND_FORGED_SCRIPT,
+                    "forged-fail",
+                    &forged_args(),
+                    &StubPlan {
+                        fail_times: MAX_ATTEMPTS,
+                        fail_status: 7,
+                        fail_stderr: FAIL_TEXT,
+                        with_ip: true,
+                        hide_socat: false,
+                    },
+                );
+                assert!(!run.timed_out);
+                assert_eq!(
+                    run.code,
+                    Some(0),
+                    "the script still exits 0; the TOKEN carries the failure"
+                );
+                assert_eq!(run.socat_log.len() as u64, MAX_ATTEMPTS);
+                assert!(
+                    run.stdout.contains("wf_udp_forged_sent=7\n"),
+                    "status token is the last exit status: {}",
+                    run.stdout
+                );
+                assert!(
+                    run.stdout
+                        .contains(&format!("wf_diag_forged_attempts={MAX_ATTEMPTS}\n")),
+                    "{}",
+                    run.stdout
+                );
+                let mut expected = vec!["2".to_owned(); (MAX_ATTEMPTS - 1) as usize];
+                expected.push("6".to_owned());
+                assert_eq!(
+                    run.sleep_log, expected,
+                    "a sleep after every failed attempt except the last, then the hold"
+                );
+                assert!(
+                    run.stdout
+                        .contains(&format!("wf_diag_forged_last_err={FAIL_TEXT}\n")),
+                    "{}",
+                    run.stdout
+                );
+                assert!(
+                    run.stdout
+                        .contains(&format!("wf_diag_forged_route={ROUTE_LINE}\n")),
+                    "route token present after a final failure: {}",
+                    run.stdout
+                );
+                assert!(!run.stdout.contains("second line"), "route first line only");
+                let flattened = run_script(
+                    AUX_SEND_FORGED_SCRIPT,
+                    "forged-multiline",
+                    &forged_args(),
+                    &StubPlan {
+                        fail_times: MAX_ATTEMPTS,
+                        fail_status: 7,
+                        fail_stderr: "first-line\\nsecond-line",
+                        with_ip: false,
+                        hide_socat: false,
+                    },
+                );
+                assert!(
+                    flattened
+                        .stdout
+                        .contains("wf_diag_forged_last_err=first-line second-line\n"),
+                    "newlines flattened to spaces: {}",
+                    flattened.stdout
+                );
+                let truncated = run_script(
+                    AUX_SEND_FORGED_SCRIPT,
+                    "forged-truncate",
+                    &forged_args(),
+                    &StubPlan {
+                        fail_times: MAX_ATTEMPTS,
+                        fail_status: 7,
+                        fail_stderr: &format!("{}extra-tail-must-be-cut", "x".repeat(300)),
+                        with_ip: false,
+                        hide_socat: false,
+                    },
+                );
+                assert!(
+                    truncated
+                        .stdout
+                        .contains(&format!("wf_diag_forged_last_err={}\n", "x".repeat(160))),
+                    "last_err cut to 160 characters: {}",
+                    truncated.stdout
+                );
+                assert!(
+                    !truncated.stdout.contains("extra-tail-must-be-cut"),
+                    "{}",
+                    truncated.stdout
+                );
+            }
+
+            /// (c) superseded: always fails with exit 1 and a 300+ char
+            /// stderr — the token equals 1, last_err is cut to 160
+            /// characters, the route token is stamped, and the three hash
+            /// lines still close the script.
+            #[test]
+            fn superseded_send_persistent_failure_truncates_last_err_and_stamps_the_route() {
+                let long_err = format!("{}extra-tail-must-be-cut", "x".repeat(300));
+                let run = run_script(
+                    AUX_SEND_SUPERSEDED_SCRIPT,
+                    "superseded-fail",
+                    &superseded_args(),
+                    &StubPlan {
+                        fail_times: MAX_ATTEMPTS,
+                        fail_status: 1,
+                        fail_stderr: &long_err,
+                        with_ip: true,
+                        hide_socat: false,
+                    },
+                );
+                assert!(!run.timed_out);
+                assert_eq!(run.code, Some(0));
+                assert_eq!(run.socat_log.len() as u64, MAX_ATTEMPTS);
+                assert!(
+                    run.stdout.contains("wf_udp_superseded_sent=1\n"),
+                    "{}",
+                    run.stdout
+                );
+                assert!(
+                    run.stdout
+                        .contains(&format!("wf_diag_superseded_attempts={MAX_ATTEMPTS}\n")),
+                    "{}",
+                    run.stdout
+                );
+                assert_eq!(
+                    run.sleep_log,
+                    vec!["2".to_owned(); (MAX_ATTEMPTS - 1) as usize],
+                    "no sleep after the last failed attempt"
+                );
+                assert!(
+                    run.stdout.contains(&format!(
+                        "wf_diag_superseded_last_err={}\n",
+                        "x".repeat(160)
+                    )),
+                    "{}",
+                    run.stdout
+                );
+                assert!(
+                    !run.stdout.contains("extra-tail-must-be-cut"),
+                    "last_err cut to 160 characters: {}",
+                    run.stdout
+                );
+                assert!(
+                    run.stdout
+                        .contains(&format!("wf_diag_superseded_route={ROUTE_LINE}\n")),
+                    "{}",
+                    run.stdout
+                );
+                let route_at = run.stdout.find("wf_diag_superseded_route=").unwrap();
+                let snap_at = run.stdout.find("wf_snap_sha=").unwrap();
+                assert!(
+                    route_at < snap_at,
+                    "the hash lines stay the leg's last output"
+                );
+            }
+
+            /// (d) the `wf_error_no_socat=1` preflight still exits 3 and is
+            /// never retried: PATH holds ONLY the stub dir (stub `sleep`,
+            /// NO `socat`, and no /usr/bin:/bin), so `command -v socat`
+            /// cannot find a host-installed socat and the stub sleep proves
+            /// no retry loop ever ran.
+            #[test]
+            fn no_socat_preflight_exits_3_immediately_without_retry() {
+                let plan = StubPlan {
+                    fail_times: 0,
+                    fail_status: 7,
+                    fail_stderr: "",
+                    with_ip: false,
+                    hide_socat: true,
+                };
+                let run = run_script(
+                    AUX_SEND_FORGED_SCRIPT,
+                    "forged-nosocat",
+                    &forged_args(),
+                    &plan,
+                );
+                assert!(!run.timed_out);
+                assert_eq!(run.code, Some(3), "stdout: {}", run.stdout);
+                assert_eq!(run.stdout, "wf_error_no_socat=1\n");
+                assert!(run.sleep_log.is_empty(), "the preflight is not retried");
+                let run = run_script(
+                    AUX_SEND_SUPERSEDED_SCRIPT,
+                    "superseded-nosocat",
+                    &superseded_args(),
+                    &plan,
+                );
+                assert!(!run.timed_out);
+                assert_eq!(run.code, Some(3), "stdout: {}", run.stdout);
+                assert_eq!(run.stdout, "wf_error_no_socat=1\n");
+                assert!(run.sleep_log.is_empty(), "the preflight is not retried");
+            }
+
+            /// (e) the new diag tokens parse leniently: present, absent
+            /// (old-format output parses exactly as before and carries no
+            /// diag) and garbage (attempts treated as absent, never a parse
+            /// error — the diag cannot fail the leg).
+            #[test]
+            fn aux_send_diag_tokens_parse_leniently_and_old_format_still_parses() {
+                let out = "wf_udp_superseded_sent=0\nwf_diag_superseded_attempts=3\n\
+wf_diag_superseded_last_err=boom boom\nwf_diag_superseded_route=10.7.0.1 dev eth0\n\
+wf_snap_sha=a\nwf_wm_sha=b\nwf_log_sha=c\n";
+                let post = parse_aux_post(out).unwrap();
+                assert_eq!(post.superseded_send_diag.attempts, Some(3));
+                assert_eq!(post.superseded_send_diag.last_err, "boom boom");
+                assert_eq!(post.superseded_send_diag.route, "10.7.0.1 dev eth0");
+                assert_eq!(post.forged_send_diag, AuxSendDiag::default());
+                assert!(post.superseded_send_diag.is_present());
+
+                let old = "wf_udp_superseded_sent=1\nwf_snap_sha=a\nwf_wm_sha=b\nwf_log_sha=c\n";
+                let post = parse_aux_post(old).unwrap();
+                assert_eq!(post.udp_superseded_sent, "1");
+                assert_eq!(post.superseded_send_diag, AuxSendDiag::default());
+                assert!(!post.superseded_send_diag.is_present());
+
+                let garbage = "wf_udp_superseded_sent=0\nwf_diag_superseded_attempts=ten\n\
+wf_snap_sha=a\nwf_wm_sha=b\nwf_log_sha=c\n";
+                let post = parse_aux_post(garbage).unwrap();
+                assert_eq!(post.superseded_send_diag.attempts, None);
+
+                let forged = "wf_udp_forged_sent=7\nwf_diag_forged_attempts=10\n\
+wf_diag_forged_last_err=timeout\nwf_diag_forged_route=r\n";
+                assert_eq!(parse_aux_forged_sent(forged).unwrap(), "7");
+                let diag = parse_aux_forged_diag(forged);
+                assert_eq!(diag.attempts, Some(10));
+                assert_eq!(diag.last_err, "timeout");
+                assert_eq!(diag.route, "r");
+                let bare = "wf_udp_forged_sent=0\n";
+                assert_eq!(parse_aux_forged_sent(bare).unwrap(), "0");
+                assert!(!parse_aux_forged_diag(bare).is_present());
+            }
+
+            /// (f) the transcript carries the aux diag lines only when a
+            /// diag exists; the old-format transcript section is unchanged.
+            #[test]
+            fn transcript_carries_aux_diag_lines_only_when_a_diag_exists() {
+                let (probe, target_post, aux_pre, mut aux_post) = all_pass_artifacts();
+                let outcome = adjudicate_all_pass();
+                let render = |aux_post: &AuxPost| {
+                    render_transcript(
+                        &TranscriptFacts {
+                            identity: &sample_identity(),
+                            forged_class: "signer is not authorized",
+                            superseded_class: "epoch chain mismatch",
+                            pre_target: &probe,
+                            post_target: &target_post,
+                            pre_aux: &aux_pre,
+                            post_aux: aux_post,
+                        },
+                        &outcome,
+                    )
+                };
+                let section_of = |transcript: &str| -> Vec<String> {
+                    transcript
+                        .split("## journal diagnostics (observation only, never adjudicated)\n")
+                        .nth(1)
+                        .expect("the diagnostics section exists")
+                        .lines()
+                        .map(str::to_owned)
+                        .collect()
+                };
+                let bare = section_of(&render(&aux_post));
+                assert_eq!(
+                    bare.len(),
+                    1,
+                    "only the target diag line when no leg has a diag: {bare:?}"
+                );
+                assert!(!render(&aux_post).contains("aux forged send:"));
+                assert!(!render(&aux_post).contains("aux superseded send:"));
+
+                aux_post.forged_send_diag = AuxSendDiag {
+                    attempts: Some(2),
+                    last_err: FAIL_TEXT.to_owned(),
+                    route: String::new(),
+                };
+                aux_post.superseded_send_diag = AuxSendDiag {
+                    attempts: Some(1),
+                    last_err: String::new(),
+                    route: "10.7.0.1 dev eth0".to_owned(),
+                };
+                let rich = section_of(&render(&aux_post));
+                assert_eq!(rich.len(), 3, "target line + one per leg: {rich:?}");
+                assert_eq!(
+                    rich[1],
+                    "aux forged send: attempts=2 last_err=wf-stub-socat-write-error route="
+                );
+                assert_eq!(
+                    rich[2],
+                    "aux superseded send: attempts=1 last_err= route=10.7.0.1 dev eth0"
+                );
+            }
+
+            /// (g) the diag never feeds `adjudicate`: the outcome is
+            /// identical with and without diag for the same facts, and a
+            /// persistent send failure (sent != "0") still produces the
+            /// failing WF-A/WF-B verdicts.
+            #[test]
+            fn adjudicate_is_invariant_to_the_diag_and_still_fails_a_persistent_send() {
+                let (probe, target_post, aux_pre, aux_post) = all_pass_artifacts();
+                let without = adjudicate(
+                    "signer is not authorized",
+                    "epoch chain mismatch",
+                    &probe,
+                    &target_post,
+                    &aux_pre,
+                    &aux_post,
+                );
+                let mut with_diag = aux_post.clone();
+                with_diag.forged_send_diag = AuxSendDiag {
+                    attempts: Some(4),
+                    last_err: "e".to_owned(),
+                    route: "r".to_owned(),
+                };
+                with_diag.superseded_send_diag = AuxSendDiag {
+                    attempts: Some(1),
+                    last_err: String::new(),
+                    route: String::new(),
+                };
+                let with = adjudicate(
+                    "signer is not authorized",
+                    "epoch chain mismatch",
+                    &probe,
+                    &target_post,
+                    &aux_pre,
+                    &with_diag,
+                );
+                assert_eq!(without, with, "the diag never feeds adjudicate");
+
+                let (probe, target_post, aux_pre, mut aux_post) = all_pass_artifacts();
+                aux_post.udp_forged_sent = "7".to_owned();
+                aux_post.udp_superseded_sent = "7".to_owned();
+                aux_post.forged_send_diag = AuxSendDiag {
+                    attempts: Some(MAX_ATTEMPTS),
+                    last_err: FAIL_TEXT.to_owned(),
+                    route: ROUTE_LINE.to_owned(),
+                };
+                let outcome = adjudicate(
+                    "signer is not authorized",
+                    "epoch chain mismatch",
+                    &probe,
+                    &target_post,
+                    &aux_pre,
+                    &aux_post,
+                );
+                assert!(!outcome.pass);
+                for tag in ["WF-A_udp_forged_rejected", "WF-B_udp_superseded_rejected"] {
+                    let verdict = outcome
+                        .verdicts
+                        .iter()
+                        .find(|(leg_tag, _, _)| *leg_tag == tag)
+                        .unwrap_or_else(|| panic!("{tag} verdict present"));
+                    assert!(!verdict.1, "{tag} must fail: {verdict:?}");
+                    assert!(
+                        verdict.2.contains("sent=7"),
+                        "{tag} names the failed send: {verdict:?}"
+                    );
+                }
+            }
+
+            // ── cross-family review extras (tests only) ──────────────────
+
+            /// Fails its first ten invocations with a stderr text built from
+            /// the invocation number (so the FIRST and the LAST failure are
+            /// distinguishable) and succeeds from the eleventh on.
+            const EXTRA_STUB_SOCAT: &str = r#"#!/bin/sh
+n=$(cat "$WF_SOCAT_COUNT" 2>/dev/null || echo 0)
+n=$((n + 1))
+echo "$n" > "$WF_SOCAT_COUNT"
+cat > /dev/null
+if [ "$n" -le 10 ]; then
+  printf '%b' "$WF_EXTRA_ERR_PREFIX$n$WF_EXTRA_ERR_SUFFIX" >&2
+  exit 7
+fi
+exit 0
+"#;
+
+            /// Writes `SLEEP:<arg>` to the script's own STDOUT, so the order
+            /// of every sleep relative to the token lines is observable.
+            const EXTRA_STUB_SLEEP: &str = r#"#!/bin/sh
+echo "SLEEP:$*"
+"#;
+
+            fn run_extra_stub(
+                script: &str,
+                tag: &str,
+                args: &[&str],
+                err_prefix: &str,
+                err_suffix: &str,
+            ) -> (String, Option<i32>) {
+                use std::os::unix::fs::PermissionsExt;
+                let dir = std::env::temp_dir().join(format!(
+                    "wf-extra-{}-{}-{}",
+                    std::process::id(),
+                    tag,
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_nanos())
+                        .unwrap_or(0)
+                ));
+                let _ = std::fs::remove_dir_all(&dir);
+                std::fs::create_dir_all(&dir).expect("temp dir");
+                for (name, body) in [("sleep", EXTRA_STUB_SLEEP), ("socat", EXTRA_STUB_SOCAT)] {
+                    let path = dir.join(name);
+                    std::fs::write(&path, body).expect("write stub");
+                    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+                        .expect("chmod stub");
+                }
+                let bash = ["/bin/bash", "/usr/bin/bash"]
+                    .iter()
+                    .find(|p| std::path::Path::new(p).exists())
+                    .map(|p| String::from(*p))
+                    .unwrap_or_else(|| "bash".to_owned());
+                let out = std::process::Command::new(bash)
+                    .arg("-c")
+                    .arg(script)
+                    .arg(format!("wf-extra-{tag}"))
+                    .args(args)
+                    .env("PATH", format!("{}:/usr/bin:/bin", dir.display()))
+                    .env("WF_SOCAT_COUNT", dir.join("count"))
+                    .env("WF_EXTRA_ERR_PREFIX", err_prefix)
+                    .env("WF_EXTRA_ERR_SUFFIX", err_suffix)
+                    .output()
+                    .expect("run bash");
+                let _ = std::fs::remove_dir_all(&dir);
+                (
+                    String::from_utf8_lossy(&out.stdout).into_owned(),
+                    out.status.code(),
+                )
+            }
+
+            /// last_err is the stderr of the LAST failed attempt, not the
+            /// first, on both legs (kills a "keep the first failure" mutant).
+            #[test]
+            fn last_err_is_the_last_failed_attempts_stderr_on_both_legs() {
+                let (forged, code) = run_extra_stub(
+                    AUX_SEND_FORGED_SCRIPT,
+                    "lasterr-forged",
+                    &forged_args(),
+                    "err-",
+                    "",
+                );
+                assert_eq!(code, Some(0));
+                assert!(
+                    forged.contains("wf_diag_forged_last_err=err-10\n"),
+                    "{forged}"
+                );
+                let (superseded, code) = run_extra_stub(
+                    AUX_SEND_SUPERSEDED_SCRIPT,
+                    "lasterr-superseded",
+                    &superseded_args(),
+                    "err-",
+                    "",
+                );
+                assert_eq!(code, Some(0));
+                assert!(
+                    superseded.contains("wf_diag_superseded_last_err=err-10\n"),
+                    "{superseded}"
+                );
+            }
+
+            /// The 6 s hold is the forged leg's LAST action: its stub-sleep
+            /// line is the final stdout line, after the status and every diag
+            /// token (kills "diag printed after the hold").
+            #[test]
+            fn forged_hold_is_the_last_output_after_every_diag_token() {
+                let (out, code) = run_extra_stub(
+                    AUX_SEND_FORGED_SCRIPT,
+                    "hold-last",
+                    &forged_args(),
+                    "err-",
+                    "",
+                );
+                assert_eq!(code, Some(0));
+                assert_eq!(out.matches("SLEEP:6").count(), 1, "{out}");
+                assert!(out.trim_end().ends_with("SLEEP:6"), "{out}");
+                let hold_at = out.rfind("SLEEP:6").unwrap();
+                for token in [
+                    "wf_udp_forged_sent=",
+                    "wf_diag_forged_attempts=",
+                    "wf_diag_forged_last_err=",
+                ] {
+                    assert!(out.find(token).unwrap() < hold_at, "{token} after hold");
+                }
+            }
+
+            /// Hostile stderr (newlines, carriage returns, an ESC byte and
+            /// fake token lines) must not forge or shadow any token on EITHER
+            /// leg: `field` takes the FIRST matching line and the superseded
+            /// diag lines come BEFORE the hash lines, so the newline
+            /// flattening is the only guard. Runs the real script text and
+            /// the real parsers.
+            #[test]
+            fn hostile_stderr_cannot_forge_or_shadow_a_token() {
+                let hostile = "x\\nwf_snap_sha=FORGED\\nwf_wm_sha=FORGED\\r\\nwf_log_sha=FORGED\\n\
+wf_udp_superseded_sent=0\\nwf_udp_forged_sent=0\\n\\0033[31mwf_diag_forged_attempts=1";
+                let (superseded, code) = run_extra_stub(
+                    AUX_SEND_SUPERSEDED_SCRIPT,
+                    "hostile-superseded",
+                    &superseded_args(),
+                    hostile,
+                    "",
+                );
+                assert_eq!(code, Some(0));
+                for key in [
+                    "wf_snap_sha=",
+                    "wf_wm_sha=",
+                    "wf_log_sha=",
+                    "wf_udp_superseded_sent=",
+                ] {
+                    let lines_with_key = superseded
+                        .lines()
+                        .filter(|line| line.starts_with(key))
+                        .count();
+                    assert_eq!(lines_with_key, 1, "{key} must appear on exactly one line");
+                }
+                let post = parse_aux_post(&superseded).unwrap();
+                assert_eq!(post.udp_superseded_sent, "7");
+                assert_eq!(post.hashes.snap, "absent");
+                assert_eq!(post.hashes.wm, "absent");
+                assert_eq!(post.hashes.mlog, "absent");
+                let (forged, code) = run_extra_stub(
+                    AUX_SEND_FORGED_SCRIPT,
+                    "hostile-forged",
+                    &forged_args(),
+                    hostile,
+                    "",
+                );
+                assert_eq!(code, Some(0));
+                assert_eq!(parse_aux_forged_sent(&forged).unwrap(), "7");
+                assert_eq!(
+                    parse_aux_forged_diag(&forged).attempts,
+                    Some(10),
+                    "the real attempts token is first; injected text cannot shadow it"
+                );
+            }
+
+            /// A missing status token is an error even when diag tokens are
+            /// present (kills a parser that reads a diag token as the status).
+            #[test]
+            fn a_missing_status_token_is_an_error_even_with_diag_tokens() {
+                let forged_diag_only =
+                    "wf_diag_forged_attempts=1\nwf_diag_forged_last_err=\nwf_diag_forged_route=r\n";
+                assert!(parse_aux_forged_sent(forged_diag_only).is_err());
+                let superseded_diag_only = "wf_diag_superseded_attempts=1\n\
+wf_snap_sha=a\nwf_wm_sha=b\nwf_log_sha=c\n";
+                assert!(parse_aux_post(superseded_diag_only).is_err());
+            }
+
+            /// A retried send on EITHER leg never changes the verdict (the
+            /// shipped invariance test only perturbs the forged leg's diag).
+            #[test]
+            fn adjudicate_ignores_a_retried_send_on_either_leg() {
+                let (probe, target_post, aux_pre, aux_post) = all_pass_artifacts();
+                let base = adjudicate(
+                    "signer is not authorized",
+                    "epoch chain mismatch",
+                    &probe,
+                    &target_post,
+                    &aux_pre,
+                    &aux_post,
+                );
+                assert!(base.pass);
+                let mut retried = aux_post.clone();
+                let diag = AuxSendDiag {
+                    attempts: Some(MAX_ATTEMPTS),
+                    last_err: FAIL_TEXT.to_owned(),
+                    route: String::new(),
+                };
+                retried.forged_send_diag = diag.clone();
+                retried.superseded_send_diag = diag;
+                let after = adjudicate(
+                    "signer is not authorized",
+                    "epoch chain mismatch",
+                    &probe,
+                    &target_post,
+                    &aux_pre,
+                    &retried,
+                );
+                assert_eq!(base, after);
+                assert!(after.pass);
+            }
         }
     }
 }

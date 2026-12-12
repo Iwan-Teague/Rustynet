@@ -688,6 +688,8 @@ impl UserspaceEngine {
         self.rebuild_source_owner_table();
         #[cfg(any(test, debug_assertions))]
         self.verify_receiver_index_consistent();
+        #[cfg(any(test, debug_assertions))]
+        self.verify_source_owner_table_consistent();
         Ok(disposition)
     }
 
@@ -729,7 +731,7 @@ impl UserspaceEngine {
         let initial_result = peer_state
             .tunnel
             .format_handshake_initiation(&mut self.encrypt_scratch, force_resend);
-        drive_outbound_result(
+        let observed_unix = drive_outbound_result(
             node_id,
             peer_state,
             transport_generation,
@@ -738,7 +740,8 @@ impl UserspaceEngine {
             &self.source_owner_table,
             &mut self.recorded_tunnel_plaintext_packets,
             sink,
-        )
+        )?;
+        Ok(observed_unix.map(|observed| (node_id.clone(), observed)))
     }
 
     /// Drive boringtun's periodic timers for every configured peer.
@@ -786,7 +789,7 @@ impl UserspaceEngine {
             // send (keepalive or rekey initiation), or a connection-expired
             // error. `drive_outbound_result` already routes each of those and
             // reports any handshake it observes.
-            if let Some(handshake) = drive_outbound_result(
+            if let Some(observed_unix) = drive_outbound_result(
                 &node_id,
                 peer_state,
                 transport_generation,
@@ -796,7 +799,7 @@ impl UserspaceEngine {
                 &mut self.recorded_tunnel_plaintext_packets,
                 sink,
             )? {
-                observed.push(handshake);
+                observed.push((node_id, observed_unix));
             }
         }
         Ok(observed)
@@ -849,6 +852,8 @@ impl UserspaceEngine {
         }
         #[cfg(any(test, debug_assertions))]
         self.verify_receiver_index_consistent();
+        #[cfg(any(test, debug_assertions))]
+        self.verify_source_owner_table_consistent();
         removed
     }
 
@@ -902,7 +907,7 @@ impl UserspaceEngine {
         payload: &[u8],
         transport_generation: u64,
         sink: &mut S,
-    ) -> Result<Option<(NodeId, u64)>, BackendError> {
+    ) -> Result<Option<(&NodeId, u64)>, BackendError> {
         // Dispatch by the canonical WireGuard receiver index first (handshake
         // responses, cookie replies, and data packets carry it) and fall back to
         // the source-address/endpoint match for handshake inits (which carry no
@@ -967,39 +972,47 @@ impl UserspaceEngine {
 
         let mapped =
             tunnel_index.and_then(|index| Self::receiver_index_lookup(receiver_index, index));
-        let node_id: Option<&NodeId> = match mapped {
-            Some(node_id) if peer_states.contains_key(node_id) => Some(node_id),
-            Some(_) => {
-                // The index named a peer whose live state is gone. Unreachable
-                // while every mutator maintains both structures in lockstep,
-                // so a hit here means internal state corruption. Fail closed:
-                // count it and DROP the datagram. It is deliberately NOT
-                // re-attributed through the endpoint match — a datagram that
-                // claims a session we no longer hold must not be steered to
-                // whichever peer shares its source address — and it never
-                // panics or asserts in any build: a panic here would kill the
-                // engine's single worker thread and every live session.
-                *receiver_index_divergence_drops += 1;
-                return Ok(None);
+        // One `peer_states` search per datagram: the hit arm resolves the live
+        // peer state with the same `get_mut` that used to follow a separate
+        // `contains_key` probe of the same key (nothing mutates `peer_states`
+        // between the two, so the probe established nothing the `get_mut`
+        // does not; efficiency review 2026-12-12, EFF-6).
+        let (node_id, peer_state): (&NodeId, &mut PeerEngineState) = match mapped {
+            Some(node_id) => match peer_states.get_mut(node_id) {
+                Some(peer_state) => (node_id, peer_state),
+                None => {
+                    // The index named a peer whose live state is gone. Unreachable
+                    // while every mutator maintains both structures in lockstep,
+                    // so a hit here means internal state corruption. Fail closed:
+                    // count it and DROP the datagram. It is deliberately NOT
+                    // re-attributed through the endpoint match — a datagram that
+                    // claims a session we no longer hold must not be steered to
+                    // whichever peer shares its source address — and it never
+                    // panics or asserts in any build: a panic here would kill the
+                    // engine's single worker thread and every live session.
+                    *receiver_index_divergence_drops += 1;
+                    return Ok(None);
+                }
+            },
+            None => {
+                let Some(node_id) = Self::endpoint_index_lookup(endpoint_index, remote_addr) else {
+                    return Ok(None);
+                };
+                // `endpoint_index` is maintained in lockstep with `peer_states`,
+                // so this cannot miss. The guard form is kept deliberately: the
+                // packet path must never panic, because the engine's worker
+                // thread dies with it.
+                let Some(peer_state) = peer_states.get_mut(node_id) else {
+                    return Ok(None);
+                };
+                (node_id, peer_state)
             }
-            None => Self::endpoint_index_lookup(endpoint_index, remote_addr),
-        };
-        let Some(node_id) = node_id else {
-            return Ok(None);
-        };
-        // The dispatch above guarantees `node_id` is live (hit arm checked
-        // `contains_key`; both fallback arms read it out of `endpoint_index`,
-        // which is maintained in lockstep with `peer_states`). The guard form
-        // is kept deliberately: the packet path must never panic, because the
-        // engine's worker thread dies with it.
-        let Some(peer_state) = peer_states.get_mut(node_id) else {
-            return Ok(None);
         };
         let initial_result =
             peer_state
                 .tunnel
                 .decapsulate(Some(remote_addr.ip()), payload, decrypt_scratch);
-        drive_inbound_result(
+        let observed_unix = drive_inbound_result(
             node_id,
             peer_state,
             remote_addr,
@@ -1010,7 +1023,11 @@ impl UserspaceEngine {
             recorded_tunnel_plaintext_packets,
             decrypt_follow_up_scratch,
             sink,
-        )
+        )?;
+        // The peer id is handed back BORROWED from the engine's own index (the
+        // caller only needs it for one telemetry call on a disjoint field), so
+        // a steady-state data packet no longer clones it (EFF-3).
+        Ok(observed_unix.map(|observed| (node_id, observed)))
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
@@ -1019,17 +1036,12 @@ impl UserspaceEngine {
         packet: &[u8],
         transport_generation: u64,
         sink: &mut S,
-    ) -> Result<Option<(NodeId, u64)>, BackendError> {
+    ) -> Result<Option<(&NodeId, u64)>, BackendError> {
         let Some(dst_addr) = Tunn::dst_address(packet) else {
             return Err(BackendError::invalid_input(
                 "plaintext packet does not contain a valid IPv4/IPv6 destination address",
             ));
         };
-        let node_id = self.select_peer_for_destination(dst_addr).ok_or_else(|| {
-            BackendError::invalid_input(
-                "no configured peer allowed IP matches the plaintext packet destination",
-            )
-        })?;
 
         let Self {
             peer_states,
@@ -1039,13 +1051,25 @@ impl UserspaceEngine {
             encrypt_scratch,
             ..
         } = self;
+        // Split-borrow, mirroring the inbound dispatch: the longest-prefix
+        // owner is read straight out of `source_owner_table` as a `&NodeId`
+        // that lives alongside `&mut peer_states` (disjoint fields), instead of
+        // cloning it through `select_peer_for_destination` (which borrows all of
+        // `self`). Same table, same lookup — `select_peer_for_destination` is a
+        // delegate to this exact call — so the chosen peer is identical (EFF-2).
+        let source_owner_table: &[(AllowedIpNetwork, NodeId)] = source_owner_table;
+        let Some(node_id) = source_owner(source_owner_table, dst_addr) else {
+            return Err(BackendError::invalid_input(
+                "no configured peer allowed IP matches the plaintext packet destination",
+            ));
+        };
         // The destination selection above can only return a `NodeId` with
         // live state in `peer_states`, so this guard never fires on any
         // reachable path — but the packet path must never panic (a panic
         // kills the engine's single worker thread), so like the inbound
         // dispatch below it fails closed with an error instead of
         // `expect` (AQ-08 step 4).
-        let Some(peer_state) = peer_states.get_mut(&node_id) else {
+        let Some(peer_state) = peer_states.get_mut(node_id) else {
             return Err(BackendError::internal(
                 "selected peer state missing after destination selection",
             ));
@@ -1059,8 +1083,8 @@ impl UserspaceEngine {
             encrypt_scratch.resize(needed, 0);
         }
         let initial_result = peer_state.tunnel.encapsulate(packet, encrypt_scratch);
-        drive_outbound_result(
-            &node_id,
+        let observed_unix = drive_outbound_result(
+            node_id,
             peer_state,
             transport_generation,
             initial_result,
@@ -1068,7 +1092,9 @@ impl UserspaceEngine {
             source_owner_table,
             recorded_tunnel_plaintext_packets,
             sink,
-        )
+        )?;
+        // Borrowed, like the inbound path: no per-packet clone (EFF-3).
+        Ok(observed_unix.map(|observed| (node_id, observed)))
     }
 
     pub(crate) fn stats(&self) -> EngineStats {
@@ -1270,6 +1296,44 @@ impl UserspaceEngine {
         }
     }
 
+    /// Premise of the outbound path (EFF-2, efficiency review 2026-12-12):
+    /// every owner named by `source_owner_table` has live state in
+    /// `peer_states`, so the peer `inject_plaintext_packet` selects can always
+    /// be resolved. Its fail-closed "selected peer state missing" guard stays,
+    /// but if a future mutator stops rebuilding the table in lockstep this
+    /// aborts debug/test builds loudly instead of leaving the guard to fire
+    /// silently in production.
+    // AQ-08 step 4: debug/test-only checker whose contract is to abort on
+    // corruption, like `verify_receiver_index_consistent` above.
+    #[cfg(any(test, debug_assertions))]
+    #[allow(clippy::panic)]
+    fn verify_source_owner_table_consistent(&self) {
+        for (_network, node_id) in &self.source_owner_table {
+            if !self.peer_states.contains_key(node_id) {
+                panic!("source_owner_table names peer {node_id:?} with no live state");
+            }
+        }
+        // Equal to a fresh rebuild, ORDER included: the table is scanned
+        // first-match, so the M26 longest-prefix order (prefix length
+        // descending, ties to the highest NodeId) is part of the invariant.
+        let mut expected: Vec<(AllowedIpNetwork, NodeId)> = Vec::new();
+        for (node_id, peer_state) in &self.peer_states {
+            for network in &peer_state.allowed_ips {
+                expected.push((*network, node_id.clone()));
+            }
+        }
+        expected.sort_by(|(network_a, node_a), (network_b, node_b)| {
+            network_b
+                .prefix_len
+                .cmp(&network_a.prefix_len)
+                .then_with(|| node_b.cmp(node_a))
+        });
+        assert_eq!(
+            self.source_owner_table, expected,
+            "source_owner_table diverged from a fresh longest-prefix rebuild of peer_states"
+        );
+    }
+
     // `pub(crate)` under the same test-harness gates as
     // `find_node_id_by_endpoint` so tests can probe the receiver-index demux
     // directly; no wider exposure than that (still unreachable outside this
@@ -1316,6 +1380,10 @@ impl UserspaceEngine {
     /// destination's `/32`. Client-to-exit traffic still looks healthy (the exit
     /// *is* the right peer for its own address) while every client-to-client
     /// flow is silently blackholed through the exit.
+    // Test-only since EFF-2: production (`inject_plaintext_packet`) calls
+    // `source_owner` on the split-borrowed table directly. Kept so the routing
+    // tests can ask "which peer would this destination go to" without a packet.
+    #[cfg(test)]
     fn select_peer_for_destination(&self, dst_addr: IpAddr) -> Option<NodeId> {
         // DELEGATES to the same table the inbound owner check uses, so the two
         // directions cannot drift apart. The table is sorted (prefix length
@@ -1418,7 +1486,7 @@ fn drive_inbound_result<S: EngineIoSink>(
     recorded_tunnel_plaintext_packets: &mut Vec<RecordedTunnelPlaintextPacket>,
     follow_up_scratch: &mut [u8],
     sink: &mut S,
-) -> Result<Option<(NodeId, u64)>, BackendError> {
+) -> Result<Option<u64>, BackendError> {
     let should_drain_follow_ups = !matches!(initial_result, TunnResult::Err(_));
     // The initial result's plaintext (if any) is DEFERRED rather than written
     // immediately: today's emission order is "all ciphertext sends, then
@@ -1483,10 +1551,9 @@ fn drive_inbound_result<S: EngineIoSink>(
         write_plaintext_checked(sink, plaintext)?;
     }
 
-    Ok(
-        authenticated_handshake_unix(&peer_state.tunnel)
-            .map(|observed| (node_id.clone(), observed)),
-    )
+    // The caller pairs the time with the peer id it already holds (borrowed on
+    // the per-packet paths), so no id is cloned here (EFF-3).
+    Ok(authenticated_handshake_unix(&peer_state.tunnel))
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -1500,7 +1567,7 @@ fn drive_outbound_result<S: EngineIoSink>(
     source_owner_table: &[(AllowedIpNetwork, NodeId)],
     recorded_tunnel_plaintext_packets: &mut Vec<RecordedTunnelPlaintextPacket>,
     sink: &mut S,
-) -> Result<Option<(NodeId, u64)>, BackendError> {
+) -> Result<Option<u64>, BackendError> {
     // `encapsulate`/`format_handshake_initiation` (the only sources of an
     // outbound `initial_result`) never produce WriteToTunnelV4/V6 — that
     // variant is exclusively an inbound/decapsulate concern — but
@@ -1519,10 +1586,9 @@ fn drive_outbound_result<S: EngineIoSink>(
     )? {
         write_plaintext_checked(sink, plaintext)?;
     }
-    Ok(
-        authenticated_handshake_unix(&peer_state.tunnel)
-            .map(|observed| (node_id.clone(), observed)),
-    )
+    // The caller pairs the time with the peer id it already holds (borrowed on
+    // the per-packet paths), so no id is cloned here (EFF-3).
+    Ok(authenticated_handshake_unix(&peer_state.tunnel))
 }
 
 /// Dispatches a single boringtun `TunnResult`: an outbound ciphertext frame
@@ -1977,6 +2043,118 @@ mod tests {
             engine.select_peer_for_destination(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8))),
             Some(exit)
         );
+    }
+
+    /// EFF-2 (efficiency review 2026-12-12): `select_peer_for_destination` is
+    /// test-only now, so the routing rule must also be pinned on the REAL
+    /// outbound path. Drive `inject_plaintext_packet` itself with an exit peer
+    /// (`0.0.0.0/0` + its own /32) and a mesh peer (/32) and check which peer's
+    /// endpoint the produced datagram (here the handshake initiation, since no
+    /// session exists yet) is sent to. The returned peer id on an established
+    /// session is pinned by the PSK round-trip test.
+    #[cfg(not(target_os = "android"))]
+    #[test]
+    fn inject_plaintext_packet_routes_by_longest_prefix_on_the_real_outbound_path() {
+        use rustynet_backend_api::{NodeId, PeerConfig, SocketEndpoint};
+        let _mock_clock_guard = mock_clock_test_lease();
+
+        let exit_endpoint = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 64, 4)), 51820);
+        let peer_endpoint = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 64, 20)), 51820);
+        let exit = NodeId::new("aaa-exit").expect("node id");
+        let peer = NodeId::new("zzz-peer").expect("node id");
+
+        // A fresh engine per destination: boringtun paces handshake
+        // initiations per peer, so a second packet to the same not-yet-
+        // handshaken peer is queued silently instead of producing a datagram.
+        let build_engine = || {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let path = dir.path().join("wg.key");
+            std::fs::write(&path, BASE64_STANDARD.encode([7u8; 32])).expect("write key");
+            let mut engine = UserspaceEngine::from_private_key_file(&path).expect("engine");
+            engine
+                .configure_peer(&PeerConfig {
+                    node_id: exit.clone(),
+                    endpoint: SocketEndpoint {
+                        addr: exit_endpoint.ip(),
+                        port: exit_endpoint.port(),
+                    },
+                    public_key: [0x11; 32],
+                    allowed_ips: vec!["100.80.169.183/32".to_owned(), "0.0.0.0/0".to_owned()],
+                    persistent_keepalive_secs: None,
+                    preshared_key: None,
+                })
+                .expect("exit configures");
+            engine
+                .configure_peer(&PeerConfig {
+                    node_id: peer.clone(),
+                    endpoint: SocketEndpoint {
+                        addr: peer_endpoint.ip(),
+                        port: peer_endpoint.port(),
+                    },
+                    public_key: [0x22; 32],
+                    allowed_ips: vec!["100.123.159.114/32".to_owned()],
+                    persistent_keepalive_secs: None,
+                    preshared_key: None,
+                })
+                .expect("peer configures");
+            engine.verify_source_owner_table_consistent();
+            engine
+        };
+
+        fn ipv4_to(destination: [u8; 4]) -> Vec<u8> {
+            let total_len: usize = 20 + 16;
+            let mut packet = vec![0u8; total_len];
+            packet[0] = 0x45;
+            packet[8] = 64;
+            packet[9] = 17;
+            packet[2..4].copy_from_slice(&(total_len as u16).to_be_bytes());
+            packet[12..16].copy_from_slice(&[100, 64, 8, 2]);
+            packet[16..20].copy_from_slice(&destination);
+            packet
+        }
+
+        for (destination, expected_endpoint, expected_peer) in [
+            ([100, 123, 159, 114], peer_endpoint, &peer),
+            ([100, 80, 169, 183], exit_endpoint, &exit),
+            ([8, 8, 8, 8], exit_endpoint, &exit),
+        ] {
+            let mut engine = build_engine();
+            let mut sink = RecordingSink::default();
+            let observed = engine
+                .inject_plaintext_packet(&ipv4_to(destination), 1, &mut sink)
+                .expect("a destination inside a configured allowed ip never errors");
+            // No session exists yet, so no handshake time is reported.
+            assert_eq!(observed, None, "no handshake for {destination:?}");
+            let sent_to: Vec<SocketAddr> = sink
+                .events
+                .iter()
+                .filter_map(|event| match event {
+                    SinkEvent::Ciphertext { to, .. } => Some(*to),
+                    SinkEvent::Plaintext(_) => None,
+                })
+                .collect();
+            assert_eq!(
+                sent_to,
+                vec![expected_endpoint],
+                "destination {destination:?} must be encapsulated to {expected_peer:?}"
+            );
+        }
+
+        // A destination no configured network covers is refused, unchanged:
+        // an IPv6 frame to an address no peer owns (the exit carries v4 /0 only).
+        let mut engine = build_engine();
+        let mut sink = RecordingSink::default();
+        let mut uncovered = vec![0x60, 0, 0, 0, 0, 0, 17, 64];
+        uncovered.extend_from_slice(&[0u8; 16]);
+        uncovered.extend_from_slice(&[0x20, 0x01, 0x0d, 0xb8]);
+        uncovered.extend_from_slice(&[0u8; 12]);
+        assert!(
+            engine
+                .inject_plaintext_packet(&uncovered, 1, &mut sink)
+                .is_err(),
+            "a destination with no owning peer must fail closed"
+        );
+        assert!(sink.events.is_empty());
     }
 
     /// Peer-direct invariant (live proof:
@@ -2790,7 +2968,7 @@ mod tests {
                 .expect("msg2 never errors");
             let (observed_peer, _at) =
                 observed.expect("msg2 completes the session; the handshake timestamps");
-            assert_eq!(observed_peer, node_id);
+            assert_eq!(observed_peer, &node_id);
             let ack = pop_ciphertext(&mut sink, "post-handshake empty transport packet");
             assert_eq!(ack.len(), 32);
             match counterpart.decapsulate(None, &ack, &mut counterpart_buf) {
@@ -2798,11 +2976,18 @@ mod tests {
                 other => panic!("counterpart must accept the ack, got {other:?}"),
             }
 
-            // One real data frame round-trips under the PSK session.
+            // One real data frame round-trips under the PSK session. On an
+            // established session the outbound path reports the handshake
+            // time paired with the peer it routed to (EFF-3: borrowed id).
             let plaintext = ipv4_packet_for_peer(37);
-            engine
+            let (sent_by_peer, _at) = engine
                 .inject_plaintext_packet(&plaintext, 1, &mut sink)
-                .expect("frame never errors");
+                .expect("frame never errors")
+                .expect("an established session reports its handshake time");
+            assert_eq!(
+                sent_by_peer, &node_id,
+                "the outbound path reports the peer it routed to"
+            );
             let ciphertext = pop_ciphertext(&mut sink, "data frame");
             let decrypted = match counterpart.decapsulate(None, &ciphertext, &mut counterpart_buf) {
                 TunnResult::WriteToTunnelV4(packet, _) => packet.to_vec(),
@@ -2869,6 +3054,137 @@ mod tests {
                 sink.events
             );
         }
+    }
+
+    /// RN-13: the userspace WireGuard engine must bound handshake
+    /// initiations. The live flood guard is boringtun's per-tunnel
+    /// `RateLimiter`, consulted on every inbound datagram inside
+    /// `Tunn::decapsulate` (third_party/boringtun/src/noise/mod.rs:276-296)
+    /// with the documented default limit `PEER_HANDSHAKE_RATE_LIMIT = 10`
+    /// (noise/mod.rs:23-24). This drives the ENGINE's real inbound path
+    /// (`process_inbound_ciphertext` → dispatch → `Tunn::decapsulate`) with
+    /// more initiations per reset period than the documented limit and
+    /// asserts the bounded behaviour the code promises: initiations under
+    /// the limit are accepted and answered with a 92-byte handshake
+    /// response; the first initiation past the limit cannot carry a valid
+    /// cookie mac2, so the responder emits a 64-byte cookie reply instead.
+    #[test]
+    fn handshake_flood_past_documented_rate_limit_gets_cookie_replies_below_it_gets_responses() {
+        use boringtun::noise::{Tunn, TunnResult};
+        use boringtun::x25519::{PublicKey, StaticSecret};
+        let _mock_clock_guard = mock_clock_test_lease();
+
+        let engine_secret = StaticSecret::from([9u8; 32]);
+        let engine_public = PublicKey::from(&engine_secret);
+        let attacker_public_bytes = *PublicKey::from(&StaticSecret::from([0x55; 32])).as_bytes();
+        // The helper pins the peer endpoint to 203.0.113.80:51820; a
+        // handshake initiation carries no receiver index, so the engine
+        // dispatches it by source address against that endpoint.
+        let attacker_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 80)), 51820);
+        let node_id = NodeId::new("flood-peer").expect("node id");
+
+        let mut engine = fresh_engine(9);
+        engine
+            .configure_peer(&psk_peer_config_real_key(
+                &node_id,
+                attacker_public_bytes,
+                None,
+            ))
+            .expect("peer configures");
+        // The flooder is the REGISTERED peer: the responder refuses any other
+        // static key with WrongKey (handshake.rs receive_handshake_initialization),
+        // so flooding one tunnel with initiations is exactly the RN-13
+        // per-tunnel scenario the limiter must bound.
+        let mut attacker_tunnel = Tunn::new(
+            StaticSecret::from([0x55; 32]),
+            engine_public,
+            None,
+            None,
+            0,
+            None,
+        );
+
+        // Documented limit: noise/mod.rs:23-24 `PEER_HANDSHAKE_RATE_LIMIT = 10`
+        // (comment: "The default value to use for rate limiting"), used for
+        // every `Tunn` that is not given an explicit limiter. Message types:
+        // HANDSHAKE_INIT = 1, HANDSHAKE_RESPONSE = 2, COOKIE_REPLY = 3
+        // (noise/mod.rs:77-79); msg2 is 92 bytes, a cookie reply is
+        // COOKIE_REPLY_SZ = 64 bytes.
+        const DOCUMENTED_RATE_LIMIT: usize = 10;
+        const HANDSHAKE_RESPONSE_TYPE: u8 = 2;
+        const COOKIE_REPLY_TYPE: u8 = 3;
+
+        let mut init_buf = [0u8; 148];
+        let mut responses = 0usize;
+        let mut cookie_replies = 0usize;
+        for i in 0..=DOCUMENTED_RATE_LIMIT {
+            // Advance the frozen mock clock between initiations so each one
+            // carries a strictly increasing TAI64N timestamp — the responder
+            // rejects a non-increasing timestamp as a replay
+            // (handshake.rs:552-557) and the flood must be bounded by the
+            // rate limiter, not by timestamp replay.
+            if i > 0 {
+                advance_engine_clock(std::time::Duration::from_millis(1));
+            }
+            let initiation = match attacker_tunnel.format_handshake_initiation(&mut init_buf, true)
+            {
+                TunnResult::WriteToNetwork(packet) => packet.to_vec(),
+                other => panic!("initiation formats, got {other:?}"),
+            };
+            let mut sink = RecordingSink::default();
+            let _observed = engine
+                .process_inbound_ciphertext(attacker_addr, attacker_addr, &initiation, 1, &mut sink)
+                .expect("inbound initiation never errors");
+
+            let mut response_seen = false;
+            let mut cookie_seen = false;
+            for event in &sink.events {
+                let SinkEvent::Ciphertext { payload, .. } = event else {
+                    continue;
+                };
+                match (payload.first().copied(), payload.len()) {
+                    (Some(HANDSHAKE_RESPONSE_TYPE), 92) => response_seen = true,
+                    (Some(COOKIE_REPLY_TYPE), 64) => cookie_seen = true,
+                    other => panic!("unexpected inbound-answer payload {other:?}"),
+                }
+            }
+            if i < DOCUMENTED_RATE_LIMIT {
+                assert_eq!(
+                    sink.events.len(),
+                    1,
+                    "initiation {i} (under the limit) must draw exactly one answer, got {:?}",
+                    sink.events
+                );
+                assert!(
+                    response_seen && !cookie_seen,
+                    "initiation {i} under the documented limit must be accepted with a \
+                     handshake response, got response_seen={response_seen} cookie_seen={cookie_seen}"
+                );
+                responses += 1;
+            } else {
+                assert_eq!(
+                    sink.events.len(),
+                    1,
+                    "the first initiation past the limit must draw exactly one answer, got {:?}",
+                    sink.events
+                );
+                assert!(
+                    cookie_seen && !response_seen,
+                    "initiation {i} past the documented limit must draw a cookie reply instead \
+                     of a handshake response, got response_seen={response_seen} cookie_seen={cookie_seen}"
+                );
+                cookie_replies += 1;
+            }
+        }
+
+        assert_eq!(
+            responses, DOCUMENTED_RATE_LIMIT,
+            "exactly the documented limit of initiations may be accepted per reset period"
+        );
+        assert_eq!(
+            cookie_replies, 1,
+            "the first initiation past the documented limit must draw a cookie reply"
+        );
     }
 
     fn configure_peer_at(
@@ -3512,6 +3828,13 @@ mod tests {
             engine.receiver_index_divergence_drops(),
             2,
             "the second diverged lookup is counted too"
+        );
+        // Dropped means dropped: neither diverged datagram produced any
+        // ciphertext or plaintext (EFF-6 keeps this arm a pure count-and-drop).
+        assert!(
+            sink.events.is_empty(),
+            "a diverged datagram must emit nothing, got {:?}",
+            sink.events
         );
         // The endpoint index itself is intact: a datagram WITHOUT a claimed
         // session (a handshake init carries no receiver index) would still
@@ -4798,7 +5121,7 @@ mod tests {
         let (observed_peer, _observed_at) =
             observed.expect("msg2 completes the session; the handshake timestamps");
         assert_eq!(
-            observed_peer, node_id,
+            observed_peer, &node_id,
             "the completed handshake is peer-x's"
         );
         let ack = pop_ciphertext(&mut sink, "post-handshake empty transport packet");
@@ -4975,7 +5298,7 @@ mod tests {
         let (observed_peer, _observed_at) =
             observed.expect("msg2 completes the session; the handshake timestamps");
         assert_eq!(
-            observed_peer, node_id,
+            observed_peer, &node_id,
             "the completed handshake is peer-max's"
         );
 
@@ -5184,7 +5507,7 @@ mod tests {
                 .expect("msg2 never errors")
                 .expect("msg2 completes the session; the handshake timestamps");
             assert_eq!(
-                observed_peer, self.node_id,
+                *observed_peer, self.node_id,
                 "the completed handshake is peer-x's"
             );
             let ack = pop_ciphertext(&mut self.sink, "post-handshake empty transport packet");
@@ -5328,7 +5651,7 @@ mod tests {
                 )
                 .expect("return frame never errors")
                 .expect("the return frame names the live peer-x session");
-            assert_eq!(observed_peer, self.node_id, "the return frame is peer-x's");
+            assert_eq!(*observed_peer, self.node_id, "the return frame is peer-x's");
             let delivered = match self.sink.events.pop() {
                 Some(SinkEvent::Plaintext(decrypted)) => {
                     assert_eq!(
@@ -5447,7 +5770,7 @@ mod tests {
                 .expect("rekey response never errors")
                 .expect("the rekey response completes the new session");
             assert_eq!(
-                observed_peer, self.node_id,
+                *observed_peer, self.node_id,
                 "the rekeyed session is peer-x's"
             );
             let ack = pop_ciphertext(&mut self.sink, "post-rekey empty transport packet");

@@ -1011,7 +1011,7 @@ impl RuntimeState {
                 &mut sink,
             )?;
             if let Some((node_id, observed_unix)) = observed_handshake {
-                handshake_telemetry.record_authenticated_handshake(&node_id, observed_unix);
+                handshake_telemetry.record_authenticated_handshake(node_id, observed_unix);
             }
         }
         self.udp_budget_exhausted = drained == budget;
@@ -1075,7 +1075,7 @@ impl RuntimeState {
                     Err(err) => return Err(err),
                 };
             if let Some((node_id, observed_unix)) = observed_handshake {
-                handshake_telemetry.record_authenticated_handshake(&node_id, observed_unix);
+                handshake_telemetry.record_authenticated_handshake(node_id, observed_unix);
             }
         }
         self.tun_budget_exhausted = drained == MAX_TUN_PACKETS_PER_TICK;
@@ -1163,7 +1163,7 @@ impl RuntimeState {
         let observed_handshake =
             engine.inject_plaintext_packet(&packet, transport_generation, &mut sink)?;
         if let Some((node_id, observed_unix)) = observed_handshake {
-            handshake_telemetry.record_authenticated_handshake(&node_id, observed_unix);
+            handshake_telemetry.record_authenticated_handshake(node_id, observed_unix);
         }
         Ok(())
     }

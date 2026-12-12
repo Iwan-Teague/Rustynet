@@ -945,6 +945,7 @@ mod tests {
             linux_backend: None,
             lab_throwaway_release_manifest: false,
             prebuilt_node_binaries: Vec::new(),
+            prebuilt_node_binaries_aarch64: Vec::new(),
             prebuilt_glibc_floor: None,
             skip_stages: Vec::new(),
         }

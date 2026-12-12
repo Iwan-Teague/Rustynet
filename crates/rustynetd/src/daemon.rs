@@ -12,6 +12,9 @@
     )
 )]
 
+#[path = "daemon_observed_address.rs"]
+mod observed_address_wiring;
+
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;
 use std::fs;
@@ -155,6 +158,7 @@ use rustynet_control::membership::{
     replay_membership_snapshot_and_log, snapshot_bytes_relay_proto_max,
 };
 use rustynet_control::roles::{RoleCapability, parse_role_capability_csv};
+use rustynet_control::state_parent_dir::{ParentOwner, prepare_state_parent_dir};
 use rustynet_control::{
     RelayFleetNodeDescriptor, SignedRelayFleetBundle, SignedTraversalCoordinationRecord,
     canonical_relay_id_from_label, derive_endpoint_hint_signing_key, derive_gossip_signing_key,
@@ -431,6 +435,12 @@ const RELAY_FLEET_WATERMARK_PATH_ENV: &str = "RUSTYNET_RELAY_FLEET_WATERMARK_PAT
 /// path, but production deployments must set it via the systemd
 /// unit file).
 pub(crate) const GOSSIP_WATERMARK_PATH_ENV: &str = "RUSTYNET_GOSSIP_WATERMARK";
+/// Declares the relay service that runs on this host, so that its own traffic
+/// bypasses this node's full-tunnel rule (`linux_relay_bypass`):
+/// `<relay bind ipv4>:<control port>,<first>-<last allocated port>`. Written
+/// by the relay install step from the relay's own configuration; unset on a
+/// node without a relay.
+pub(crate) const LOCAL_RELAY_BYPASS_ENV: &str = "RUSTYNET_LOCAL_RELAY_BYPASS";
 /// I1b — env var matching the `--gossip-signing-secret` CLI flag: path to
 /// the encrypted-at-rest gossip signing secret. The daemon decrypts it with
 /// the passphrase file below and immediately one-way-derives the GOSSIP-ONLY
@@ -1376,6 +1386,11 @@ fn require_local_signed_capability(
     Ok(())
 }
 
+/// Test-only since the one-use pull token: the listener no longer compares
+/// the presented line with the file's content (see
+/// [`crate::bundle_pull_token`]). Kept so the response-format tests keep
+/// driving the reply through one call.
+#[cfg(test)]
 pub fn write_anchor_bundle_pull_response<W: Write>(
     mut writer: W,
     presented_token: &str,
@@ -1391,6 +1406,7 @@ pub fn write_anchor_bundle_pull_response<W: Write>(
     )
 }
 
+#[cfg(test)]
 fn writer_by_ref<W: Write>(writer: &mut W) -> &mut W {
     writer
 }
@@ -1404,21 +1420,42 @@ fn writer_by_ref<W: Write>(writer: &mut W) -> &mut W {
 /// only ever save bytes, never gate or substitute the accept pipeline.
 /// Token auth runs FIRST regardless: an unauthorized client learns nothing
 /// about the state identity from this path.
+///
+/// Test-only (see [`write_anchor_bundle_pull_response`]): the listener
+/// authorises with [`anchor_authorize_bundle_pull`] and then calls
+/// [`write_anchor_bundle_pull_authorized_response`].
+#[cfg(test)]
 pub fn write_anchor_bundle_pull_response_with_have<W: Write>(
-    mut writer: W,
+    writer: W,
     presented_token: &str,
     expected_token: &str,
     bundle: &[u8],
     client_have: Option<&str>,
 ) -> Result<(), DaemonError> {
     if !constant_time_ascii_eq(presented_token.trim(), expected_token.trim()) {
-        writer
-            .write_all(b"ERR unauthorized\n")
-            .map_err(|err| DaemonError::Io(format!("anchor bundle-pull response failed: {err}")))?;
-        return Err(DaemonError::State(
-            "anchor bundle-pull token rejected".to_owned(),
-        ));
+        return write_anchor_bundle_pull_unauthorized(writer);
     }
+    write_anchor_bundle_pull_authorized_response(writer, bundle, client_have)
+}
+
+/// The one answer to every refused pull token, whatever the reason.
+fn write_anchor_bundle_pull_unauthorized<W: Write>(mut writer: W) -> Result<(), DaemonError> {
+    writer
+        .write_all(b"ERR unauthorized\n")
+        .map_err(|err| DaemonError::Io(format!("anchor bundle-pull response failed: {err}")))?;
+    Err(DaemonError::State(
+        "anchor bundle-pull token rejected".to_owned(),
+    ))
+}
+
+/// The reply to a pull whose token was ACCEPTED: `UNCHANGED` when the
+/// client's `have` line names exactly this state, else the bundle. Call it
+/// only after the token was verified.
+fn write_anchor_bundle_pull_authorized_response<W: Write>(
+    mut writer: W,
+    bundle: &[u8],
+    client_have: Option<&str>,
+) -> Result<(), DaemonError> {
     if let Some(have_line) = client_have
         && let Some(claim) = parse_anchor_bundle_pull_have_line(have_line)
         && let Some(identity) = rustynet_control::membership::snapshot_bytes_state_identity(bundle)
@@ -1454,14 +1491,115 @@ fn parse_anchor_bundle_pull_have_line(line: &str) -> Option<(u64, String)> {
     Some((epoch, root.to_owned()))
 }
 
+/// The pull tokens this daemon process has accepted, and the moment it
+/// began accepting them. One set for the process, not one per bind: the
+/// listener is rebound when the capability is re-granted, and a rebind must
+/// not let a used token through again. Created by the first bind (see
+/// [`anchor_pull_tokens_begin`]), so a token minted before the listener
+/// first existed in this process is never accepted.
+static ANCHOR_CONSUMED_PULL_TOKENS: std::sync::LazyLock<
+    std::sync::Mutex<crate::bundle_pull_token::ConsumedPullTokens>,
+> = std::sync::LazyLock::new(|| {
+    // A clock before 1970 gives `u64::MAX`: no token is accepted at all.
+    std::sync::Mutex::new(crate::bundle_pull_token::ConsumedPullTokens::new(
+        anchor_unix_now().unwrap_or(u64::MAX),
+    ))
+});
+
+fn anchor_unix_now() -> Option<u64> {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .map(|elapsed| elapsed.as_secs())
+}
+
+/// Fix the "not minted before" moment of the pull tokens. Called before the
+/// listener socket exists; later calls change nothing.
+fn anchor_pull_tokens_begin() {
+    std::sync::LazyLock::force(&ANCHOR_CONSUMED_PULL_TOKENS);
+}
+
+/// Accept `presented` once (see [`crate::bundle_pull_token`]). `key` is the
+/// content of the bundle-pull key file.
+fn anchor_authorize_bundle_pull(
+    key: &str,
+    presented: &str,
+) -> Result<(), crate::bundle_pull_token::PullTokenRefusal> {
+    use crate::bundle_pull_token::PullTokenRefusal;
+    // Without a clock nothing can be judged fresh: refuse.
+    let now_unix = anchor_unix_now().ok_or(PullTokenRefusal::Expired)?;
+    // A poisoned lock still guards a consistent set (one insert per accept).
+    let mut consumed = ANCHOR_CONSUMED_PULL_TOKENS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    consumed.verify_and_consume(key.as_bytes(), presented.trim(), now_unix)
+}
+
+/// Whether a refused pull token is charged to the source that presented
+/// it. A full consumed set is this anchor's state (only holders of the key
+/// can fill it), not a fault of the client in front of it; every other
+/// refusal is the client's.
+fn pull_refusal_is_client_fault(refusal: crate::bundle_pull_token::PullTokenRefusal) -> bool {
+    refusal != crate::bundle_pull_token::PullTokenRefusal::ConsumedSetFull
+}
+
 #[derive(Debug)]
 struct AnchorBundlePullStreamError {
     source: DaemonError,
+    /// True when the CLIENT caused the failure (no or a malformed token
+    /// line, a refused token). False for the anchor's own state (capability
+    /// revoked, bundle or token file unreadable) and for a write that failed
+    /// after the request was accepted. Only client faults are charged to the
+    /// source's failure budget.
+    client_fault: bool,
 }
 
 impl AnchorBundlePullStreamError {
     fn new(source: DaemonError) -> Self {
-        Self { source }
+        Self {
+            source,
+            client_fault: false,
+        }
+    }
+
+    fn client_fault(source: DaemonError) -> Self {
+        Self {
+            source,
+            client_fault: true,
+        }
+    }
+}
+
+/// The enrollment listener's refusal, with the same "who caused it" mark as
+/// [`AnchorBundlePullStreamError`]. A refusal of the consume request itself
+/// counts as the client's: the handler's fixed-vocabulary reason does not
+/// say whether the token or the anchor's own enrollment state was at fault,
+/// and it is not parsed here.
+#[derive(Debug)]
+struct AnchorEnrollmentStreamError {
+    source: DaemonError,
+    client_fault: bool,
+}
+
+impl AnchorEnrollmentStreamError {
+    fn anchor_state(source: DaemonError) -> Self {
+        Self {
+            source,
+            client_fault: false,
+        }
+    }
+
+    fn client_fault(source: DaemonError) -> Self {
+        Self {
+            source,
+            client_fault: true,
+        }
+    }
+}
+
+impl fmt::Display for AnchorEnrollmentStreamError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&self.source, f)
     }
 }
 
@@ -1666,6 +1804,9 @@ struct AnchorServeCounters {
     enrollment_tls_handshake_failures: std::sync::atomic::AtomicU64,
     enrollment_served: std::sync::atomic::AtomicU64,
     enrollment_requests_refused: std::sync::atomic::AtomicU64,
+    /// Connections closed at accept because their source was locked out.
+    bundle_pull_refused_locked_out: std::sync::atomic::AtomicU64,
+    enrollment_refused_locked_out: std::sync::atomic::AtomicU64,
 }
 
 static ANCHOR_SERVE_COUNTERS: AnchorServeCounters = AnchorServeCounters {
@@ -1675,7 +1816,74 @@ static ANCHOR_SERVE_COUNTERS: AnchorServeCounters = AnchorServeCounters {
     enrollment_tls_handshake_failures: std::sync::atomic::AtomicU64::new(0),
     enrollment_served: std::sync::atomic::AtomicU64::new(0),
     enrollment_requests_refused: std::sync::atomic::AtomicU64::new(0),
+    bundle_pull_refused_locked_out: std::sync::atomic::AtomicU64::new(0),
+    enrollment_refused_locked_out: std::sync::atomic::AtomicU64::new(0),
 };
+
+/// The per-source failure budget of BOTH anchor TCP listeners: a source
+/// that abuses one is locked out of both. Rules, key and privacy posture
+/// are in `crate::anchor_source_limiter`; in memory only, never persisted.
+static ANCHOR_SOURCE_LIMITER: std::sync::LazyLock<
+    std::sync::Mutex<crate::anchor_source_limiter::SourceLimiter>,
+> = std::sync::LazyLock::new(|| {
+    std::sync::Mutex::new(crate::anchor_source_limiter::SourceLimiter::new())
+});
+
+fn anchor_source_limiter()
+-> std::sync::MutexGuard<'static, crate::anchor_source_limiter::SourceLimiter> {
+    // A poisoned lock still guards a usable limiter (its state is counters).
+    ANCHOR_SOURCE_LIMITER
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests run over loopback, which is never locked out. A test that
+    /// needs a lockable source sets the address its accepted connections
+    /// are charged under (this thread only).
+    static ANCHOR_TEST_PEER_SOURCE: std::cell::Cell<Option<IpAddr>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// The source an accepted connection is charged under: its peer address.
+fn anchor_peer_source(peer_addr: SocketAddr) -> IpAddr {
+    #[cfg(test)]
+    if let Some(source) = ANCHOR_TEST_PEER_SOURCE.with(std::cell::Cell::get) {
+        return source;
+    }
+    peer_addr.ip()
+}
+
+/// At accept, before any handshake or read: `false` means the source is
+/// locked out and the connection must be closed now, unanswered.
+fn anchor_admit_source(source: IpAddr, refused: &std::sync::atomic::AtomicU64) -> bool {
+    let admission = anchor_source_limiter().admit(source, Instant::now());
+    if admission == crate::anchor_source_limiter::Admission::Refuse {
+        refused.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        return false;
+    }
+    true
+}
+
+/// A connection from `source` failed through the client's fault. Logs the
+/// limiter's identity-free warning when lockouts have begun (at most once a
+/// minute; it names no source).
+fn anchor_charge_source_failure(source: IpAddr) {
+    let now = Instant::now();
+    let warning = {
+        let mut limiter = anchor_source_limiter();
+        limiter.record_failure(source, now);
+        limiter.take_warning(now)
+    };
+    if let Some(line) = warning {
+        log::warn!("anchor_listeners: {line}");
+    }
+}
+
+fn anchor_credit_source_success(source: IpAddr) {
+    anchor_source_limiter().record_success(source);
+}
 
 /// Wrap an accepted connection in the binding's transport. With `tls: Some`
 /// this builds a rustls server connection from the shared TLS-1.3-only
@@ -1841,9 +2049,26 @@ fn handle_anchor_bundle_pull_stream(
         )));
     }
     let presented_token = read_anchor_bundle_pull_request_token(&mut stream)
-        .map_err(AnchorBundlePullStreamError::new)?;
-    let expected_token =
+        .map_err(AnchorBundlePullStreamError::client_fault)?;
+    // The file holds the KEY the client minted its token from; the key
+    // itself is never sent. A refused token gets the one answer and nothing
+    // else is read from the client.
+    let pull_key =
         load_anchor_bundle_pull_token(token_path).map_err(AnchorBundlePullStreamError::new)?;
+    if let Err(refusal) = anchor_authorize_bundle_pull(&pull_key, &presented_token) {
+        let refused = write_anchor_bundle_pull_unauthorized(DeadlineWriter {
+            inner: &mut stream,
+            deadline: Instant::now() + ANCHOR_BUNDLE_PULL_RESPONSE_WRITE_BUDGET,
+        })
+        .err()
+        .unwrap_or_else(|| DaemonError::State("anchor bundle-pull token rejected".to_owned()));
+        log::warn!("anchor_listeners: bundle-pull token refused ({refusal:?})");
+        return Err(if pull_refusal_is_client_fault(refusal) {
+            AnchorBundlePullStreamError::client_fault(refused)
+        } else {
+            AnchorBundlePullStreamError::new(refused)
+        });
+    }
     // FIS-0020: optionally read the client's `have <epoch> <root>` line
     // under a SHORT timeout — a pre-FIS-0020 client sends only the token
     // and waits, so the cost of the optional read against an old client is
@@ -1863,10 +2088,10 @@ fn handle_anchor_bundle_pull_stream(
         inner: &mut stream,
         deadline: Instant::now() + ANCHOR_BUNDLE_PULL_RESPONSE_WRITE_BUDGET,
     };
-    write_anchor_bundle_pull_response_with_have(
+    // The token is spent from here on, even if this write fails: the
+    // client mints another.
+    write_anchor_bundle_pull_authorized_response(
         &mut response_writer,
-        &presented_token,
-        &expected_token,
         &bundle,
         client_have.as_deref(),
     )
@@ -1917,6 +2142,7 @@ fn bind_anchor_bundle_pull_listener(
     // token is a misconfiguration that must surface at startup on every node
     // that was given a token path, not only later at grant time.
     load_anchor_bundle_pull_token(token_path)?;
+    anchor_pull_tokens_begin();
     if !anchor_bundle_pull_capability_held(config) {
         log::info!(
             "anchor_bundle_pull: not listening (local node does not hold signed capability anchor.bundle_pull)"
@@ -2093,7 +2319,17 @@ fn poll_anchor_bundle_pull_once(
         return Ok(false);
     };
     match binding.listener.accept() {
-        Ok((stream, _peer_addr)) => {
+        Ok((stream, peer_addr)) => {
+            let source = anchor_peer_source(peer_addr);
+            if !anchor_admit_source(
+                source,
+                &ANCHOR_SERVE_COUNTERS.bundle_pull_refused_locked_out,
+            ) {
+                // Locked out after repeated failures: closed here, before
+                // any handshake or read, with no answer. Counted, not logged.
+                drop(stream);
+                return Ok(true);
+            }
             let stream = match anchor_control_stream(stream, binding.tls.as_ref()) {
                 Ok(stream) => stream,
                 Err(err) => {
@@ -2101,6 +2337,7 @@ fn poll_anchor_bundle_pull_once(
                         .bundle_pull_tls_handshake_failures
                         .fetch_add(1, Ordering::Relaxed);
                     log::warn!("anchor_bundle_pull: TLS setup failed reason={err}");
+                    anchor_charge_source_failure(source);
                     return Ok(true);
                 }
             };
@@ -2114,12 +2351,16 @@ fn poll_anchor_bundle_pull_once(
                     ANCHOR_SERVE_COUNTERS
                         .bundle_pull_served
                         .fetch_add(1, Ordering::Relaxed);
+                    anchor_credit_source_success(source);
                 }
                 Err(err) => {
                     ANCHOR_SERVE_COUNTERS
                         .bundle_pull_requests_rejected
                         .fetch_add(1, Ordering::Relaxed);
                     log::warn!("anchor_bundle_pull: request rejected reason={err}");
+                    if err.client_fault {
+                        anchor_charge_source_failure(source);
+                    }
                 }
             }
             Ok(true)
@@ -2129,6 +2370,32 @@ fn poll_anchor_bundle_pull_once(
             "anchor bundle-pull accept failed: {err}"
         ))),
     }
+}
+
+/// Startup expiry sweep (design §1006, lane B patch 1015): before the
+/// anchor enrollment listener binds, the enrollment journal (S1) is swept
+/// under the same exclusive ledger lock the rest of the lifecycle uses:
+/// every `created` mint whose `expires_at` has passed and which has no
+/// terminal transition yet gets exactly one `created -> expired`
+/// transition whose `expired_at` is the token's own `expires_at`
+/// (deterministic) and whose discovery time is now.
+///
+/// Failure policy (fail closed):
+/// * an unreadable, corrupt, oversize or wrong-version journal is a typed
+///   refusal to start the anchor listener — the sweep result is mapped to
+///   `DaemonError::InvalidConfig` by the caller and is never silently
+///   skipped;
+/// * an absent journal loads as empty (part-A semantics), so daemons that
+///   have never enrolled anything sweep nothing;
+/// * an empty or already-swept journal is a no-op: nothing is written,
+///   so restarts cannot cause an event storm.
+fn sweep_enrollment_journal_at_startup(
+    ledger_path: &Path,
+) -> Result<Vec<String>, crate::enrollment_token::EnrollmentSpoolError> {
+    let journal_path = crate::enrollment_token_journal::journal_path_for_ledger(ledger_path);
+    let _ledger_lock = crate::enrollment_token::acquire_ledger_lock(ledger_path)?;
+    let mut journal = crate::enrollment_token_journal::EnrollmentTokenJournal::load(&journal_path)?;
+    journal.sweep_expired(&journal_path, unix_now())
 }
 
 /// Bind the anchor enrollment-consume listener (D-3 §7(1)) if this node is
@@ -2178,24 +2445,33 @@ fn bind_anchor_enrollment_listener(
     } else {
         None
     };
-    let Some(secret_path) = config.enrollment_secret_path.as_deref() else {
-        return Err(DaemonError::InvalidConfig(
-            "anchor enrollment listener requires an enrollment secret path".to_owned(),
-        ));
-    };
     if config.enrollment_ledger_path.is_none() {
         return Err(DaemonError::InvalidConfig(
             "anchor enrollment listener requires an enrollment ledger path".to_owned(),
         ));
     }
-    // Fail fast on an unresolvable secret (not in the OS keystore, plaintext
-    // without the explicit lab opt-in, symlinked, wrong size,
-    // group/world-readable). AQ-68: plaintext-at-rest is refused unless
-    // `allow_plaintext_enrollment_secret` was set. The Zeroizing buffer is
-    // dropped immediately; nothing secret is retained here.
-    crate::enrollment_secret_custody::resolve_enrollment_secret(
-        &rustynet_crypto::PlatformOsSecureStore,
-        secret_path,
+    // Startup expiry sweep (design §1006): the journal sweep runs BEFORE
+    // the listener binds and refuses the listener start (fail closed)
+    // when the journal cannot be loaded. Daemons without an anchor
+    // enrollment listener never reach this (`Ok(None)` above) and
+    // daemons that have never enrolled anything see an absent journal,
+    // which loads as empty and sweeps nothing.
+    if let Some(ledger_path) = config.enrollment_ledger_path.as_deref() {
+        sweep_enrollment_journal_at_startup(ledger_path).map_err(|err| {
+            DaemonError::InvalidConfig(format!(
+                "anchor enrollment startup journal sweep failed: {err}"
+            ))
+        })?;
+    }
+    // Fail fast on an unresolvable secret (no systemd credential and: not in
+    // the OS keystore, plaintext without the explicit lab opt-in, symlinked,
+    // wrong size, group/world-readable; or no secret path at all). AQ-68:
+    // plaintext-at-rest is refused unless `allow_plaintext_enrollment_secret`
+    // was set. The systemd credential is tried first and needs no path. The
+    // Zeroizing buffer is dropped immediately; nothing secret is retained
+    // here.
+    crate::enrollment_secret_credential::resolve_enrollment_secret_configured(
+        config.enrollment_secret_path.as_deref(),
         config.allow_plaintext_enrollment_secret,
     )
     .map_err(|err| {
@@ -2252,14 +2528,22 @@ fn bind_anchor_enrollment_listener(
 fn handle_anchor_enrollment_stream(
     mut stream: AnchorControlStream,
     runtime: &mut DaemonRuntime,
-) -> Result<String, DaemonError> {
+) -> Result<String, AnchorEnrollmentStreamError> {
     use std::io::Write as _;
     stream
         .set_read_timeout(Some(Duration::from_secs(2)))
-        .map_err(|err| DaemonError::Io(format!("anchor enrollment read timeout failed: {err}")))?;
+        .map_err(|err| {
+            AnchorEnrollmentStreamError::anchor_state(DaemonError::Io(format!(
+                "anchor enrollment read timeout failed: {err}"
+            )))
+        })?;
     stream
         .set_write_timeout(Some(Duration::from_secs(2)))
-        .map_err(|err| DaemonError::Io(format!("anchor enrollment write timeout failed: {err}")))?;
+        .map_err(|err| {
+            AnchorEnrollmentStreamError::anchor_state(DaemonError::Io(format!(
+                "anchor enrollment write timeout failed: {err}"
+            )))
+        })?;
     // Accept-time capability re-read, before reading anything from the
     // client. Revocation updates the snapshot on disk; checking here means a
     // revoked node refuses without parsing a single attacker-controlled
@@ -2271,17 +2555,21 @@ fn handle_anchor_enrollment_stream(
         rustynet_control::roles::RoleCapability::AnchorEnrollmentEndpoint,
     ) {
         let _ = stream.write_all(b"ERR forbidden after revocation\n");
-        return Err(err);
+        return Err(AnchorEnrollmentStreamError::anchor_state(err));
     }
     let (line, newline_terminated) = read_line_bounded(
         &mut stream,
         MAX_ANCHOR_ENROLLMENT_REQUEST_LINE_BYTES,
         Instant::now() + ANCHOR_ENROLLMENT_REQUEST_LINE_BUDGET,
         "enrollment request line",
-    )?;
+    )
+    .map_err(AnchorEnrollmentStreamError::client_fault)?;
     if !newline_terminated {
-        return Err(DaemonError::InvalidConfig(
-            "anchor enrollment request line is truncated (missing newline terminator)".to_owned(),
+        return Err(AnchorEnrollmentStreamError::client_fault(
+            DaemonError::InvalidConfig(
+                "anchor enrollment request line is truncated (missing newline terminator)"
+                    .to_owned(),
+            ),
         ));
     }
     // Default-deny verb whitelist: the ONLY request this listener serves is
@@ -2296,8 +2584,10 @@ fn handle_anchor_enrollment_stream(
     } = crate::ipc::parse_command(&line)
     else {
         let _ = stream.write_all(b"ERR unsupported operation\n");
-        return Err(DaemonError::State(
-            "anchor enrollment listener refused a non-enrollment-consume request".to_owned(),
+        return Err(AnchorEnrollmentStreamError::client_fault(
+            DaemonError::State(
+                "anchor enrollment listener refused a non-enrollment-consume request".to_owned(),
+            ),
         ));
     };
     let mut response_writer = DeadlineWriter {
@@ -2309,7 +2599,9 @@ fn handle_anchor_enrollment_stream(
             response_writer
                 .write_all(format!("OK {summary}\n").as_bytes())
                 .map_err(|err| {
-                    DaemonError::Io(format!("anchor enrollment response failed: {err}"))
+                    AnchorEnrollmentStreamError::anchor_state(DaemonError::Io(format!(
+                        "anchor enrollment response failed: {err}"
+                    )))
                 })?;
             Ok(summary)
         }
@@ -2320,7 +2612,9 @@ fn handle_anchor_enrollment_stream(
             // per-step ledger state. Best-effort write: the refusal stands
             // whether or not the peer drains it.
             let _ = response_writer.write_all(format!("ERR {reason}\n").as_bytes());
-            Err(DaemonError::State(reason))
+            Err(AnchorEnrollmentStreamError::client_fault(
+                DaemonError::State(reason),
+            ))
         }
     }
 }
@@ -2341,7 +2635,13 @@ fn poll_anchor_enrollment_once(
 ) -> Result<bool, DaemonError> {
     use std::sync::atomic::Ordering;
     match binding.listener.accept() {
-        Ok((stream, _peer_addr)) => {
+        Ok((stream, peer_addr)) => {
+            let source = anchor_peer_source(peer_addr);
+            if !anchor_admit_source(source, &ANCHOR_SERVE_COUNTERS.enrollment_refused_locked_out) {
+                // Locked out: closed before any handshake or read.
+                drop(stream);
+                return Ok(true);
+            }
             // Same TLS posture as `poll_anchor_bundle_pull_once`: in
             // allow-lan mode the wrapper runs the TLS 1.3 handshake, and a
             // connection that cannot complete it is counted, logged without
@@ -2354,6 +2654,7 @@ fn poll_anchor_enrollment_once(
                         .enrollment_tls_handshake_failures
                         .fetch_add(1, Ordering::Relaxed);
                     log::warn!("anchor_enrollment: TLS setup failed reason={err}");
+                    anchor_charge_source_failure(source);
                     return Ok(true);
                 }
             };
@@ -2365,12 +2666,16 @@ fn poll_anchor_enrollment_once(
                     ANCHOR_SERVE_COUNTERS
                         .enrollment_served
                         .fetch_add(1, Ordering::Relaxed);
+                    anchor_credit_source_success(source);
                 }
                 Err(err) => {
                     ANCHOR_SERVE_COUNTERS
                         .enrollment_requests_refused
                         .fetch_add(1, Ordering::Relaxed);
                     log::warn!("anchor_enrollment: request refused reason={err}");
+                    if err.client_fault {
+                        anchor_charge_source_failure(source);
+                    }
                 }
             }
             Ok(true)
@@ -2382,6 +2687,7 @@ fn poll_anchor_enrollment_once(
     }
 }
 
+#[cfg(test)]
 fn constant_time_ascii_eq(left: &str, right: &str) -> bool {
     let left = left.as_bytes();
     let right = right.as_bytes();
@@ -2792,6 +3098,10 @@ pub struct DaemonConfig {
     /// production daemons set this via `--gossip-watermark` or
     /// `RUSTYNET_GOSSIP_WATERMARK`.
     pub gossip_watermark_path: Option<PathBuf>,
+    /// The raw `RUSTYNET_LOCAL_RELAY_BYPASS` setting (`None` = no relay on
+    /// this host). Parsed and validated by [`local_relay_bypass_spec`]; an
+    /// invalid value refuses the start.
+    pub local_relay_bypass: Option<String>,
     /// I1b: path to the encrypted-at-rest gossip signing secret. When set
     /// (together with the passphrase path below), the daemon derives the
     /// GOSSIP-ONLY signing sub-key at construction and activates the D2.5
@@ -2959,6 +3269,9 @@ impl Default for DaemonConfig {
                 .and_then(|v| parse_bool(v.as_str()))
                 .unwrap_or(false),
             gossip_watermark_path: std::env::var_os(GOSSIP_WATERMARK_PATH_ENV).map(PathBuf::from),
+            local_relay_bypass: std::env::var(LOCAL_RELAY_BYPASS_ENV)
+                .ok()
+                .filter(|value| !value.trim().is_empty()),
             gossip_signing_secret_path: std::env::var_os(GOSSIP_SIGNING_SECRET_PATH_ENV)
                 .map(PathBuf::from),
             gossip_signing_secret_passphrase_path: std::env::var_os(
@@ -3949,7 +4262,22 @@ enum MembershipBootstrapError {
     InvalidRoot,
     WatermarkReplay,
     LocalNodeNotActive,
-    ExitNodeNotActive(String),
+    /// The membership passed every verification (signatures, replay,
+    /// anti-rollback, local node Active, role) and is refused only because the
+    /// node's selected exit is not Active in it. The verified membership
+    /// travels with the refusal: PF-1's sweep must still run on it so that the
+    /// revoked exit does not keep its tunnel (see
+    /// `DaemonRuntime::enforce_refused_membership`).
+    ExitNodeNotActive {
+        exit_node: String,
+        verified: Box<MembershipState>,
+    },
+    /// The refusal above, and the sweep that follows it could not remove a
+    /// revoked peer. Both facts are reported.
+    ExitNodeNotActiveTeardownFailed {
+        exit_node: String,
+        teardown: String,
+    },
     RoleMismatch(String),
     Io(String),
 }
@@ -3978,8 +4306,17 @@ impl fmt::Display for MembershipBootstrapError {
             MembershipBootstrapError::LocalNodeNotActive => {
                 f.write_str("local node is not active in membership state")
             }
-            MembershipBootstrapError::ExitNodeNotActive(node_id) => {
-                write!(f, "selected exit node is not active: {node_id}")
+            MembershipBootstrapError::ExitNodeNotActive { exit_node, .. } => {
+                write!(f, "selected exit node is not active: {exit_node}")
+            }
+            MembershipBootstrapError::ExitNodeNotActiveTeardownFailed {
+                exit_node,
+                teardown,
+            } => {
+                write!(
+                    f,
+                    "selected exit node is not active: {exit_node}; {teardown}"
+                )
             }
             MembershipBootstrapError::RoleMismatch(message) => {
                 write!(f, "membership role mismatch: {message}")
@@ -5230,6 +5567,9 @@ struct DaemonRuntime {
     test_local_host_candidates_snapshot: Option<BTreeMap<String, Vec<IpAddr>>>,
     local_stun_observations: Vec<StunResult>,
     local_stun_candidates: Vec<SocketAddr>,
+    /// The relay-observed public address of this node (peer rendezvous,
+    /// default off). See `daemon_observed_address.rs`.
+    observed_address: observed_address_wiring::ObservedAddressRuntime,
     transport_socket_identity_blocker: Option<String>,
     next_stun_refresh_at: Option<Instant>,
     trust_policy: TrustPolicy,
@@ -5700,6 +6040,11 @@ impl DaemonRuntime {
                 contexts: vec![TrafficContext::Mesh, TrafficContext::SharedExit],
             }],
         };
+        // RN-28: the local policy is a literal today; the guard makes a future
+        // edit that turns it into allow-all stop the daemon at start.
+        policy.validate_safety().map_err(|error| {
+            DaemonError::InvalidConfig(format!("local access policy refused: {error}"))
+        })?;
         let trust_policy = TrustPolicy {
             max_signed_data_age_secs: config.trust_max_age_secs.get(),
             max_clock_skew_secs: TrustPolicy::default().max_clock_skew_secs,
@@ -5831,6 +6176,7 @@ impl DaemonRuntime {
             test_local_host_candidates_snapshot: None,
             local_stun_observations: Vec::new(),
             local_stun_candidates: Vec::new(),
+            observed_address: observed_address_wiring::ObservedAddressRuntime::from_env(),
             next_stun_refresh_at: if config.traversal_stun_servers.is_empty()
                 || transport_socket_identity_blocked
             {
@@ -5952,19 +6298,34 @@ impl DaemonRuntime {
         // The wall-clock checks above passed. Judge the same generation by the
         // monotonic anchor too, BEFORE its watermark is persisted: a wall
         // clock moved backwards must not keep a stale generation alive.
+        self.judge_trust_freshness(envelope.watermark, unix_now(), Instant::now())?;
+        persist_trust_watermark(&self.trust_watermark_path, envelope.watermark)?;
+        Ok(envelope.evidence)
+    }
+
+    /// Judge one verified trust-evidence generation against THIS daemon's
+    /// monotonic anchor (`trust_freshness_anchor`) and the trust policy's max
+    /// age, and keep the anchor for the next check. The two clock readings
+    /// are parameters so the property that matters, that the anchor outlives
+    /// one check of one daemon, is tested on a real `DaemonRuntime` without
+    /// sleeping (F-3 of the 41-patch review: a slot reset around every check
+    /// passed every test).
+    fn judge_trust_freshness(
+        &self,
+        watermark: TrustWatermark,
+        wall_now_unix: u64,
+        mono_now: Instant,
+    ) -> Result<(), TrustBootstrapError> {
         let mut anchor = self.trust_freshness_anchor.lock().map_err(|_| {
             TrustBootstrapError::Io("trust freshness anchor lock is poisoned".to_owned())
         })?;
         enforce_anchored_trust_freshness(
             &mut anchor,
-            envelope.watermark,
+            watermark,
             self.trust_policy.max_signed_data_age_secs,
-            unix_now(),
-            Instant::now(),
-        )?;
-        drop(anchor);
-        persist_trust_watermark(&self.trust_watermark_path, envelope.watermark)?;
-        Ok(envelope.evidence)
+            wall_now_unix,
+            mono_now,
+        )
     }
 
     fn load_verified_membership(&self) -> Result<MembershipState, MembershipBootstrapError> {
@@ -6022,9 +6383,10 @@ impl DaemonRuntime {
                 node.node_id == exit_node && node.status == MembershipNodeStatus::Active
             });
             if !exit_active {
-                return Err(MembershipBootstrapError::ExitNodeNotActive(
-                    exit_node.to_owned(),
-                ));
+                return Err(MembershipBootstrapError::ExitNodeNotActive {
+                    exit_node: exit_node.to_owned(),
+                    verified: Box::new(replayed),
+                });
             }
         }
 
@@ -6688,10 +7050,18 @@ impl DaemonRuntime {
                 self.restrict_recoverable(reason);
                 return Ok(());
             }
-            Err(err) => return Err(format!("signed membership refresh failed: {err}")),
+            Err(err) => {
+                let err = self.enforce_refused_membership(err);
+                return Err(format!("signed membership refresh failed: {err}"));
+            }
         };
         let membership_directory =
             membership_directory_from_state(&membership_state, &self.local_node_id);
+        // PF-1: enforce the verified membership on the configured peers
+        // before the assignment load below can fail and return.
+        self.controller.set_membership(membership_directory.clone());
+        self.enforce_membership_on_managed_peers()
+            .map_err(|err| format!("signed membership refresh failed: {err}"))?;
         let auto_bundle = if self.auto_tunnel_enforce {
             Some(
                 self.load_verified_auto_tunnel(&membership_state, &membership_directory)
@@ -7115,7 +7485,7 @@ impl DaemonRuntime {
                 }
             }
         }
-        for sa in &self.local_stun_candidates {
+        for sa in &self.reflexive_candidates() {
             let scope = classify_ip(sa.ip());
             if !matches!(scope, AddressScope::Global | AddressScope::Private) {
                 continue;
@@ -7219,6 +7589,17 @@ impl DaemonRuntime {
     ///   bootstrap ordering. Absence is not revocation; explicit
     ///   revocation is what removes a peer.
     fn sync_gossip_data_plane(&mut self, auto_tunnel: Option<&AutoTunnelBundle>) {
+        // Every caller that passes a bundle passes a VERIFIED one: its
+        // overlay range is what tells a tunnel-path observation from a
+        // public-path one (peer rendezvous, rule V4).
+        if let Some(bundle) = auto_tunnel {
+            self.observed_address
+                .note_verified_mesh_cidr(bundle.mesh_cidr.as_str());
+        }
+        // The mesh range (or its loss) changes whether augment is on but
+        // inert; report a change of that once, never per tick.
+        self.observed_address
+            .report_inert_status_if_changed(!self.verified_fleet_relay_endpoints().is_empty());
         let Some(node) = self.gossip_node.as_mut() else {
             return;
         };
@@ -7941,6 +8322,7 @@ impl DaemonRuntime {
         let relay_session_next_expiry_unix = path_state
             .relay_session_next_expiry_unix
             .map_or_else(|| "none".to_owned(), |value| value.to_string());
+        let relay_token_spend = self.relay_token_spend_status_fields();
         let traversal_authority = self.traversal_authority_mode().as_str();
         let (
             probe_result,
@@ -8111,7 +8493,7 @@ impl DaemonRuntime {
         };
         let gossip_hints = self.gossip_hints_summary();
         format!(
-            "netcheck: path_mode={path_mode} path_reason={path_reason} path_programmed_mode={path_programmed_mode} path_programmed_reason={path_programmed_reason} path_live_proven={path_live_proven} path_programmed_peer_count={} path_live_peer_count={} path_programmed_direct_peers={} path_programmed_relay_peers={} path_live_direct_peers={} path_live_relay_peers={} path_latest_live_handshake_unix={path_latest_live_handshake_unix} relay_session_configured={relay_session_configured} relay_session_state={} relay_session_established_peers={} relay_session_expired_peers={} relay_session_next_expiry_unix={relay_session_next_expiry_unix} transport_socket_identity_state={transport_socket_identity_state} transport_socket_identity_error={transport_socket_identity_error} transport_socket_identity_label={transport_socket_identity_label} transport_socket_identity_local_addr={transport_socket_identity_local_addr} traversal_authority={traversal_authority} traversal_status={traversal_status} traversal_source={source} traversal_target={target} traversal_generated_at_unix={generated_at} traversal_expires_at_unix={expires_at} traversal_age_secs={age_secs} traversal_remaining_secs={remaining_secs} traversal_peer_count={traversal_peer_count} candidate_count={candidate_count} host_candidates={host_candidates} srflx_candidates={srflx_candidates} relay_candidates={relay_candidates} max_candidate_priority={max_candidate_priority} traversal_probe_max_candidates={traversal_probe_max_candidates} traversal_probe_max_pairs={traversal_probe_max_pairs} traversal_probe_rounds={traversal_probe_rounds} traversal_probe_round_spacing_ms={traversal_probe_round_spacing_ms} traversal_probe_relay_switch_after_failures={traversal_probe_relay_switch_after_failures} traversal_probe_handshake_freshness_secs={traversal_probe_handshake_freshness_secs} traversal_probe_reprobe_interval_secs={traversal_probe_reprobe_interval_secs} traversal_probe_result={probe_result} traversal_probe_reason={probe_reason} traversal_probe_attempts={probe_attempts} traversal_probe_endpoint={probe_endpoint} traversal_probe_latest_handshake_unix={probe_handshake_unix} traversal_probe_next_reprobe_unix={probe_next_reprobe_unix} traversal_probe_peer_count={probe_peer_count} traversal_probe_direct_peers={probe_direct_peers} traversal_probe_relay_peers={probe_relay_peers} traversal_preexpiry_refresh_events={traversal_preexpiry_refresh_events} traversal_last_preexpiry_refresh_unix={traversal_last_preexpiry_refresh_unix} traversal_stale_rejections={traversal_stale_rejections} traversal_replay_rejections={traversal_replay_rejections} traversal_future_dated_rejections={traversal_future_dated_rejections} traversal_endpoint_change_events={traversal_endpoint_change_events} traversal_endpoint_fingerprint={traversal_endpoint_fingerprint} traversal_alarm_state={traversal_alarm_state} traversal_alarm_reason={traversal_alarm_reason} dns_alarm_state={dns_alarm_state} dns_alarm_reason={dns_alarm_reason} dns_preexpiry_refresh_events={dns_preexpiry_refresh_events} dns_last_preexpiry_refresh_unix={dns_last_preexpiry_refresh_unix} dns_stale_rejections={dns_stale_rejections} dns_replay_rejections={dns_replay_rejections} dns_future_dated_rejections={dns_future_dated_rejections} traversal_error={traversal_error} stun_candidates={stun_candidates} stun_candidate_local_addrs={stun_candidate_local_addrs} stun_transport_port_binding={stun_transport_port_binding} local_host_candidates={local_host_candidates} gossip_hints={gossip_hints}",
+            "netcheck: path_mode={path_mode} path_reason={path_reason} path_programmed_mode={path_programmed_mode} path_programmed_reason={path_programmed_reason} path_live_proven={path_live_proven} path_programmed_peer_count={} path_live_peer_count={} path_programmed_direct_peers={} path_programmed_relay_peers={} path_live_direct_peers={} path_live_relay_peers={} path_latest_live_handshake_unix={path_latest_live_handshake_unix} relay_session_configured={relay_session_configured} relay_session_state={} relay_session_established_peers={} relay_session_expired_peers={} relay_session_next_expiry_unix={relay_session_next_expiry_unix}{relay_token_spend} transport_socket_identity_state={transport_socket_identity_state} transport_socket_identity_error={transport_socket_identity_error} transport_socket_identity_label={transport_socket_identity_label} transport_socket_identity_local_addr={transport_socket_identity_local_addr} traversal_authority={traversal_authority} traversal_status={traversal_status} traversal_source={source} traversal_target={target} traversal_generated_at_unix={generated_at} traversal_expires_at_unix={expires_at} traversal_age_secs={age_secs} traversal_remaining_secs={remaining_secs} traversal_peer_count={traversal_peer_count} candidate_count={candidate_count} host_candidates={host_candidates} srflx_candidates={srflx_candidates} relay_candidates={relay_candidates} max_candidate_priority={max_candidate_priority} traversal_probe_max_candidates={traversal_probe_max_candidates} traversal_probe_max_pairs={traversal_probe_max_pairs} traversal_probe_rounds={traversal_probe_rounds} traversal_probe_round_spacing_ms={traversal_probe_round_spacing_ms} traversal_probe_relay_switch_after_failures={traversal_probe_relay_switch_after_failures} traversal_probe_handshake_freshness_secs={traversal_probe_handshake_freshness_secs} traversal_probe_reprobe_interval_secs={traversal_probe_reprobe_interval_secs} traversal_probe_result={probe_result} traversal_probe_reason={probe_reason} traversal_probe_attempts={probe_attempts} traversal_probe_endpoint={probe_endpoint} traversal_probe_latest_handshake_unix={probe_handshake_unix} traversal_probe_next_reprobe_unix={probe_next_reprobe_unix} traversal_probe_peer_count={probe_peer_count} traversal_probe_direct_peers={probe_direct_peers} traversal_probe_relay_peers={probe_relay_peers} traversal_preexpiry_refresh_events={traversal_preexpiry_refresh_events} traversal_last_preexpiry_refresh_unix={traversal_last_preexpiry_refresh_unix} traversal_stale_rejections={traversal_stale_rejections} traversal_replay_rejections={traversal_replay_rejections} traversal_future_dated_rejections={traversal_future_dated_rejections} traversal_endpoint_change_events={traversal_endpoint_change_events} traversal_endpoint_fingerprint={traversal_endpoint_fingerprint} traversal_alarm_state={traversal_alarm_state} traversal_alarm_reason={traversal_alarm_reason} dns_alarm_state={dns_alarm_state} dns_alarm_reason={dns_alarm_reason} dns_preexpiry_refresh_events={dns_preexpiry_refresh_events} dns_last_preexpiry_refresh_unix={dns_last_preexpiry_refresh_unix} dns_stale_rejections={dns_stale_rejections} dns_replay_rejections={dns_replay_rejections} dns_future_dated_rejections={dns_future_dated_rejections} traversal_error={traversal_error} stun_candidates={stun_candidates} stun_candidate_local_addrs={stun_candidate_local_addrs} stun_transport_port_binding={stun_transport_port_binding} local_host_candidates={local_host_candidates} gossip_hints={gossip_hints}",
             path_state.programmed_peer_count,
             path_state.live_peer_count,
             path_state.programmed_direct_peers,
@@ -8198,8 +8580,9 @@ impl DaemonRuntime {
                 });
             }
         }
-        // STUN candidates
-        for endpoint in &self.local_stun_candidates {
+        // STUN candidates and, with peer rendezvous on, the relay-observed
+        // address of this node.
+        for endpoint in &self.reflexive_candidates() {
             candidates.push(ProbeTraversalCandidate {
                 endpoint: SocketEndpoint {
                     addr: endpoint.ip(),
@@ -8275,19 +8658,46 @@ impl DaemonRuntime {
             for node_id in active_relay_peers {
                 relay_client.touch_session(&node_id);
             }
+            // Peer rendezvous: remember the relay behind each session BEFORE
+            // the sweeps, so every relay that had a session at the start of
+            // this tick is a candidate. A session that ends later in the
+            // tick — by token expiry, keepalive loss or the idle sweep —
+            // then drops that relay's stored observed address at once
+            // instead of its tuple running out the 120 s TTL. A relay whose
+            // session ended before this tick is not a candidate here; its
+            // tuple still runs out the TTL (as does a stored observation
+            // with no session at all).
+            let relay_by_session_peer: BTreeMap<NodeId, SocketAddr> = relay_client
+                .sessions_with_elapsed()
+                .into_iter()
+                .filter_map(|(peer, _)| {
+                    relay_client
+                        .session_for_peer(&peer)
+                        .map(|session| (peer, session.relay_addr))
+                })
+                .collect();
             relay_client.cleanup_expired_sessions(now_unix);
             if self.transport_socket_identity_blocker.is_none() {
                 // FIS-0015: per-peer adaptive keepalive threshold. Cold start
                 // is the estimator's RelaySession prior (25s — exactly the
                 // static `RelayClientConfig::keepalive_interval` production
                 // value), so behavior is identical until evidence accumulates.
+                // The estimator's ceiling is clamped strictly below the idle
+                // sweep below (min(50s, timeout - 2), saturating): a gap at or
+                // above the sweep timeout would have `cleanup_idle_sessions`
+                // drop every relay session nothing touched between keepalives
+                // and re-establish it on a NEW token and relay port — and the
+                // sweep records no loss, so the estimator never learns back
+                // down. The clamp honours the configured timeout, not a copy
+                // of the default constant.
+                let idle_timeout_secs = self.relay_session_idle_timeout_secs;
                 for (peer_node_id, elapsed) in relay_client.sessions_with_elapsed() {
                     let estimator = self
                         .keepalive_estimators
                         .entry(peer_node_id.clone())
                         .or_insert_with(|| {
-                            crate::keepalive::KeepaliveEstimator::new(
-                                crate::keepalive::KeepalivePrior::RelaySession,
+                            crate::keepalive::KeepaliveEstimator::new_relay_session_clamped(
+                                idle_timeout_secs,
                             )
                         });
                     let gap_secs = u16::try_from(elapsed.as_secs()).unwrap_or(u16::MAX);
@@ -8346,6 +8756,20 @@ impl DaemonRuntime {
             }
             relay_client
                 .cleanup_idle_sessions(Duration::from_secs(self.relay_session_idle_timeout_secs));
+            // Whatever ended above, a relay that lost its LAST session can
+            // no longer observe this node: drop its stored observation now.
+            // The snapshot above is per peer, but the drop is per relay: a
+            // relay that still holds ANY session after the sweeps — from
+            // any peer — still observes this node, so it must not land in
+            // the drop set just because one of its peers' sessions ended.
+            // (A relay still serving another peer keeps its observation.)
+            let ended_relays: BTreeSet<SocketAddr> = relay_by_session_peer
+                .into_values()
+                .filter(|relay_addr| !relay_client.relay_addr_has_live_session(relay_addr))
+                .collect();
+            for relay_addr in ended_relays {
+                self.observed_address.drop_relay(relay_addr);
+            }
             // A pending gap on a peer whose session is gone can never receive
             // its outcome — drop it so a future session never mis-credits it.
             self.relay_keepalive_pending_gap
@@ -8409,6 +8833,17 @@ impl DaemonRuntime {
             )));
         }
         self.refresh_local_host_candidates_for_traversal();
+        // P3 ("3a"): before any relay hello of this pass, the relay control
+        // addresses this node will talk to are pinned outside the tunnel
+        // (see `Phase10Controller::set_relay_control_endpoints`).
+        let relay_control_addrs = self.signed_relay_control_addrs(traversal_index.values());
+        self.controller
+            .set_relay_control_endpoints(relay_control_addrs)
+            .map_err(|err| {
+                TraversalSyncFailure::invalid(format!(
+                    "relay control address could not be pinned outside the tunnel: {err}"
+                ))
+            })?;
         let local_candidates = self.all_local_candidates();
         let previous_statuses = self.traversal_probe_statuses.clone();
         let mut statuses = BTreeMap::new();
@@ -8422,17 +8857,33 @@ impl DaemonRuntime {
                 )));
             };
             let endpoints = self.runtime_traversal_endpoints(&bundle.bundle.candidates)?;
-            let relay_endpoint = endpoints.1;
+            // A6: the bundle's relay candidate is the relay's CONTROL address.
+            // Only the relay client turns it into a WireGuard endpoint (the
+            // relay address with the port a live session allocated, below).
+            // Without a relay client it is not a usable endpoint at all.
+            let relay_endpoint =
+                relay_control_candidate_for_runtime(endpoints.1, self.relay_client.is_some());
             let direct_candidates = traversal_direct_probe_candidates(
                 &bundle.bundle.candidates,
                 bundle.bundle.generated_at_unix,
             );
+            // Peer rendezvous (default off): the peer's own signed reflexive
+            // candidates, after the central ones. Unchanged with it off.
+            let direct_candidates = self.augment_direct_candidates(
+                &remote_node_id,
+                direct_candidates,
+                &bundle.bundle.candidates,
+                now_unix,
+            );
             if direct_candidates.is_empty() && relay_endpoint.is_none() {
                 self.traversal_probe_statuses.clear();
-                return Err(TraversalSyncFailure::invalid(format!(
-                    "traversal bundle for peer {} contains no usable runtime endpoints",
-                    remote_node_id.as_str()
-                )));
+                return Err(TraversalSyncFailure::invalid(
+                    no_usable_runtime_endpoint_message(
+                        "traversal bundle",
+                        &remote_node_id,
+                        endpoints.1.is_some(),
+                    ),
+                ));
             }
 
             let existing_status = previous_statuses.get(&remote_node_id);
@@ -8908,6 +9359,20 @@ impl DaemonRuntime {
         Ok(Some(candidate))
     }
 
+    /// P-003 diagnostic: the relay session tokens this node has spent since
+    /// start, and when it last spent one, as status fields. Counts and a
+    /// timestamp only, never token content. Without a relay client they read
+    /// `0` / `none`; `relay_session_configured` tells the two cases apart.
+    fn relay_token_spend_status_fields(&self) -> String {
+        let (total, last) = self.relay_client.as_ref().map_or((0, None), |client| {
+            (client.tokens_spent_total(), client.last_token_spent_unix())
+        });
+        format!(
+            " relay_tokens_spent_total={total} relay_token_last_spent_unix={}",
+            last.map_or_else(|| "none".to_owned(), |value| value.to_string())
+        )
+    }
+
     fn relay_session_refresh_due(
         &self,
         remote_node_id: &NodeId,
@@ -8928,6 +9393,31 @@ impl DaemonRuntime {
         Ok(session.relay_addr != relay_candidate.endpoint
             || session.relay_id != relay_candidate.relay_id
             || session.token_refresh_due(now_unix, self.relay_session_refresh_margin_secs))
+    }
+
+    /// The relay control addresses this node may send a relay hello to: for
+    /// each peer's SIGNED traversal bundle, the relay candidate the relay
+    /// client would select (signed fleet check and self-relay refusal
+    /// included). Empty without a relay client or without a transport socket
+    /// the daemon owns, because then no hello is ever sent. A bundle whose
+    /// relay candidate is refused contributes nothing here; the sync loop
+    /// reports that refusal itself.
+    fn signed_relay_control_addrs<'a>(
+        &self,
+        bundles: impl Iterator<Item = &'a TraversalBundleEnvelope>,
+    ) -> BTreeSet<IpAddr> {
+        let mut addrs = BTreeSet::new();
+        if self.relay_client.is_none() || self.transport_socket_identity_blocker.is_some() {
+            return addrs;
+        }
+        for bundle in bundles {
+            if let Ok(Some(candidate)) =
+                self.select_relay_candidate_for_this_node(&bundle.bundle.candidates)
+            {
+                addrs.insert(candidate.endpoint.ip());
+            }
+        }
+        addrs
     }
 
     fn resolve_relay_client_endpoint(
@@ -8956,7 +9446,9 @@ impl DaemonRuntime {
             None => true,
         };
         if !needs_refresh {
-            return Ok(relay_client.relay_endpoint_for_peer(remote_node_id));
+            let endpoint = relay_client.relay_endpoint_for_peer(remote_node_id);
+            self.maybe_observe_public_address(remote_node_id, relay_candidate.endpoint, now_unix);
+            return Ok(endpoint);
         }
         let mut relay_client = self.relay_client.take().ok_or_else(|| {
             "relay client unavailable during establish (concurrent probe or state reset)".to_owned()
@@ -8990,6 +9482,7 @@ impl DaemonRuntime {
                 relay_candidate.endpoint
             )
         })?;
+        self.maybe_observe_public_address(remote_node_id, relay_candidate.endpoint, now_unix);
         Ok(Some(endpoint))
     }
 
@@ -9085,9 +9578,10 @@ impl DaemonRuntime {
         let endpoints = self.runtime_traversal_endpoints(&bundle.bundle.candidates)?;
         static_peer_endpoint_from_candidates(endpoints, self.relay_client.is_some()).ok_or_else(
             || {
-                format!(
-                    "traversal authority bundle for peer {} contains no usable runtime endpoints",
-                    remote_node_id.as_str()
+                no_usable_runtime_endpoint_message(
+                    "traversal authority bundle",
+                    remote_node_id,
+                    endpoints.1.is_some(),
                 )
             },
         )
@@ -9737,6 +10231,7 @@ impl DaemonRuntime {
         let membership_state = match self.load_verified_membership() {
             Ok(state) => state,
             Err(err) => {
+                let err = self.enforce_refused_membership(err);
                 self.restrict_recoverable(err.to_string());
                 self.force_fail_closed_or_restrict("membership_bootstrap_failed");
                 return;
@@ -9745,6 +10240,11 @@ impl DaemonRuntime {
         let membership_directory =
             membership_directory_from_state(&membership_state, &self.local_node_id);
         self.controller.set_membership(membership_directory.clone());
+        if let Err(err) = self.enforce_membership_on_managed_peers() {
+            self.restrict_recoverable(err);
+            self.force_fail_closed_or_restrict("revoked_peer_teardown_failed");
+            return;
+        }
 
         let auto_bundle = if self.auto_tunnel_enforce {
             match self.load_verified_auto_tunnel(&membership_state, &membership_directory) {
@@ -10216,6 +10716,7 @@ impl DaemonRuntime {
                 let relay_session_next_expiry_unix = path_state
                     .relay_session_next_expiry_unix
                     .map_or_else(|| "none".to_owned(), |value| value.to_string());
+                let relay_token_spend = self.relay_token_spend_status_fields();
                 // Built as one pre-formatted block and interpolated by
                 // name: the format below already carries 86 positional
                 // arguments, where adding eleven more makes a silent
@@ -10239,7 +10740,7 @@ impl DaemonRuntime {
                 #[cfg(not(all(target_os = "linux", feature = "lab-substrate")))]
                 let lab_substrate_suffix = "";
                 IpcResponse::ok(format!(
-                    "node_id={} node_role={} state={:?} generation={} exit_node={} selected_exit_peer_endpoint={} selected_exit_peer_endpoint_error={} managed_peer_endpoints={} managed_peer_endpoints_error={} serving_exit_node={} lan_access={} restricted_safe_mode={} restriction_mode={:?} bootstrap_error={} reconcile_attempts={} reconcile_failures={} last_reconcile_unix={} last_reconcile_error={} encrypted_key_store={} auto_tunnel_enforce={} path_mode={} path_reason={} path_programmed_mode={} path_programmed_reason={} path_live_proven={} path_programmed_peer_count={} path_live_peer_count={} path_programmed_direct_peers={} path_programmed_relay_peers={} path_live_direct_peers={} path_live_relay_peers={} path_latest_live_handshake_unix={} relay_session_configured={} relay_session_state={} relay_session_established_peers={} relay_session_expired_peers={} relay_session_next_expiry_unix={} transport_socket_identity_state={} transport_socket_identity_error={} transport_socket_identity_label={} transport_socket_identity_local_addr={} dns_zone_state={} dns_zone_record_count={} dns_zone_error={} traversal_authority={} traversal_peer_count={} traversal_probe_max_candidates={} traversal_probe_max_pairs={} traversal_probe_rounds={} traversal_probe_round_spacing_ms={} traversal_probe_relay_switch_after_failures={} traversal_probe_handshake_freshness_secs={} traversal_probe_reprobe_interval_secs={} traversal_probe_result={} traversal_probe_reason={} traversal_probe_attempts={} traversal_probe_endpoint={} traversal_probe_latest_handshake_unix={} traversal_probe_next_reprobe_unix={} traversal_probe_peer_count={} traversal_probe_direct_peers={} traversal_probe_relay_peers={} traversal_preexpiry_refresh_events={} traversal_last_preexpiry_refresh_unix={} traversal_stale_rejections={} traversal_replay_rejections={} traversal_future_dated_rejections={} traversal_endpoint_change_events={} traversal_endpoint_fingerprint={} traversal_alarm_state={} traversal_alarm_reason={} dns_alarm_state={} dns_alarm_reason={} dns_preexpiry_refresh_events={} dns_last_preexpiry_refresh_unix={} dns_stale_rejections={} dns_replay_rejections={} dns_future_dated_rejections={} stun_candidate_local_addrs={} stun_transport_port_binding={} auto_port_forward_exit={} port_forward_external_port={} port_forward_error={} last_assignment={} membership_epoch={} membership_active_nodes={} dns_scoped_apply_degraded={dns_scoped_apply_degraded} local_wg_public_key={local_wireguard_public_key}{gossip_suffix}{lab_substrate_suffix}",
+                    "node_id={} node_role={} state={:?} generation={} exit_node={} selected_exit_peer_endpoint={} selected_exit_peer_endpoint_error={} managed_peer_endpoints={} managed_peer_endpoints_error={} serving_exit_node={} lan_access={} restricted_safe_mode={} restriction_mode={:?} bootstrap_error={} reconcile_attempts={} reconcile_failures={} last_reconcile_unix={} last_reconcile_error={} encrypted_key_store={} auto_tunnel_enforce={} path_mode={} path_reason={} path_programmed_mode={} path_programmed_reason={} path_live_proven={} path_programmed_peer_count={} path_live_peer_count={} path_programmed_direct_peers={} path_programmed_relay_peers={} path_live_direct_peers={} path_live_relay_peers={} path_latest_live_handshake_unix={} relay_session_configured={} relay_session_state={} relay_session_established_peers={} relay_session_expired_peers={} relay_session_next_expiry_unix={}{relay_token_spend} transport_socket_identity_state={} transport_socket_identity_error={} transport_socket_identity_label={} transport_socket_identity_local_addr={} dns_zone_state={} dns_zone_record_count={} dns_zone_error={} traversal_authority={} traversal_peer_count={} traversal_probe_max_candidates={} traversal_probe_max_pairs={} traversal_probe_rounds={} traversal_probe_round_spacing_ms={} traversal_probe_relay_switch_after_failures={} traversal_probe_handshake_freshness_secs={} traversal_probe_reprobe_interval_secs={} traversal_probe_result={} traversal_probe_reason={} traversal_probe_attempts={} traversal_probe_endpoint={} traversal_probe_latest_handshake_unix={} traversal_probe_next_reprobe_unix={} traversal_probe_peer_count={} traversal_probe_direct_peers={} traversal_probe_relay_peers={} traversal_preexpiry_refresh_events={} traversal_last_preexpiry_refresh_unix={} traversal_stale_rejections={} traversal_replay_rejections={} traversal_future_dated_rejections={} traversal_endpoint_change_events={} traversal_endpoint_fingerprint={} traversal_alarm_state={} traversal_alarm_reason={} dns_alarm_state={} dns_alarm_reason={} dns_preexpiry_refresh_events={} dns_last_preexpiry_refresh_unix={} dns_stale_rejections={} dns_replay_rejections={} dns_future_dated_rejections={} stun_candidate_local_addrs={} stun_transport_port_binding={} auto_port_forward_exit={} port_forward_external_port={} port_forward_error={} last_assignment={} membership_epoch={} membership_active_nodes={} dns_scoped_apply_degraded={dns_scoped_apply_degraded} local_wg_public_key={local_wireguard_public_key}{gossip_suffix}{lab_substrate_suffix}",
                     self.local_node_id,
                     self.node_role.as_str(),
                     self.controller.state(),
@@ -10776,10 +11277,9 @@ impl DaemonRuntime {
             rustynet_control::roles::RoleCapability::AnchorEnrollmentEndpoint,
         )
         .map_err(|_| "enrollment endpoint capability not held".to_owned())?;
-        let secret_path = self
-            .enrollment_secret_path
-            .as_deref()
-            .ok_or_else(|| "enrollment subsystem not configured (no secret path)".to_owned())?;
+        // No path is not "not configured" any more: the secret may be the
+        // unit's systemd credential, which has none.
+        let secret_path = self.enrollment_secret_path.as_deref();
         let ledger_path = self
             .enrollment_ledger_path
             .as_deref()
@@ -10812,8 +11312,7 @@ impl DaemonRuntime {
         let push_addr: SocketAddr = push_addr_str
             .parse()
             .map_err(|err| format!("enrollee push address parse failed: {err}"))?;
-        let secret = crate::enrollment_secret_custody::resolve_enrollment_secret(
-            &rustynet_crypto::PlatformOsSecureStore,
+        let secret = crate::enrollment_secret_credential::resolve_enrollment_secret_configured(
             secret_path,
             self.allow_plaintext_enrollment_secret,
         )
@@ -10825,29 +11324,49 @@ impl DaemonRuntime {
         // consume's ledger write). Mirrors resilience.rs::acquire_lock.
         let _ledger_lock = crate::enrollment_token::acquire_ledger_lock(ledger_path)
             .map_err(|err| enrollment_internal_fault("ledger lock", err))?;
+        // AMENDMENTS 6: S1 (journal) and S2 (revocation set) are loaded
+        // under the SAME exclusive RSA-0023 ledger lock, in the order
+        // lock -> S2 -> S1 -> ledger. Both files are derived from the
+        // configured ledger path and any load failure refuses (fail
+        // closed): a corrupt or unreadable lifecycle store never
+        // downgrades to "assume empty".
+        let journal_path = crate::enrollment_token_journal::journal_path_for_ledger(ledger_path);
+        let revocation_path =
+            crate::enrollment_token_journal::revocation_path_for_ledger(ledger_path);
+        let revocation_set = crate::enrollment_revocation::load_revocation_set(&revocation_path)
+            .map_err(|err| enrollment_internal_fault("revocation load", err))?;
+        let mut journal =
+            crate::enrollment_token_journal::EnrollmentTokenJournal::load(&journal_path)
+                .map_err(|err| enrollment_internal_fault("journal load", err))?;
         let mut ledger = crate::enrollment_token::load_ledger(ledger_path)
             .map_err(|err| enrollment_internal_fault("ledger load", err))?;
-        let outcome = crate::enrollment_consume::consume_and_register_peer(
+        let outcome = crate::enrollment_consume::consume_and_register_peer_with_stores(
             encoded_token,
             &secret,
             &mut ledger,
             Some(ledger_path),
+            &journal_path,
+            &mut journal,
+            Some(&revocation_set),
             enrollee_pubkey,
             push_addr,
             node,
             crate::enrollment_consume::PushAddressPolicy::Strict,
+            unix_now(),
         )
-        .map_err(|err| match err {
-            crate::enrollment_consume::ConsumeError::Token(_) => {
-                "enrollment token rejected".to_owned()
-            }
-            crate::enrollment_consume::ConsumeError::LedgerWriteFailed(_) => {
-                "enrollment ledger persistence failed".to_owned()
-            }
-            crate::enrollment_consume::ConsumeError::UnreachablePushAddress(_) => {
-                "enrollment push address scope rejected".to_owned()
-            }
+        .map_err(|err| {
+            crate::enrollment_consume::enrollment_consume_error_message(&err).to_owned()
         })?;
+        // Design residual F1: at most ONE bounded near-full warning
+        // per daemon run, observed after a successful consume. A
+        // percentage only — never token, node or path material.
+        let capacity_percent =
+            crate::enrollment_token_journal::journal_capacity_used_percent(&journal);
+        if journal_capacity_warning_due(capacity_percent)
+            && !ENROLLMENT_JOURNAL_CAPACITY_WARNED.swap(true, std::sync::atomic::Ordering::Relaxed)
+        {
+            log::warn!("enrollment journal {capacity_percent}% full");
+        }
         // 8-byte hex prefix of the enrollee's node id — fixed-vocab
         // identifier, no PII.
         let prefix: String = outcome
@@ -11449,6 +11968,7 @@ impl DaemonRuntime {
         let membership_state = match self.load_verified_membership() {
             Ok(state) => state,
             Err(err) => {
+                let err = self.enforce_refused_membership(err);
                 self.reconcile_failures = self.reconcile_failures.saturating_add(1);
                 let message = format!("membership reconcile failed: {err}");
                 if self.last_reconcile_error.as_deref() != Some(message.as_str()) {
@@ -11464,6 +11984,18 @@ impl DaemonRuntime {
         let membership_directory =
             membership_directory_from_state(&membership_state, &self.local_node_id);
         self.controller.set_membership(membership_directory.clone());
+        if let Err(err) = self.enforce_membership_on_managed_peers() {
+            self.reconcile_failures = self.reconcile_failures.saturating_add(1);
+            let message = format!("membership reconcile failed: {err}");
+            if self.last_reconcile_error.as_deref() != Some(message.as_str()) {
+                log::warn!("rustynetd reconcile fail-closed: {message}");
+            }
+            self.last_reconcile_error = Some(message.clone());
+            self.restrict_recoverable(message);
+            self.force_fail_closed_or_restrict("revoked_peer_teardown_failed");
+            self.promote_to_permanent_if_over_limit();
+            return;
+        }
 
         let auto_bundle = if self.auto_tunnel_enforce {
             match self.load_verified_auto_tunnel(&membership_state, &membership_directory) {
@@ -12108,6 +12640,69 @@ impl DaemonRuntime {
         eprintln!("rustynetd: restrict_permanent: {message}");
         self.restriction_mode = RestrictionMode::Permanent;
         self.bootstrap_error = Some(message);
+    }
+
+    /// PF-1: after a verified membership load, no peer that membership does
+    /// not list as Active may stay configured. Called on every path that
+    /// adopts membership from the files (start, reconcile, signed-state
+    /// refresh), BEFORE the assignment bundle is loaded: a bundle that still
+    /// names the revoked peer fails that load, and the caller returns there.
+    /// The controller's membership must already be the newly loaded one.
+    fn enforce_membership_on_managed_peers(&mut self) -> Result<(), String> {
+        match self.controller.revoke_inactive_managed_peers() {
+            Ok(removed) => {
+                for node_id in &removed {
+                    log::warn!(
+                        "rustynetd: peer {} is not active in the verified membership; removed from the dataplane",
+                        node_id.as_str()
+                    );
+                }
+                Ok(())
+            }
+            Err(err) => Err(format!("revoked peer teardown failed: {err}")),
+        }
+    }
+
+    /// PF-1 for a membership the node verified but refuses because its
+    /// selected exit is not Active in it.
+    ///
+    /// The refusal is right (a node may not run on an exit membership has
+    /// revoked) but it used to come before any sweep, so the revoked exit's
+    /// WireGuard peer, and the tunnel to it, stayed configured for as long as
+    /// the exit stayed selected. The membership in the refusal has passed the
+    /// same verification as an accepted one, so the sweep runs on it now; the
+    /// caller then fails closed exactly as it did for the refusal.
+    ///
+    /// Only this refusal carries a verified membership. A load that fails
+    /// verification (missing or corrupt file, bad signature, rollback), or
+    /// that the local node is not Active in, or whose role does not align,
+    /// sweeps nothing: no file the node could not verify may remove a peer.
+    ///
+    /// Returns the error the caller reports: the refusal itself, or the
+    /// refusal together with the teardown failure when the sweep failed
+    /// (the peer stays counted as configured and the next tick retries).
+    fn enforce_refused_membership(
+        &mut self,
+        refusal: MembershipBootstrapError,
+    ) -> MembershipBootstrapError {
+        let (exit_node, directory) = match &refusal {
+            MembershipBootstrapError::ExitNodeNotActive {
+                exit_node,
+                verified,
+            } => (
+                exit_node.clone(),
+                membership_directory_from_state(verified, &self.local_node_id),
+            ),
+            _ => return refusal,
+        };
+        self.controller.set_membership(directory);
+        match self.enforce_membership_on_managed_peers() {
+            Ok(()) => refusal,
+            Err(teardown) => MembershipBootstrapError::ExitNodeNotActiveTeardownFailed {
+                exit_node,
+                teardown,
+            },
+        }
     }
 
     fn force_fail_closed_or_restrict(&mut self, reason: &'static str) {
@@ -12818,6 +13413,12 @@ fn daemon_system(config: &DaemonConfig) -> Result<RuntimeSystem, DaemonError> {
             })
             .transpose()
             .map_err(DaemonError::InvalidConfig)?;
+        // ONE derivation per start: the bypass the system is built with and
+        // the journal note come from the same read of the relay's file.
+        let (local_relay_bypass, relay_bypass_note) = local_relay_bypass_decision(config)?;
+        if let Some(note) = relay_bypass_note {
+            eprintln!("rustynetd: {note}");
+        }
         let system = LinuxCommandSystem::new(
             config.wg_interface.clone(),
             config.egress_interface.clone(),
@@ -12830,6 +13431,7 @@ fn daemon_system(config: &DaemonConfig) -> Result<RuntimeSystem, DaemonError> {
             system
                 .with_traversal_bootstrap_allow_endpoints(config.traversal_stun_servers.clone())
                 .with_wg_listen_port(config.wg_listen_port)
+                .with_local_relay_bypass(local_relay_bypass)
                 .with_dns_resolver_port(config.dns_resolver_bind_addr.port())
                 // CS3 fix: the gossip nft scope is installed only when the
                 // gossip transport is configured (signing secret present).
@@ -13145,6 +13747,13 @@ pub fn run_daemon(config: DaemonConfig) -> Result<(), DaemonError> {
         }
     };
     log::info!("rustynetd startup: daemon runtime constructed");
+    // Peer rendezvous: one fail-visible line at startup when augment is on
+    // but cannot do anything yet (no verified relay fleet bundle, or no mesh
+    // range from a verified assignment). Later changes report from the
+    // membership seam; the setting off stays silent.
+    runtime
+        .observed_address
+        .report_inert_status_if_changed(!runtime.verified_fleet_relay_endpoints().is_empty());
     // TEMPORARY diagnostic (WindowsTrafficTestMatrixLiveDiagnosis_2026-09-05.md
     // §11.3): a Windows guest's collect_pubkeys captured value has twice
     // diverged from the WireGuard-NT driver's actual runtime public key later
@@ -13638,6 +14247,12 @@ pub fn run_daemon(config: DaemonConfig) -> Result<(), DaemonError> {
                         &err.to_string(),
                     ));
                 }
+                // The floor is not part of the rollback above and stays
+                // installed (F-1 of the 41-patch review): say so, and name the
+                // operator command, instead of leaving a host without DNS and
+                // without a word about why.
+                #[cfg(target_os = "linux")]
+                log::warn!("{}", crate::linux_protected_dns_floor::floor_stop_notice());
                 break;
             }
 
@@ -14283,7 +14898,258 @@ fn prepare_runtime_wireguard_key_material(
     validate_private_key_permissions(runtime_path).map_err(|err| err.to_string())
 }
 
+/// The relay bypass this node must install, from its configuration. `None`
+/// when no relay is declared. An invalid declaration is an error (the daemon
+/// refuses to start): a relay host that silently runs without its bypass
+/// loses every relay answer the moment it engages full tunnel. Linux only:
+/// the bypass is a Linux policy rule, so the setting is refused elsewhere
+/// instead of being ignored.
+fn local_relay_bypass_spec(
+    config: &DaemonConfig,
+) -> Result<Option<crate::linux_relay_bypass::RelayBypassSpec>, DaemonError> {
+    local_relay_bypass_spec_from(
+        config,
+        Path::new(crate::linux_relay_bypass::RELAY_ENV_FILE),
+        0,
+    )
+}
+
+/// [`local_relay_bypass_spec`] with the relay environment file and its
+/// required owner as parameters (root's file in production; the tests pass
+/// their own).
+fn local_relay_bypass_spec_from(
+    config: &DaemonConfig,
+    relay_env_file: &Path,
+    relay_env_owner_uid: u32,
+) -> Result<Option<crate::linux_relay_bypass::RelayBypassSpec>, DaemonError> {
+    local_relay_bypass_decision_from(config, relay_env_file, relay_env_owner_uid)
+        .map(|(spec, _note)| spec)
+}
+
+/// What the start-up decided about the relay bypass: the bypass this node
+/// installs (or none) and the note for the journal saying how that was
+/// decided. The Linux system is built from this ONE decision, so the bypass
+/// it installs and the note the operator reads come from the same read of
+/// the relay's environment file (a second derivation could see a changed
+/// file and print a note about a bypass that is not the one installed).
+fn local_relay_bypass_decision(
+    config: &DaemonConfig,
+) -> Result<
+    (
+        Option<crate::linux_relay_bypass::RelayBypassSpec>,
+        Option<String>,
+    ),
+    DaemonError,
+> {
+    local_relay_bypass_decision_from(
+        config,
+        Path::new(crate::linux_relay_bypass::RELAY_ENV_FILE),
+        0,
+    )
+}
+
+/// [`local_relay_bypass_decision`] with the relay environment file and its
+/// required owner as parameters. A hand-written declaration wins, is
+/// validated, and needs no note; without one the relay's environment file
+/// decides ([`derived_local_relay_bypass`]), once.
+fn local_relay_bypass_decision_from(
+    config: &DaemonConfig,
+    relay_env_file: &Path,
+    relay_env_owner_uid: u32,
+) -> Result<
+    (
+        Option<crate::linux_relay_bypass::RelayBypassSpec>,
+        Option<String>,
+    ),
+    DaemonError,
+> {
+    let Some(setting) = config.local_relay_bypass.as_deref() else {
+        // Not declared by hand: the relay's own configuration decides.
+        return Ok(derived_local_relay_bypass(
+            relay_env_file,
+            relay_env_owner_uid,
+            config.wg_listen_port,
+        ));
+    };
+    if !cfg!(target_os = "linux") {
+        return Err(DaemonError::InvalidConfig(format!(
+            "{LOCAL_RELAY_BYPASS_ENV} is supported on Linux only"
+        )));
+    }
+    crate::linux_relay_bypass::RelayBypassSpec::parse(setting.trim(), config.wg_listen_port)
+        .map(|spec| (Some(spec), None))
+        .map_err(|err| DaemonError::InvalidConfig(format!("{LOCAL_RELAY_BYPASS_ENV}: {err}")))
+}
+
+/// Largest relay environment file the daemon reads.
+const RELAY_ENV_FILE_MAX_BYTES: u64 = 16 * 1024;
+
+/// Derive this node's relay bypass from the relay unit's environment file,
+/// so the relay's address is configured in ONE place (plug and play: an
+/// operator who binds the relay to an address gets the bypass with it, and
+/// one who removes the relay loses it at the next daemon start).
+///
+/// Returns the bypass, and a note for the journal saying what was decided and
+/// why. The file belongs to another service, so nothing here refuses the
+/// daemon's start: every doubt means NO bypass (everything keeps following
+/// the tunnel) and a note. The file is trusted only as a regular file that
+/// is not a symlink, owned by `required_uid` (root in production) and not
+/// group- or world-writable: whoever can write it can already reconfigure the
+/// relay. Linux only.
+///
+/// The file is opened ONCE (`O_NOFOLLOW`) and every judgement, the type, the
+/// owner, the mode, the size and the read itself, is made on that one
+/// descriptor, so the verdict cannot be about one file while the content
+/// comes from another (a swap of the path between a path-based check and a
+/// path-based read cannot change what is read).
+fn derived_local_relay_bypass(
+    path: &Path,
+    required_uid: u32,
+    wg_listen_port: u16,
+) -> (
+    Option<crate::linux_relay_bypass::RelayBypassSpec>,
+    Option<String>,
+) {
+    if !cfg!(target_os = "linux") {
+        return (None, None);
+    }
+    let file = match open_relay_env_file(path) {
+        Ok(file) => file,
+        // No relay configuration on this host: the common case, no note.
+        Err(err) if err.kind() == ErrorKind::NotFound => return (None, None),
+        // `O_NOFOLLOW` makes the open of a symbolic link fail with ELOOP.
+        #[cfg(unix)]
+        Err(err) if err.raw_os_error() == Some(nix::libc::ELOOP) => {
+            return relay_env_ignored(path, "not a regular file (a symbolic link)");
+        }
+        Err(err) => return relay_env_ignored(path, &format!("open failed: {err}")),
+    };
+    derived_local_relay_bypass_from_open_file(&file, path, required_uid, wg_listen_port)
+}
+
+/// The note and verdict for a relay environment file the daemon does not
+/// trust: no bypass, and the journal says why.
+fn relay_env_ignored(
+    path: &Path,
+    why: &str,
+) -> (
+    Option<crate::linux_relay_bypass::RelayBypassSpec>,
+    Option<String>,
+) {
+    (
+        None,
+        Some(format!(
+            "relay bypass: {} ignored ({why}); no bypass installed",
+            path.display()
+        )),
+    )
+}
+
+/// Open the relay environment file for the trust decision. Never through a
+/// symbolic link (`O_NOFOLLOW`: the open itself fails with ELOOP). Never
+/// waiting for a writer when a FIFO has been put in the slot
+/// (`O_NONBLOCK`: it opens at once and the regular-file check refuses it; a
+/// no-op for the regular file expected here). Not inherited by a child
+/// process (`O_CLOEXEC`).
+#[cfg(unix)]
+fn open_relay_env_file(path: &Path) -> std::io::Result<fs::File> {
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(
+            (nix::fcntl::OFlag::O_NOFOLLOW
+                | nix::fcntl::OFlag::O_NONBLOCK
+                | nix::fcntl::OFlag::O_CLOEXEC)
+                .bits(),
+        )
+        .open(path)
+}
+
+#[cfg(not(unix))]
+fn open_relay_env_file(path: &Path) -> std::io::Result<fs::File> {
+    fs::File::open(path)
+}
+
+/// The trust decision on an OPEN relay environment file. Type, owner, mode
+/// and size are `fstat` of this descriptor and the content is read from it;
+/// `path` is only named in the journal note.
+fn derived_local_relay_bypass_from_open_file(
+    file: &fs::File,
+    path: &Path,
+    required_uid: u32,
+    wg_listen_port: u16,
+) -> (
+    Option<crate::linux_relay_bypass::RelayBypassSpec>,
+    Option<String>,
+) {
+    use crate::linux_relay_bypass::{RelayBypassSpec, RelayEnvDeclaration};
+
+    let metadata = match file.metadata() {
+        Ok(metadata) => metadata,
+        Err(err) => return relay_env_ignored(path, &format!("fstat failed: {err}")),
+    };
+    if !metadata.file_type().is_file() {
+        return relay_env_ignored(path, "not a regular file");
+    }
+    #[cfg(unix)]
+    {
+        if metadata.uid() != required_uid {
+            return relay_env_ignored(
+                path,
+                &format!("owned by uid {}, not {required_uid}", metadata.uid()),
+            );
+        }
+        if metadata.mode() & 0o022 != 0 {
+            return relay_env_ignored(
+                path,
+                &format!(
+                    "group- or world-writable (mode {:04o})",
+                    metadata.mode() & 0o7777
+                ),
+            );
+        }
+    }
+    if metadata.len() > RELAY_ENV_FILE_MAX_BYTES {
+        return relay_env_ignored(
+            path,
+            &format!("larger than {RELAY_ENV_FILE_MAX_BYTES} bytes"),
+        );
+    }
+    let text = match read_relay_env_capped(file) {
+        Ok(text) => text,
+        Err(why) => return relay_env_ignored(path, &why),
+    };
+    match crate::linux_relay_bypass::declaration_from_relay_env(&text) {
+        RelayEnvDeclaration::NoBypass(why) => (None, Some(format!("relay bypass: none ({why})"))),
+        RelayEnvDeclaration::Bypass(setting) => {
+            match RelayBypassSpec::parse(&setting, wg_listen_port) {
+                Ok(spec) => (
+                    Some(spec),
+                    Some(format!("relay bypass: {setting} (from {})", path.display())),
+                ),
+                Err(err) => relay_env_ignored(path, &err),
+            }
+        }
+    }
+}
+
+/// Read the relay environment file's content with the size cap applied to
+/// the READ itself: the size `fstat` reported can be out of date by the time
+/// of the read (the file may have grown), so at most the cap plus one byte
+/// is ever consumed, and one byte over the cap is a refusal.
+fn read_relay_env_capped(reader: impl Read) -> Result<String, String> {
+    let mut bytes = Vec::new();
+    reader
+        .take(RELAY_ENV_FILE_MAX_BYTES.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|err| format!("read failed: {err}"))?;
+    if u64::try_from(bytes.len()).map_or(true, |len| len > RELAY_ENV_FILE_MAX_BYTES) {
+        return Err(format!("larger than {RELAY_ENV_FILE_MAX_BYTES} bytes"));
+    }
+    String::from_utf8(bytes).map_err(|_| "not valid UTF-8".to_owned())
+}
+
 fn validate_daemon_config(config: &DaemonConfig) -> Result<(), DaemonError> {
+    local_relay_bypass_spec(config)?;
     if matches!(config.backend_mode, DaemonBackendMode::InMemory) {
         return Err(DaemonError::InvalidConfig(
             "in-memory backend is disabled in production daemon paths".to_owned(),
@@ -15043,12 +15909,23 @@ fn select_windows_default_egress_interface(
 
 #[cfg(target_os = "linux")]
 fn detect_default_egress_interface(_tunnel_alias: &str) -> Result<String, String> {
-    detect_route_interface("ip", &["-o", "route", "show", "to", "default"])
+    // RN-20 follow-up: `ip` used to be spawned by bare name, a `PATH` lookup
+    // an unprivileged user can shadow; resolve through the shared validated
+    // candidate table instead.
+    let ip = crate::privileged_helper::PrivilegedCommandProgram::Ip
+        .resolve_binary()
+        .map_err(|err| format!("resolve ip for egress detection failed: {err}"))?;
+    detect_route_interface(&ip, &["-o", "route", "show", "to", "default"])
 }
 
 #[cfg(target_os = "macos")]
 fn detect_default_egress_interface(_tunnel_alias: &str) -> Result<String, String> {
-    detect_route_interface("route", &["-n", "get", "default"])
+    // RN-20 follow-up: same PATH-hijack class as the Linux arm; `route` is
+    // resolved through the validated candidate table, never `$PATH`.
+    let route = crate::privileged_helper::PrivilegedCommandProgram::Route
+        .resolve_binary()
+        .map_err(|err| format!("resolve route for egress detection failed: {err}"))?;
+    detect_route_interface(&route, &["-n", "get", "default"])
 }
 
 #[cfg(windows)]
@@ -15075,22 +15952,30 @@ fn detect_default_egress_interface(_tunnel_alias: &str) -> Result<String, String
 
 // Route-table parsing for egress auto-detect is only used by the Linux/macOS
 // `detect_default_egress_interface` implementations; Windows enumerates adapters
-// natively and never reaches this path.
+// natively and never reaches this path. `program` arrives already resolved and
+// validated (RN-20 follow-up): this executor accepts absolute validated paths
+// only, so a caller regressing to a bare name fails closed before any spawn.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn detect_route_interface(program: &str, args: &[&str]) -> Result<String, String> {
+fn detect_route_interface(program: &std::path::Path, args: &[&str]) -> Result<String, String> {
+    let program_display = program.display().to_string();
+    if !program.is_absolute() {
+        return Err(format!(
+            "{program_display} for egress detection must be an absolute validated path"
+        ));
+    }
     let output = Command::new(program)
         .args(args)
         .output()
-        .map_err(|err| format!("spawn {program} for egress detection failed: {err}"))?;
+        .map_err(|err| format!("spawn {program_display} for egress detection failed: {err}"))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
         return Err(format!(
-            "{program} egress detection exited unsuccessfully: status={} stderr={stderr}",
+            "{program_display} egress detection exited unsuccessfully: status={} stderr={stderr}",
             output.status
         ));
     }
     let stdout = String::from_utf8(output.stdout)
-        .map_err(|_| format!("{program} egress detection returned non-utf8 output"))?;
+        .map_err(|_| format!("{program_display} egress detection returned non-utf8 output"))?;
     parse_first_route_interface(stdout.as_str())
         .ok_or_else(|| "unable to detect default egress interface from route output".to_owned())
 }
@@ -15584,6 +16469,19 @@ pub mod daemon_custody_fuzz {
 fn enrollment_internal_fault(stage: &'static str, detail: impl fmt::Display) -> String {
     eprintln!("rustynetd: enrollment consume: {stage} failed: {detail}");
     format!("enrollment {stage} failed")
+}
+
+/// Design residual F1: the journal near-full warning fires at most
+/// once per daemon run, no matter how many consumes observe the
+/// threshold.
+static ENROLLMENT_JOURNAL_CAPACITY_WARNED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// The near-full threshold as a pure predicate so the boundary is
+/// unit-pinned (mutation-tested): warn at 80% of the 1 MiB write
+/// cap, not before and never "never".
+fn journal_capacity_warning_due(percent: u64) -> bool {
+    percent >= 80
 }
 
 fn load_trust_evidence(
@@ -16377,6 +17275,7 @@ fn persist_trust_watermark(
     path: &Path,
     watermark: TrustWatermark,
 ) -> Result<(), TrustBootstrapError> {
+    let mut attempt = rustynet_control::durable_rewrite::Attempt::begin(path);
     if let Some(parent) = path.parent() {
         // The parent may be shared with the other trust artifacts (on macOS
         // trust/ also holds the evidence and the verifier key), so an
@@ -16448,6 +17347,9 @@ fn persist_trust_watermark(
             )
         })?)
     );
+    if attempt.unchanged(payload.as_bytes()) {
+        return Ok(());
+    }
     let temp_path = path.with_extension(format!(
         "tmp.{}.{}",
         std::process::id(),
@@ -16470,7 +17372,7 @@ fn persist_trust_watermark(
         let _ = fs::remove_file(&temp_path);
         return Err(TrustBootstrapError::Io(format!("write_temp: {err}")));
     }
-    if let Err(err) = temp.sync_all() {
+    if let Err(err) = crate::durable_sync::sync(&temp, crate::durable_sync::SyncOf::TempFile) {
         let _ = fs::remove_file(&temp_path);
         return Err(TrustBootstrapError::Io(format!("sync_temp: {err}")));
     }
@@ -16489,10 +17391,10 @@ fn persist_trust_watermark(
         let parent_dir = fs::File::open(parent).map_err(|err| {
             TrustBootstrapError::Io(format!("open_parent_dir({}): {}", parent.display(), err))
         })?;
-        parent_dir
-            .sync_all()
+        crate::durable_sync::sync(&parent_dir, crate::durable_sync::SyncOf::ParentDir)
             .map_err(|err| TrustBootstrapError::Io(format!("sync_parent_dir: {err}")))?;
     }
+    attempt.durable(payload.as_bytes());
     Ok(())
 }
 
@@ -17084,14 +17986,13 @@ fn persist_auto_tunnel_watermark(
     path: &Path,
     watermark: AutoTunnelWatermark,
 ) -> Result<(), AutoTunnelBootstrapError> {
+    let mut attempt = rustynet_control::durable_rewrite::Attempt::begin(path);
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|err| AutoTunnelBootstrapError::Io(err.to_string()))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(parent, fs::Permissions::from_mode(0o700))
-                .map_err(|err| AutoTunnelBootstrapError::Io(err.to_string()))?;
-        }
+        // The one parent-directory rule (shared with the trust watermark and
+        // the control-plane writers): an existing parent is verified, never
+        // chmodded; a group/other-writable or foreign-owned one is refused.
+        prepare_state_parent_dir(parent, ParentOwner::EffectiveUser)
+            .map_err(|err| AutoTunnelBootstrapError::Io(err.to_string()))?;
     }
     let payload_digest = watermark
         .payload_digest
@@ -17105,6 +18006,9 @@ fn persist_auto_tunnel_watermark(
         "version=2\ngenerated_at_unix={}\nnonce={}\npayload_digest_sha256={}\n",
         watermark.generated_at_unix, watermark.nonce, payload_digest
     );
+    if attempt.unchanged(payload.as_bytes()) {
+        return Ok(());
+    }
     let temp_path = path.with_extension(format!(
         "tmp.{}.{}",
         std::process::id(),
@@ -17127,7 +18031,7 @@ fn persist_auto_tunnel_watermark(
         let _ = fs::remove_file(&temp_path);
         return Err(AutoTunnelBootstrapError::Io(err.to_string()));
     }
-    if let Err(err) = temp.sync_all() {
+    if let Err(err) = crate::durable_sync::sync(&temp, crate::durable_sync::SyncOf::TempFile) {
         let _ = fs::remove_file(&temp_path);
         return Err(AutoTunnelBootstrapError::Io(err.to_string()));
     }
@@ -17139,10 +18043,10 @@ fn persist_auto_tunnel_watermark(
     if let Some(parent) = path.parent() {
         let parent_dir =
             fs::File::open(parent).map_err(|err| AutoTunnelBootstrapError::Io(err.to_string()))?;
-        parent_dir
-            .sync_all()
+        crate::durable_sync::sync(&parent_dir, crate::durable_sync::SyncOf::ParentDir)
             .map_err(|err| AutoTunnelBootstrapError::Io(err.to_string()))?;
     }
+    attempt.durable(payload.as_bytes());
     Ok(())
 }
 
@@ -17320,14 +18224,13 @@ fn persist_dns_zone_watermark(
     path: &Path,
     watermark: DnsZoneWatermark,
 ) -> Result<(), DnsZoneBootstrapError> {
+    let mut attempt = rustynet_control::durable_rewrite::Attempt::begin(path);
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|err| DnsZoneBootstrapError::Io(err.to_string()))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(parent, fs::Permissions::from_mode(0o700))
-                .map_err(|err| DnsZoneBootstrapError::Io(err.to_string()))?;
-        }
+        // The one parent-directory rule (shared with the trust watermark and
+        // the control-plane writers): an existing parent is verified, never
+        // chmodded; a group/other-writable or foreign-owned one is refused.
+        prepare_state_parent_dir(parent, ParentOwner::EffectiveUser)
+            .map_err(|err| DnsZoneBootstrapError::Io(err.to_string()))?;
     }
     let payload = format!(
         "version=2\ngenerated_at_unix={}\nnonce={}\npayload_digest_sha256={}\n",
@@ -17335,6 +18238,9 @@ fn persist_dns_zone_watermark(
         watermark.nonce,
         encode_hex(&watermark.payload_digest)
     );
+    if attempt.unchanged(payload.as_bytes()) {
+        return Ok(());
+    }
     let temp_path = path.with_extension(format!(
         "tmp.{}.{}",
         std::process::id(),
@@ -17357,7 +18263,7 @@ fn persist_dns_zone_watermark(
         let _ = fs::remove_file(&temp_path);
         return Err(DnsZoneBootstrapError::Io(err.to_string()));
     }
-    if let Err(err) = temp.sync_all() {
+    if let Err(err) = crate::durable_sync::sync(&temp, crate::durable_sync::SyncOf::TempFile) {
         let _ = fs::remove_file(&temp_path);
         return Err(DnsZoneBootstrapError::Io(err.to_string()));
     }
@@ -17369,10 +18275,10 @@ fn persist_dns_zone_watermark(
     if let Some(parent) = path.parent() {
         let parent_dir =
             fs::File::open(parent).map_err(|err| DnsZoneBootstrapError::Io(err.to_string()))?;
-        parent_dir
-            .sync_all()
+        crate::durable_sync::sync(&parent_dir, crate::durable_sync::SyncOf::ParentDir)
             .map_err(|err| DnsZoneBootstrapError::Io(err.to_string()))?;
     }
+    attempt.durable(payload.as_bytes());
     Ok(())
 }
 
@@ -18142,7 +19048,14 @@ fn validate_traversal_candidate_ip(
     // of the checks below, so `::ffff:127.0.0.1` or `::ffff:10.0.0.1` used
     // to pass every class rule a plain IPv4 candidate is held to.
     let ip = ip.to_canonical();
-    if ip.is_unspecified() || ip.is_loopback() || ip.is_multicast() {
+    // `to_canonical` unwraps only `::ffff:0:0/96`. The other IPv4-embedded
+    // spellings stay IPv6 and would pass every class rule below, so they are
+    // refused outright (MED-10).
+    if ip.is_unspecified()
+        || ip.is_loopback()
+        || ip.is_multicast()
+        || matches!(ip, std::net::IpAddr::V6(v6) if is_ipv4_embedded_ipv6_special_form(v6))
+    {
         return Err(TraversalBootstrapError::InvalidFormat(format!(
             "candidate index {index} uses disallowed special address"
         )));
@@ -18205,11 +19118,16 @@ fn validate_traversal_candidate_ip(
 /// the same direct candidate anyway, so this contacts no address the node
 /// would not contact.
 ///
-/// Without a relay client the relay candidate is a plain forwarder endpoint
-/// that IS programmed directly, and it keeps its precedence. A bundle with a
-/// relay candidate and no direct one keeps the relay candidate in both modes
-/// (unchanged; with a relay client that case still cannot establish a session
-/// on a transport-owning backend).
+/// Without a relay client the relay candidate is never a peer endpoint (A6,
+/// katana-xnet-1551/1552): no relay this product ships forwards anything on
+/// its control port (`rustynet-relay` forwards only on ports a session
+/// allocated), so programming it sent WireGuard data to the control port, and
+/// on a full-tunnel node that never declared it for the P3 pin it looped the
+/// node's own datagrams through its own tunnel. Only the direct candidate is
+/// used; a relay-only bundle has no usable endpoint (the caller fails closed
+/// with [`no_usable_runtime_endpoint_message`]). With a relay client a
+/// relay-only bundle still keeps the relay candidate (unchanged; that case
+/// still cannot establish a session on a transport-owning backend).
 fn static_peer_endpoint_from_candidates(
     endpoints: (Option<SocketEndpoint>, Option<SocketEndpoint>),
     relay_client_configured: bool,
@@ -18218,7 +19136,46 @@ fn static_peer_endpoint_from_candidates(
     if relay_client_configured {
         direct.or(relay)
     } else {
-        relay.or(direct)
+        direct
+    }
+}
+
+/// A6: the relay candidate of a verified bundle as the traversal sync may
+/// use it. It is the relay's CONTROL address, which only the relay client
+/// may contact (session hello) and replace by the allocated session endpoint
+/// before anything programs it. Without a relay client there is no session
+/// and so no relay endpoint: `None`, exactly as if the bundle carried no
+/// relay candidate. Relay session token spend is unaffected: without a relay
+/// client nothing spends tokens, with one the candidate passes unchanged.
+fn relay_control_candidate_for_runtime(
+    relay_candidate: Option<SocketEndpoint>,
+    relay_client_configured: bool,
+) -> Option<SocketEndpoint> {
+    if relay_client_configured {
+        relay_candidate
+    } else {
+        None
+    }
+}
+
+/// The bounded refusal for a peer whose verified bundle leaves no endpoint
+/// this node may program. When the bundle did carry a relay candidate the
+/// refusal says why it was not used, so the status names the cause.
+fn no_usable_runtime_endpoint_message(
+    subject: &str,
+    remote_node_id: &NodeId,
+    relay_candidate_present: bool,
+) -> String {
+    let base = format!(
+        "{subject} for peer {} contains no usable runtime endpoints",
+        remote_node_id.as_str()
+    );
+    if relay_candidate_present {
+        format!(
+            "{base}: no usable direct candidate, and its relay candidate is a relay control address that this node, without a relay client, never programs as a WireGuard endpoint"
+        )
+    } else {
+        base
     }
 }
 
@@ -18426,7 +19383,11 @@ pub fn validate_runtime_relay_candidate_endpoint(endpoint: SocketAddr) -> Result
     // Canonical address, for the same reason as `validate_traversal_candidate_ip`:
     // an IPv4-mapped IPv6 spelling must be held to the IPv4 rules.
     let ip = endpoint.ip().to_canonical();
-    if ip.is_unspecified() || ip.is_loopback() || ip.is_multicast() {
+    if ip.is_unspecified()
+        || ip.is_loopback()
+        || ip.is_multicast()
+        || matches!(ip, std::net::IpAddr::V6(v6) if is_ipv4_embedded_ipv6_special_form(v6))
+    {
         return Err("relay candidate must not use special transport address".to_owned());
     }
     match ip {
@@ -18554,7 +19515,48 @@ fn is_global_unicast_ipv4(value: std::net::Ipv4Addr) -> bool {
     if octets[0] == 198 && (octets[1] == 18 || octets[1] == 19) {
         return false;
     }
+    // Reserved space, 240.0.0.0/4 (the former class E). Not routed on the
+    // internet, so never a reflexive address. 255.255.255.255 is already
+    // refused above as the broadcast address.
+    if octets[0] >= 240 {
+        return false;
+    }
     true
+}
+
+/// True for an IPv6 address that embeds an IPv4 destination in a form
+/// `IpAddr::to_canonical` does not unwrap (it unwraps only the IPv4-mapped
+/// `::ffff:0:0/96`):
+///
+/// * `::/96`, the deprecated IPv4-compatible form (`::a.b.c.d`);
+/// * `64:ff9b::/96`, the NAT64 well-known prefix (RFC 6052), which a NAT64
+///   gateway translates to the embedded IPv4 address;
+/// * `64:ff9b:1::/48`, the local-use NAT64 prefix (RFC 8215), IPv4 embedded at
+///   any offset;
+/// * `2002::/16`, 6to4 (RFC 3056, deprecated by RFC 7526): the IPv4 address
+///   is bits 16 to 47;
+/// * `2001:0000::/32`, Teredo (RFC 4380): the server IPv4 address is bits 32
+///   to 63 and the client's is in the low 32 bits;
+/// * ISATAP (RFC 5214), whatever the 64-bit prefix: an interface identifier of
+///   `0000:5efe:a.b.c.d` (private IPv4) or `0200:5efe:a.b.c.d` (public IPv4),
+///   for example `::5efe:a.b.c.d` and `::200:5efe:a.b.c.d`.
+///
+/// Held to no IPv4 class rule as IPv6, each would carry a private or loopback
+/// IPv4 destination past the candidate guards. No legitimate host, reflexive or
+/// relay candidate of this mesh uses one of these spellings (a relay or host
+/// candidate is a real address; the translation happens below the endpoint, and
+/// the three tunnelling forms are deprecated), so callers refuse them outright.
+fn is_ipv4_embedded_ipv6_special_form(value: std::net::Ipv6Addr) -> bool {
+    matches!(
+        value.segments(),
+        [0, 0, 0, 0, 0, 0, _, _]
+            | [0x64, 0xff9b, 0, 0, 0, 0, _, _]
+            | [0x64, 0xff9b, 1, _, _, _, _, _]
+            | [0x2002, _, _, _, _, _, _, _]
+            | [0x2001, 0, _, _, _, _, _, _]
+            | [_, _, _, _, 0, 0x5efe, _, _]
+            | [_, _, _, _, 0x0200, 0x5efe, _, _]
+    )
 }
 
 fn is_shared_carrier_grade_nat_ipv4(value: std::net::Ipv4Addr) -> bool {
@@ -18705,14 +19707,13 @@ fn persist_traversal_watermark(
     path: &Path,
     watermark: TraversalWatermark,
 ) -> Result<(), TraversalBootstrapError> {
+    let mut attempt = rustynet_control::durable_rewrite::Attempt::begin(path);
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|err| TraversalBootstrapError::Io(err.to_string()))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(parent, fs::Permissions::from_mode(0o700))
-                .map_err(|err| TraversalBootstrapError::Io(err.to_string()))?;
-        }
+        // The one parent-directory rule (shared with the trust watermark and
+        // the control-plane writers): an existing parent is verified, never
+        // chmodded; a group/other-writable or foreign-owned one is refused.
+        prepare_state_parent_dir(parent, ParentOwner::EffectiveUser)
+            .map_err(|err| TraversalBootstrapError::Io(err.to_string()))?;
     }
     let payload_digest = watermark
         .payload_digest
@@ -18726,6 +19727,9 @@ fn persist_traversal_watermark(
         "version=2\ngenerated_at_unix={}\nnonce={}\npayload_digest_sha256={}\n",
         watermark.generated_at_unix, watermark.nonce, payload_digest
     );
+    if attempt.unchanged(payload.as_bytes()) {
+        return Ok(());
+    }
     let temp_path = path.with_extension(format!(
         "tmp.{}.{}",
         std::process::id(),
@@ -18748,7 +19752,7 @@ fn persist_traversal_watermark(
         let _ = fs::remove_file(&temp_path);
         return Err(TraversalBootstrapError::Io(err.to_string()));
     }
-    if let Err(err) = temp.sync_all() {
+    if let Err(err) = crate::durable_sync::sync(&temp, crate::durable_sync::SyncOf::TempFile) {
         let _ = fs::remove_file(&temp_path);
         return Err(TraversalBootstrapError::Io(err.to_string()));
     }
@@ -18760,10 +19764,10 @@ fn persist_traversal_watermark(
     if let Some(parent) = path.parent() {
         let parent_dir =
             fs::File::open(parent).map_err(|err| TraversalBootstrapError::Io(err.to_string()))?;
-        parent_dir
-            .sync_all()
+        crate::durable_sync::sync(&parent_dir, crate::durable_sync::SyncOf::ParentDir)
             .map_err(|err| TraversalBootstrapError::Io(err.to_string()))?;
     }
+    attempt.durable(payload.as_bytes());
     Ok(())
 }
 
@@ -19739,6 +20743,183 @@ fn race_outcome_classes(
 
 #[cfg(all(test, not(windows)))]
 mod tests {
+    // ── lane B 1015: startup expiry sweep at anchor bring-up ──
+
+    /// 1015: the startup sweep appends exactly one `created -> expired`
+    /// transition per expired mint, leaves mints that have not expired
+    /// untouched, and stamps the transition's deterministic time with the
+    /// token's own `expires_at` (not the discovery time).
+    #[test]
+    fn startup_sweep_writes_one_expired_event_per_expired_id() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ledger = dir.path().join("enrollment.ledger");
+        let journal_path = crate::enrollment_token_journal::journal_path_for_ledger(&ledger);
+        let now = super::unix_now();
+        let mut journal = crate::enrollment_token_journal::EnrollmentTokenJournal::new();
+        let expiries = [now + 10_000, now - 100, now - 200];
+        for (i, expires_at) in expiries.iter().enumerate() {
+            let mut id = [0u8; 16];
+            id[0] = i as u8 + 1;
+            let mint = crate::enrollment_token_journal::EnrollmentMintRecord::new(
+                &id,
+                "creator",
+                now - 1_000,
+                *expires_at,
+                crate::enrollment_token_journal::EnrollmentMintOrigin::DaemonIpc,
+            );
+            journal
+                .append_mint_record(&journal_path, &mint)
+                .expect("mint append");
+        }
+        let swept = super::sweep_enrollment_journal_at_startup(&ledger).expect("sweep");
+        assert_eq!(swept.len(), 2, "exactly the two expired mints sweep");
+
+        let reloaded = crate::enrollment_token_journal::EnrollmentTokenJournal::load(&journal_path)
+            .expect("reload");
+        let mut expired_seen = 0;
+        for record in reloaded.records() {
+            if let crate::enrollment_token_journal::EnrollmentJournalRecord::Transition(t) = record
+            {
+                assert_eq!(
+                    t.from_state,
+                    crate::enrollment_token_journal::EnrollmentTokenState::Created
+                );
+                assert_eq!(
+                    t.to_state,
+                    crate::enrollment_token_journal::EnrollmentTokenState::Expired
+                );
+                let expires = t
+                    .deterministic_at_unix
+                    .expect("expired transition carries expires_at");
+                assert!(
+                    expires <= now - 100,
+                    "deterministic_at must be the token's own expiry, not discovery"
+                );
+                assert!(t.event_at_unix >= now, "discovery time is the sweep time");
+                expired_seen += 1;
+            }
+        }
+        assert_eq!(expired_seen, 2, "one expired event per expired id");
+        assert_eq!(reloaded.records().len(), 5, "3 mints + 2 transitions");
+        assert_eq!(
+            reloaded.witness_for_token(&[1u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+            crate::enrollment_token_journal::EnrollmentJournalWitness::Unused,
+            "the not-yet-expired mint must stay untouched"
+        );
+    }
+
+    /// 1015: an absent journal (a daemon that never enrolled anything)
+    /// loads as empty, sweeps nothing and WRITES NOTHING — in particular
+    /// the sweep must not create the journal file.
+    #[test]
+    fn startup_sweep_absent_journal_is_a_noop_and_writes_nothing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ledger = dir.path().join("enrollment.ledger");
+        let journal_path = crate::enrollment_token_journal::journal_path_for_ledger(&ledger);
+        let swept = super::sweep_enrollment_journal_at_startup(&ledger).expect("absent is empty");
+        assert!(swept.is_empty());
+        assert!(
+            !journal_path.exists(),
+            "an absent journal must not be created by the startup sweep"
+        );
+    }
+
+    /// 1015: a second sweep over an already-swept journal is a no-op —
+    /// no new events, no file churn.
+    #[test]
+    fn startup_sweep_is_idempotent_on_an_already_swept_journal() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ledger = dir.path().join("enrollment.ledger");
+        let journal_path = crate::enrollment_token_journal::journal_path_for_ledger(&ledger);
+        let now = super::unix_now();
+        let mut id = [0u8; 16];
+        id[0] = 9;
+        let mut journal = crate::enrollment_token_journal::EnrollmentTokenJournal::new();
+        let mint = crate::enrollment_token_journal::EnrollmentMintRecord::new(
+            &id,
+            "creator",
+            now - 1_000,
+            now - 500,
+            crate::enrollment_token_journal::EnrollmentMintOrigin::DaemonIpc,
+        );
+        journal
+            .append_mint_record(&journal_path, &mint)
+            .expect("mint append");
+
+        let first = super::sweep_enrollment_journal_at_startup(&ledger).expect("first");
+        assert_eq!(first.len(), 1);
+        let after_first =
+            crate::enrollment_token_journal::EnrollmentTokenJournal::load(&journal_path)
+                .expect("load")
+                .records()
+                .len();
+
+        let second = super::sweep_enrollment_journal_at_startup(&ledger).expect("second");
+        assert!(second.is_empty(), "already-swept journal sweeps nothing");
+        let reloaded = crate::enrollment_token_journal::EnrollmentTokenJournal::load(&journal_path)
+            .expect("reload");
+        assert_eq!(
+            reloaded.records().len(),
+            after_first,
+            "the second sweep must write nothing"
+        );
+    }
+
+    /// 1015: a corrupt journal is a typed refusal to sweep (and so a typed
+    /// refusal to start the anchor listener) — never a silent skip.
+    #[cfg(unix)]
+    #[test]
+    fn startup_sweep_refuses_a_corrupt_journal_typed() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ledger = dir.path().join("enrollment.ledger");
+        let journal_path = crate::enrollment_token_journal::journal_path_for_ledger(&ledger);
+        std::fs::write(
+            &journal_path,
+            b"version=1\nentry=1|deadbeef|deadbeef|garbage\n",
+        )
+        .expect("write");
+        std::fs::set_permissions(&journal_path, std::fs::Permissions::from_mode(0o600))
+            .expect("chmod");
+        let result = super::sweep_enrollment_journal_at_startup(&ledger);
+        assert!(
+            result.is_err(),
+            "a corrupt journal must refuse the startup sweep"
+        );
+    }
+
+    /// 1015 wiring (source-pinned): the anchor listener binder runs the
+    /// startup sweep BEFORE the secret resolve and BEFORE the bind, and
+    /// maps sweep failure to a typed `InvalidConfig` refusal.
+    #[test]
+    fn anchor_startup_sweep_wiring_is_pinned_by_region_grep() {
+        let source = include_str!("daemon.rs");
+        let code = &source[..source.find("\nmod tests {").unwrap_or(source.len())];
+        let bind_fn_at = code
+            .find("fn bind_anchor_enrollment_listener(")
+            .expect("anchor listener binder");
+        let bind_end = code[bind_fn_at..]
+            .find("Ok(Some(AnchorListenerBinding { listener, tls }))")
+            .map(|at| bind_fn_at + at)
+            .expect("binder tail");
+        let body = &code[bind_fn_at..bind_end];
+        let sweep_call_at = body
+            .find("sweep_enrollment_journal_at_startup(ledger_path)")
+            .expect("binder must run the startup sweep");
+        let secret_at = body
+            .find("resolve_enrollment_secret_configured(")
+            .expect("binder resolves the secret");
+        let bind_at = body.find("TcpListener::bind(addr)").expect("binder binds");
+        assert!(
+            sweep_call_at < secret_at && sweep_call_at < bind_at,
+            "the sweep must run before the secret resolve and the bind"
+        );
+        assert!(
+            code.contains("\"anchor enrollment startup journal sweep failed: {err}\""),
+            "sweep failures must be a typed InvalidConfig refusal"
+        );
+    }
+
     // ── D3 S4: relay transport timeout classification (bounded v1 fallback) ──
 
     /// Only a typed "no reply within timeout" may become
@@ -22394,7 +23575,7 @@ mod tests {
         let mut conn = std::net::TcpStream::connect(addr).expect("connect");
         conn.set_read_timeout(Some(Duration::from_secs(10)))
             .expect("read timeout");
-        conn.write_all(b"abcdefghijklmnopqrstuvwxyz012345\n")
+        conn.write_all(&good_pull_token_line())
             .expect("send token line");
 
         let mut response = Vec::new();
@@ -22473,6 +23654,738 @@ mod tests {
         counter.load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    /// One bundle-pull exchange over a real socket: connect, send `line`,
+    /// let the accept loop serve it, return what came back (empty when the
+    /// connection was closed without an answer).
+    fn drive_bundle_pull_request(
+        binding: &AnchorListenerBinding,
+        config: &DaemonConfig,
+        line: &[u8],
+    ) -> Vec<u8> {
+        use std::io::{Read as _, Write as _};
+        let addr = binding.listener.local_addr().expect("listener addr");
+        let line = line.to_vec();
+        let client = std::thread::spawn(move || {
+            let mut conn = std::net::TcpStream::connect(addr).expect("connect");
+            conn.set_read_timeout(Some(Duration::from_secs(10)))
+                .expect("client read timeout");
+            let _ = conn.write_all(&line);
+            let mut response = Vec::new();
+            let _ = conn.read_to_end(&mut response);
+            response
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !poll_anchor_bundle_pull_once(binding, config).expect("poll must not error") {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "bundle-pull listener never accepted the test connection"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        client.join().expect("client thread")
+    }
+
+    fn bundle_pull_listener_fixture(
+        dir: &std::path::Path,
+    ) -> (AnchorListenerBinding, DaemonConfig) {
+        bundle_pull_listener_fixture_with(dir, false)
+    }
+
+    fn bundle_pull_listener_fixture_with(
+        dir: &std::path::Path,
+        allow_lan: bool,
+    ) -> (AnchorListenerBinding, DaemonConfig) {
+        let token_path = dir.join("token");
+        std::fs::write(&token_path, "abcdefghijklmnopqrstuvwxyz012345").expect("write token");
+        let bundle_path = dir.join("snapshot.v1");
+        std::fs::write(&bundle_path, conditional_pull_snapshot_bytes()).expect("write bundle");
+        let config = DaemonConfig {
+            node_id: "anchor-a".to_owned(),
+            membership_snapshot_path: bundle_path,
+            anchor_bundle_pull_token_path: Some(token_path),
+            anchor_bundle_pull_addr: Some("127.0.0.1:0".parse().expect("loopback addr")),
+            anchor_bundle_pull_allow_lan: allow_lan,
+            ..DaemonConfig::default()
+        };
+        let binding = bind_anchor_bundle_pull_listener(&config)
+            .expect("bind must succeed")
+            .expect("configured token path ⇒ a listener");
+        assert_eq!(binding.tls.is_some(), allow_lan);
+        (binding, config)
+    }
+
+    /// The bundle-pull serve counters are process-wide and one older test
+    /// asserts exact deltas on them, so every test that drives the
+    /// bundle-pull listener takes this lock for its whole run.
+    static ANCHOR_PULL_COUNTER_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn anchor_pull_counter_tests_lock() -> std::sync::MutexGuard<'static, ()> {
+        ANCHOR_PULL_COUNTER_TESTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The content of the test listeners' key file.
+    const PULL_TEST_KEY: &str = "abcdefghijklmnopqrstuvwxyz012345";
+    const OTHER_PULL_TEST_KEY: &str = "abcdefghijklmnopqrstuvwxyz012346";
+
+    /// A fresh one-use token line minted from [`PULL_TEST_KEY`]: every call
+    /// gives another token, because the listener accepts each only once.
+    fn good_pull_token_line() -> Vec<u8> {
+        // As the bind does: fix the start moment before the token is minted.
+        super::anchor_pull_tokens_begin();
+        let now = super::anchor_unix_now().expect("clock");
+        pull_token_line(
+            &crate::bundle_pull_token::mint_pull_token(PULL_TEST_KEY.as_bytes(), now)
+                .expect("mint"),
+        )
+    }
+
+    fn pull_token_line(token: &str) -> Vec<u8> {
+        let mut line = token.as_bytes().to_vec();
+        line.push(b'\n');
+        line
+    }
+
+    const BAD_PULL_TOKEN_LINE: &[u8] = b"00000000000000000000000000000000\n";
+    /// Longer than the token line cap and never terminated: the line reader
+    /// refuses it before any compare.
+    const OVERLONG_PULL_LINE: &[u8] = &[b'a'; 300];
+
+    /// Charge the connections this thread's accept loops serve to `source`
+    /// (see `ANCHOR_TEST_PEER_SOURCE`); `None` restores the real peer.
+    fn charge_test_connections_to(source: Option<&str>) {
+        super::ANCHOR_TEST_PEER_SOURCE
+            .with(|cell| cell.set(source.map(|text| text.parse().expect("ip address"))));
+    }
+
+    /// The pull token over the real listener: accepted once; the same bytes
+    /// are refused the second time, also by a listener bound afterwards; the
+    /// key file's own content (what the listener used to accept, forever)
+    /// and a token minted from another key are refused.
+    #[test]
+    fn anchor_bundle_pull_accepts_a_token_once_and_never_the_key_itself() {
+        let _serial = anchor_pull_counter_tests_lock();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (binding, config) = bundle_pull_listener_fixture(dir.path());
+        let line = good_pull_token_line();
+        let response = drive_bundle_pull_request(&binding, &config, &line);
+        assert!(response.starts_with(b"OK "), "first use: {response:?}");
+        let response = drive_bundle_pull_request(&binding, &config, &line);
+        assert_eq!(response, b"ERR unauthorized\n", "byte-identical replay");
+
+        // A rebind (capability re-granted) does not forget the used token.
+        drop(binding);
+        let rebind_dir = tempfile::tempdir().expect("tempdir");
+        let (binding, config) = bundle_pull_listener_fixture(rebind_dir.path());
+        let response = drive_bundle_pull_request(&binding, &config, &line);
+        assert_eq!(response, b"ERR unauthorized\n", "replay after a rebind");
+
+        let response =
+            drive_bundle_pull_request(&binding, &config, &pull_token_line(PULL_TEST_KEY));
+        assert_eq!(
+            response, b"ERR unauthorized\n",
+            "the key itself is not a token"
+        );
+        let now = super::anchor_unix_now().expect("clock");
+        let other_key =
+            crate::bundle_pull_token::mint_pull_token(OTHER_PULL_TEST_KEY.as_bytes(), now)
+                .expect("mint");
+        let response = drive_bundle_pull_request(&binding, &config, &pull_token_line(&other_key));
+        assert_eq!(response, b"ERR unauthorized\n", "minted from another key");
+
+        let response = drive_bundle_pull_request(&binding, &config, &good_pull_token_line());
+        assert!(response.starts_with(b"OK "), "a fresh token: {response:?}");
+    }
+
+    /// The ordering witness on the pull side: tokens with a wrong tag are
+    /// refused before anything is recorded. A flood of them, and a forged
+    /// and a tampered token carrying a real token's id, leave that real token
+    /// (and a real token with a flooded id) acceptable.
+    #[test]
+    fn anchor_bundle_pull_forged_tokens_record_nothing_and_do_not_block_a_real_one() {
+        use crate::bundle_pull_token::mint_pull_token_with_id;
+        let _serial = anchor_pull_counter_tests_lock();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (binding, config) = bundle_pull_listener_fixture(dir.path());
+        let now = super::anchor_unix_now().expect("clock");
+        let flood_id = |n: u8| {
+            let mut id = [0xf1_u8; 16];
+            id[15] = n;
+            id
+        };
+        for n in 0..40 {
+            let forged = mint_pull_token_with_id(OTHER_PULL_TEST_KEY.as_bytes(), flood_id(n), now);
+            let response = drive_bundle_pull_request(&binding, &config, &pull_token_line(&forged));
+            assert_eq!(response, b"ERR unauthorized\n", "forged token {n}");
+        }
+        let real_id = [0xf2_u8; 16];
+        let real = mint_pull_token_with_id(PULL_TEST_KEY.as_bytes(), real_id, now);
+        let forged = mint_pull_token_with_id(OTHER_PULL_TEST_KEY.as_bytes(), real_id, now);
+        let mut tampered = real.clone().into_bytes();
+        let last = tampered.len() - 1;
+        tampered[last] = if tampered[last] == b'0' { b'1' } else { b'0' };
+        for bad in [forged.as_bytes(), tampered.as_slice()] {
+            let mut line = bad.to_vec();
+            line.push(b'\n');
+            let response = drive_bundle_pull_request(&binding, &config, &line);
+            assert_eq!(response, b"ERR unauthorized\n");
+        }
+        // Neither recorded the id: the real token is accepted, once.
+        let response = drive_bundle_pull_request(&binding, &config, &pull_token_line(&real));
+        assert!(
+            response.starts_with(b"OK "),
+            "a forged or tampered token must not burn the real one: {response:?}"
+        );
+        let response = drive_bundle_pull_request(&binding, &config, &pull_token_line(&real));
+        assert_eq!(response, b"ERR unauthorized\n");
+        // Nor did the flood: a real token with a flooded id is accepted.
+        let real = mint_pull_token_with_id(PULL_TEST_KEY.as_bytes(), flood_id(7), now);
+        let response = drive_bundle_pull_request(&binding, &config, &pull_token_line(&real));
+        assert!(response.starts_with(b"OK "), "{response:?}");
+    }
+
+    /// The refusal logging witness: a token that parses but fails the tag
+    /// check, driven through a REAL listener, must produce a log line that
+    /// names the refusal variant (so an operator can tell a forgery from a
+    /// replay) and NOTHING else — never the presented token bytes, never
+    /// the key file's content, never the peer address.
+    #[test]
+    fn anchor_bundle_pull_refusal_log_names_the_reason_and_never_the_secrets() {
+        let _serial = anchor_pull_counter_tests_lock();
+        ANCHOR_LOG_INSTALL.call_once(|| {
+            let _ = log::set_boxed_logger(Box::new(AnchorLogCapture));
+            log::set_max_level(log::LevelFilter::Info);
+        });
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (binding, config) = bundle_pull_listener_fixture(dir.path());
+        // A token minted from the real key whose last tag character was
+        // flipped: it parses, so the refusal is BadTag.
+        let mut tampered = good_pull_token_line();
+        tampered.pop();
+        let last = tampered.len() - 1;
+        tampered[last] = if tampered[last] == b'0' { b'1' } else { b'0' };
+        let presented = String::from_utf8(tampered.clone()).expect("token is ascii");
+        tampered.push(b'\n');
+        let records_before = anchor_log_capture_len();
+        let response = drive_bundle_pull_request(&binding, &config, &tampered);
+        assert_eq!(response, b"ERR unauthorized\n");
+        let lines: Vec<String> = anchor_log_records_since(records_before)
+            .into_iter()
+            .filter(|message| message.contains("bundle-pull") || message.contains("bundle_pull"))
+            .collect();
+        assert!(
+            lines.iter().any(|message| message.contains("BadTag")),
+            "the refusal variant must appear in the log, got {lines:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|message| message.contains("request rejected")),
+            "the rejected-request warn must appear in the log, got {lines:?}"
+        );
+        for message in &lines {
+            for forbidden in [presented.as_str(), PULL_TEST_KEY, "127.0.0.1"] {
+                assert!(!message.contains(forbidden), "{forbidden} in {message}");
+            }
+        }
+    }
+
+    /// What happens to the whitespace around a presented token, pinned as
+    /// the listener behaves today. The line reader strips only the `\n`,
+    /// so a CRLF client leaves a `\r` on the token, and the `.trim()` in
+    /// `anchor_authorize_bundle_pull` is the only thing between that CR and
+    /// the parser. Today both a token with a trailing CR and a token with
+    /// one leading space are ACCEPTED (the trim removes them before
+    /// parsing); nothing here changes that, it pins it.
+    #[test]
+    fn anchor_bundle_pull_a_trailing_cr_and_a_leading_space_are_accepted_today() {
+        let _serial = anchor_pull_counter_tests_lock();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (binding, config) = bundle_pull_listener_fixture(dir.path());
+        // A CRLF client: token, CR, LF. The reader keeps the CR; the trim
+        // removes it and the token is accepted.
+        let mut line = good_pull_token_line();
+        line.pop();
+        line.push(b'\r');
+        line.push(b'\n');
+        let response = drive_bundle_pull_request(&binding, &config, &line);
+        assert!(
+            response.starts_with(b"OK "),
+            "a trailing CR is accepted today: {response:?}"
+        );
+        // One stray leading space before the token: also trimmed and
+        // accepted today.
+        let mut line = good_pull_token_line();
+        line.insert(0, b' ');
+        let response = drive_bundle_pull_request(&binding, &config, &line);
+        assert!(
+            response.starts_with(b"OK "),
+            "a leading space is accepted today: {response:?}"
+        );
+    }
+
+    #[test]
+    fn anchor_pull_tokens_start_moment_is_this_process_and_is_fixed_once() {
+        let started = || {
+            super::ANCHOR_CONSUMED_PULL_TOKENS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .started_at_unix()
+        };
+        super::anchor_pull_tokens_begin();
+        let first = started();
+        let now = super::anchor_unix_now().expect("clock");
+        assert!(first <= now, "started {first}, now {now}");
+        assert!(now - first < 3600, "started {first}, now {now}");
+        super::anchor_pull_tokens_begin();
+        assert_eq!(started(), first);
+    }
+
+    #[test]
+    fn only_a_full_consumed_set_is_not_charged_to_the_client() {
+        use crate::bundle_pull_token::PullTokenRefusal;
+        for refusal in [
+            PullTokenRefusal::Malformed,
+            PullTokenRefusal::BadTag,
+            PullTokenRefusal::LifetimeOutOfRange,
+            PullTokenRefusal::IssuedInTheFuture,
+            PullTokenRefusal::Expired,
+            PullTokenRefusal::IssuedBeforeDaemonStart,
+            PullTokenRefusal::AlreadyUsed,
+        ] {
+            assert!(super::pull_refusal_is_client_fault(refusal), "{refusal:?}");
+        }
+        assert!(!super::pull_refusal_is_client_fault(
+            PullTokenRefusal::ConsumedSetFull
+        ));
+    }
+
+    /// Abuse limit on the bundle-pull listener, over real sockets: the fifth
+    /// refused token inside a minute locks the source out; its next
+    /// connection is closed at accept with no answer at all, even with the
+    /// right token; another source and loopback are unaffected.
+    #[test]
+    fn anchor_bundle_pull_locks_out_a_source_after_repeated_refused_tokens() {
+        use crate::anchor_source_limiter::FAILURES_PER_WINDOW;
+        let _serial = anchor_pull_counter_tests_lock();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (binding, config) = bundle_pull_listener_fixture(dir.path());
+        let refused_before =
+            anchor_serve_counter(&ANCHOR_SERVE_COUNTERS.bundle_pull_refused_locked_out);
+
+        charge_test_connections_to(Some("203.0.113.201"));
+        for attempt in 0..FAILURES_PER_WINDOW {
+            let response = drive_bundle_pull_request(&binding, &config, BAD_PULL_TOKEN_LINE);
+            assert_eq!(
+                response, b"ERR unauthorized\n",
+                "attempt {attempt}: a refused token is still answered until the lockout"
+            );
+        }
+        // Locked out: nothing is read and nothing is answered.
+        let good_line = good_pull_token_line();
+        for line in [good_line.as_slice(), BAD_PULL_TOKEN_LINE] {
+            let response = drive_bundle_pull_request(&binding, &config, line);
+            assert!(
+                response.is_empty(),
+                "a locked-out source must get no answer, got {response:?}"
+            );
+        }
+        assert!(
+            anchor_serve_counter(&ANCHOR_SERVE_COUNTERS.bundle_pull_refused_locked_out)
+                >= refused_before + 2,
+            "connections closed while locked out must be counted"
+        );
+
+        // Another source is served.
+        charge_test_connections_to(Some("203.0.113.202"));
+        let response = drive_bundle_pull_request(&binding, &config, &good_pull_token_line());
+        assert!(response.starts_with(b"OK "), "another source: {response:?}");
+
+        // A line the reader refuses (too long, never terminated) is charged
+        // like a refused token.
+        charge_test_connections_to(Some("203.0.113.208"));
+        for _ in 0..FAILURES_PER_WINDOW {
+            drive_bundle_pull_request(&binding, &config, OVERLONG_PULL_LINE);
+        }
+        let refused_before =
+            anchor_serve_counter(&ANCHOR_SERVE_COUNTERS.bundle_pull_refused_locked_out);
+        let response = drive_bundle_pull_request(&binding, &config, &good_pull_token_line());
+        assert!(
+            response.is_empty(),
+            "locked out after malformed lines: {response:?}"
+        );
+        assert_eq!(
+            anchor_serve_counter(&ANCHOR_SERVE_COUNTERS.bundle_pull_refused_locked_out),
+            refused_before + 1
+        );
+
+        // On a TLS listener a failed handshake is charged too: five
+        // connections that never speak TLS, and the sixth is closed at
+        // accept, before any handshake is tried.
+        let tls_dir = tempfile::tempdir().expect("tempdir");
+        let (tls_binding, tls_config) = bundle_pull_listener_fixture_with(tls_dir.path(), true);
+        charge_test_connections_to(Some("203.0.113.209"));
+        let handshakes_before =
+            anchor_serve_counter(&ANCHOR_SERVE_COUNTERS.bundle_pull_tls_handshake_failures);
+        for _ in 0..FAILURES_PER_WINDOW {
+            drive_bundle_pull_request(&tls_binding, &tls_config, b"hello, not a TLS handshake\n");
+        }
+        assert_eq!(
+            anchor_serve_counter(&ANCHOR_SERVE_COUNTERS.bundle_pull_tls_handshake_failures),
+            handshakes_before + u64::from(FAILURES_PER_WINDOW)
+        );
+        let refused_before =
+            anchor_serve_counter(&ANCHOR_SERVE_COUNTERS.bundle_pull_refused_locked_out);
+        drive_bundle_pull_request(&tls_binding, &tls_config, b"hello, not a TLS handshake\n");
+        assert_eq!(
+            anchor_serve_counter(&ANCHOR_SERVE_COUNTERS.bundle_pull_refused_locked_out),
+            refused_before + 1,
+            "the sixth connection is closed at accept"
+        );
+        assert_eq!(
+            anchor_serve_counter(&ANCHOR_SERVE_COUNTERS.bundle_pull_tls_handshake_failures),
+            handshakes_before + u64::from(FAILURES_PER_WINDOW),
+            "and no handshake was tried for it"
+        );
+
+        // Loopback (the real peer): any number of refused tokens, never
+        // locked out.
+        charge_test_connections_to(None);
+        for _ in 0..FAILURES_PER_WINDOW * 2 {
+            let response = drive_bundle_pull_request(&binding, &config, BAD_PULL_TOKEN_LINE);
+            assert_eq!(response, b"ERR unauthorized\n");
+        }
+        let response = drive_bundle_pull_request(&binding, &config, &good_pull_token_line());
+        assert!(response.starts_with(b"OK "), "loopback: {response:?}");
+    }
+
+    /// A connection that says nothing is a failure too: one that closes
+    /// without sending a line, and one that stays silent until the line
+    /// budget runs out. Before, such a connection cost the accept loop up to
+    /// its two-second budget and moved no counter. And the lockout belongs to
+    /// the daemon, not to a listener socket: a listener bound again (the
+    /// capability re-check rebinds it) still refuses the source.
+    #[test]
+    fn anchor_bundle_pull_charges_silent_connections_and_a_rebind_keeps_the_lockout() {
+        use crate::anchor_source_limiter::FAILURES_PER_WINDOW;
+        use std::io::Read as _;
+        let _serial = anchor_pull_counter_tests_lock();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (binding, config) = bundle_pull_listener_fixture(dir.path());
+        charge_test_connections_to(Some("203.0.113.211"));
+
+        // One connection that stays open and silent until the server's line
+        // budget ends it.
+        let addr = binding.listener.local_addr().expect("listener addr");
+        let silent = std::thread::spawn(move || {
+            let mut conn = std::net::TcpStream::connect(addr).expect("connect");
+            conn.set_read_timeout(Some(Duration::from_secs(10)))
+                .expect("client read timeout");
+            let mut sink = Vec::new();
+            let _ = conn.read_to_end(&mut sink);
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !poll_anchor_bundle_pull_once(&binding, &config).expect("poll must not error") {
+            assert!(std::time::Instant::now() < deadline, "never accepted");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        silent.join().expect("silent client");
+        // Four more that close at once without a line.
+        for _ in 1..FAILURES_PER_WINDOW {
+            drive_bundle_pull_request(&binding, &config, b"");
+        }
+        let refused_before =
+            anchor_serve_counter(&ANCHOR_SERVE_COUNTERS.bundle_pull_refused_locked_out);
+        let response = drive_bundle_pull_request(&binding, &config, &good_pull_token_line());
+        assert!(
+            response.is_empty(),
+            "locked out by silence alone: {response:?}"
+        );
+        assert_eq!(
+            anchor_serve_counter(&ANCHOR_SERVE_COUNTERS.bundle_pull_refused_locked_out),
+            refused_before + 1
+        );
+
+        // A fresh listener, as after a rebind: the lockout is still there.
+        drop(binding);
+        let rebound_dir = tempfile::tempdir().expect("tempdir");
+        let (rebound, rebound_config) = bundle_pull_listener_fixture(rebound_dir.path());
+        let response =
+            drive_bundle_pull_request(&rebound, &rebound_config, &good_pull_token_line());
+        assert!(
+            response.is_empty(),
+            "a rebind must not wipe the lockout: {response:?}"
+        );
+        charge_test_connections_to(Some("203.0.113.212"));
+        let response =
+            drive_bundle_pull_request(&rebound, &rebound_config, &good_pull_token_line());
+        assert!(response.starts_with(b"OK "), "another source: {response:?}");
+        charge_test_connections_to(None);
+    }
+
+    /// Outside a test's override, the source a connection is charged under
+    /// is its real peer address (the tests above run over loopback and set
+    /// the override, so they cannot show this).
+    #[test]
+    fn anchor_connections_are_charged_to_their_real_peer_address() {
+        charge_test_connections_to(None);
+        for peer in [
+            "203.0.113.9:40000",
+            "[2001:db8::9]:40000",
+            "127.0.0.1:40000",
+        ] {
+            let peer: SocketAddr = peer.parse().expect("socket address");
+            assert_eq!(super::anchor_peer_source(peer), peer.ip());
+        }
+    }
+
+    /// A failed TLS handshake on the enrollment listener is charged like one
+    /// on the bundle-pull listener, and the sixth connection is closed at
+    /// accept without a handshake.
+    #[test]
+    fn anchor_enrollment_charges_failed_tls_handshakes() {
+        use crate::anchor_source_limiter::FAILURES_PER_WINDOW;
+        let _serial = anchor_pull_counter_tests_lock();
+        let dir = secure_test_dir("rustynetd-anchor-limiter-enroll-tls");
+        let (mut config, mut runtime) =
+            enrollment_listener_fixture(&dir, anchor_caps_with_enrollment_endpoint());
+        config.anchor_enrollment_allow_lan = true;
+        let binding = bind_anchor_enrollment_listener(&config)
+            .expect("bind must succeed")
+            .expect("allow-lan enrollment listener");
+        assert!(binding.tls.is_some());
+        charge_test_connections_to(Some("203.0.113.213"));
+        let handshakes_before =
+            anchor_serve_counter(&ANCHOR_SERVE_COUNTERS.enrollment_tls_handshake_failures);
+        for _ in 0..FAILURES_PER_WINDOW {
+            drive_enrollment_request(
+                &binding,
+                &mut runtime,
+                b"hello, not a TLS handshake\n".to_vec(),
+            );
+        }
+        let refused_before =
+            anchor_serve_counter(&ANCHOR_SERVE_COUNTERS.enrollment_refused_locked_out);
+        let handshakes_at_lockout =
+            anchor_serve_counter(&ANCHOR_SERVE_COUNTERS.enrollment_tls_handshake_failures);
+        assert!(handshakes_at_lockout >= handshakes_before + u64::from(FAILURES_PER_WINDOW));
+        drive_enrollment_request(
+            &binding,
+            &mut runtime,
+            b"hello, not a TLS handshake\n".to_vec(),
+        );
+        assert!(
+            anchor_serve_counter(&ANCHOR_SERVE_COUNTERS.enrollment_refused_locked_out)
+                > refused_before,
+            "the sixth connection is closed at accept"
+        );
+        charge_test_connections_to(None);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// What is and is not charged to a source on the bundle-pull listener:
+    /// a served pull takes one failure off; the anchor's own state (a
+    /// missing token file here) is not the client's failure, however often
+    /// it is hit.
+    #[test]
+    fn anchor_bundle_pull_charges_client_faults_only() {
+        use crate::anchor_source_limiter::FAILURES_PER_WINDOW;
+        let _serial = anchor_pull_counter_tests_lock();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (binding, config) = bundle_pull_listener_fixture(dir.path());
+
+        // Four refused tokens, one served pull, one more refused token:
+        // still not locked out (the served pull took one off).
+        charge_test_connections_to(Some("203.0.113.203"));
+        for _ in 0..FAILURES_PER_WINDOW - 1 {
+            drive_bundle_pull_request(&binding, &config, BAD_PULL_TOKEN_LINE);
+        }
+        let response = drive_bundle_pull_request(&binding, &config, &good_pull_token_line());
+        assert!(response.starts_with(b"OK "));
+        let response = drive_bundle_pull_request(&binding, &config, BAD_PULL_TOKEN_LINE);
+        assert_eq!(response, b"ERR unauthorized\n");
+        let response = drive_bundle_pull_request(&binding, &config, &good_pull_token_line());
+        assert!(response.starts_with(b"OK "), "not locked out: {response:?}");
+
+        // The anchor's own token file is gone: every request fails, none of
+        // them through the client's fault, so the source is never locked out.
+        charge_test_connections_to(Some("203.0.113.204"));
+        let token_path = config
+            .anchor_bundle_pull_token_path
+            .clone()
+            .expect("token path");
+        let token = std::fs::read(&token_path).expect("read token");
+        std::fs::remove_file(&token_path).expect("remove token");
+        for _ in 0..FAILURES_PER_WINDOW * 2 {
+            let response = drive_bundle_pull_request(&binding, &config, &good_pull_token_line());
+            assert!(
+                response.is_empty(),
+                "no token file, no answer: {response:?}"
+            );
+        }
+        std::fs::write(&token_path, token).expect("restore token");
+        let response = drive_bundle_pull_request(&binding, &config, &good_pull_token_line());
+        assert!(
+            response.starts_with(b"OK "),
+            "the anchor's own failures must not lock a source out: {response:?}"
+        );
+        charge_test_connections_to(None);
+    }
+
+    /// The same budget guards the enrollment listener, and it is ONE budget:
+    /// a source locked out on the enrollment listener is locked out of the
+    /// bundle-pull listener too.
+    #[test]
+    fn anchor_enrollment_locks_out_a_source_and_the_lockout_covers_both_listeners() {
+        use crate::anchor_source_limiter::FAILURES_PER_WINDOW;
+        let _serial = anchor_pull_counter_tests_lock();
+        let dir = secure_test_dir("rustynetd-anchor-limiter-enroll");
+        let (config, mut runtime) =
+            enrollment_listener_fixture(&dir, anchor_caps_with_enrollment_endpoint());
+        let binding = bind_anchor_enrollment_listener(&config)
+            .expect("bind must succeed")
+            .expect("enrollment listener");
+        let refused_before =
+            anchor_serve_counter(&ANCHOR_SERVE_COUNTERS.enrollment_refused_locked_out);
+
+        charge_test_connections_to(Some("203.0.113.205"));
+        assert_eq!(
+            FAILURES_PER_WINDOW, 5,
+            "the five kinds below fill one budget"
+        );
+        // Each kind of client fault is charged: a verb the listener does not
+        // serve, a consume the handler refuses, a line with no terminator, a
+        // line over the cap.
+        let response = drive_enrollment_request(&binding, &mut runtime, b"status\n".to_vec());
+        assert_eq!(response, "ERR unsupported operation\n");
+        for garbage in ["not-a-token", "also-not-a-token"] {
+            let response = drive_enrollment_request(
+                &binding,
+                &mut runtime,
+                enrollment_consume_request_line(garbage),
+            );
+            assert!(response.starts_with("ERR "), "refused consume: {response}");
+        }
+        drive_enrollment_request(&binding, &mut runtime, b"status".to_vec());
+        drive_enrollment_request(&binding, &mut runtime, vec![b'a'; 300]);
+        let (_, encoded) =
+            crate::enrollment_token::mint_token(&ENROLLMENT_LISTENER_TEST_SECRET, 600)
+                .expect("mint");
+        let response = drive_enrollment_request(
+            &binding,
+            &mut runtime,
+            enrollment_consume_request_line(&encoded),
+        );
+        assert!(
+            response.is_empty(),
+            "a locked-out source gets no answer, even with a valid token: {response:?}"
+        );
+        assert!(
+            anchor_serve_counter(&ANCHOR_SERVE_COUNTERS.enrollment_refused_locked_out)
+                > refused_before
+        );
+
+        // The same source on the bundle-pull listener: locked out as well.
+        let pull_dir = tempfile::tempdir().expect("tempdir");
+        let (pull_binding, pull_config) = bundle_pull_listener_fixture(pull_dir.path());
+        let response =
+            drive_bundle_pull_request(&pull_binding, &pull_config, &good_pull_token_line());
+        assert!(
+            response.is_empty(),
+            "one budget for both listeners: {response:?}"
+        );
+
+        // Another source enrolls with the same token.
+        charge_test_connections_to(Some("203.0.113.206"));
+        let response = drive_enrollment_request(
+            &binding,
+            &mut runtime,
+            enrollment_consume_request_line(&encoded),
+        );
+        assert!(
+            response.starts_with("OK enrollment accepted node="),
+            "another source must be served, got {response}"
+        );
+        charge_test_connections_to(None);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The anchor's own state is not the client's failure on the enrollment
+    /// listener either: with the membership snapshot unreadable every request
+    /// is refused before anything is read, and the source is never locked
+    /// out for it.
+    #[test]
+    fn anchor_enrollment_does_not_charge_the_anchors_own_state() {
+        use crate::anchor_source_limiter::FAILURES_PER_WINDOW;
+        let _serial = anchor_pull_counter_tests_lock();
+        let dir = secure_test_dir("rustynetd-anchor-limiter-enroll-state");
+        let (config, mut runtime) =
+            enrollment_listener_fixture(&dir, anchor_caps_with_enrollment_endpoint());
+        let binding = bind_anchor_enrollment_listener(&config)
+            .expect("bind must succeed")
+            .expect("enrollment listener");
+        let snapshot_path = runtime.membership_snapshot_path.clone();
+        let snapshot = std::fs::read(&snapshot_path).expect("read snapshot");
+        std::fs::write(&snapshot_path, b"not a membership snapshot").expect("break snapshot");
+        charge_test_connections_to(Some("203.0.113.210"));
+        let (_, encoded) =
+            crate::enrollment_token::mint_token(&ENROLLMENT_LISTENER_TEST_SECRET, 600)
+                .expect("mint");
+        for _ in 0..FAILURES_PER_WINDOW * 2 {
+            let response = drive_enrollment_request(
+                &binding,
+                &mut runtime,
+                enrollment_consume_request_line(&encoded),
+            );
+            assert_eq!(response, "ERR forbidden after revocation\n");
+        }
+        std::fs::write(&snapshot_path, snapshot).expect("restore snapshot");
+        let response = drive_enrollment_request(
+            &binding,
+            &mut runtime,
+            enrollment_consume_request_line(&encoded),
+        );
+        assert!(
+            response.starts_with("OK enrollment accepted node="),
+            "the anchor's own failures must not lock a source out, got {response}"
+        );
+        charge_test_connections_to(None);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The lockout warning is written under its own prefix and names no
+    /// source; it is the only line the limiter ever logs.
+    #[test]
+    fn anchor_lockout_warning_is_identity_free() {
+        use crate::anchor_source_limiter::FAILURES_PER_WINDOW;
+        ANCHOR_LOG_INSTALL.call_once(|| {
+            let _ = log::set_boxed_logger(Box::new(AnchorLogCapture));
+            log::set_max_level(log::LevelFilter::Info);
+        });
+        let records_before = anchor_log_capture_len();
+        let source: IpAddr = "203.0.113.207".parse().expect("ip address");
+        for _ in 0..FAILURES_PER_WINDOW {
+            super::anchor_charge_source_failure(source);
+        }
+        assert!(!super::anchor_admit_source(
+            source,
+            &ANCHOR_SERVE_COUNTERS.bundle_pull_refused_locked_out
+        ));
+        // The warning is rate limited across the whole process, so another
+        // test's lockout may have taken this minute's line; whatever lines
+        // exist must be identity-free.
+        for message in anchor_log_records_since(records_before)
+            .iter()
+            .filter(|message| message.starts_with("anchor_listeners:"))
+        {
+            assert!(message.contains("lockout(s) began"), "{message}");
+            for forbidden in ["203.0.113", "peer=", "127.0.0.1", "source="] {
+                assert!(!message.contains(forbidden), "{forbidden} in {message}");
+            }
+        }
+    }
+
     /// AQ-44 F2 witness: drives BOTH anchor serve loops over real loopback
     /// sockets through every outcome class — bundle-pull served + rejected +
     /// TLS-failure, enrollment served + refused + TLS-failure — and asserts
@@ -22484,6 +24397,8 @@ mod tests {
     #[test]
     fn anchor_serve_loops_count_flows_and_log_no_peer_identity() {
         use std::io::{Read as _, Write as _};
+        // Exact counter deltas below: no other bundle-pull test may run now.
+        let _serial = anchor_pull_counter_tests_lock();
 
         ANCHOR_LOG_INSTALL.call_once(|| {
             let _ = log::set_boxed_logger(Box::new(AnchorLogCapture));
@@ -22515,7 +24430,7 @@ mod tests {
 
         // Served flow: correct token line ⇒ full bundle, counter only.
         let mut good = std::net::TcpStream::connect(addr).expect("connect good client");
-        good.write_all(b"abcdefghijklmnopqrstuvwxyz012345\n")
+        good.write_all(&good_pull_token_line())
             .expect("send token line");
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         while !poll_anchor_bundle_pull_once(&binding, &config).expect("poll must not error") {
@@ -24384,6 +26299,7 @@ mod tests {
         }
 
         let mut runtime = DaemonRuntime::new(&config).expect("runtime should be created");
+        seed_fresh_direct_handshakes_for_fixture_peers(&mut runtime);
         runtime.bootstrap();
 
         runtime.advertised_routes.clear();
@@ -25460,6 +27376,30 @@ mod tests {
                 },
             ))
             .expect("relay authoritative round trip should be scriptable");
+    }
+
+    /// A6: a healthy test node WITHOUT a relay client has a fresh handshake
+    /// at each peer's signed direct endpoint, so the traversal sync keeps the
+    /// peer Direct without a probe (and so without signed coordination).
+    /// Before A6 such tests reached an applied dataplane only because the
+    /// sync answered the missing coordination with "relay armed" on the
+    /// bundle's relay CONTROL address, a path that could never carry traffic;
+    /// that fallback is gone. Covers every direct endpoint the traversal
+    /// fixtures use (10.0.0.2/3/9:51820).
+    fn seed_fresh_direct_handshakes_for_fixture_peers(runtime: &mut DaemonRuntime) {
+        for addr in ["10.0.0.2", "10.0.0.3", "10.0.0.9"] {
+            runtime
+                .controller
+                .backend_mut_for_test()
+                .set_test_endpoint_latest_handshake_unix(
+                    SocketEndpoint {
+                        addr: addr.parse().expect("fixture ipv4 should parse"),
+                        port: 51820,
+                    },
+                    Some(unix_now()),
+                )
+                .expect("test handshake injection should succeed");
+        }
     }
 
     fn build_runtime_with_custom_relay(
@@ -27278,6 +29218,23 @@ mod tests {
         );
     }
 
+    /// Write a test fixture with mode 0600 set explicitly. A plain
+    /// `std::fs::write` leaves the mode to the process umask; under
+    /// `umask 002` the file is 0664 and the loader under test refuses it for
+    /// its permissions before it reaches the case the test is about (F-12).
+    fn write_private_test_file(
+        path: &std::path::Path,
+        contents: impl AsRef<[u8]>,
+    ) -> std::io::Result<()> {
+        std::fs::write(path, contents)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+        }
+        Ok(())
+    }
+
     fn secure_test_dir(prefix: &str) -> std::path::PathBuf {
         let unique = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -27401,6 +29358,246 @@ mod tests {
              System32 path; a bare or relative name reintroduces CreateProcess \
              PATH resolution with the daemon's token",
         );
+    }
+
+    /// X53(b): the diagnostic and validator modules that run `nft` and `ip`
+    /// must resolve them from the audited absolute candidate list
+    /// (`PrivilegedCommandProgram::resolve_binary`: root-owned, not group- or
+    /// other-writable, root-owned ancestors), never by bare name. A bare name is
+    /// resolved through the PATH of whoever started the process, so a planted
+    /// `nft` or `ip` would run with this process's identity.
+    #[test]
+    fn nft_and_ip_invocations_in_diagnostic_modules_never_use_bare_program_name() {
+        let crate_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let sources = [
+            "src/linux_exit_dns_failclosed.rs",
+            "src/linux_exit_nat_lifecycle.rs",
+            "src/linux_ipv6_leak.rs",
+            "src/lab_substrate_transit.rs",
+        ];
+        // Needles are assembled so this test's own source never matches.
+        let bare = [
+            ["Command::new(\"n", "ft\")"].concat(),
+            ["Command::new(\"i", "p\")"].concat(),
+        ];
+        let mut offenders = Vec::new();
+        for relative in sources {
+            let body = std::fs::read_to_string(crate_root.join(relative))
+                .unwrap_or_else(|err| panic!("{relative} readable: {err}"));
+            // Production code only: every one of these files keeps its tests in
+            // a trailing `#[cfg(test)]` module.
+            let production = body
+                .split("#[cfg(test)]")
+                .next()
+                .expect("split always yields a first part");
+            for needle in &bare {
+                if production.contains(needle.as_str()) {
+                    offenders.push(format!("{relative}: bare-name `{needle}`"));
+                }
+            }
+            if !production.contains("PrivilegedCommandProgram::") {
+                offenders.push(format!("{relative}: no PrivilegedCommandProgram lookup"));
+            }
+        }
+        assert!(
+            offenders.is_empty(),
+            "nft and ip must be resolved through `PrivilegedCommandProgram::resolve_binary`, \
+             never by bare name: {offenders:#?}"
+        );
+    }
+
+    /// RN-20 follow-up (qwen4 review MEDIUM-1): the Linux/macOS
+    /// egress-interface detector used to spawn `ip`/`route` by bare name via
+    /// `Command::new` with a VARIABLE argument, invisible to every
+    /// bare-literal grep. Both arms must resolve through the shared validated
+    /// candidate table, no caller may hand a bare name to the shared
+    /// executor, and the executor must refuse a non-absolute program before
+    /// any spawn. Comments and whitespace do not count.
+    #[test]
+    fn egress_interface_detector_resolves_programs_instead_of_path_names() {
+        let crate_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let source = std::fs::read_to_string(crate_root.join("src/daemon.rs"))
+            .expect("daemon.rs should be readable");
+        let compact = |body: &str| -> String {
+            body.lines()
+                .filter(|line| !line.trim_start().starts_with("//"))
+                .flat_map(str::split_whitespace)
+                .collect()
+        };
+        let whole = compact(&source);
+        let ip_resolve = ["PrivilegedCommandProgram::Ip", ".resolve_binary()"].concat();
+        let route_resolve = ["PrivilegedCommandProgram::Route", ".resolve_binary()"].concat();
+        assert!(
+            whole.contains(ip_resolve.as_str()),
+            "the Linux egress detector must resolve ip through the validated \
+             candidate table, never a bare name"
+        );
+        assert!(
+            whole.contains(route_resolve.as_str()),
+            "the macOS egress detector must resolve route through the \
+             validated candidate table, never a bare name"
+        );
+        // Resolution failure must stay loud: swallowing it (unwrap_or_default,
+        // .ok(), ...) would spawn an empty or bare path. Both arms must map
+        // the resolver error into a reported failure.
+        let resolve_map_err = [".resolve_binary()", ".map_err(|err|"].concat();
+        assert_eq!(
+            whole.matches(resolve_map_err.as_str()).count(),
+            2,
+            "both egress arms must report resolution failure, not swallow it"
+        );
+        // Per-arm scoping (X53(b) lesson): a cross-wired arm (Linux running
+        // route, macOS running ip) would still contain both resolvers in the
+        // file, so each arm body is pinned to its own program.
+        let marker = "\nfn detect_default_egress_interface(";
+        let first = source
+            .find(marker)
+            .expect("the Linux egress arm must exist");
+        let second = source[first + 1..]
+            .find(marker)
+            .expect("the macOS egress arm must exist")
+            + first
+            + 1;
+        let linux_arm = compact(&source[first..second]);
+        let macos_arm = compact(&source[second..]);
+        assert!(
+            linux_arm.contains(ip_resolve.as_str()) && !linux_arm.contains(route_resolve.as_str()),
+            "the Linux arm must resolve exactly Ip: {linux_arm}"
+        );
+        assert!(
+            macos_arm.contains(route_resolve.as_str()) && !macos_arm.contains(ip_resolve.as_str()),
+            "the macOS arm must resolve exactly Route: {macos_arm}"
+        );
+        let bare_ip_caller = ["detect_route_interface(\"ip\"", ","].concat();
+        let bare_route_caller = ["detect_route_interface(\"route\"", ","].concat();
+        assert!(
+            !whole.contains(bare_ip_caller.as_str()) && !whole.contains(bare_route_caller.as_str()),
+            "no caller may hand a bare program name to the egress route executor"
+        );
+        // The executor itself must not regress to a bare-name spawn either.
+        let bare_ip_spawn = ["Command::new(\"i", "p\")"].concat();
+        let bare_route_spawn = ["Command::new(\"ro", "ute\")"].concat();
+        let production = source
+            .split("\n#[cfg(all(test, not(windows)))]\nmod tests {")
+            .next()
+            .unwrap_or_default();
+        let production_compact = compact(production);
+        assert!(
+            !production_compact.contains(bare_ip_spawn.as_str())
+                && !production_compact.contains(bare_route_spawn.as_str()),
+            "the egress executor must never spawn a bare ip/route name"
+        );
+        let refuse = ["mustbeanabsolute", "validatedpath"].concat();
+        assert!(
+            whole.contains(refuse.as_str()),
+            "the shared egress executor must refuse non-absolute programs \
+             before spawning"
+        );
+    }
+
+    /// The resolver the four modules now share answers with an absolute path
+    /// or says which tool it could not find; it never falls back to a bare
+    /// name.
+    #[test]
+    fn nft_and_ip_resolve_to_absolute_paths_or_report_the_missing_tool() {
+        use crate::privileged_helper::PrivilegedCommandProgram;
+        for program in [PrivilegedCommandProgram::Nft, PrivilegedCommandProgram::Ip] {
+            match program.resolve_binary() {
+                Ok(path) => assert!(path.is_absolute(), "{program}: {}", path.display()),
+                Err(err) => assert!(err.contains(program.as_str()), "{program}: {err}"),
+            }
+        }
+    }
+
+    /// RN-20 follow-up (item 5): the executor's absolute-path guard is
+    /// exercised, not only pinned as source text. A bare or relative program
+    /// must be refused BEFORE any spawn, whatever the host has on `PATH`.
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn egress_route_executor_refuses_a_non_absolute_program_before_spawning() {
+        for program in ["ip", "./ip", "../usr/bin/ip", "usr/bin/ip", ""] {
+            let err = super::detect_route_interface(
+                std::path::Path::new(program),
+                &["-o", "route", "show", "to", "default"],
+            )
+            .expect_err("a non-absolute program must be refused before any spawn");
+            assert_eq!(
+                err,
+                format!("{program} for egress detection must be an absolute validated path"),
+                "the guard must refuse {program:?} with its own verdict"
+            );
+        }
+    }
+
+    /// X53(b), per probe: the tripwire above only requires SOME
+    /// `PrivilegedCommandProgram::` lookup in each file, so a probe that
+    /// resolved the WRONG program (the route probe running `nft`, or an `nft`
+    /// capture running `ip`) passed it. Each probe is pinned to its own
+    /// program: that variant is resolved, the other is not mentioned, and the
+    /// one `Command::new` spawns the resolved path. Comments and whitespace
+    /// do not count. MUTANT: swap the variant in one of the four probes.
+    #[test]
+    fn each_diagnostic_probe_resolves_and_spawns_its_own_program() {
+        let crate_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        for (relative, signature, program, spawned) in [
+            (
+                "src/linux_exit_dns_failclosed.rs",
+                "\nfn run_ip_route(",
+                "Ip",
+                "Command::new(ip)",
+            ),
+            (
+                "src/linux_exit_nat_lifecycle.rs",
+                "\nfn capture_nft_nat_table(",
+                "Nft",
+                "Command::new(nft)",
+            ),
+            (
+                "src/linux_ipv6_leak.rs",
+                "\nfn capture_nft_ruleset(",
+                "Nft",
+                "Command::new(nft)",
+            ),
+            (
+                "src/lab_substrate_transit.rs",
+                "\nfn probe_link_details(",
+                "Ip",
+                "Command::new(ip)",
+            ),
+        ] {
+            let source = std::fs::read_to_string(crate_root.join(relative))
+                .unwrap_or_else(|err| panic!("{relative} readable: {err}"));
+            let start = source
+                .find(signature)
+                .unwrap_or_else(|| panic!("{relative}: {signature} must exist"));
+            let body = &source[start..];
+            let body = &body[..body.find("\n}\n").expect("end of function")];
+            let compact: String = body
+                .lines()
+                .filter(|line| !line.trim_start().starts_with("//"))
+                .flat_map(str::split_whitespace)
+                .collect();
+            let other = if program == "Ip" { "Nft" } else { "Ip" };
+            assert!(
+                compact.contains(&format!(
+                    "PrivilegedCommandProgram::{program}.resolve_binary()"
+                )),
+                "{relative}: the probe must resolve the {program} program: {compact}"
+            );
+            assert!(
+                !compact.contains(&format!("PrivilegedCommandProgram::{other}")),
+                "{relative}: the probe must not name the {other} program: {compact}"
+            );
+            assert_eq!(
+                compact.matches("Command::new(").count(),
+                1,
+                "{relative}: {compact}"
+            );
+            assert!(
+                compact.contains(spawned),
+                "{relative}: the probe must spawn the resolved path: {compact}"
+            );
+        }
     }
 
     /// Regression: the IPC mutation-authorization path must not silently
@@ -28469,7 +30666,7 @@ mod tests {
     fn load_trust_watermark_rejects_legacy_version_without_digest() {
         let test_dir = secure_test_dir("rustynetd-trust-watermark-v1");
         let watermark_path = test_dir.join("trust.watermark");
-        std::fs::write(&watermark_path, "version=1\nupdated_at_unix=100\nnonce=7\n")
+        write_private_test_file(&watermark_path, "version=1\nupdated_at_unix=100\nnonce=7\n")
             .expect("legacy watermark should be written");
         let err = load_trust_watermark(&watermark_path)
             .expect_err("legacy watermark format must fail closed");
@@ -28568,25 +30765,610 @@ mod tests {
             .find("fn load_verified_membership")
             .expect("next method exists")];
         let verify = body.find("load_trust_evidence(").expect("verifies first");
+        // The verdict must be propagated (`?`) with both real clocks: a call
+        // whose result is dropped would satisfy an order check alone. What
+        // the call does with the daemon's anchor slot and the policy's max
+        // age is tested on a runtime in
+        // `the_runtime_trust_anchor_outlives_one_check_of_one_daemon`.
         let enforce = body
-            .find("enforce_anchored_trust_freshness(")
-            .expect("applies the anchor");
+            .find("self.judge_trust_freshness(envelope.watermark, unix_now(), Instant::now())?;")
+            .expect("applies the anchor and returns its verdict");
         let persist = body
             .find("persist_trust_watermark(")
             .expect("persists the watermark");
         assert!(verify < enforce && enforce < persist);
-        // The verdict must be propagated (`?`), with the policy's own max age:
-        // a call whose result is dropped would satisfy the order check alone.
-        let call = &body[enforce..persist];
+        assert!(!body[enforce..persist].contains("let _ ="));
+    }
+
+    /// F-3 of the 41-patch review (open finding MED-4): the anchor must live
+    /// in the daemon between checks. One `DaemonRuntime`, one generation:
+    /// accepted, then refused once real time has passed its max age while the
+    /// wall clock is held, and still refused when the wall clock is moved
+    /// further back; a refreshed generation passes on the same runtime.
+    /// MUTANTS M14a (slot reset before every check) and M14d (slot cleared
+    /// after every accepted check) now fail here.
+    #[test]
+    fn the_runtime_trust_anchor_outlives_one_check_of_one_daemon() {
+        let relay_addr: SocketAddr = "203.0.113.10:40000".parse().expect("relay addr");
+        let (runtime, test_dir) = build_runtime_with_custom_relay(
+            "rustynetd-runtime-trust-anchor-outlives-a-check",
+            relay_addr,
+            "relay-eu-1",
+        );
+        let max_age = runtime.trust_policy.max_signed_data_age_secs;
+        assert!(max_age > 0 && max_age < u64::MAX / 4, "max_age={max_age}");
+        let issued = 1_000_000u64;
+        let generation = TrustWatermark {
+            updated_at_unix: issued,
+            nonce: 9,
+            payload_digest: None,
+        };
+        let t0 = Instant::now();
+        runtime
+            .judge_trust_freshness(generation, issued + 10, t0)
+            .expect("a fresh generation is accepted");
+        // Still inside its max age by both clocks.
+        runtime
+            .judge_trust_freshness(generation, issued + 11, t0 + Duration::from_secs(1))
+            .expect("still fresh one second later");
+        // Refresh blocked, wall clock held at +10 s, real time past max age.
+        let err = runtime
+            .judge_trust_freshness(generation, issued + 10, t0 + Duration::from_secs(max_age))
+            .expect_err("the held wall clock cannot keep the generation alive");
+        assert!(matches!(err, super::TrustBootstrapError::Stale), "{err:?}");
+        // Moving the wall clock back before the issue time does not help.
+        let err = runtime
+            .judge_trust_freshness(
+                generation,
+                issued - 60,
+                t0 + Duration::from_secs(max_age + 1),
+            )
+            .expect_err("a stale generation stays stale on the next check");
+        assert!(matches!(err, super::TrustBootstrapError::Stale), "{err:?}");
+        // The real pass path on the same daemon: a refreshed generation.
+        let refreshed = TrustWatermark {
+            updated_at_unix: issued + max_age,
+            nonce: 10,
+            payload_digest: None,
+        };
+        runtime
+            .judge_trust_freshness(
+                refreshed,
+                issued + max_age + 5,
+                t0 + Duration::from_secs(max_age + 2),
+            )
+            .expect("a refreshed generation gets a new anchor");
+        // The policy's own max age is the limit: one second inside it passes,
+        // and the same generation one second past it does not.
+        let edge = TrustWatermark {
+            updated_at_unix: issued + 2 * max_age,
+            nonce: 11,
+            payload_digest: None,
+        };
+        let t1 = t0 + Duration::from_secs(2 * max_age);
+        runtime
+            .judge_trust_freshness(edge, issued + 3 * max_age, t1)
+            .expect("exactly max age is fresh");
+        let err = runtime
+            .judge_trust_freshness(edge, issued + 3 * max_age, t1 + Duration::from_secs(1))
+            .expect_err("one second past max age is stale");
+        assert!(matches!(err, super::TrustBootstrapError::Stale), "{err:?}");
+        let _ = std::fs::remove_dir_all(test_dir);
+    }
+
+    /// T7 of the follow-up review: a panic while the anchor slot is held
+    /// poisons it, and the verdict is then the refusal this code has always
+    /// given (an `Io` error that names the poisoned lock), not a silent repair
+    /// that judges the next generation against whatever the dead holder left.
+    /// The generation is fresh: the same call is accepted before the slot is
+    /// poisoned. MUTANTS: `into_inner` on the poisoned lock (T7), another
+    /// error text, another error kind.
+    #[test]
+    fn a_poisoned_trust_anchor_lock_is_a_refusal_not_a_repair() {
+        let relay_addr: SocketAddr = "203.0.113.10:40000".parse().expect("relay addr");
+        let (runtime, test_dir) = build_runtime_with_custom_relay(
+            "rustynetd-runtime-trust-anchor-poisoned",
+            relay_addr,
+            "relay-eu-1",
+        );
+        let issued = 1_000_000u64;
+        let generation = TrustWatermark {
+            updated_at_unix: issued,
+            nonce: 9,
+            payload_digest: None,
+        };
+        let t0 = Instant::now();
+        runtime
+            .judge_trust_freshness(generation, issued + 10, t0)
+            .expect("the control: a fresh generation is accepted while the slot is healthy");
+
+        let slot = &runtime.trust_freshness_anchor;
+        let holder: Result<(), _> = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _held = slot.lock().expect("the slot is not poisoned yet");
+            panic!("poison the trust freshness anchor lock on purpose");
+        }));
+        assert!(holder.is_err(), "the holder panicked");
+        assert!(slot.is_poisoned(), "the panic poisoned the slot");
+
+        let err = runtime
+            .judge_trust_freshness(generation, issued + 11, t0 + Duration::from_secs(1))
+            .expect_err("a poisoned anchor lock is refused, however fresh the generation is");
         assert!(
-            call.contains("self.trust_policy.max_signed_data_age_secs,"),
-            "the anchor is judged against the trust policy's max age: {call}"
+            matches!(
+                &err,
+                super::TrustBootstrapError::Io(message)
+                    if message == "trust freshness anchor lock is poisoned"
+            ),
+            "{err:?}"
+        );
+        assert!(slot.is_poisoned(), "refusing does not repair the slot");
+        let _ = std::fs::remove_dir_all(test_dir);
+    }
+
+    /// The relay declaration: absent means no bypass, a valid one is parsed
+    /// against THIS node's WireGuard port, an invalid one is a configuration
+    /// error that names the setting (the daemon refuses to start). MUTANT:
+    /// return `Ok(None)` for an invalid value and the node runs without its
+    /// bypass.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_relay_bypass_declaration_is_parsed_or_refuses_the_start() {
+        // No relay environment file in these cases: only the hand-written
+        // setting decides.
+        let no_relay_env = std::path::Path::new("/nonexistent/rustynet-relay-env");
+        let spec_of =
+            |config: &DaemonConfig| super::local_relay_bypass_spec_from(config, no_relay_env, 0);
+        let config_with = |setting: Option<&str>, wg_listen_port: u16| DaemonConfig {
+            local_relay_bypass: setting.map(str::to_owned),
+            wg_listen_port,
+            ..DaemonConfig::default()
+        };
+        assert_eq!(spec_of(&config_with(None, 51820)).expect("no relay"), None);
+        let spec = spec_of(&config_with(Some(" 198.18.10.4:4500,40000-49999 "), 51820))
+            .expect("valid declaration")
+            .expect("a relay is declared");
+        assert_eq!(
+            spec.expected_rule_bodies(),
+            [
+                "from 198.18.10.4 ipproto udp sport 4500 lookup main",
+                "from 198.18.10.4 ipproto udp sport 40000-49999 lookup main"
+            ]
+        );
+        for (setting, wg_listen_port) in [
+            ("0.0.0.0:4500,40000-49999", 51820),
+            ("198.18.10.4:4500", 51820),
+            ("198.18.10.4:4500,49999-40000", 51820),
+            // the range covers this node's own WireGuard port
+            ("198.18.10.4:4500,40000-49999", 41000),
+        ] {
+            let err = spec_of(&config_with(Some(setting), wg_listen_port))
+                .expect_err("an invalid declaration is refused");
+            assert!(
+                matches!(&err, DaemonError::InvalidConfig(text) if text.starts_with("RUSTYNET_LOCAL_RELAY_BYPASS: ")),
+                "{setting}: {err:?}"
+            );
+        }
+
+        // Start-up validation runs it, and the Linux system is built with it.
+        let source = include_str!("daemon.rs");
+        let validate = &source[source
+            .find("fn validate_daemon_config(config: &DaemonConfig) -> Result<(), DaemonError> {")
+            .expect("validate_daemon_config")..];
+        assert!(
+            validate[..200].contains("local_relay_bypass_spec(config)?;"),
+            "start-up validation refuses an invalid declaration"
+        );
+        assert!(source.contains(
+            "let (local_relay_bypass, relay_bypass_note) = local_relay_bypass_decision(config)?;\n"
+        ));
+        assert!(source.contains(".with_local_relay_bypass(local_relay_bypass)\n"));
+    }
+
+    /// Without a hand-written declaration the relay's own environment file
+    /// decides, and only a file the daemon may trust: a regular file, not a
+    /// symlink, owned by the required uid, not group- or world-writable.
+    /// Every doubt is "no bypass" with a note, never an error and never a
+    /// bypass. MUTANT: skip the ownership or the mode check and a file
+    /// another user can write declares a bypass.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_relay_bypass_is_derived_from_a_trusted_relay_env_file_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = secure_test_dir("rustynetd-relay-env-derive");
+        let own_uid = nix::unistd::Uid::effective().as_raw();
+        let write = |name: &str, body: &str, mode: u32| {
+            let path = dir.join(name);
+            std::fs::write(&path, body).expect("write relay env");
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode))
+                .expect("chmod relay env");
+            path
+        };
+        const BOUND: &str = "RUSTYNET_RELAY_ID=relay-eu-1\nRUSTYNET_RELAY_BIND=198.18.10.4:4500\n";
+
+        let good = write("relay.env", BOUND, 0o644);
+        let (spec, note) = super::derived_local_relay_bypass(&good, own_uid, 51820);
+        assert_eq!(
+            spec.expect("a trusted file with a unicast bind declares the bypass")
+                .expected_rule_bodies(),
+            [
+                "from 198.18.10.4 ipproto udp sport 4500 lookup main",
+                "from 198.18.10.4 ipproto udp sport 40000-49999 lookup main"
+            ]
+        );
+        assert!(note.expect("note").contains("198.18.10.4:4500,40000-49999"));
+
+        // Absent: no relay, no note.
+        assert_eq!(
+            super::derived_local_relay_bypass(&dir.join("absent"), own_uid, 51820),
+            (None, None)
+        );
+        // Every doubt: no bypass, and the note says why.
+        let writable = write("writable.env", BOUND, 0o664);
+        let world = write("world.env", BOUND, 0o646);
+        let link = dir.join("link.env");
+        std::os::unix::fs::symlink(&good, &link).expect("symlink");
+        let loopback = write("loopback.env", "RUSTYNET_RELAY_ID=relay-local\n", 0o644);
+        let wildcard = write("wildcard.env", "RUSTYNET_RELAY_BIND=0.0.0.0:4500\n", 0o644);
+        let clash = write(
+            "clash.env",
+            "RUSTYNET_RELAY_BIND=198.18.10.4:4500\nRUSTYNET_RELAY_PORT_RANGE=51000-52000\n",
+            0o644,
+        );
+        for (path, uid, why) in [
+            (&writable, own_uid, "group- or world-writable"),
+            (&world, own_uid, "group- or world-writable"),
+            (&link, own_uid, "not a regular file"),
+            (&good, own_uid.wrapping_add(1), "owned by uid"),
+            (&dir, own_uid, "not a regular file"),
+            (&loopback, own_uid, "loopback"),
+            (&wildcard, own_uid, "exact rule cannot match"),
+            (&clash, own_uid, "WireGuard port"),
+        ] {
+            let (spec, note) = super::derived_local_relay_bypass(path, uid, 51820);
+            assert_eq!(spec, None, "{}", path.display());
+            let note = note.expect("a note says why");
+            assert!(note.contains(why), "{}: {note}", path.display());
+        }
+
+        // A hand-written declaration wins and the file is not consulted; an
+        // unset one falls back to the derivation (source pin of the wiring).
+        let source = include_str!("daemon.rs");
+        assert!(source.contains(
+            "    local_relay_bypass_spec_from(\n        config,\n        Path::new(crate::linux_relay_bypass::RELAY_ENV_FILE),\n        0,\n    )\n"
+        ));
+        let unset = DaemonConfig {
+            local_relay_bypass: None,
+            wg_listen_port: 51820,
+            ..DaemonConfig::default()
+        };
+        assert!(
+            super::local_relay_bypass_spec_from(&unset, &good, own_uid)
+                .expect("derived")
+                .is_some(),
+            "unset: the relay's file decides"
+        );
+        let by_hand = DaemonConfig {
+            local_relay_bypass: Some("203.0.113.9:4500,40000-49999".to_owned()),
+            ..unset.clone()
+        };
+        assert_eq!(
+            super::local_relay_bypass_spec_from(&by_hand, &good, own_uid)
+                .expect("by hand")
+                .expect("declared")
+                .bind_ip()
+                .to_string(),
+            "203.0.113.9",
+            "a hand-written declaration wins over the file"
+        );
+        let bad_by_hand = DaemonConfig {
+            local_relay_bypass: Some("0.0.0.0:4500,40000-49999".to_owned()),
+            ..unset
+        };
+        super::local_relay_bypass_spec_from(&bad_by_hand, &good, own_uid)
+            .expect_err("an invalid hand-written declaration is still an error");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The relay environment file is opened ONCE, without following a
+    /// symlink: a symlink at the path is refused even when it points at a
+    /// file that would be trusted, and so is a dangling one (it is not
+    /// "absent"). MUTANT: drop `O_NOFOLLOW` and the link to a trusted file
+    /// declares a bypass.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_symlink_to_a_trusted_relay_env_file_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = secure_test_dir("rustynetd-relay-env-symlink");
+        let own_uid = nix::unistd::Uid::effective().as_raw();
+        let target = dir.join("real.env");
+        std::fs::write(&target, "RUSTYNET_RELAY_BIND=198.18.10.4:4500\n").expect("write");
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).expect("chmod");
+        let (spec, note) = super::derived_local_relay_bypass(&target, own_uid, 51820);
+        assert!(
+            spec.is_some(),
+            "the control: the file itself is trusted: {note:?}"
+        );
+
+        let link = dir.join("link.env");
+        std::os::unix::fs::symlink(&target, &link).expect("symlink");
+        let dangling = dir.join("dangling.env");
+        std::os::unix::fs::symlink(dir.join("nowhere"), &dangling).expect("dangling symlink");
+        for path in [&link, &dangling] {
+            let (spec, note) = super::derived_local_relay_bypass(path, own_uid, 51820);
+            assert_eq!(spec, None, "{}", path.display());
+            let note = note.expect("a symlink is refused with a note, not treated as absent");
+            assert!(note.contains("symbolic link"), "{}: {note}", path.display());
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The trust verdict is that of the OPEN descriptor, not of whatever the
+    /// path names now: the same descriptor judged under a different path
+    /// gives the same answer. MUTANT: judge the path (`symlink_metadata`)
+    /// instead of the descriptor and a swapped path decides.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_relay_env_trust_verdict_is_that_of_the_open_descriptor_not_of_the_path() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = secure_test_dir("rustynetd-relay-env-fd");
+        let own_uid = nix::unistd::Uid::effective().as_raw();
+        let write = |name: &str, mode: u32| {
+            let path = dir.join(name);
+            std::fs::write(&path, "RUSTYNET_RELAY_BIND=198.18.10.4:4500\n").expect("write");
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).expect("chmod");
+            path
+        };
+        let trusted = write("trusted.env", 0o644);
+        let writable = write("writable.env", 0o664);
+        let open = |path: &std::path::Path| std::fs::File::open(path).expect("open");
+
+        // The descriptor is the trusted file; the path argument names a file
+        // that would be refused if the PATH were judged.
+        let (spec, note) = super::derived_local_relay_bypass_from_open_file(
+            &open(&trusted),
+            &writable,
+            own_uid,
+            51820,
+        );
+        assert!(spec.is_some(), "the descriptor decides: {note:?}");
+        // The descriptor is the writable file; the path names a trusted one.
+        let (spec, note) = super::derived_local_relay_bypass_from_open_file(
+            &open(&writable),
+            &trusted,
+            own_uid,
+            51820,
+        );
+        assert_eq!(spec, None);
+        assert!(
+            note.expect("note").contains("group- or world-writable"),
+            "mode of the descriptor"
+        );
+        // Owner and type are the descriptor's too.
+        let (spec, note) = super::derived_local_relay_bypass_from_open_file(
+            &open(&trusted),
+            &trusted,
+            own_uid.wrapping_add(1),
+            51820,
+        );
+        assert_eq!(spec, None);
+        assert!(note.expect("note").contains("owned by uid"));
+        let (spec, note) =
+            super::derived_local_relay_bypass_from_open_file(&open(&dir), &trusted, own_uid, 51820);
+        assert_eq!(spec, None);
+        assert!(note.expect("note").contains("not a regular file"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The size cap is applied to the READ: a file that grew after it was
+    /// judged is not read past the cap. MUTANT: read to the end and the
+    /// reader below is consumed far past the cap.
+    #[test]
+    fn the_relay_env_read_is_capped_on_the_read_itself() {
+        use std::io::Read;
+        struct Growing {
+            served: u64,
+        }
+        impl Read for Growing {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                // a file that keeps growing: a megabyte of comment text
+                let left = (1024 * 1024u64).saturating_sub(self.served);
+                let n = usize::try_from(left).unwrap_or(usize::MAX).min(buf.len());
+                buf[..n].fill(b'#');
+                self.served += u64::try_from(n).expect("fits");
+                Ok(n)
+            }
+        }
+        let mut growing = Growing { served: 0 };
+        let err = super::read_relay_env_capped(&mut growing).expect_err("over the cap is refused");
+        assert!(
+            err.contains(&format!(
+                "larger than {} bytes",
+                super::RELAY_ENV_FILE_MAX_BYTES
+            )),
+            "{err}"
         );
         assert!(
-            call.contains("        )?;\n"),
-            "a stale-by-anchor verdict must return from load_verified_trust: {call}"
+            growing.served <= super::RELAY_ENV_FILE_MAX_BYTES + 1,
+            "at most the cap plus one byte is consumed, got {}",
+            growing.served
         );
-        assert!(!call.contains("let _ ="), "{call}");
+        // Exactly at the cap is accepted, one byte over is not; the content
+        // must be text.
+        let cap = usize::try_from(super::RELAY_ENV_FILE_MAX_BYTES).expect("fits");
+        assert_eq!(
+            super::read_relay_env_capped(vec![b'#'; cap].as_slice())
+                .expect("exactly the cap")
+                .len(),
+            cap
+        );
+        super::read_relay_env_capped(vec![b'#'; cap + 1].as_slice()).expect_err("one over");
+        let err = super::read_relay_env_capped(&[0xff, 0xfe][..]).expect_err("not text");
+        assert!(err.contains("UTF-8"), "{err}");
+    }
+
+    /// A FIFO put into the slot is refused at once: the open must not wait
+    /// for a writer (the daemon's start would hang). MUTANT: drop
+    /// `O_NONBLOCK` and the open blocks; the watchdog turns the hang into a
+    /// failure.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_fifo_at_the_relay_env_path_is_refused_without_waiting_for_a_writer() {
+        let dir = secure_test_dir("rustynetd-relay-env-fifo");
+        let fifo = dir.join("relay.env");
+        nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::from_bits_truncate(0o600))
+            .expect("mkfifo");
+        let own_uid = nix::unistd::Uid::effective().as_raw();
+        let (done, finished) = std::sync::mpsc::channel();
+        let racing = fifo.clone();
+        std::thread::spawn(move || {
+            let _ = done.send(super::derived_local_relay_bypass(&racing, own_uid, 51820));
+        });
+        let verdict = finished.recv_timeout(Duration::from_secs(10));
+        if verdict.is_err() {
+            // Release an opener that is stuck waiting for a writer.
+            let _ = OpenOptions::new().read(true).write(true).open(&fifo);
+        }
+        let (spec, note) = verdict.expect("a FIFO must be refused, not waited on");
+        assert_eq!(spec, None);
+        assert!(
+            note.expect("a note says why")
+                .contains("not a regular file"),
+            "a FIFO is not a regular file"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The start-up decision about the relay bypass carries the bypass AND
+    /// the journal note of ONE derivation, and the spec-only entry point is
+    /// exactly its first half. MUTANT: return no note for a derived bypass
+    /// (or a note for a hand-written one) and this fails.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_relay_bypass_decision_carries_the_spec_and_the_note_of_one_derivation() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = secure_test_dir("rustynetd-relay-decision");
+        let own_uid = nix::unistd::Uid::effective().as_raw();
+        let write = |name: &str, body: &str, mode: u32| {
+            let path = dir.join(name);
+            std::fs::write(&path, body).expect("write relay env");
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode))
+                .expect("chmod relay env");
+            path
+        };
+        let trusted = write(
+            "trusted.env",
+            "RUSTYNET_RELAY_BIND=198.18.10.4:4500\n",
+            0o644,
+        );
+        let writable = write(
+            "writable.env",
+            "RUSTYNET_RELAY_BIND=198.18.10.4:4500\n",
+            0o664,
+        );
+        let loopback = write("loopback.env", "RUSTYNET_RELAY_ID=relay-local\n", 0o644);
+        let unset = DaemonConfig {
+            local_relay_bypass: None,
+            wg_listen_port: 51820,
+            ..DaemonConfig::default()
+        };
+        let by_hand = DaemonConfig {
+            local_relay_bypass: Some("203.0.113.9:4500,40000-49999".to_owned()),
+            ..unset.clone()
+        };
+
+        // Derived and trusted: the spec and the note that names its setting.
+        let (spec, note) =
+            super::local_relay_bypass_decision_from(&unset, &trusted, own_uid).expect("derived");
+        assert_eq!(
+            spec.expect("a trusted unicast bind declares the bypass")
+                .bind_ip()
+                .to_string(),
+            "198.18.10.4"
+        );
+        assert!(
+            note.expect("the note of the same derivation")
+                .contains("198.18.10.4:4500,40000-49999"),
+            "the note names the setting of the bypass installed"
+        );
+        // Derived, and not trusted / loopback / absent: no spec, and the
+        // note says why (nothing for an absent file).
+        let (spec, note) =
+            super::local_relay_bypass_decision_from(&unset, &writable, own_uid).expect("derived");
+        assert_eq!(spec, None);
+        assert!(note.expect("note").contains("group- or world-writable"));
+        let (spec, note) =
+            super::local_relay_bypass_decision_from(&unset, &loopback, own_uid).expect("derived");
+        assert_eq!(spec, None);
+        assert!(note.expect("note").contains("loopback"));
+        let (spec, note) =
+            super::local_relay_bypass_decision_from(&unset, &dir.join("absent"), own_uid)
+                .expect("derived");
+        assert_eq!((spec, note), (None, None));
+        // Hand-written: validated, no note, and the file is not consulted.
+        let (spec, note) =
+            super::local_relay_bypass_decision_from(&by_hand, &trusted, own_uid).expect("by hand");
+        assert_eq!(spec.expect("declared").bind_ip().to_string(), "203.0.113.9");
+        assert_eq!(note, None, "a hand-written declaration needs no note");
+        // The spec-only entry point is the first half of the decision.
+        for (config, file) in [
+            (&unset, &trusted),
+            (&unset, &writable),
+            (&by_hand, &trusted),
+        ] {
+            assert_eq!(
+                super::local_relay_bypass_spec_from(config, file, own_uid).expect("spec"),
+                super::local_relay_bypass_decision_from(config, file, own_uid)
+                    .expect("decision")
+                    .0
+            );
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The Linux system is built from ONE derivation of the relay bypass: the
+    /// start-up code takes the decision (bypass and note) in one call, and
+    /// the derivation runs in exactly one place. MUTANT: derive a second
+    /// time for the note (the old shape) and a changed file can make the
+    /// journal describe a bypass that is not the installed one.
+    #[test]
+    fn the_start_derives_the_relay_bypass_once() {
+        let source = include_str!("daemon.rs");
+        let code = &source[..source.find("\nmod tests {").expect("test module")];
+        let code = code
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let calls = |name: &str| {
+            code.lines()
+                .filter(|line| line.contains(name) && !line.contains(&format!("fn {name}")))
+                .map(str::trim)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            calls("derived_local_relay_bypass("),
+            ["return Ok(derived_local_relay_bypass("],
+            "the relay's file is derived in exactly one place, inside the decision"
+        );
+        assert_eq!(
+            calls("local_relay_bypass_decision("),
+            ["let (local_relay_bypass, relay_bypass_note) = local_relay_bypass_decision(config)?;"],
+            "the system is built from one decision, taken in one call"
+        );
+        // The note is the decision's, printed once, from that call.
+        let site = code
+            .find("let (local_relay_bypass, relay_bypass_note) = local_relay_bypass_decision(config)?;")
+            .expect("site");
+        let after = &code[site..];
+        let after = &after[..after
+            .find("LinuxCommandSystem::new(")
+            .expect("system built")];
+        assert!(
+            after.contains("if let Some(note) = relay_bypass_note {")
+                && after.contains("eprintln!(\"rustynetd: {note}\");"),
+            "{after}"
+        );
+        assert!(!after.contains("derived_local_relay_bypass("), "{after}");
     }
 
     /// The EACCES seen on 80% of lab exit diagnostics could not be explained
@@ -28894,6 +31676,202 @@ mod tests {
         let _ = std::fs::remove_dir_all(test_dir);
     }
 
+    /// The auto-tunnel, DNS-zone and traversal watermark writers behind one
+    /// fn-pointer shape, so the MED-5 tests drive all three through the same
+    /// fixture and the writers cannot drift apart again.
+    #[cfg(unix)]
+    type SiblingWatermarkWriter = fn(&std::path::Path) -> Result<(), String>;
+
+    #[cfg(unix)]
+    fn sibling_watermark_writers() -> [(&'static str, SiblingWatermarkWriter); 3] {
+        fn auto_tunnel(path: &std::path::Path) -> Result<(), String> {
+            persist_auto_tunnel_watermark(
+                path,
+                AutoTunnelWatermark {
+                    generated_at_unix: 5,
+                    nonce: 6,
+                    payload_digest: Some([0x31u8; 32]),
+                },
+            )
+            .map_err(|err| format!("{err:?}"))
+        }
+        fn dns_zone(path: &std::path::Path) -> Result<(), String> {
+            super::persist_dns_zone_watermark(
+                path,
+                rustynet_dns_zone::DnsZoneWatermark {
+                    version: 2,
+                    generated_at_unix: 5,
+                    nonce: 6,
+                    payload_digest: [0x32u8; 32],
+                },
+            )
+            .map_err(|err| format!("{err:?}"))
+        }
+        fn traversal(path: &std::path::Path) -> Result<(), String> {
+            persist_traversal_watermark(
+                path,
+                super::TraversalWatermark {
+                    generated_at_unix: 5,
+                    nonce: 6,
+                    payload_digest: Some([0x33u8; 32]),
+                },
+            )
+            .map_err(|err| format!("{err:?}"))
+        }
+        [
+            ("auto-tunnel", auto_tunnel),
+            ("dns-zone", dns_zone),
+            ("traversal", traversal),
+        ]
+    }
+
+    #[cfg(unix)]
+    fn watermark_parent_mode(dir: &std::path::Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(dir)
+            .expect("parent metadata should be readable")
+            .permissions()
+            .mode()
+            & 0o777
+    }
+
+    #[cfg(unix)]
+    fn watermark_parent_with_mode(
+        test_dir: &std::path::Path,
+        label: &str,
+        mode: u32,
+    ) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let parent = test_dir.join(format!("{label}-{mode:o}"));
+        std::fs::create_dir_all(&parent).expect("parent should create");
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(mode))
+            .expect("parent mode should be set");
+        parent
+    }
+
+    /// MED-5: the three sibling writers chmodded every parent to 0700 on every
+    /// persist, which removed the group's search bit from a deliberate
+    /// `root:<group> 0750` state directory (the class `persist_trust_watermark`
+    /// already fixed, F3). They must only VERIFY an existing parent. MUTANT:
+    /// put the unconditional `set_permissions(parent, 0o700)` back into any one
+    /// writer and this test fails naming that writer.
+    #[cfg(unix)]
+    #[test]
+    fn sibling_watermark_writers_leave_an_existing_parents_mode_alone() {
+        let test_dir = secure_test_dir("rustynetd-sibling-watermark-parent-mode");
+        for (name, persist) in sibling_watermark_writers() {
+            for mode in [0o750, 0o755, 0o700] {
+                let parent = watermark_parent_with_mode(&test_dir, name, mode);
+                let path = parent.join("state.watermark");
+                persist(&path).unwrap_or_else(|err| {
+                    panic!("{name}: persist into an existing {mode:o} parent failed: {err}")
+                });
+                assert_eq!(
+                    watermark_parent_mode(&parent),
+                    mode,
+                    "{name}: persist must not chmod a pre-existing {mode:o} parent"
+                );
+                assert!(path.is_file(), "{name}: the watermark must be written");
+            }
+        }
+        let _ = std::fs::remove_dir_all(test_dir);
+    }
+
+    /// MED-5/MED-6: a parent that group or other can WRITE to lets them
+    /// replace the watermark file (rollback protection defeated), so every
+    /// writer must refuse it with an error that names the directory, leave the
+    /// mode as the operator set it, and write nothing. MUTANT: flip the
+    /// `& 0o022` test in the shared rule and a writable parent is accepted.
+    #[cfg(unix)]
+    #[test]
+    fn sibling_watermark_writers_refuse_a_group_or_other_writable_parent() {
+        let test_dir = secure_test_dir("rustynetd-sibling-watermark-shared-parent");
+        for (name, persist) in sibling_watermark_writers() {
+            for mode in [0o770, 0o777, 0o702, 0o720] {
+                let parent = watermark_parent_with_mode(&test_dir, name, mode);
+                let path = parent.join("state.watermark");
+                let err = persist(&path).expect_err(&format!(
+                    "{name}: a {mode:o} parent must be refused, not chmodded"
+                ));
+                assert!(
+                    err.contains(&parent.display().to_string()),
+                    "{name}: the error must name the directory, got: {err}"
+                );
+                assert_eq!(
+                    watermark_parent_mode(&parent),
+                    mode,
+                    "{name}: a refused parent keeps the operator's mode"
+                );
+                assert_eq!(
+                    std::fs::read_dir(&parent)
+                        .expect("parent should list")
+                        .count(),
+                    0,
+                    "{name}: nothing may be written into a refused parent"
+                );
+            }
+        }
+        let _ = std::fs::remove_dir_all(test_dir);
+    }
+
+    /// A MISSING parent is still created private (0700), including through a
+    /// missing intermediate directory.
+    #[cfg(unix)]
+    #[test]
+    fn sibling_watermark_writers_create_a_missing_parent_private() {
+        let test_dir = secure_test_dir("rustynetd-sibling-watermark-fresh-parent");
+        for (name, persist) in sibling_watermark_writers() {
+            let parent = test_dir.join(name).join("nested");
+            let path = parent.join("state.watermark");
+            persist(&path).unwrap_or_else(|err| panic!("{name}: persist failed: {err}"));
+            assert_eq!(watermark_parent_mode(&parent), 0o700, "{name}");
+            assert!(path.is_file(), "{name}");
+        }
+        let _ = std::fs::remove_dir_all(test_dir);
+    }
+
+    /// MED-6: one parent-directory rule for every state writer. The trust
+    /// writer and the three siblings must accept and refuse exactly the same
+    /// parents: refuse iff group or other can write.
+    #[cfg(unix)]
+    #[test]
+    fn all_watermark_writers_apply_one_parent_mode_rule() {
+        let test_dir = secure_test_dir("rustynetd-watermark-one-parent-rule");
+        fn trust(path: &std::path::Path) -> Result<(), String> {
+            persist_trust_watermark(
+                path,
+                TrustWatermark {
+                    updated_at_unix: 5,
+                    nonce: 6,
+                    payload_digest: Some([0x34u8; 32]),
+                },
+            )
+            .map_err(|err| format!("{err:?}"))
+        }
+        let mut writers = sibling_watermark_writers().to_vec();
+        writers.push(("trust", trust as SiblingWatermarkWriter));
+        for mode in [
+            0o700, 0o750, 0o755, 0o770, 0o775, 0o777, 0o702, 0o720, 0o722,
+        ] {
+            let accepted_by_rule = mode & 0o022 == 0;
+            for (name, persist) in &writers {
+                let parent = watermark_parent_with_mode(&test_dir, name, mode);
+                let result = persist(&parent.join("state.watermark"));
+                assert_eq!(
+                    result.is_ok(),
+                    accepted_by_rule,
+                    "{name}: parent mode {mode:o} must be {} (got {result:?})",
+                    if accepted_by_rule {
+                        "accepted"
+                    } else {
+                        "refused"
+                    }
+                );
+            }
+        }
+        let _ = std::fs::remove_dir_all(test_dir);
+    }
+
     /// F7: `.ok()` on the numeric fields turned "invalid" into "missing";
     /// the loader must name the offending field and stay fail-closed.
     #[test]
@@ -28909,7 +31887,8 @@ mod tests {
         for (field, payload) in cases {
             let test_dir = secure_test_dir("rustynetd-trust-watermark-invalid-field");
             let watermark_path = test_dir.join("trust.watermark");
-            std::fs::write(&watermark_path, payload).expect("invalid watermark should be written");
+            write_private_test_file(&watermark_path, payload)
+                .expect("invalid watermark should be written");
             let err = load_trust_watermark(&watermark_path)
                 .expect_err("invalid numeric field must fail closed naming the field");
             let message = err.to_string();
@@ -29002,17 +31981,36 @@ mod tests {
         }
     }
 
+    /// Wiring pin: both places that need the enrollment secret (the bind of
+    /// the enrollment listener and the consume handler) resolve it through
+    /// the credential-first resolver, and nothing in this file calls the
+    /// path-only resolver directly.
+    #[test]
+    fn enrollment_secret_is_resolved_credential_first_at_both_sites() {
+        let src = include_str!("daemon.rs");
+        // Needles are built from two halves so this test does not count
+        // itself; a call site is the name followed by a line break.
+        let configured = concat!("resolve_enrollment_secret_", "configured(\n");
+        let path_only = concat!("enrollment_secret_custody::", "resolve_enrollment_secret(");
+        assert_eq!(src.matches(configured).count(), 2);
+        assert_eq!(src.matches(path_only).count(), 0);
+    }
+
     /// Wiring pin: between the secret resolution and the consume call the
     /// handler must not format an underlying error into its reply.
     #[test]
     fn enrollment_consume_handler_does_not_interpolate_local_errors() {
         let src = include_str!("daemon.rs");
         let start = src
-            .find("let secret = crate::enrollment_secret_custody::resolve_enrollment_secret(")
+            .find(
+                "let secret = crate::enrollment_secret_credential::resolve_enrollment_secret_configured(",
+            )
             .expect("secret resolution present in the consume handler");
         let end = start
             + src[start..]
-                .find("let outcome = crate::enrollment_consume::consume_and_register_peer(")
+                .find(
+                    "let outcome = crate::enrollment_consume::consume_and_register_peer_with_stores(",
+                )
                 .expect("consume call present");
         let region = &src[start..end];
         assert!(
@@ -29021,8 +32019,116 @@ mod tests {
         );
         assert_eq!(
             region.matches("enrollment_internal_fault(").count(),
-            3,
-            "secret load, ledger lock and ledger load must all use the helper"
+            5,
+            "secret load, ledger lock, revocation load, journal load and ledger load must all use the helper"
+        );
+        assert!(
+            region.contains("\"revocation load\""),
+            "S2 must load through the internal-fault helper"
+        );
+        assert!(
+            region.contains("\"journal load\""),
+            "S1 must load through the internal-fault helper"
+        );
+    }
+
+    /// AMENDMENTS 6 load-order pin, through the real serve path
+    /// (review fix F8): with a DIRECTORY planted at each lifecycle
+    /// store, the handler must report the FIRST fault in its load
+    /// order lock -> S2 -> S1 -> ledger. A handler that loads S1
+    /// before S2 (or in parallel) replies "journal load" here and is
+    /// killed by the first assertion; a handler that loses the S1
+    /// fault path is killed by the second.
+    #[test]
+    fn enrollment_consume_load_order_pin_reports_the_first_fault_store() {
+        let dir = secure_test_dir("rustynetd-enroll-order-pin");
+        let (config, mut runtime) =
+            enrollment_listener_fixture(&dir, anchor_caps_with_enrollment_endpoint());
+        let ledger_path = config
+            .enrollment_ledger_path
+            .as_deref()
+            .expect("fixture sets a ledger path")
+            .to_path_buf();
+        let journal_path = crate::enrollment_token_journal::journal_path_for_ledger(&ledger_path);
+        let revocation_path =
+            crate::enrollment_token_journal::revocation_path_for_ledger(&ledger_path);
+        // Bind FIRST: the startup expiry sweep refuses a fault store
+        // that is already planted at bind time (it loads the stores
+        // itself), and this pin is about the CONSUME path's S2-before-
+        // S1 consult order. The fault stores are planted after bind.
+        let listener = bind_anchor_enrollment_listener(&config)
+            .expect("bind must succeed")
+            .expect("configured addr + capability ⇒ a listener");
+        std::fs::create_dir(&journal_path).expect("plant journal directory");
+        std::fs::create_dir(&revocation_path).expect("plant revocation directory");
+        let (_, encoded) =
+            crate::enrollment_token::mint_token(&ENROLLMENT_LISTENER_TEST_SECRET, 600)
+                .expect("mint");
+        let response = drive_enrollment_request(
+            &listener,
+            &mut runtime,
+            enrollment_consume_request_line(&encoded),
+        );
+        assert_eq!(
+            response, "ERR enrollment revocation load failed\n",
+            "S2 must be consulted before S1: a swap or parallel load changes this reply"
+        );
+        // Now only S1 is broken: the S1 fault stage must surface with
+        // its own fixed phrase.
+        std::fs::remove_dir(&revocation_path).expect("clear revocation directory");
+        let (_, encoded2) =
+            crate::enrollment_token::mint_token(&ENROLLMENT_LISTENER_TEST_SECRET, 600)
+                .expect("mint");
+        let response = drive_enrollment_request(
+            &listener,
+            &mut runtime,
+            enrollment_consume_request_line(&encoded2),
+        );
+        assert_eq!(
+            response, "ERR enrollment journal load failed\n",
+            "an S1-only fault must name the journal load stage"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Review fix F1 (ii): the near-full warning boundary is 80%.
+    /// Pure predicate pin (mutation-tested): 79 stays silent, 80 and
+    /// everything above warn.
+    #[test]
+    fn journal_capacity_warning_threshold_pins_eighty_percent() {
+        assert!(!super::journal_capacity_warning_due(0));
+        assert!(!super::journal_capacity_warning_due(50));
+        assert!(!super::journal_capacity_warning_due(79));
+        assert!(super::journal_capacity_warning_due(80));
+        assert!(super::journal_capacity_warning_due(99));
+        assert!(super::journal_capacity_warning_due(100));
+    }
+
+    /// Review fix F1 (ii): the handler must actually consult the
+    /// capacity reporter and the once-per-run flag after a successful
+    /// consume, and the warning line must carry a percentage only.
+    #[test]
+    fn enrollment_consume_handler_pins_the_capacity_warning_wiring() {
+        let src = include_str!("daemon.rs");
+        let start = src
+            .find("let outcome = crate::enrollment_consume::consume_and_register_peer_with_stores(")
+            .expect("consume call present");
+        let end = start
+            + src[start..]
+                .find("Ok(format!(\n            \"enrollment accepted node={prefix}")
+                .expect("success reply present after the consume call");
+        let region = &src[start..end];
+        assert!(
+            region.contains("journal_capacity_used_percent(&journal)"),
+            "the handler must measure the journal capacity after a successful consume"
+        );
+        assert!(
+            region.contains("ENROLLMENT_JOURNAL_CAPACITY_WARNED.swap("),
+            "the warning must fire at most once per daemon run"
+        );
+        assert!(
+            region.contains("log::warn!(\"enrollment journal {capacity_percent}% full\")"),
+            "the warning must carry a percentage only, never token or node material"
         );
     }
 
@@ -29882,7 +32988,7 @@ mod tests {
     fn load_trust_watermark_refuses_oversized_file_before_read() {
         let test_dir = secure_test_dir("rustynetd-trust-watermark-oversize");
         let watermark_path = test_dir.join("trust.watermark");
-        std::fs::write(&watermark_path, vec![b'x'; 16 * 1024 + 1])
+        write_private_test_file(&watermark_path, vec![b'x'; 16 * 1024 + 1])
             .expect("oversized trust watermark should be written");
         let err = load_trust_watermark(&watermark_path)
             .expect_err("oversized trust watermark must fail closed");
@@ -29952,7 +33058,7 @@ mod tests {
         let watermark_path = test_dir.join("trust.watermark");
         // A tampered file must not be able to roll anti-replay state forward
         // (or back) by repeating a key; the last value would silently win.
-        std::fs::write(
+        write_private_test_file(
             &watermark_path,
             "version=2\nupdated_at_unix=5\nupdated_at_unix=999\nnonce=7\n",
         )
@@ -31119,7 +34225,7 @@ mod tests {
     }
 
     #[test]
-    fn daemon_runtime_auto_tunnel_traversal_probe_falls_back_to_relay_without_handshake_evidence() {
+    fn daemon_runtime_traversal_probe_without_relay_client_stays_direct_unproven() {
         let test_dir = secure_test_dir("rustynetd-runtime-traversal-authority-override");
         let state_path = test_dir.join("daemon.state");
         let trust_path = test_dir.join("trust.evidence");
@@ -31215,35 +34321,39 @@ mod tests {
             .collect();
 
         let exit_node = NodeId::new("node-exit".to_owned()).expect("node id should parse");
+        // A6: no relay client, so the bundle's relay candidate (a relay
+        // CONTROL address) is never programmed. The race found no handshake,
+        // so the peer stays on its signed direct candidate, unproven.
         assert_eq!(
             runtime.controller.managed_peer_endpoint(&exit_node),
             Some(SocketEndpoint {
-                addr: "203.0.113.77".parse().expect("ipv4 should parse"),
-                port: 443,
+                addr: "10.0.0.2".parse().expect("ipv4 should parse"),
+                port: 51820,
             })
         );
         assert_eq!(
             runtime.controller.peer_path(&exit_node),
-            Some(crate::phase10::PathMode::Relay)
+            Some(crate::phase10::PathMode::Direct)
         );
+        assert!(!runtime.controller.relay_path_armed(&exit_node));
 
         let status = runtime.handle_command(IpcCommand::Status);
         assert!(status.ok);
-        assert!(status.message.contains("path_mode=relay_programmed"));
+        assert!(status.message.contains("path_mode=direct_programmed"));
         assert!(
             status
                 .message
-                .contains("path_reason=relay_session_disabled")
+                .contains("path_reason=direct_handshake_unproven")
         );
         assert!(
             status
                 .message
-                .contains("path_programmed_mode=relay_programmed")
+                .contains("path_programmed_mode=direct_programmed")
         );
         assert!(
             status
                 .message
-                .contains("path_programmed_reason=relay_endpoint_programmed")
+                .contains("path_programmed_reason=traversal_authority")
         );
         assert!(status.message.contains("path_live_proven=false"));
         assert!(status.message.contains("relay_session_state=disabled"));
@@ -31281,11 +34391,11 @@ mod tests {
                 .message
                 .contains("traversal_probe_reprobe_interval_secs=60")
         );
-        assert!(status.message.contains("traversal_probe_result=relay"));
+        assert!(status.message.contains("traversal_probe_result=direct"));
         assert!(
             status
                 .message
-                .contains("traversal_probe_reason=direct_probe_exhausted_relay_armed")
+                .contains("traversal_probe_reason=direct_probe_exhausted_unproven_direct")
         );
         assert!(
             !status
@@ -31294,9 +34404,13 @@ mod tests {
         );
         assert!(status.message.contains("exit_node=node-exit"));
         assert!(
+            !status.message.contains("203.0.113.77"),
+            "the relay control address must not appear as any programmed endpoint"
+        );
+        assert!(
             status
                 .message
-                .contains("selected_exit_peer_endpoint=203.0.113.77:443")
+                .contains("selected_exit_peer_endpoint=10.0.0.2:51820")
         );
         assert!(
             status
@@ -31316,21 +34430,21 @@ mod tests {
         );
         let netcheck = runtime.handle_command(IpcCommand::Netcheck);
         assert!(netcheck.ok);
-        assert!(netcheck.message.contains("path_mode=relay_programmed"));
+        assert!(netcheck.message.contains("path_mode=direct_programmed"));
         assert!(
             netcheck
                 .message
-                .contains("path_reason=relay_session_disabled")
+                .contains("path_reason=direct_handshake_unproven")
         );
         assert!(
             netcheck
                 .message
-                .contains("path_programmed_mode=relay_programmed")
+                .contains("path_programmed_mode=direct_programmed")
         );
         assert!(
             netcheck
                 .message
-                .contains("path_programmed_reason=relay_endpoint_programmed")
+                .contains("path_programmed_reason=traversal_authority")
         );
         assert!(netcheck.message.contains("path_live_proven=false"));
         assert!(netcheck.message.contains("relay_session_state=disabled"));
@@ -31372,11 +34486,11 @@ mod tests {
                 .message
                 .contains("traversal_probe_reprobe_interval_secs=60")
         );
-        assert!(netcheck.message.contains("traversal_probe_result=relay"));
+        assert!(netcheck.message.contains("traversal_probe_result=direct"));
         assert!(
             netcheck
                 .message
-                .contains("traversal_probe_reason=direct_probe_exhausted_relay_armed")
+                .contains("traversal_probe_reason=direct_probe_exhausted_unproven_direct")
         );
         assert!(
             !netcheck
@@ -32405,7 +35519,10 @@ mod tests {
 
     /// katana-xnet-1467: the selection rule itself, all four input shapes in
     /// both modes. MUTANTS: swap the two arms, or return `relay.or(direct)`
-    /// in both, and this test fails.
+    /// in both, and this test fails. A6 (katana-xnet-1551/1552): without a
+    /// relay client the relay candidate (a relay CONTROL address) is never
+    /// the peer endpoint; MUTANTS: return `relay.or(direct)` or
+    /// `direct.or(relay)` without a relay client, and this test fails.
     #[test]
     fn static_peer_endpoint_is_direct_first_only_with_a_relay_client() {
         let direct = SocketEndpoint {
@@ -32435,11 +35552,11 @@ mod tests {
             super::static_peer_endpoint_from_candidates((None, None), true),
             None
         );
-        // Without a relay client the relay candidate is programmed directly
-        // and keeps its precedence.
+        // Without a relay client the relay candidate is never programmed: it
+        // is a control address and nothing could open a session on it.
         assert_eq!(
             super::static_peer_endpoint_from_candidates((Some(direct), Some(relay)), false),
-            Some(relay)
+            Some(direct)
         );
         assert_eq!(
             super::static_peer_endpoint_from_candidates((Some(direct), None), false),
@@ -32447,12 +35564,57 @@ mod tests {
         );
         assert_eq!(
             super::static_peer_endpoint_from_candidates((None, Some(relay)), false),
-            Some(relay)
+            None,
+            "a relay-only bundle has no usable endpoint without a relay client"
         );
         assert_eq!(
             super::static_peer_endpoint_from_candidates((None, None), false),
             None
         );
+    }
+
+    /// A6: the traversal sync's view of a bundle's relay candidate. Without
+    /// a relay client it is no endpoint at all; with one it passes unchanged
+    /// to the relay client (which replaces it by the session endpoint).
+    /// MUTANTS: return the candidate in both modes, or `None` in both, and
+    /// this test fails.
+    #[test]
+    fn relay_control_candidate_is_usable_only_through_a_relay_client() {
+        let relay = SocketEndpoint {
+            addr: "198.18.10.4".parse().expect("relay addr"),
+            port: 4_500,
+        };
+        assert_eq!(
+            super::relay_control_candidate_for_runtime(Some(relay), false),
+            None
+        );
+        assert_eq!(
+            super::relay_control_candidate_for_runtime(Some(relay), true),
+            Some(relay)
+        );
+        assert_eq!(super::relay_control_candidate_for_runtime(None, true), None);
+        assert_eq!(
+            super::relay_control_candidate_for_runtime(None, false),
+            None
+        );
+    }
+
+    /// A6: the refusal names the unused relay candidate only when there was
+    /// one, and keeps the historic text otherwise.
+    #[test]
+    fn no_usable_runtime_endpoint_message_names_an_unused_relay_candidate() {
+        let peer = NodeId::new("node-exit".to_owned()).expect("node id should parse");
+        assert_eq!(
+            super::no_usable_runtime_endpoint_message("traversal bundle", &peer, false),
+            "traversal bundle for peer node-exit contains no usable runtime endpoints"
+        );
+        let with_relay =
+            super::no_usable_runtime_endpoint_message("traversal authority bundle", &peer, true);
+        assert!(with_relay.starts_with(
+            "traversal authority bundle for peer node-exit contains no usable runtime endpoints: "
+        ));
+        assert!(with_relay.contains("relay control address"));
+        assert!(with_relay.contains("without a relay client"));
     }
 
     /// katana-xnet-1467, the defect end to end: a fresh start with a relay
@@ -32518,6 +35680,176 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(test_dir);
+    }
+
+    /// F-7 of the 41-patch review: the rule of patch 0038 was tested on the
+    /// pure function and, at the call site, only WITH a relay client. The same
+    /// bundles on the same runtime. A6 (katana-xnet-1551/1552): without a
+    /// relay client the relay candidate (a relay CONTROL address) is never
+    /// the peer endpoint: a direct+relay bundle gives the direct candidate,
+    /// a relay-only bundle gives a bounded refusal. With a relay client the
+    /// direct candidate wins and a relay-only bundle keeps the relay
+    /// candidate (unchanged). MUTANT M38c (the caller always says "relay
+    /// client") now fails on the relay-only assertion.
+    #[test]
+    fn the_static_peer_endpoint_follows_whether_this_daemon_has_a_relay_client() {
+        let relay_addr: SocketAddr = "203.0.113.36:40026".parse().expect("relay addr");
+        let direct_addr: SocketAddr = "10.0.0.2:51820".parse().expect("direct addr");
+        let (mut runtime, test_dir) = build_runtime_with_custom_relay(
+            "rustynetd-runtime-static-endpoint-by-relay-client",
+            relay_addr,
+            "relay-eu-1",
+        );
+        let exit_node = NodeId::new("node-exit".to_owned()).expect("node id should parse");
+        let envelope = super::TraversalBundleEnvelope {
+            bundle: super::TraversalBundle {
+                source_node_id: "daemon-local".to_owned(),
+                target_node_id: "node-exit".to_owned(),
+                generated_at_unix: 1,
+                expires_at_unix: 2,
+                nonce: 1,
+                candidates: vec![
+                    TraversalCandidate {
+                        candidate_type: TraversalCandidateType::Host,
+                        endpoint: direct_addr,
+                        relay_id: None,
+                        priority: 10,
+                    },
+                    TraversalCandidate {
+                        candidate_type: TraversalCandidateType::Relay,
+                        endpoint: relay_addr,
+                        relay_id: Some("relay-eu-1".to_owned()),
+                        priority: 20,
+                    },
+                ],
+            },
+            watermark: super::TraversalWatermark {
+                generated_at_unix: 1,
+                nonce: 1,
+                payload_digest: None,
+            },
+        };
+        let endpoint_of = |addr: SocketAddr| SocketEndpoint {
+            addr: addr.ip(),
+            port: addr.port(),
+        };
+
+        let mut relay_only = envelope.clone();
+        relay_only
+            .bundle
+            .candidates
+            .retain(|candidate| candidate.candidate_type == TraversalCandidateType::Relay);
+        assert_eq!(relay_only.bundle.candidates.len(), 1);
+
+        assert!(runtime.relay_client.is_none());
+        assert_eq!(
+            runtime.static_traversal_endpoint(&envelope, &exit_node),
+            Ok(endpoint_of(direct_addr)),
+            "without a relay client the relay control address is never the peer endpoint"
+        );
+        let refusal = runtime
+            .static_traversal_endpoint(&relay_only, &exit_node)
+            .expect_err("a relay-only bundle has no usable endpoint without a relay client");
+        assert!(
+            refusal.contains("contains no usable runtime endpoints")
+                && refusal.contains("relay control address"),
+            "refusal={refusal}"
+        );
+        runtime.relay_client = Some(build_test_relay_client(
+            "daemon-local",
+            Duration::from_millis(200),
+            Duration::from_millis(50),
+            Vec::new(),
+        ));
+        assert_eq!(
+            runtime.static_traversal_endpoint(&envelope, &exit_node),
+            Ok(endpoint_of(direct_addr)),
+            "with a relay client the relay candidate is a control address, never a peer endpoint"
+        );
+        assert_eq!(
+            runtime.static_traversal_endpoint(&relay_only, &exit_node),
+            Ok(endpoint_of(relay_addr)),
+            "with a relay client a relay-only bundle keeps its candidate (unchanged)"
+        );
+        let _ = std::fs::remove_dir_all(test_dir);
+    }
+
+    /// P3 ("3a"): a node with a relay client declares the selected SIGNED
+    /// relay control address for pinning, in the sync pass and before the
+    /// peer loop that sends the hello; a node without a relay client declares
+    /// none. MUTANT: skip the declaration and the first assertion fails.
+    #[test]
+    fn a_relay_client_node_pins_the_signed_relay_control_address_before_its_hello() {
+        let relay_addr: SocketAddr = "203.0.113.36:40026".parse().expect("relay addr");
+        let authoritative_local_addr: SocketAddr =
+            "0.0.0.0:51820".parse().expect("local addr should parse");
+        let (mut runtime, test_dir) = build_runtime_with_custom_relay(
+            "rustynetd-runtime-relay-control-pin",
+            relay_addr,
+            "relay-eu-1",
+        );
+        configure_runtime_authoritative_transport(&mut runtime, authoritative_local_addr);
+        script_runtime_authoritative_relay_ack(
+            &mut runtime,
+            relay_addr,
+            authoritative_local_addr,
+            [0x49; 16],
+            61_049,
+        );
+        runtime.relay_client = Some(build_test_relay_client(
+            "daemon-local",
+            Duration::from_millis(200),
+            Duration::from_millis(50),
+            Vec::new(),
+        ));
+        runtime.bootstrap();
+        assert_ne!(
+            runtime.controller.state(),
+            DataplaneState::FailClosed,
+            "bootstrap error: {:?}",
+            runtime.bootstrap_error
+        );
+        assert_eq!(
+            runtime
+                .controller
+                .relay_control_endpoints()
+                .iter()
+                .copied()
+                .collect::<Vec<_>>(),
+            vec![relay_addr.ip()],
+            "the signed relay control address is declared for pinning"
+        );
+        let _ = std::fs::remove_dir_all(test_dir);
+
+        let (mut plain, plain_dir) = build_runtime_with_custom_relay(
+            "rustynetd-runtime-no-relay-client-no-pin",
+            relay_addr,
+            "relay-eu-1",
+        );
+        assert!(plain.relay_client.is_none());
+        plain.bootstrap();
+        assert!(
+            plain.controller.relay_control_endpoints().is_empty(),
+            "no relay client, no hello, no pin"
+        );
+        let _ = std::fs::remove_dir_all(plain_dir);
+
+        // The declaration is made once per sync pass, before the peer loop
+        // (and so before any hello of that pass).
+        let source = include_str!("daemon.rs");
+        let sync = &source[source
+            .find("fn sync_traversal_runtime_state_detailed(")
+            .expect("sync fn")..];
+        let declare = sync
+            .find("self.signed_relay_control_addrs(traversal_index.values());")
+            .expect("declares the relay control addresses");
+        let pin = sync
+            .find(".set_relay_control_endpoints(relay_control_addrs)")
+            .expect("pins them");
+        let peer_loop = sync
+            .find("for remote_node_id in managed_peer_ids {")
+            .expect("peer loop");
+        assert!(declare < pin && pin < peer_loop);
     }
 
     #[test]
@@ -32912,6 +36244,304 @@ mod tests {
             relay_burn_sync(&mut runtime, &test_dir, relay_addr, 3 + i, i % 2 == 0);
             assert_eq!(relay_burn_remaining(&runtime), after_bootstrap);
             assert!(relay_burn_has_session(&runtime));
+        }
+        let _ = std::fs::remove_dir_all(test_dir);
+    }
+
+    /// Daemon-level witness for the relay estimator ceiling clamp: an idle
+    /// relay session (nothing touches it) must survive 12 minutes of
+    /// reconcile passes — the clamped keepalive gap never lets the 30s idle
+    /// sweep (daemon.rs `DEFAULT_RELAY_SESSION_IDLE_TIMEOUT_SECS`, strict
+    /// `elapsed >`) close, so the session is never re-established and the
+    /// token counter stays at exactly 1. Pre-fix the estimator climbed past
+    /// 30s (35s probes) and the sweep — which records no loss —
+    /// re-established the session on a new token and relay port. The only
+    /// clock control is the existing test-only seam
+    /// `RelayClient::set_session_last_activity_for_test` (relay_client.rs);
+    /// production code holds no clock seam.
+    #[test]
+    fn relay_idle_sweep_never_reestablishes_an_untouched_session_across_12_minutes() {
+        let (mut runtime, test_dir, _relay_addr) =
+            relay_burn_runtime("rustynetd-relay-idle-clamp-12min", false);
+        let exit_node = NodeId::new("node-exit".to_owned()).expect("node id should parse");
+        assert!(relay_burn_has_session(&runtime));
+        let after_bootstrap = relay_burn_remaining(&runtime);
+        // 780s of simulated idle time: 24 passes 32.5s apart. Each pass
+        // rewinds the session's last_activity by 32.5s: 32 whole seconds is
+        // inside the pre-fix (30s, 35s] sweep window yet above the clamped
+        // 25s keepalive gap, so the keepalive fires every pass post-fix.
+        for pass in 0..24u32 {
+            // Two scripted successes per pass: the keepalive send and any
+            // incidental same-pass authoritative send both succeed.
+            for _ in 0..2 {
+                runtime
+                    .controller
+                    .backend_mut_for_test()
+                    .script_authoritative_send_result_for_test(Ok(()))
+                    .expect("keepalive send should be scriptable");
+            }
+            runtime
+                .relay_client
+                .as_mut()
+                .expect("relay client should be configured")
+                .set_session_last_activity_for_test(
+                    &exit_node,
+                    Instant::now() - Duration::from_millis(32_500),
+                );
+            runtime
+                .sync_traversal_runtime_state(false)
+                .expect("reconcile pass should succeed");
+            assert!(
+                relay_burn_has_session(&runtime),
+                "pass {pass}: the idle sweep dropped the untouched session \
+                 (the keepalive gap reached the sweep window)"
+            );
+            assert_eq!(
+                relay_burn_remaining(&runtime),
+                after_bootstrap,
+                "pass {pass}: the swept session was re-established — a relay \
+                 token was spent on an idle session"
+            );
+        }
+        assert_eq!(
+            runtime
+                .relay_client
+                .as_ref()
+                .expect("relay client should be configured")
+                .tokens_spent_total(),
+            1,
+            "12 minutes of untouched idle relay time must spend exactly the \
+             one bootstrap token"
+        );
+        let _ = std::fs::remove_dir_all(test_dir);
+    }
+
+    /// Test-only setup shared by the non-default-timeout idle-sweep
+    /// witnesses: the same relay-burn runtime the default-timeout witness
+    /// uses, with `relay_session_idle_timeout_secs` overridden AFTER
+    /// bootstrap to the configured value under test and the per-peer
+    /// estimator map cleared, so the first reconcile pass creates the
+    /// peer's estimator through the production creation site (the
+    /// `KeepaliveEstimator::new_relay_session_clamped(idle_timeout_secs)`
+    /// call) bound to the OVERRIDDEN field. Test-only state surgery; no
+    /// production seam is added.
+    fn relay_idle_witness_runtime_at(
+        test_name: &str,
+        idle_timeout_secs: u64,
+    ) -> (DaemonRuntime, std::path::PathBuf) {
+        let (mut runtime, test_dir, _relay_addr) = relay_burn_runtime(test_name, false);
+        runtime.relay_session_idle_timeout_secs = idle_timeout_secs;
+        runtime.keepalive_estimators.clear();
+        runtime.relay_keepalive_pending_gap.clear();
+        (runtime, test_dir)
+    }
+
+    /// Daemon-level sibling of
+    /// `relay_idle_sweep_never_reestablishes_an_untouched_session_across_12_minutes`
+    /// at a NON-default configured idle timeout (45s): the estimator must be
+    /// created from the CONFIGURED field, not a copy of the 30s default.
+    /// With the field at 45s the clamp's ceiling is min(50, 45 - 2) = 43s,
+    /// which allows the gap ladder to climb 25 -> 30 -> 35 -> 40 (8
+    /// survivals per rung) and parks one step below the sweep; the untouched
+    /// session must survive every pass with exactly the one bootstrap token.
+    /// Each pass rewinds `last_activity` by 40s. The killing observation is
+    /// the parked interval read straight off the estimator: a creation site
+    /// that passes the constant 30 caps the ceiling at 28s, the ladder never
+    /// leaves 25s, and this witness FAILS; with the clamp removed entirely
+    /// the ladder's next probe is 45s and this witness FAILS too.
+    #[test]
+    fn relay_idle_sweep_never_reestablishes_an_untouched_session_at_45s_configured_timeout() {
+        let (mut runtime, test_dir) =
+            relay_idle_witness_runtime_at("rustynetd-relay-idle-clamp-45s", 45);
+        let exit_node = NodeId::new("node-exit".to_owned()).expect("node id should parse");
+        assert!(relay_burn_has_session(&runtime));
+        let after_bootstrap = relay_burn_remaining(&runtime);
+        // 34 passes x 40s = 1360s of simulated idle time. Passes 9, 17 and
+        // 25 commit the raises 25 -> 30 -> 35 -> 40; the 43s ceiling blocks
+        // the next step, so the interval parks at 40s from pass 25 on.
+        for pass in 0..34u32 {
+            // Two scripted successes per pass: the keepalive send and any
+            // incidental same-pass authoritative send both succeed.
+            for _ in 0..2 {
+                runtime
+                    .controller
+                    .backend_mut_for_test()
+                    .script_authoritative_send_result_for_test(Ok(()))
+                    .expect("keepalive send should be scriptable");
+            }
+            runtime
+                .relay_client
+                .as_mut()
+                .expect("relay client should be configured")
+                .set_session_last_activity_for_test(
+                    &exit_node,
+                    Instant::now() - Duration::from_secs(40),
+                );
+            runtime
+                .sync_traversal_runtime_state(false)
+                .expect("reconcile pass should succeed");
+            assert!(
+                relay_burn_has_session(&runtime),
+                "pass {pass}: the idle sweep dropped the untouched session at \
+                 the 45s configured timeout"
+            );
+            assert_eq!(
+                relay_burn_remaining(&runtime),
+                after_bootstrap,
+                "pass {pass}: a relay token was spent on an idle session at \
+                 the 45s configured timeout"
+            );
+        }
+        assert_eq!(
+            runtime
+                .relay_client
+                .as_ref()
+                .expect("relay client should be configured")
+                .tokens_spent_total(),
+            1,
+            "1360s of untouched idle relay time at the 45s configured timeout \
+             must spend exactly the one bootstrap token"
+        );
+        let estimator = runtime
+            .keepalive_estimators
+            .get(&exit_node)
+            .expect("the peer's relay keepalive estimator should exist after the passes");
+        assert_eq!(
+            estimator.operating_secs(),
+            40,
+            "at a 45s configured timeout the ladder must park at 40s: 25s \
+             means the creation site ignored the configured timeout (the \
+             30s default's 28s ceiling blocks every raise), 45s means the \
+             clamp is gone"
+        );
+        assert_eq!(
+            estimator.next_gap(),
+            40,
+            "the maximum emitted gap at a 45s configured timeout must be the \
+             parked 40s interval, one step below the 45s sweep"
+        );
+        assert!(
+            u64::from(estimator.next_gap()) < runtime.relay_session_idle_timeout_secs,
+            "the parked gap must stay strictly below the configured idle sweep"
+        );
+        let _ = std::fs::remove_dir_all(test_dir);
+    }
+
+    /// Daemon-level sibling at a configured idle timeout BELOW the default
+    /// (20s): the clamp's ceiling is min(50, 20 - 2) = 18s — BELOW the 25s
+    /// RelaySession prior — so the cold-start gap itself must be clamped to
+    /// 18s. Each pass rewinds `last_activity` by 22s: a gap ABOVE the
+    /// configured timeout, chosen so a creation site that passes the
+    /// constant 30 WOULD lose — its ceiling 28 leaves the 25s cold-start
+    /// gap, 22s < 25s so its keepalive never fires, and 22s > 20s so the
+    /// sweep drops the untouched session and re-establishes it on a new
+    /// token; the clamp removed entirely loses the same way (25s cold
+    /// start). The correctly clamped 18s gap fires every pass and keeps the
+    /// session touched, so the witness asserts the session is never swept,
+    /// `tokens_spent_total` stays at 1, and the parked interval is the
+    /// clamped 18s.
+    #[test]
+    fn relay_idle_sweep_never_reestablishes_an_untouched_session_at_20s_configured_timeout() {
+        let (mut runtime, test_dir) =
+            relay_idle_witness_runtime_at("rustynetd-relay-idle-clamp-20s", 20);
+        let exit_node = NodeId::new("node-exit".to_owned()).expect("node id should parse");
+        assert!(relay_burn_has_session(&runtime));
+        let after_bootstrap = relay_burn_remaining(&runtime);
+        // 12 passes x 22s = 264s of simulated idle time.
+        for pass in 0..12u32 {
+            for _ in 0..2 {
+                runtime
+                    .controller
+                    .backend_mut_for_test()
+                    .script_authoritative_send_result_for_test(Ok(()))
+                    .expect("keepalive send should be scriptable");
+            }
+            runtime
+                .relay_client
+                .as_mut()
+                .expect("relay client should be configured")
+                .set_session_last_activity_for_test(
+                    &exit_node,
+                    Instant::now() - Duration::from_secs(22),
+                );
+            runtime
+                .sync_traversal_runtime_state(false)
+                .expect("reconcile pass should succeed");
+            assert!(
+                relay_burn_has_session(&runtime),
+                "pass {pass}: the 20s idle sweep dropped the untouched session \
+                 (the cold-start 25s prior was not clamped below the sweep)"
+            );
+            assert_eq!(
+                relay_burn_remaining(&runtime),
+                after_bootstrap,
+                "pass {pass}: a relay token was spent on an idle session at \
+                 the 20s configured timeout"
+            );
+        }
+        assert_eq!(
+            runtime
+                .relay_client
+                .as_ref()
+                .expect("relay client should be configured")
+                .tokens_spent_total(),
+            1,
+            "264s of untouched idle relay time at the 20s configured timeout \
+             must spend exactly the one bootstrap token"
+        );
+        let estimator = runtime
+            .keepalive_estimators
+            .get(&exit_node)
+            .expect("the peer's relay keepalive estimator should exist after the passes");
+        assert_eq!(
+            estimator.operating_secs(),
+            18,
+            "at a 20s configured timeout the cold-start 25s prior must be \
+             clamped to the 18s ceiling (min(50, 20 - 2))"
+        );
+        assert_eq!(estimator.next_gap(), 18);
+        let _ = std::fs::remove_dir_all(test_dir);
+    }
+
+    /// P-003 diagnostic: status and netcheck report every relay token the
+    /// node spends (one per establishment), so a lab journal can count the
+    /// steady burn. Before any spend both read 0 / none.
+    #[test]
+    fn daemon_status_and_netcheck_count_spent_relay_tokens() {
+        let (mut runtime, test_dir, relay_addr) =
+            relay_burn_runtime("rustynetd-relay-burn-token-counter", true);
+        let read = |runtime: &mut DaemonRuntime| {
+            let status = runtime.handle_command(IpcCommand::Status);
+            let netcheck = runtime.handle_command(IpcCommand::Netcheck);
+            assert!(status.ok && netcheck.ok);
+            (status.message, netcheck.message)
+        };
+        let (status, netcheck) = read(&mut runtime);
+        for line in [&status, &netcheck] {
+            assert!(line.contains("relay_session_configured=true"), "{line}");
+            assert!(line.contains(" relay_tokens_spent_total=0 "), "{line}");
+            assert!(
+                line.contains(" relay_token_last_spent_unix=none "),
+                "{line}"
+            );
+        }
+        relay_burn_set_direct_handshake(&mut runtime, Some(unix_now().saturating_sub(3_600)));
+        let before = unix_now();
+        relay_burn_sync(&mut runtime, &test_dir, relay_addr, 4, true);
+        assert_eq!(
+            relay_burn_remaining(&runtime),
+            RELAY_BURN_SCRIPTED_ESTABLISHMENTS - 1,
+            "the stale handshake arms the relay once"
+        );
+        let (status, netcheck) = read(&mut runtime);
+        for line in [&status, &netcheck] {
+            assert!(line.contains(" relay_tokens_spent_total=1 "), "{line}");
+            let last = line
+                .split_whitespace()
+                .find_map(|field| field.strip_prefix("relay_token_last_spent_unix="))
+                .and_then(|value| value.parse::<u64>().ok())
+                .expect("a spend records its time");
+            assert!(last >= before && last <= unix_now(), "{line}");
         }
         let _ = std::fs::remove_dir_all(test_dir);
     }
@@ -33527,26 +37157,268 @@ mod tests {
         seed_local_probe_candidate(&mut runtime);
         runtime.bootstrap();
 
+        // A6 (katana-xnet-1551/1552): without a relay client the bundle's
+        // relay candidate is a relay CONTROL address, not a relay path. With
+        // no signed coordination there is no direct probe either, so the
+        // sync fails closed exactly as for a bundle without a relay
+        // candidate. Before A6 the missing coordination was answered by
+        // "relay armed" on the control address, which kept the node up on a
+        // path that could never carry traffic.
         let exit_node = NodeId::new("node-exit".to_owned()).expect("node id should parse");
-        let status = runtime
-            .traversal_probe_statuses
-            .get(&exit_node)
-            .expect("relay status should exist");
-        assert_eq!(status.decision, TraversalProbeDecision::Relay);
-        assert_eq!(
-            status.reason,
-            TraversalProbeReason::CoordinationRequiredRelayArmed
+        assert!(
+            runtime
+                .bootstrap_error
+                .as_deref()
+                .unwrap_or("none")
+                .contains("validated signed traversal coordination required for direct probe"),
+            "bootstrap_error={:?}",
+            runtime.bootstrap_error
         );
-        assert_eq!(
+        assert!(
+            runtime
+                .traversal_probe_statuses
+                .get(&exit_node)
+                .is_none_or(|status| status.decision != TraversalProbeDecision::Relay)
+        );
+        assert_ne!(
             runtime.controller.peer_path(&exit_node),
             Some(PathMode::Relay)
         );
+        assert!(!runtime.controller.relay_path_armed(&exit_node));
+        assert_ne!(
+            runtime.controller.managed_peer_endpoint(&exit_node),
+            Some(SocketEndpoint {
+                addr: "203.0.113.77".parse().expect("ipv4 should parse"),
+                port: 443,
+            }),
+            "the relay control address is never a WireGuard endpoint without a relay client"
+        );
+
+        let _ = std::fs::remove_dir_all(test_dir);
+    }
+
+    /// A6, the katana-xnet-1551 branch end to end: a daemon WITHOUT a relay
+    /// client is on a proven direct path, the peer's handshake goes stale
+    /// (in 1551: the peer's daemon restarted), the re-probe has no signed
+    /// coordination, and the signed bundle carries a relay candidate (the
+    /// relay CONTROL address). Before A6 the sync answered "coordination
+    /// required, relay armed" and committed Relay on the control address
+    /// (on a full-tunnel node the WireGuard datagrams then looped through
+    /// its own tunnel). Now the sync fails closed exactly as for a bundle
+    /// without a relay candidate, and the peer is never moved off its signed
+    /// direct endpoint. MUTANT: pass the raw relay candidate through without
+    /// a relay client, and this test fails.
+    #[test]
+    fn stale_direct_peer_without_coordination_is_never_moved_to_the_relay_control_address() {
+        let test_dir = secure_test_dir("rustynetd-a6-stale-direct-no-relay-client");
+        let trust_path = test_dir.join("trust.evidence");
+        let trust_verifier_path = test_dir.join("trust.verifier.pub");
+        let membership_snapshot_path = test_dir.join("membership.snapshot");
+        let membership_log_path = test_dir.join("membership.log");
+        let assignment_path = test_dir.join("assignment.bundle");
+        let assignment_verifier_path = test_dir.join("assignment.verifier.pub");
+        let traversal_path = test_dir.join("traversal.bundle");
+        let traversal_verifier_path = test_dir.join("traversal.pub");
+
+        write_trust_file(&trust_path, &trust_verifier_path, 1);
+        write_membership_files(
+            &membership_snapshot_path,
+            &membership_log_path,
+            "daemon-local",
+        );
+        write_auto_tunnel_file(
+            &assignment_path,
+            &assignment_verifier_path,
+            "daemon-local",
+            1,
+            false,
+        );
+        // Direct 10.0.0.2:51820 plus relay 203.0.113.77:443; no coordination.
+        write_traversal_file(
+            &traversal_path,
+            &traversal_verifier_path,
+            "daemon-local",
+            "node-exit",
+            2,
+            false,
+        );
+        let config = DaemonConfig {
+            state_path: test_dir.join("daemon.state"),
+            trust_evidence_path: trust_path,
+            trust_verifier_key_path: trust_verifier_path,
+            trust_watermark_path: test_dir.join("trust.watermark"),
+            membership_snapshot_path,
+            membership_log_path,
+            membership_watermark_path: test_dir.join("membership.watermark"),
+            auto_tunnel_enforce: true,
+            auto_tunnel_bundle_path: Some(assignment_path),
+            auto_tunnel_verifier_key_path: Some(assignment_verifier_path),
+            auto_tunnel_watermark_path: Some(test_dir.join("assignment.watermark")),
+            traversal_bundle_path: traversal_path,
+            traversal_verifier_key_path: traversal_verifier_path,
+            coordination_replay_store_path: test_dir.join("coordination-replay"),
+            traversal_watermark_path: test_dir.join("traversal.watermark"),
+            traversal_probe_handshake_freshness_secs: NonZeroU64::new(60)
+                .expect("test traversal handshake freshness should be non-zero"),
+            backend_mode: DaemonBackendMode::InMemory,
+            ..DaemonConfig::default()
+        };
+        let mut runtime = DaemonRuntime::new(&config).expect("runtime should be created");
+        assert!(
+            runtime.relay_client.is_none(),
+            "this test needs no relay client"
+        );
+        seed_local_probe_candidate(&mut runtime);
+        let exit_node = NodeId::new("node-exit".to_owned()).expect("node id should parse");
+        let direct_endpoint = SocketEndpoint {
+            addr: "10.0.0.2".parse().expect("ipv4 should parse"),
+            port: 51820,
+        };
+        let relay_control = SocketEndpoint {
+            addr: "203.0.113.77".parse().expect("ipv4 should parse"),
+            port: 443,
+        };
+        runtime
+            .controller
+            .backend_mut_for_test()
+            .set_test_endpoint_latest_handshake_unix(direct_endpoint, Some(unix_now()))
+            .expect("test handshake injection should succeed");
+        runtime.bootstrap();
+        assert!(
+            runtime.bootstrap_error.is_none(),
+            "a fresh direct handshake needs no probe and no coordination: {:?}",
+            runtime.bootstrap_error
+        );
         assert_eq!(
+            runtime.controller.peer_path(&exit_node),
+            Some(PathMode::Direct)
+        );
+        assert_eq!(
+            runtime.controller.managed_peer_endpoint(&exit_node),
+            Some(direct_endpoint)
+        );
+
+        // The peer's handshake goes stale and its re-probe is due.
+        runtime
+            .controller
+            .backend_mut_for_test()
+            .set_test_endpoint_latest_handshake_unix(
+                direct_endpoint,
+                Some(
+                    unix_now().saturating_sub(runtime.traversal_probe_handshake_freshness_secs + 1),
+                ),
+            )
+            .expect("stale handshake injection should succeed");
+        if let Some(status) = runtime.traversal_probe_statuses.get_mut(&exit_node) {
+            status.next_reprobe_unix = Some(unix_now());
+        }
+        let result = runtime.sync_traversal_runtime_state(false);
+        let err = result.expect_err("no coordination and no usable relay must fail closed");
+        assert!(
+            err.contains("validated signed traversal coordination required for direct probe"),
+            "err={err}"
+        );
+        assert_eq!(
+            runtime.controller.peer_path(&exit_node),
+            Some(PathMode::Direct)
+        );
+        assert_eq!(
+            runtime.controller.managed_peer_endpoint(&exit_node),
+            Some(direct_endpoint)
+        );
+        assert_ne!(
+            runtime.controller.managed_peer_endpoint(&exit_node),
+            Some(relay_control)
+        );
+        assert!(!runtime.controller.relay_path_armed(&exit_node));
+
+        let _ = std::fs::remove_dir_all(test_dir);
+    }
+
+    /// A6: a bundle whose only candidate is a relay candidate gives a daemon
+    /// without a relay client no endpoint it may program. It fails closed
+    /// with the bounded reason that names the unused relay candidate, and
+    /// nothing is programmed on the relay control address. Before A6 the
+    /// control address became the peer's WireGuard endpoint at startup.
+    #[test]
+    fn relay_only_bundle_without_relay_client_fails_closed_with_a_bounded_reason() {
+        let test_dir = secure_test_dir("rustynetd-a6-relay-only-no-relay-client");
+        let trust_path = test_dir.join("trust.evidence");
+        let trust_verifier_path = test_dir.join("trust.verifier.pub");
+        let membership_snapshot_path = test_dir.join("membership.snapshot");
+        let membership_log_path = test_dir.join("membership.log");
+        let assignment_path = test_dir.join("assignment.bundle");
+        let assignment_verifier_path = test_dir.join("assignment.verifier.pub");
+        let traversal_path = test_dir.join("traversal.bundle");
+        let traversal_verifier_path = test_dir.join("traversal.pub");
+
+        write_trust_file(&trust_path, &trust_verifier_path, 1);
+        write_membership_files(
+            &membership_snapshot_path,
+            &membership_log_path,
+            "daemon-local",
+        );
+        write_auto_tunnel_file(
+            &assignment_path,
+            &assignment_verifier_path,
+            "daemon-local",
+            1,
+            false,
+        );
+        let generated = unix_now();
+        let expires = generated.saturating_add(60);
+        let relay_only = format!(
+            "version=1\npath_policy=direct_preferred_relay_allowed\nsource_node_id=daemon-local\ntarget_node_id=node-exit\ngenerated_at_unix={generated}\nexpires_at_unix={expires}\nnonce=2\ncandidate_count=1\ncandidate.0.type=relay\ncandidate.0.addr=203.0.113.77\ncandidate.0.port=443\ncandidate.0.family=ipv4\ncandidate.0.relay_id=relay-eu-1\ncandidate.0.priority=20\n"
+        );
+        write_signed_kv_sections(
+            &traversal_path,
+            &traversal_verifier_path,
+            [23u8; 32],
+            &[relay_only],
+        );
+        let config = DaemonConfig {
+            state_path: test_dir.join("daemon.state"),
+            trust_evidence_path: trust_path,
+            trust_verifier_key_path: trust_verifier_path,
+            trust_watermark_path: test_dir.join("trust.watermark"),
+            membership_snapshot_path,
+            membership_log_path,
+            membership_watermark_path: test_dir.join("membership.watermark"),
+            auto_tunnel_enforce: true,
+            auto_tunnel_bundle_path: Some(assignment_path),
+            auto_tunnel_verifier_key_path: Some(assignment_verifier_path),
+            auto_tunnel_watermark_path: Some(test_dir.join("assignment.watermark")),
+            traversal_bundle_path: traversal_path,
+            traversal_verifier_key_path: traversal_verifier_path,
+            coordination_replay_store_path: test_dir.join("coordination-replay"),
+            traversal_watermark_path: test_dir.join("traversal.watermark"),
+            backend_mode: DaemonBackendMode::InMemory,
+            ..DaemonConfig::default()
+        };
+        let mut runtime = DaemonRuntime::new(&config).expect("runtime should be created");
+        assert!(
+            runtime.relay_client.is_none(),
+            "this test needs no relay client"
+        );
+        seed_local_probe_candidate(&mut runtime);
+        runtime.bootstrap();
+        let exit_node = NodeId::new("node-exit".to_owned()).expect("node id should parse");
+        let error = runtime.bootstrap_error.clone().unwrap_or_default();
+        assert!(
+            error.contains("contains no usable runtime endpoints")
+                && error.contains("relay control address"),
+            "bootstrap_error={error:?}"
+        );
+        assert_ne!(
             runtime.controller.managed_peer_endpoint(&exit_node),
             Some(SocketEndpoint {
                 addr: "203.0.113.77".parse().expect("ipv4 should parse"),
                 port: 443,
             })
+        );
+        assert_ne!(
+            runtime.controller.peer_path(&exit_node),
+            Some(PathMode::Relay)
         );
 
         let _ = std::fs::remove_dir_all(test_dir);
@@ -33613,6 +37485,10 @@ mod tests {
             traversal_bundle_path: traversal_path.clone(),
             traversal_verifier_key_path: traversal_verifier_path.clone(),
             traversal_watermark_path: traversal_watermark_path.clone(),
+            // A6: a writable replay store. Without one the first coordinated
+            // probe fails closed on the store; before A6 that failure was
+            // masked by "relay armed" on the bundle's relay control address.
+            coordination_replay_store_path: test_dir.join("coordination-replay"),
             backend_mode: DaemonBackendMode::InMemory,
             ..DaemonConfig::default()
         };
@@ -33826,6 +37702,15 @@ mod tests {
             ..DaemonConfig::default()
         };
         let mut runtime = DaemonRuntime::new(&config).expect("runtime should be created");
+        // A6: the relay path this test recovers from needs a relay client (a
+        // session on the relay's allocated port); without one the bundle's
+        // relay candidate (a relay CONTROL address) is never programmed.
+        runtime.relay_client = Some(build_test_relay_client(
+            "daemon-local",
+            Duration::from_millis(200),
+            Duration::from_millis(50),
+            vec![Ok(61_001), Ok(61_002), Ok(61_003)],
+        ));
         seed_local_probe_candidate(&mut runtime);
         runtime.bootstrap();
 
@@ -34254,7 +38139,7 @@ mod tests {
     }
 
     #[test]
-    fn daemon_runtime_auto_tunnel_direct_liveness_expiry_falls_back_to_relay() {
+    fn daemon_runtime_direct_liveness_expiry_without_relay_client_stays_off_relay() {
         let test_dir = secure_test_dir("rustynetd-runtime-traversal-direct-expiry-failover");
         let state_path = test_dir.join("daemon.state");
         let trust_path = test_dir.join("trust.evidence");
@@ -34351,7 +38236,7 @@ mod tests {
         runtime
             .traversal_probe_statuses
             .get_mut(&exit_node)
-            .expect("relay probe status should exist")
+            .expect("probe status should exist")
             .next_reprobe_unix = Some(unix_now());
         runtime
             .sync_traversal_runtime_state(false)
@@ -34371,26 +38256,31 @@ mod tests {
                 ),
             )
             .expect("stale handshake injection should succeed");
-        runtime
-            .sync_traversal_runtime_state(false)
-            .expect("stale direct liveness should reprobe and fall back to relay");
-
-        let failover_status = runtime
-            .traversal_probe_statuses
-            .get(&exit_node)
-            .expect("relay failover status should exist");
-        assert_eq!(failover_status.decision, TraversalProbeDecision::Relay);
-        assert_eq!(
-            failover_status.reason,
-            TraversalProbeReason::CoordinationRequiredRelayArmed
-        );
+        // A6 (katana-xnet-1551/1552): the stale direct liveness re-probes;
+        // whatever the re-probe concludes (race exhausted, or no signed
+        // coordination left), a daemon without a relay client never moves
+        // the peer onto the bundle's relay candidate (a relay CONTROL
+        // address). Before A6 it committed Relay on 203.0.113.77:443 here.
+        let _ = runtime.sync_traversal_runtime_state(false);
         assert_eq!(
             runtime.controller.peer_path(&exit_node),
-            Some(PathMode::Relay)
+            Some(PathMode::Direct)
+        );
+        assert_eq!(
+            runtime.controller.managed_peer_endpoint(&exit_node),
+            Some(direct_endpoint)
+        );
+        assert!(!runtime.controller.relay_path_armed(&exit_node));
+        assert!(
+            runtime
+                .traversal_probe_statuses
+                .get(&exit_node)
+                .is_none_or(|status| status.decision != TraversalProbeDecision::Relay)
         );
         let netcheck = runtime.handle_command(IpcCommand::Netcheck);
         assert!(netcheck.ok);
-        assert!(netcheck.message.contains("path_mode=relay_programmed"));
+        assert!(!netcheck.message.contains("relay_programmed"));
+        assert!(!netcheck.message.contains("203.0.113.77"));
         assert!(netcheck.message.contains("path_live_proven=false"));
 
         let _ = std::fs::remove_file(state_path);
@@ -34473,6 +38363,15 @@ mod tests {
             ..DaemonConfig::default()
         };
         let mut runtime = DaemonRuntime::new(&config).expect("runtime should be created");
+        // A6: the relay path this test recovers from needs a relay client (a
+        // session on the relay's allocated port); without one the bundle's
+        // relay candidate (a relay CONTROL address) is never programmed.
+        runtime.relay_client = Some(build_test_relay_client(
+            "daemon-local",
+            Duration::from_millis(200),
+            Duration::from_millis(50),
+            vec![Ok(61_001), Ok(61_002), Ok(61_003)],
+        ));
         runtime.bootstrap();
         seed_local_probe_candidate_snapshot(&mut runtime);
         runtime.controller.set_stability_windows(0, 0);
@@ -36213,6 +40112,1634 @@ mod tests {
             signed_exit_node_id: None,
             signed_exit_node_capabilities: Vec::new(),
             selected_exit_node: None,
+        }
+    }
+
+    fn rendezvous_fleet(relays: &[(&str, bool)]) -> SignedRelayFleetBundle {
+        SignedRelayFleetBundle {
+            payload: String::new(),
+            signature_hex: String::new(),
+            generated_at_unix: 1,
+            expires_at_unix: u64::MAX,
+            nonce: 1,
+            relay_count: relays.len(),
+            relays: relays
+                .iter()
+                .enumerate()
+                .map(|(index, (endpoint, enabled))| RelayFleetNodeDescriptor {
+                    // The first entry carries the id the fixture's signed
+                    // traversal bundle names for its relay.
+                    relay_id: if index == 0 {
+                        "relay-eu-1".to_owned()
+                    } else {
+                        format!("relay-other-{index}")
+                    },
+                    region: "test".to_owned(),
+                    endpoint: (*endpoint).to_owned(),
+                    priority: 1,
+                    capacity: 1,
+                    enabled: *enabled,
+                })
+                .collect(),
+        }
+    }
+
+    /// Peer rendezvous: only the enabled relays of the verified fleet whose
+    /// endpoint is an address are observers; no fleet, no observer.
+    #[test]
+    fn peer_rendezvous_takes_its_observers_from_the_verified_fleet_only() {
+        let relay_addr: SocketAddr = "203.0.113.65:40065".parse().expect("relay addr");
+        let (mut runtime, test_dir) =
+            build_runtime_with_custom_relay("rustynetd-rdv-fleet", relay_addr, "relay-eu-1");
+        runtime.relay_fleet = None;
+        assert!(runtime.verified_fleet_relay_endpoints().is_empty());
+        runtime.relay_fleet = Some(rendezvous_fleet(&[
+            ("203.0.113.65:40065", true),
+            ("203.0.113.66:40065", false),
+            ("relay.example.invalid", true),
+        ]));
+        assert_eq!(runtime.verified_fleet_relay_endpoints(), vec![relay_addr]);
+        let _ = std::fs::remove_dir_all(test_dir);
+    }
+
+    /// Peer rendezvous: the mesh range comes from a verified assignment
+    /// bundle, through the one place every such bundle passes; until then,
+    /// and after a bundle whose range does not parse, nothing is requested.
+    #[test]
+    fn peer_rendezvous_learns_the_mesh_range_from_a_verified_bundle() {
+        use crate::observed_address::PeerRendezvousMode;
+        let relay_addr: SocketAddr = "203.0.113.65:40065".parse().expect("relay addr");
+        let (mut runtime, test_dir) =
+            build_runtime_with_custom_relay("rustynetd-rdv-mesh", relay_addr, "relay-eu-1");
+        assert_eq!(
+            runtime.observed_address.mode,
+            PeerRendezvousMode::Off,
+            "the default is off"
+        );
+        runtime.observed_address.mode = PeerRendezvousMode::Augment;
+        assert!(!runtime.observed_address.request_due(relay_addr, 1000));
+        runtime.sync_gossip_data_plane(Some(&gossip_bundle_assigning_in(
+            "100.64.0.9/32",
+            "100.64.0.0/10",
+        )));
+        assert!(runtime.observed_address.request_due(relay_addr, 1000));
+        // A call without a bundle (the IPC membership path) changes nothing.
+        runtime.sync_gossip_data_plane(None);
+        assert!(runtime.observed_address.request_due(relay_addr, 1000));
+        runtime.sync_gossip_data_plane(Some(&gossip_bundle_assigning_in(
+            "100.64.0.9/32",
+            "not-a-range",
+        )));
+        assert!(!runtime.observed_address.request_due(relay_addr, 1000));
+        // With the setting off a known range still requests nothing.
+        runtime.sync_gossip_data_plane(Some(&gossip_bundle_assigning_in(
+            "100.64.0.9/32",
+            "100.64.0.0/10",
+        )));
+        runtime.observed_address.mode = PeerRendezvousMode::Off;
+        assert!(!runtime.observed_address.request_due(relay_addr, 1000));
+        let _ = std::fs::remove_dir_all(test_dir);
+    }
+
+    fn rendezvous_runtime_with_scripted_relay(
+        name: &str,
+        relay_addr: SocketAddr,
+    ) -> (DaemonRuntime, std::path::PathBuf) {
+        let (mut runtime, test_dir) =
+            build_runtime_with_custom_relay(name, relay_addr, "relay-eu-1");
+        runtime.relay_client = Some(build_test_relay_client(
+            "daemon-local",
+            Duration::from_millis(200),
+            Duration::from_millis(50),
+            vec![Ok(61_001)],
+        ));
+        (runtime, test_dir)
+    }
+
+    /// Peer rendezvous through the real sync loop, first live-session point:
+    /// right after a relay session is established the relay is asked once.
+    #[test]
+    fn peer_rendezvous_asks_the_relay_right_after_a_session_is_established() {
+        use crate::observed_address::PeerRendezvousMode;
+        let relay_addr: SocketAddr = "203.0.113.10:40000".parse().expect("relay addr");
+        let (mut runtime, test_dir) =
+            rendezvous_runtime_with_scripted_relay("rustynetd-rdv-establish", relay_addr);
+        runtime.observed_address.mode = PeerRendezvousMode::Augment;
+        runtime.relay_fleet = Some(rendezvous_fleet(&[("203.0.113.10:40000", true)]));
+        runtime.sync_gossip_data_plane(Some(&gossip_bundle_assigning_in(
+            "100.64.0.9/32",
+            "100.64.0.0/10",
+        )));
+
+        runtime.bootstrap();
+
+        let exit_node = NodeId::new("node-exit".to_owned()).expect("node id should parse");
+        assert!(
+            runtime
+                .relay_client
+                .as_ref()
+                .expect("relay client")
+                .has_session(&exit_node),
+            "fixture: the relay session must be established (bootstrap_error={:?})",
+            runtime.bootstrap_error
+        );
+        // One request went through the controller's round trip. The test
+        // backend has no relay to answer it, so nothing was accepted.
+        assert_eq!(runtime.observed_address.stats.requests_sent, 1);
+        assert_eq!(runtime.observed_address.stats.accepted, 0);
+        let _ = std::fs::remove_dir_all(test_dir);
+    }
+
+    /// Peer rendezvous through the real sync loop, second live-session
+    /// point: a session that is still good is what renews the observation.
+    /// Also every reason not to ask: the setting off, another peer, another
+    /// relay than the session's, a relay that is not an enabled member of
+    /// the verified fleet, no fleet at all.
+    #[test]
+    fn peer_rendezvous_asks_only_the_fleet_relay_it_holds_a_session_with() {
+        use crate::observed_address::PeerRendezvousMode;
+        let relay_addr: SocketAddr = "203.0.113.10:40000".parse().expect("relay addr");
+        let other_relay: SocketAddr = "203.0.113.66:40065".parse().expect("relay addr");
+        let (mut runtime, test_dir) =
+            rendezvous_runtime_with_scripted_relay("rustynetd-rdv-renew", relay_addr);
+        let good_fleet = || rendezvous_fleet(&[("203.0.113.10:40000", true)]);
+        runtime.relay_fleet = Some(good_fleet());
+
+        // The setting is off while the session is established: no request.
+        runtime.bootstrap();
+        let exit_node = NodeId::new("node-exit".to_owned()).expect("node id should parse");
+        assert!(
+            runtime
+                .relay_client
+                .as_ref()
+                .expect("relay client")
+                .has_session(&exit_node)
+        );
+        assert_eq!(runtime.observed_address.stats.requests_sent, 0);
+        runtime.reconcile();
+        assert_eq!(runtime.observed_address.stats.requests_sent, 0);
+
+        runtime.observed_address.mode = PeerRendezvousMode::Augment;
+        let now = unix_now();
+        assert!(
+            runtime.observed_address.request_due(relay_addr, now),
+            "the verified bundle of the bootstrap must have given the mesh range"
+        );
+
+        // Another peer, and another relay than the session's (itself an
+        // enabled member of the fleet, so only the session rule refuses it).
+        runtime.relay_fleet = Some(rendezvous_fleet(&[
+            ("203.0.113.10:40000", true),
+            ("203.0.113.66:40065", true),
+        ]));
+        let stranger = NodeId::new("node-stranger".to_owned()).expect("node id");
+        runtime.maybe_observe_public_address(&stranger, relay_addr, now);
+        runtime.maybe_observe_public_address(&exit_node, other_relay, now);
+        // The session's relay is not an enabled member of the verified fleet.
+        runtime.relay_fleet = Some(rendezvous_fleet(&[("203.0.113.66:40065", true)]));
+        runtime.maybe_observe_public_address(&exit_node, relay_addr, now);
+        runtime.relay_fleet = Some(rendezvous_fleet(&[("203.0.113.10:40000", false)]));
+        runtime.maybe_observe_public_address(&exit_node, relay_addr, now);
+        runtime.relay_fleet = None;
+        runtime.maybe_observe_public_address(&exit_node, relay_addr, now);
+        assert_eq!(runtime.observed_address.stats.requests_sent, 0);
+
+        // The real case, through a reconcile tick on the existing session.
+        runtime.relay_fleet = Some(good_fleet());
+        runtime.reconcile();
+        assert_eq!(
+            runtime.observed_address.stats.requests_sent, 1,
+            "last_reconcile_error={:?}",
+            runtime.last_reconcile_error
+        );
+        // Not asked again within the interval.
+        runtime.reconcile();
+        assert_eq!(runtime.observed_address.stats.requests_sent, 1);
+        let _ = std::fs::remove_dir_all(test_dir);
+    }
+
+    /// Peer rendezvous, the `off` identity (design review L-4): with the
+    /// setting off the candidate set a bundle is minted from, and the local
+    /// candidate list, are what they are without the feature, whatever the
+    /// observation store holds. With it on, the observed tuple is stated
+    /// once, as a reflexive candidate, and only while it is live.
+    /// The hard cap drops HOST candidates first (v4, then v6, srflx last):
+    /// a pre-existing STUN result is never dropped while a host candidate
+    /// remains. With the setting on, the observed reflexive tuple sits at
+    /// the TAIL of the srflx list and is therefore the last srflx candidate
+    /// the cap would ever drop (that ordering is the current behaviour and
+    /// is asserted here, not changed).
+    #[test]
+    fn candidate_cap_drops_host_candidates_first_observed_tuple_is_srflx_tail() {
+        use crate::observed_address::PeerRendezvousMode;
+        use std::net::Ipv6Addr;
+        let relay_addr: SocketAddr = "203.0.113.65:40065".parse().expect("relay addr");
+        let (mut runtime, test_dir) =
+            build_runtime_with_custom_relay("rustynetd-rdv-cap", relay_addr, "relay-eu-1");
+        runtime.observed_address.mode = PeerRendezvousMode::Augment;
+        // 20 global v4 + 20 global v6 host candidates and 4 v4 + 1 v6 STUN
+        // results: 45 before the observed tuple, 46 with it.
+        runtime.local_host_candidates.insert(
+            "eth0".to_owned(),
+            (1..=20)
+                .map(|i| IpAddr::V4(Ipv4Addr::new(8, 8, 4, i as u8)))
+                .collect(),
+        );
+        runtime.local_host_candidates.insert(
+            "eth1".to_owned(),
+            (1..=20)
+                .map(|i| IpAddr::V6(Ipv6Addr::new(0x2602, 0xfc, 0, 0, 0, 0, 0, i as u16)))
+                .collect(),
+        );
+        let v4_stun: Vec<SocketAddr> = (1..=4)
+            .map(|i| SocketAddr::from(([8u8, 8, 8, i as u8], 51820)))
+            .collect();
+        let v6_stun: SocketAddr = "[2602:fc::9]:51820".parse().expect("stun addr");
+        runtime.local_stun_candidates = v4_stun
+            .iter()
+            .copied()
+            .chain(std::iter::once(v6_stun))
+            .collect();
+        let observed: SocketAddr = "8.8.4.4:40123".parse().expect("observed addr");
+        runtime
+            .observed_address
+            .record_for_test(relay_addr, observed, unix_now());
+
+        let set = runtime.build_candidate_set_from_cache();
+        assert_eq!(
+            set.len(),
+            crate::peer_gossip::MAX_CANDIDATES_PER_BUNDLE,
+            "hard-capped at exactly MAX_CANDIDATES_PER_BUNDLE"
+        );
+        // The cap pops v4_host last-first: 46 - 32 = 14 pops, all from the
+        // 20 v4 hosts, so the first 6 remain and NOTHING else is touched.
+        assert_eq!(
+            set.v4_host,
+            (1..=6)
+                .map(|i| IpAddr::V4(Ipv4Addr::new(8, 8, 4, i as u8)))
+                .collect::<Vec<_>>(),
+            "v4 hosts are dropped from the tail, first-listed kept"
+        );
+        assert_eq!(set.v6_host.len(), 20, "v6 hosts untouched by the cap");
+        // The observed tuple is IPv4, so reflexive_candidates() appends it
+        // after the four STUN v4 results, inside v4_srflx.
+        let mut expected_v4_srflx = v4_stun.clone();
+        expected_v4_srflx.push(observed);
+        assert_eq!(
+            set.v4_srflx, expected_v4_srflx,
+            "no pre-existing STUN candidate dropped while a host candidate remained"
+        );
+        assert_eq!(set.v6_srflx, vec![v6_stun], "the STUN v6 result is kept");
+        assert_eq!(
+            set.v4_srflx.last(),
+            Some(&observed),
+            "observed tuple: at the tail of the srflx list (current behaviour)"
+        );
+        let _ = std::fs::remove_dir_all(test_dir);
+    }
+
+    /// A relay whose session ended can no longer observe this node, so its
+    /// stored observed address is dropped at once on the maintenance tick —
+    /// not left to run out its own 120 s TTL, during which the tuple of a
+    /// dead relay could still be advertised. The session here is ended by
+    /// the idle sweep (timeout zero); a keepalive loss or the expired sweep
+    /// ends it through the same before/after session snapshot.
+    #[test]
+    fn ending_the_relay_session_drops_that_relay_s_observation_at_once() {
+        use crate::observed_address::PeerRendezvousMode;
+        let relay_addr: SocketAddr = "203.0.113.10:40000".parse().expect("relay addr");
+        let (mut runtime, test_dir) =
+            rendezvous_runtime_with_scripted_relay("rustynetd-rdv-drop", relay_addr);
+        runtime.observed_address.mode = PeerRendezvousMode::Augment;
+        runtime.relay_fleet = Some(rendezvous_fleet(&[("203.0.113.10:40000", true)]));
+        runtime.sync_gossip_data_plane(Some(&gossip_bundle_assigning_in(
+            "100.64.0.9/32",
+            "100.64.0.0/10",
+        )));
+        runtime.bootstrap();
+        let exit_node = NodeId::new("node-exit".to_owned()).expect("node id should parse");
+        assert!(
+            runtime
+                .relay_client
+                .as_ref()
+                .expect("relay client")
+                .has_session(&exit_node),
+            "fixture: the relay session must be established (bootstrap_error={:?})",
+            runtime.bootstrap_error
+        );
+        let observed: SocketAddr = "8.8.4.4:51820".parse().expect("observed addr");
+        let now = unix_now();
+        runtime
+            .observed_address
+            .record_for_test(relay_addr, observed, now);
+        assert_eq!(
+            runtime
+                .observed_address
+                .advertisement(now, 51820)
+                .candidates,
+            vec![observed],
+            "fixture: the observation is live and advertisable"
+        );
+        runtime.relay_session_idle_timeout_secs = 0;
+        let _ = runtime.sync_traversal_runtime_state_detailed(false, true);
+        assert!(
+            !runtime
+                .relay_client
+                .as_ref()
+                .expect("relay client")
+                .has_session(&exit_node),
+            "fixture: the session must have ended"
+        );
+        assert!(
+            runtime
+                .observed_address
+                .advertisement(unix_now(), 51820)
+                .candidates
+                .is_empty(),
+            "a relay whose session ended must not stay advertisable"
+        );
+        let _ = std::fs::remove_dir_all(test_dir);
+    }
+
+    /// The expiry path drops too: a session that ends because its relay
+    /// token expired (`token_expires_at_unix <= now`, removed by
+    /// `cleanup_expired_sessions`) must drop the relay's stored observation
+    /// in the SAME tick, not leave it advertisable until the TTL runs out.
+    /// The idle timeout stays at its default, so only the token expiry can
+    /// have ended the session.
+    #[test]
+    fn a_session_ended_by_token_expiry_drops_that_relay_s_observation_at_once() {
+        use crate::observed_address::PeerRendezvousMode;
+        let relay_addr: SocketAddr = "203.0.113.10:40000".parse().expect("relay addr");
+        let (mut runtime, test_dir) =
+            rendezvous_runtime_with_scripted_relay("rustynetd-rdv-expiry", relay_addr);
+        runtime.observed_address.mode = PeerRendezvousMode::Augment;
+        runtime.relay_fleet = Some(rendezvous_fleet(&[("203.0.113.10:40000", true)]));
+        runtime.sync_gossip_data_plane(Some(&gossip_bundle_assigning_in(
+            "100.64.0.9/32",
+            "100.64.0.0/10",
+        )));
+        runtime.bootstrap();
+        let exit_node = NodeId::new("node-exit".to_owned()).expect("node id should parse");
+        assert!(
+            runtime
+                .relay_client
+                .as_ref()
+                .expect("relay client")
+                .has_session(&exit_node),
+            "fixture: the relay session must be established (bootstrap_error={:?})",
+            runtime.bootstrap_error
+        );
+        let observed: SocketAddr = "8.8.4.4:51821".parse().expect("observed addr");
+        let now = unix_now();
+        runtime
+            .observed_address
+            .record_for_test(relay_addr, observed, now);
+        assert_eq!(
+            runtime
+                .observed_address
+                .advertisement(now, 51821)
+                .candidates,
+            vec![observed],
+            "fixture: the observation is live and advertisable"
+        );
+        // The session's token expired a second ago (#[cfg(test)] helper on
+        // the relay client: no production-visible mutator, no global clock).
+        runtime
+            .relay_client
+            .as_mut()
+            .expect("relay client")
+            .set_session_token_expiry_for_test(&exit_node, now.saturating_sub(1));
+        let _ = runtime.sync_traversal_runtime_state_detailed(false, true);
+        assert!(
+            !runtime
+                .relay_client
+                .as_ref()
+                .expect("relay client")
+                .has_session(&exit_node),
+            "fixture: the expired session must have been swept"
+        );
+        assert!(
+            runtime
+                .observed_address
+                .advertisement(unix_now(), 51821)
+                .candidates
+                .is_empty(),
+            "a session that ended by token expiry must drop the relay's observation at once"
+        );
+        let _ = std::fs::remove_dir_all(test_dir);
+    }
+
+    /// The drop is not over-broad: in ONE sync, a relay whose session is
+    /// still live keeps its stored observation (the inverse of the
+    /// assertion above), while a second relay whose session ended in that
+    /// same tick has its observation dropped. Two relay addresses, two
+    /// sessions, one tick; the second session ends by token expiry so the
+    /// idle timeout cannot be what ended it.
+    #[test]
+    fn a_live_session_keeps_its_relay_s_observation_while_another_relay_s_is_dropped() {
+        use crate::observed_address::PeerRendezvousMode;
+        let relay_a: SocketAddr = "203.0.113.10:40000".parse().expect("relay a");
+        let relay_b: SocketAddr = "203.0.113.99:40099".parse().expect("relay b");
+        let (mut runtime, test_dir) =
+            rendezvous_runtime_with_scripted_relay("rustynetd-rdv-keep", relay_a);
+        runtime.observed_address.mode = PeerRendezvousMode::Augment;
+        // Relay B is an enabled fleet member too, so fleet retention cannot
+        // be what removes its observation: only the drop can (the store
+        // assertions below bite the drop, not retention).
+        runtime.relay_fleet = Some(rendezvous_fleet(&[
+            ("203.0.113.10:40000", true),
+            ("203.0.113.99:40099", true),
+        ]));
+        runtime.sync_gossip_data_plane(Some(&gossip_bundle_assigning_in(
+            "100.64.0.9/32",
+            "100.64.0.0/10",
+        )));
+        runtime.bootstrap();
+        let exit_node_a = NodeId::new("node-exit".to_owned()).expect("node id should parse");
+        assert!(
+            runtime
+                .relay_client
+                .as_ref()
+                .expect("relay client")
+                .has_session(&exit_node_a),
+            "fixture: the session to relay A must be established (bootstrap_error={:?})",
+            runtime.bootstrap_error
+        );
+        // A second session, to a second relay address, for a second peer:
+        // the relay client's scripted establishment commits the session
+        // directly, without a transport round trip.
+        let exit_node_b = NodeId::new("node-exit-b".to_owned()).expect("node id should parse");
+        let mut relay_client = runtime.relay_client.take().expect("relay client");
+        relay_client.script_establish_session_result(Ok(61_002));
+        relay_client
+            .establish_session(
+                &exit_node_b,
+                relay_b,
+                [7u8; 16],
+                MAX_RELAY_SESSION_TOKEN_TTL_SECS,
+            )
+            .expect("fixture: the session to relay B must be established");
+        runtime.relay_client = Some(relay_client);
+        let observed_a: SocketAddr = "8.8.4.4:51822".parse().expect("observed a");
+        let observed_b: SocketAddr = "8.8.8.8:51823".parse().expect("observed b");
+        let now = unix_now();
+        runtime
+            .observed_address
+            .record_for_test(relay_a, observed_a, now);
+        runtime
+            .observed_address
+            .record_for_test(relay_b, observed_b, now);
+        assert_eq!(
+            runtime.observed_address.stored_len_for_test(),
+            2,
+            "fixture: both observations are stored"
+        );
+        // Relay B's token expired a second ago; relay A's session is fresh.
+        runtime
+            .relay_client
+            .as_mut()
+            .expect("relay client")
+            .set_session_token_expiry_for_test(&exit_node_b, now.saturating_sub(1));
+        let _ = runtime.sync_traversal_runtime_state_detailed(false, true);
+        assert!(
+            runtime
+                .relay_client
+                .as_ref()
+                .expect("relay client")
+                .has_session(&exit_node_a),
+            "fixture: relay A's session must survive the sync"
+        );
+        assert!(
+            !runtime
+                .relay_client
+                .as_ref()
+                .expect("relay client")
+                .has_session(&exit_node_b),
+            "fixture: relay B's expired session must have been swept"
+        );
+        assert_eq!(
+            runtime
+                .observed_address
+                .advertisement(unix_now(), 51822)
+                .candidates,
+            vec![observed_a],
+            "a relay with a live session keeps its observation while a \
+             sessionless relay's observation is dropped in the same sync"
+        );
+        // Store-level pins. The advertisement read above cannot address one
+        // relay's entry, so read the store directly: relay A's entry holds
+        // exactly observed_a and relay B's entry is REMOVED, not merely
+        // hidden. Relay B is an enabled fleet member, so retention cannot
+        // have removed it — only the drop can. A weakened advertisement
+        // check (length only, no content) cannot mask a wrong candidate,
+        // because the store read and the label pin below still name it.
+        assert_eq!(
+            runtime.observed_address.stored_len_for_test(),
+            1,
+            "store-level: exactly relay A's entry remains after the drop"
+        );
+        assert_eq!(
+            runtime
+                .observed_address
+                .stored_observation_for_test(relay_a),
+            Some(observed_a),
+            "store-level: the live relay's stored observation is exactly observed_a"
+        );
+        assert_eq!(
+            runtime
+                .observed_address
+                .stored_observation_for_test(relay_b),
+            None,
+            "store-level: the expired relay's observation is removed, \
+             therefore not advertisable"
+        );
+        assert_eq!(
+            runtime
+                .observed_address
+                .advertisement(unix_now(), 51822)
+                .label,
+            crate::observed_address::MappingLabel::PortPreserved,
+            "label pin: the advertised tuple keeps the local port, so a \
+             length-only candidate check still faces the tuple's content"
+        );
+        // Content provenance: what is advertised is exactly the live
+        // relay's stored observation. This is the cross-check that kills a
+        // length-only weakening of the candidates assertion above: any
+        // mutation that advertises a wrong value fails here even when the
+        // equality was weakened to a bare length check.
+        assert_eq!(
+            runtime
+                .observed_address
+                .advertisement(unix_now(), 51822)
+                .candidates,
+            runtime
+                .observed_address
+                .stored_observation_for_test(relay_a)
+                .into_iter()
+                .collect::<Vec<_>>(),
+            "the advertised candidates are exactly the live relay's stored \
+             observation"
+        );
+        let _ = std::fs::remove_dir_all(test_dir);
+    }
+
+    /// The drop is per relay, not per peer: ONE relay serving TWO peers
+    /// keeps its observation when only ONE of the two sessions ends in the
+    /// tick. The pre-sweep snapshot maps peers to relays; a relay whose
+    /// peer's session ended but that still holds this node's OTHER session
+    /// still observes this node, so dropping it loses the rendezvous hint
+    /// for a live relay for up to one observation round trip. Peer A ends
+    /// by token expiry (the idle timeout stays at its default), peer B's
+    /// session to the SAME relay address stays live.
+    #[test]
+    fn a_relay_still_serving_another_peer_keeps_its_observation_when_one_peer_s_session_ends() {
+        use crate::observed_address::PeerRendezvousMode;
+        let relay_addr: SocketAddr = "203.0.113.10:40000".parse().expect("relay addr");
+        let (mut runtime, test_dir) =
+            rendezvous_runtime_with_scripted_relay("rustynetd-rdv-shared", relay_addr);
+        runtime.observed_address.mode = PeerRendezvousMode::Augment;
+        runtime.relay_fleet = Some(rendezvous_fleet(&[("203.0.113.10:40000", true)]));
+        runtime.sync_gossip_data_plane(Some(&gossip_bundle_assigning_in(
+            "100.64.0.9/32",
+            "100.64.0.0/10",
+        )));
+        runtime.bootstrap();
+        let exit_node_a = NodeId::new("node-exit".to_owned()).expect("node id should parse");
+        assert!(
+            runtime
+                .relay_client
+                .as_ref()
+                .expect("relay client")
+                .has_session(&exit_node_a),
+            "fixture: the first session to the shared relay must be established \
+             (bootstrap_error={:?})",
+            runtime.bootstrap_error
+        );
+        // A second session, from a second peer, to the SAME relay address:
+        // the relay is shared between the two peers.
+        let exit_node_b = NodeId::new("node-exit-b".to_owned()).expect("node id should parse");
+        let mut relay_client = runtime.relay_client.take().expect("relay client");
+        relay_client.script_establish_session_result(Ok(61_002));
+        relay_client
+            .establish_session(
+                &exit_node_b,
+                relay_addr,
+                [7u8; 16],
+                MAX_RELAY_SESSION_TOKEN_TTL_SECS,
+            )
+            .expect("fixture: the second session to the SAME relay must be established");
+        runtime.relay_client = Some(relay_client);
+        let observed: SocketAddr = "8.8.4.4:51822".parse().expect("observed addr");
+        let now = unix_now();
+        runtime
+            .observed_address
+            .record_for_test(relay_addr, observed, now);
+        assert_eq!(
+            runtime.observed_address.stored_len_for_test(),
+            1,
+            "fixture: the shared relay's observation is stored"
+        );
+        assert_eq!(
+            runtime
+                .observed_address
+                .advertisement(now, 51822)
+                .candidates,
+            vec![observed],
+            "fixture: the observation is live and advertisable"
+        );
+        // Peer A's token expired a second ago; peer B's session on the same
+        // relay stays fresh (#[cfg(test)] helper on the relay client).
+        runtime
+            .relay_client
+            .as_mut()
+            .expect("relay client")
+            .set_session_token_expiry_for_test(&exit_node_a, now.saturating_sub(1));
+        let _ = runtime.sync_traversal_runtime_state_detailed(false, true);
+        assert!(
+            !runtime
+                .relay_client
+                .as_ref()
+                .expect("relay client")
+                .has_session(&exit_node_a),
+            "fixture: peer A's expired session must have been swept"
+        );
+        assert!(
+            runtime
+                .relay_client
+                .as_ref()
+                .expect("relay client")
+                .has_session(&exit_node_b),
+            "fixture: peer B's live session to the same relay must survive the sync"
+        );
+        assert_eq!(
+            runtime
+                .observed_address
+                .advertisement(unix_now(), 51822)
+                .candidates,
+            vec![observed],
+            "a relay still serving another peer keeps its observation when \
+             one peer's session ends: the drop is per relay, not per peer"
+        );
+        assert_eq!(
+            runtime
+                .observed_address
+                .stored_observation_for_test(relay_addr),
+            Some(observed),
+            "store-level: the shared relay's entry is still held"
+        );
+        let _ = std::fs::remove_dir_all(test_dir);
+    }
+
+    /// The same relay, TWO peers, and BOTH sessions end in the same tick:
+    /// the relay then has no session left from any peer, so its observation
+    /// IS dropped in that tick. Pins that the per-relay liveness check does
+    /// not decay into never dropping.
+    #[test]
+    fn two_peers_ending_on_the_same_relay_in_one_tick_drop_its_observation() {
+        use crate::observed_address::PeerRendezvousMode;
+        let relay_addr: SocketAddr = "203.0.113.10:40000".parse().expect("relay addr");
+        let (mut runtime, test_dir) =
+            rendezvous_runtime_with_scripted_relay("rustynetd-rdv-shared-drop", relay_addr);
+        runtime.observed_address.mode = PeerRendezvousMode::Augment;
+        runtime.relay_fleet = Some(rendezvous_fleet(&[("203.0.113.10:40000", true)]));
+        runtime.sync_gossip_data_plane(Some(&gossip_bundle_assigning_in(
+            "100.64.0.9/32",
+            "100.64.0.0/10",
+        )));
+        runtime.bootstrap();
+        let exit_node_a = NodeId::new("node-exit".to_owned()).expect("node id should parse");
+        assert!(
+            runtime
+                .relay_client
+                .as_ref()
+                .expect("relay client")
+                .has_session(&exit_node_a),
+            "fixture: the first session to the shared relay must be established \
+             (bootstrap_error={:?})",
+            runtime.bootstrap_error
+        );
+        let exit_node_b = NodeId::new("node-exit-b".to_owned()).expect("node id should parse");
+        let mut relay_client = runtime.relay_client.take().expect("relay client");
+        relay_client.script_establish_session_result(Ok(61_002));
+        relay_client
+            .establish_session(
+                &exit_node_b,
+                relay_addr,
+                [7u8; 16],
+                MAX_RELAY_SESSION_TOKEN_TTL_SECS,
+            )
+            .expect("fixture: the second session to the SAME relay must be established");
+        runtime.relay_client = Some(relay_client);
+        let observed: SocketAddr = "8.8.4.4:51822".parse().expect("observed addr");
+        let now = unix_now();
+        runtime
+            .observed_address
+            .record_for_test(relay_addr, observed, now);
+        // BOTH tokens expired a second ago: both sessions end in the same
+        // sweep, so the relay keeps no session from any peer.
+        runtime
+            .relay_client
+            .as_mut()
+            .expect("relay client")
+            .set_session_token_expiry_for_test(&exit_node_a, now.saturating_sub(1));
+        runtime
+            .relay_client
+            .as_mut()
+            .expect("relay client")
+            .set_session_token_expiry_for_test(&exit_node_b, now.saturating_sub(1));
+        let _ = runtime.sync_traversal_runtime_state_detailed(false, true);
+        assert!(
+            !runtime
+                .relay_client
+                .as_ref()
+                .expect("relay client")
+                .has_session(&exit_node_a)
+                && !runtime
+                    .relay_client
+                    .as_ref()
+                    .expect("relay client")
+                    .has_session(&exit_node_b),
+            "fixture: both sessions must have been swept"
+        );
+        assert!(
+            runtime
+                .observed_address
+                .advertisement(unix_now(), 51822)
+                .candidates
+                .is_empty(),
+            "a relay whose LAST session ended in the tick must drop its \
+             observation at once"
+        );
+        assert_eq!(
+            runtime.observed_address.stored_len_for_test(),
+            0,
+            "store-level: the relay's entry is removed"
+        );
+        let _ = std::fs::remove_dir_all(test_dir);
+    }
+
+    /// A relay that never had a session is not in the pre-sweep snapshot at
+    /// all: the sweep must not drop anything for it and must not panic. Its
+    /// observation (recorded as if the relay had answered earlier, e.g.
+    /// before a fleet reshuffle) survives a tick that drops another relay's
+    /// observation.
+    #[test]
+    fn a_relay_that_never_had_a_session_is_not_in_the_drop_snapshot() {
+        use crate::observed_address::PeerRendezvousMode;
+        let relay_addr: SocketAddr = "203.0.113.10:40000".parse().expect("relay addr");
+        let sessionless_relay: SocketAddr = "203.0.113.77:40077".parse().expect("relay addr");
+        let (mut runtime, test_dir) =
+            rendezvous_runtime_with_scripted_relay("rustynetd-rdv-no-session", relay_addr);
+        runtime.observed_address.mode = PeerRendezvousMode::Augment;
+        runtime.relay_fleet = Some(rendezvous_fleet(&[
+            ("203.0.113.10:40000", true),
+            ("203.0.113.77:40077", true),
+        ]));
+        runtime.sync_gossip_data_plane(Some(&gossip_bundle_assigning_in(
+            "100.64.0.9/32",
+            "100.64.0.0/10",
+        )));
+        runtime.bootstrap();
+        let exit_node = NodeId::new("node-exit".to_owned()).expect("node id should parse");
+        assert!(
+            runtime
+                .relay_client
+                .as_ref()
+                .expect("relay client")
+                .has_session(&exit_node),
+            "fixture: the relay session must be established (bootstrap_error={:?})",
+            runtime.bootstrap_error
+        );
+        // One observed tuple, seen through BOTH relays (one entry each), so
+        // the advertisement stays stateable while one entry is dropped.
+        let observed: SocketAddr = "8.8.4.4:51822".parse().expect("observed addr");
+        let now = unix_now();
+        runtime
+            .observed_address
+            .record_for_test(relay_addr, observed, now);
+        runtime
+            .observed_address
+            .record_for_test(sessionless_relay, observed, now);
+        assert_eq!(
+            runtime.observed_address.stored_len_for_test(),
+            2,
+            "fixture: both observations are stored; the sessionless relay \
+             never had a session"
+        );
+        // The session's token expired a second ago: this tick drops relay
+        // A's observation and must not touch the sessionless relay's.
+        runtime
+            .relay_client
+            .as_mut()
+            .expect("relay client")
+            .set_session_token_expiry_for_test(&exit_node, now.saturating_sub(1));
+        let _ = runtime.sync_traversal_runtime_state_detailed(false, true);
+        assert!(
+            !runtime
+                .relay_client
+                .as_ref()
+                .expect("relay client")
+                .has_session(&exit_node),
+            "fixture: the expired session must have been swept"
+        );
+        assert_eq!(
+            runtime.observed_address.stored_len_for_test(),
+            1,
+            "only the sessionless relay's entry remains"
+        );
+        assert_eq!(
+            runtime
+                .observed_address
+                .stored_observation_for_test(sessionless_relay),
+            Some(observed),
+            "store-level: the relay that never had a session keeps its entry"
+        );
+        assert_eq!(
+            runtime
+                .observed_address
+                .advertisement(unix_now(), 51822)
+                .candidates,
+            vec![observed],
+            "the sessionless relay's observation is still advertisable"
+        );
+        let _ = std::fs::remove_dir_all(test_dir);
+    }
+
+    /// Two relays that SHARE an IP but differ by port, each serving one
+    /// peer, each with a stored observation: when the session to relay A
+    /// (:40000) ends while relay B (:40001) stays live, ONLY A's
+    /// observation is dropped. The per-relay liveness check
+    /// (`RelayClient::relay_addr_has_live_session`) must distinguish the
+    /// two endpoints exactly: a by-IP-only comparison would see B's live
+    /// session and wrongly keep A's observation.
+    #[test]
+    fn two_relays_sharing_an_ip_differ_by_port_one_drop_keeps_the_other() {
+        use crate::observed_address::PeerRendezvousMode;
+        let relay_a: SocketAddr = "203.0.113.10:40000".parse().expect("relay a");
+        let relay_b: SocketAddr = "203.0.113.10:40001".parse().expect("relay b");
+        let (mut runtime, test_dir) =
+            rendezvous_runtime_with_scripted_relay("rustynetd-rdv-same-ip", relay_a);
+        runtime.observed_address.mode = PeerRendezvousMode::Augment;
+        runtime.relay_fleet = Some(rendezvous_fleet(&[
+            ("203.0.113.10:40000", true),
+            ("203.0.113.10:40001", true),
+        ]));
+        runtime.sync_gossip_data_plane(Some(&gossip_bundle_assigning_in(
+            "100.64.0.9/32",
+            "100.64.0.0/10",
+        )));
+        runtime.bootstrap();
+        let exit_node_a = NodeId::new("node-exit".to_owned()).expect("node id should parse");
+        assert!(
+            runtime
+                .relay_client
+                .as_ref()
+                .expect("relay client")
+                .has_session(&exit_node_a),
+            "fixture: the session to relay A must be established (bootstrap_error={:?})",
+            runtime.bootstrap_error
+        );
+        // A second session, from a second peer, to the SAME IP on another
+        // port: the two relay endpoints differ by port only.
+        let exit_node_b = NodeId::new("node-exit-b".to_owned()).expect("node id should parse");
+        let mut relay_client = runtime.relay_client.take().expect("relay client");
+        relay_client.script_establish_session_result(Ok(61_002));
+        relay_client
+            .establish_session(
+                &exit_node_b,
+                relay_b,
+                [7u8; 16],
+                MAX_RELAY_SESSION_TOKEN_TTL_SECS,
+            )
+            .expect("fixture: the session to relay B must be established");
+        runtime.relay_client = Some(relay_client);
+        let observed_a: SocketAddr = "8.8.4.4:51821".parse().expect("observed a");
+        let observed_b: SocketAddr = "8.8.8.8:51822".parse().expect("observed b");
+        let now = unix_now();
+        runtime
+            .observed_address
+            .record_for_test(relay_a, observed_a, now);
+        runtime
+            .observed_address
+            .record_for_test(relay_b, observed_b, now);
+        assert_eq!(
+            runtime.observed_address.stored_len_for_test(),
+            2,
+            "fixture: both relays' observations are stored"
+        );
+        // Relay A's token expired a second ago; relay B's session stays
+        // fresh (#[cfg(test)] helper on the relay client).
+        runtime
+            .relay_client
+            .as_mut()
+            .expect("relay client")
+            .set_session_token_expiry_for_test(&exit_node_a, now.saturating_sub(1));
+        let _ = runtime.sync_traversal_runtime_state_detailed(false, true);
+        assert!(
+            !runtime
+                .relay_client
+                .as_ref()
+                .expect("relay client")
+                .has_session(&exit_node_a),
+            "fixture: relay A's expired session must have been swept"
+        );
+        assert!(
+            runtime
+                .relay_client
+                .as_ref()
+                .expect("relay client")
+                .has_session(&exit_node_b),
+            "fixture: relay B's live session must survive the sync"
+        );
+        assert_eq!(
+            runtime.observed_address.stored_len_for_test(),
+            1,
+            "store-level: exactly relay B's entry remains after the drop"
+        );
+        assert_eq!(
+            runtime
+                .observed_address
+                .stored_observation_for_test(relay_a),
+            None,
+            "store-level: the same-IP relay's observation is dropped even \
+             though a relay on the same IP still has a live session"
+        );
+        assert_eq!(
+            runtime
+                .observed_address
+                .stored_observation_for_test(relay_b),
+            Some(observed_b),
+            "store-level: the live same-IP relay keeps its own entry"
+        );
+        assert_eq!(
+            runtime
+                .observed_address
+                .advertisement(unix_now(), 51821)
+                .candidates,
+            vec![observed_b],
+            "on the advertisement: what remains is exactly relay B's \
+             observation"
+        );
+        let _ = std::fs::remove_dir_all(test_dir);
+    }
+
+    /// The mirror of the same-IP test: two relays that SHARE a port but
+    /// sit on different hosts, each serving one peer, each with a stored
+    /// observation. When relay C's session ends while relay D's stays
+    /// live, ONLY C's observation is dropped: a by-port-only comparison in
+    /// the liveness check would see D's live session (same port) and
+    /// wrongly keep C's observation.
+    #[test]
+    fn two_relays_sharing_a_port_differ_by_host_one_drop_keeps_the_other() {
+        use crate::observed_address::PeerRendezvousMode;
+        let relay_c: SocketAddr = "198.51.100.7:443".parse().expect("relay c");
+        let relay_d: SocketAddr = "203.0.113.99:443".parse().expect("relay d");
+        let (mut runtime, test_dir) =
+            rendezvous_runtime_with_scripted_relay("rustynetd-rdv-same-port", relay_c);
+        runtime.observed_address.mode = PeerRendezvousMode::Augment;
+        runtime.relay_fleet = Some(rendezvous_fleet(&[
+            ("198.51.100.7:443", true),
+            ("203.0.113.99:443", true),
+        ]));
+        runtime.sync_gossip_data_plane(Some(&gossip_bundle_assigning_in(
+            "100.64.0.9/32",
+            "100.64.0.0/10",
+        )));
+        runtime.bootstrap();
+        let exit_node_c = NodeId::new("node-exit".to_owned()).expect("node id should parse");
+        assert!(
+            runtime
+                .relay_client
+                .as_ref()
+                .expect("relay client")
+                .has_session(&exit_node_c),
+            "fixture: the session to relay C must be established (bootstrap_error={:?})",
+            runtime.bootstrap_error
+        );
+        // A second session, from a second peer, to another host on the
+        // SAME port: the two relay endpoints differ by host only.
+        let exit_node_d = NodeId::new("node-exit-b".to_owned()).expect("node id should parse");
+        let mut relay_client = runtime.relay_client.take().expect("relay client");
+        relay_client.script_establish_session_result(Ok(61_002));
+        relay_client
+            .establish_session(
+                &exit_node_d,
+                relay_d,
+                [7u8; 16],
+                MAX_RELAY_SESSION_TOKEN_TTL_SECS,
+            )
+            .expect("fixture: the session to relay D must be established");
+        runtime.relay_client = Some(relay_client);
+        let observed_c: SocketAddr = "8.8.4.4:51821".parse().expect("observed c");
+        let observed_d: SocketAddr = "8.8.8.8:51822".parse().expect("observed d");
+        let now = unix_now();
+        runtime
+            .observed_address
+            .record_for_test(relay_c, observed_c, now);
+        runtime
+            .observed_address
+            .record_for_test(relay_d, observed_d, now);
+        assert_eq!(
+            runtime.observed_address.stored_len_for_test(),
+            2,
+            "fixture: both relays' observations are stored"
+        );
+        // Relay C's token expired a second ago; relay D's session stays
+        // fresh (#[cfg(test)] helper on the relay client).
+        runtime
+            .relay_client
+            .as_mut()
+            .expect("relay client")
+            .set_session_token_expiry_for_test(&exit_node_c, now.saturating_sub(1));
+        let _ = runtime.sync_traversal_runtime_state_detailed(false, true);
+        assert!(
+            !runtime
+                .relay_client
+                .as_ref()
+                .expect("relay client")
+                .has_session(&exit_node_c),
+            "fixture: relay C's expired session must have been swept"
+        );
+        assert!(
+            runtime
+                .relay_client
+                .as_ref()
+                .expect("relay client")
+                .has_session(&exit_node_d),
+            "fixture: relay D's live session must survive the sync"
+        );
+        assert_eq!(
+            runtime.observed_address.stored_len_for_test(),
+            1,
+            "store-level: exactly relay D's entry remains after the drop"
+        );
+        assert_eq!(
+            runtime
+                .observed_address
+                .stored_observation_for_test(relay_c),
+            None,
+            "store-level: the expired relay's observation is dropped even \
+             though a relay on the same port still has a live session"
+        );
+        assert_eq!(
+            runtime
+                .observed_address
+                .stored_observation_for_test(relay_d),
+            Some(observed_d),
+            "store-level: the live same-port relay keeps its own entry"
+        );
+        assert_eq!(
+            runtime
+                .observed_address
+                .advertisement(unix_now(), 51821)
+                .candidates,
+            vec![observed_d],
+            "on the advertisement: what remains is exactly relay D's \
+             observation"
+        );
+        let _ = std::fs::remove_dir_all(test_dir);
+    }
+
+    /// CURRENT BEHAVIOUR, NOT A REQUIREMENT: the store, the session map
+    /// and the drop rule all key on exact `SocketAddr` equality, and an
+    /// IPv4 address and its IPv4-mapped IPv6 spelling
+    /// (`[::ffff:203.0.113.10]:40000`) are DIFFERENT `SocketAddr` values,
+    /// so today they are two distinct keys — no canonicalisation anywhere
+    /// (the store's `record`/`drop_relay` in observed_address.rs, the
+    /// session map in relay_client.rs, `verified_fleet_relay_endpoints`
+    /// in daemon_observed_address.rs). This test pins that the two
+    /// spellings stay independent: dropping the IPv4 spelling's entry
+    /// (its session ended) does not drop the IPv4-mapped spelling's.
+    /// A later canonicalisation patch changes this test ON PURPOSE;
+    /// until then this pin is the documented two-keys behaviour.
+    #[test]
+    fn an_ipv4_relay_and_its_ipv4_mapped_ipv6_spelling_are_two_distinct_keys_today() {
+        use crate::observed_address::PeerRendezvousMode;
+        let relay_v4: SocketAddr = "203.0.113.10:40000".parse().expect("relay v4");
+        let relay_v6_mapped: SocketAddr = "[::ffff:203.0.113.10]:40000"
+            .parse()
+            .expect("relay v6 mapped");
+        assert_ne!(
+            relay_v4, relay_v6_mapped,
+            "fixture: the two spellings must be distinct SocketAddr values"
+        );
+        let (mut runtime, test_dir) =
+            rendezvous_runtime_with_scripted_relay("rustynetd-rdv-v4mapped", relay_v4);
+        runtime.observed_address.mode = PeerRendezvousMode::Augment;
+        runtime.relay_fleet = Some(rendezvous_fleet(&[
+            ("203.0.113.10:40000", true),
+            ("[::ffff:203.0.113.10]:40000", true),
+        ]));
+        runtime.sync_gossip_data_plane(Some(&gossip_bundle_assigning_in(
+            "100.64.0.9/32",
+            "100.64.0.0/10",
+        )));
+        runtime.bootstrap();
+        let exit_node_v4 = NodeId::new("node-exit".to_owned()).expect("node id should parse");
+        assert!(
+            runtime
+                .relay_client
+                .as_ref()
+                .expect("relay client")
+                .has_session(&exit_node_v4),
+            "fixture: the session to the IPv4-spelled relay must be \
+             established (bootstrap_error={:?})",
+            runtime.bootstrap_error
+        );
+        // A second session, from a second peer, to the SAME IP and port
+        // spelled as an IPv4-mapped IPv6 address.
+        let exit_node_v6 = NodeId::new("node-exit-b".to_owned()).expect("node id should parse");
+        let mut relay_client = runtime.relay_client.take().expect("relay client");
+        relay_client.script_establish_session_result(Ok(61_002));
+        relay_client
+            .establish_session(
+                &exit_node_v6,
+                relay_v6_mapped,
+                [7u8; 16],
+                MAX_RELAY_SESSION_TOKEN_TTL_SECS,
+            )
+            .expect("fixture: the session to the IPv4-mapped spelling must be established");
+        runtime.relay_client = Some(relay_client);
+        assert!(
+            runtime
+                .relay_client
+                .as_ref()
+                .expect("relay client")
+                .session_for_peer(&exit_node_v6)
+                .is_some_and(|session| session.relay_addr == relay_v6_mapped),
+            "fixture: the session map holds the IPv4-mapped spelling as its \
+             own distinct key"
+        );
+        let observed_v4: SocketAddr = "8.8.4.4:51821".parse().expect("observed v4");
+        let observed_v6: SocketAddr = "8.8.8.8:51822".parse().expect("observed v6");
+        let now = unix_now();
+        runtime
+            .observed_address
+            .record_for_test(relay_v4, observed_v4, now);
+        runtime
+            .observed_address
+            .record_for_test(relay_v6_mapped, observed_v6, now);
+        assert_eq!(
+            runtime.observed_address.stored_len_for_test(),
+            2,
+            "fixture: the two spellings are two distinct store keys today"
+        );
+        // The IPv4 spelling's token expired a second ago; the mapped
+        // spelling's session stays fresh (#[cfg(test)] helper).
+        runtime
+            .relay_client
+            .as_mut()
+            .expect("relay client")
+            .set_session_token_expiry_for_test(&exit_node_v4, now.saturating_sub(1));
+        let _ = runtime.sync_traversal_runtime_state_detailed(false, true);
+        assert!(
+            !runtime
+                .relay_client
+                .as_ref()
+                .expect("relay client")
+                .has_session(&exit_node_v4),
+            "fixture: the IPv4 spelling's expired session must have been swept"
+        );
+        assert!(
+            runtime
+                .relay_client
+                .as_ref()
+                .expect("relay client")
+                .has_session(&exit_node_v6),
+            "fixture: the mapped spelling's session must survive the sync"
+        );
+        assert_eq!(
+            runtime.observed_address.stored_len_for_test(),
+            1,
+            "store-level: exactly the mapped spelling's entry remains"
+        );
+        assert_eq!(
+            runtime
+                .observed_address
+                .stored_observation_for_test(relay_v4),
+            None,
+            "store-level: the IPv4 spelling's entry is dropped — and only \
+             that spelling's, no canonicalisation"
+        );
+        assert_eq!(
+            runtime
+                .observed_address
+                .stored_observation_for_test(relay_v6_mapped),
+            Some(observed_v6),
+            "store-level: the IPv4-mapped spelling's entry is untouched by \
+             the IPv4 spelling's drop (current behaviour, not a \
+             requirement)"
+        );
+        assert_eq!(
+            runtime
+                .observed_address
+                .advertisement(unix_now(), 51821)
+                .candidates,
+            vec![observed_v6],
+            "on the advertisement: what remains is exactly the mapped \
+             spelling's observation"
+        );
+        let _ = std::fs::remove_dir_all(test_dir);
+    }
+
+    #[test]
+    fn peer_rendezvous_off_changes_no_candidate_and_on_states_the_observed_tuple() {
+        use crate::observed_address::PeerRendezvousMode;
+        let relay_addr: SocketAddr = "203.0.113.65:40065".parse().expect("relay addr");
+        let observed: SocketAddr = "8.8.4.4:40123".parse().expect("observed addr");
+        let (mut runtime, test_dir) =
+            build_runtime_with_custom_relay("rustynetd-rdv-publish", relay_addr, "relay-eu-1");
+        runtime.local_stun_candidates = vec!["8.8.8.8:51820".parse().expect("stun addr")];
+        let now = unix_now();
+        let baseline_set = format!("{:?}", runtime.build_candidate_set_from_cache());
+        let baseline_local: Vec<SocketEndpoint> = runtime
+            .all_local_candidates()
+            .iter()
+            .map(|candidate| candidate.endpoint)
+            .collect();
+
+        runtime
+            .observed_address
+            .record_for_test(relay_addr, observed, now);
+        assert_eq!(runtime.observed_address.mode, PeerRendezvousMode::Off);
+        assert_eq!(
+            format!("{:?}", runtime.build_candidate_set_from_cache()),
+            baseline_set,
+            "off: the set a bundle is minted from must not change"
+        );
+        assert_eq!(
+            runtime
+                .all_local_candidates()
+                .iter()
+                .map(|candidate| candidate.endpoint)
+                .collect::<Vec<_>>(),
+            baseline_local,
+            "off: the local candidate list must not change"
+        );
+        assert_eq!(
+            runtime.reflexive_candidates(),
+            runtime.local_stun_candidates
+        );
+
+        runtime.observed_address.mode = PeerRendezvousMode::Augment;
+        let set = runtime.build_candidate_set_from_cache();
+        assert_eq!(
+            set.v4_srflx,
+            vec!["8.8.8.8:51820".parse().expect("stun addr"), observed],
+            "on: the observed tuple is stated after the STUN result"
+        );
+        let local = runtime.all_local_candidates();
+        let stated: Vec<_> = local
+            .iter()
+            .filter(|candidate| {
+                candidate.endpoint.addr == observed.ip()
+                    && candidate.endpoint.port == observed.port()
+            })
+            .collect();
+        assert_eq!(stated.len(), 1);
+        assert!(matches!(
+            stated[0].source,
+            crate::daemon::ProbeCandidateSource::ServerReflexive
+        ));
+        assert_eq!(stated[0].priority, 200);
+
+        // Already known from STUN: stated once, not twice.
+        runtime.local_stun_candidates = vec![observed];
+        assert_eq!(runtime.reflexive_candidates(), vec![observed]);
+        assert_eq!(
+            runtime.build_candidate_set_from_cache().v4_srflx,
+            vec![observed]
+        );
+
+        // An observation past its time is not stated.
+        runtime.local_stun_candidates.clear();
+        runtime.observed_address.record_for_test(
+            relay_addr,
+            observed,
+            now - crate::observed_address::OBSERVATION_TTL_SECS,
+        );
+        assert!(runtime.reflexive_candidates().is_empty());
+        assert!(runtime.build_candidate_set_from_cache().v4_srflx.is_empty());
+        let _ = std::fs::remove_dir_all(test_dir);
+    }
+
+    /// The two places the daemon holds a live relay session (after an
+    /// establishment, and when the existing session is still good) both
+    /// offer the relay the observed-address request. The two tests above
+    /// reach each through the real sync loop; this pins their place in the
+    /// function, before each return and never before the session exists.
+    #[test]
+    fn peer_rendezvous_is_offered_at_both_live_session_points() {
+        let source = include_str!("daemon.rs");
+        let start = source
+            .find("    fn resolve_relay_client_endpoint(")
+            .expect("the relay session site exists");
+        let end = start
+            + source[start..]
+                .find("\n    fn close_relay_session(")
+                .expect("the function after it exists");
+        let body = &source[start..end];
+        let call = "self.maybe_observe_public_address(remote_node_id, relay_candidate.endpoint, now_unix);";
+        assert_eq!(body.matches(call).count(), 2, "{body}");
+        let early = body.find("if !needs_refresh {").expect("early return");
+        let first = body.find(call).expect("first call");
+        let establish = body
+            .find("establish_session_with_round_trip(")
+            .expect("establishment");
+        let second = body.rfind(call).expect("second call");
+        assert!(early < first && first < establish && establish < second);
+    }
+
+    /// A runtime that went through the real start with a scripted relay
+    /// session, and whose gossip layer holds `endpoints` as the newest
+    /// accepted own statement of the peer `node-exit`, signed at
+    /// `bundle_timestamp_unix`.
+    fn rendezvous_runtime_with_peer_statement(
+        name: &str,
+        endpoints: &[&str],
+        bundle_timestamp_unix: u64,
+    ) -> (DaemonRuntime, std::path::PathBuf, NodeId) {
+        let relay_addr: SocketAddr = "203.0.113.10:40000".parse().expect("relay addr");
+        let (mut runtime, test_dir) = rendezvous_runtime_with_scripted_relay(name, relay_addr);
+        runtime.relay_fleet = Some(rendezvous_fleet(&[("203.0.113.10:40000", true)]));
+        runtime.bootstrap();
+        let exit_node = NodeId::new("node-exit".to_owned()).expect("node id should parse");
+        assert!(
+            runtime
+                .relay_client
+                .as_ref()
+                .expect("relay client")
+                .has_session(&exit_node),
+            "fixture: bootstrap must succeed (bootstrap_error={:?})",
+            runtime.bootstrap_error
+        );
+        if runtime.gossip_node.is_none() {
+            runtime.gossip_node = Some(
+                crate::gossip_runtime::GossipNode::new(SigningKey::from_bytes(&[7u8; 32]), None)
+                    .expect("gossip node should build"),
+            );
+        }
+        let node = runtime.gossip_node.as_mut().expect("gossip node");
+        if node.member_peer_id_for_test("node-exit").is_none() {
+            node.register_member_peer(
+                "node-exit",
+                [9u8; 32],
+                SigningKey::from_bytes(&[8u8; 32]).verifying_key(),
+                "100.64.0.2:51821".parse().expect("push addr"),
+            );
+        }
+        assert!(
+            node.set_accepted_endpoints_for_test(
+                "node-exit",
+                endpoints
+                    .iter()
+                    .map(|endpoint| endpoint.parse().expect("endpoint"))
+                    .collect(),
+                bundle_timestamp_unix,
+            )
+        );
+        (runtime, test_dir, exit_node)
+    }
+
+    fn rendezvous_central(
+        endpoint: &str,
+        priority: u32,
+    ) -> Vec<crate::daemon::ProbeTraversalCandidate> {
+        let endpoint: SocketAddr = endpoint.parse().expect("endpoint");
+        vec![crate::daemon::ProbeTraversalCandidate {
+            endpoint: SocketEndpoint {
+                addr: endpoint.ip(),
+                port: endpoint.port(),
+            },
+            source: crate::daemon::ProbeCandidateSource::Host,
+            priority,
+            observed_at_unix: 1,
+        }]
+    }
+
+    fn rendezvous_tuples(
+        candidates: &[crate::daemon::ProbeTraversalCandidate],
+    ) -> Vec<(SocketEndpoint, u32, u64)> {
+        candidates
+            .iter()
+            .map(|candidate| {
+                (
+                    candidate.endpoint,
+                    candidate.priority,
+                    candidate.observed_at_unix,
+                )
+            })
+            .collect()
+    }
+
+    /// Peer rendezvous, joint J2. Off: the direct-candidate list comes back
+    /// exactly as it went in, and the real sync loop counts nothing. On: the
+    /// peer's own fresh reflexive statement is appended after the central
+    /// candidates, below their priority, and the real sync loop uses it.
+    #[test]
+    fn peer_rendezvous_off_leaves_the_probe_list_alone_and_on_appends_the_peers_statement() {
+        use crate::observed_address::PeerRendezvousMode;
+        let now = unix_now();
+        let (mut runtime, test_dir, exit_node) =
+            rendezvous_runtime_with_peer_statement("rustynetd-rdv-j2", &["8.8.4.4:40123"], now);
+        let central = || rendezvous_central("8.8.8.8:51820", 300);
+
+        // Off (the default).
+        assert_eq!(runtime.observed_address.mode, PeerRendezvousMode::Off);
+        let out = runtime.augment_direct_candidates(&exit_node, central(), &[], now);
+        assert_eq!(rendezvous_tuples(&out), rendezvous_tuples(&central()));
+        runtime.reconcile();
+        assert_eq!(
+            runtime.observed_address.peer_candidates,
+            Default::default(),
+            "off: the sync loop must not consult peer statements"
+        );
+
+        // On.
+        runtime.observed_address.mode = PeerRendezvousMode::Augment;
+        let out = runtime.augment_direct_candidates(&exit_node, central(), &[], now);
+        let observed: SocketAddr = "8.8.4.4:40123".parse().expect("endpoint");
+        assert_eq!(
+            rendezvous_tuples(&out),
+            vec![
+                rendezvous_tuples(&central())[0],
+                (
+                    SocketEndpoint {
+                        addr: observed.ip(),
+                        port: observed.port(),
+                    },
+                    50,
+                    now
+                ),
+            ],
+            "on: central first and untouched, the peer's statement after it"
+        );
+        assert!(matches!(
+            out[1].source,
+            crate::daemon::ProbeCandidateSource::ServerReflexive
+        ));
+        // Below the lowest central priority even when that is small.
+        let out = runtime.augment_direct_candidates(
+            &exit_node,
+            rendezvous_central("8.8.8.8:51820", 7),
+            &[],
+            now,
+        );
+        assert_eq!(out[1].priority, 6);
+        // No central candidate at all: the statement stands alone.
+        let out = runtime.augment_direct_candidates(&exit_node, Vec::new(), &[], now);
+        assert_eq!(out.len(), 1);
+
+        // Through the real sync loop.
+        let used_before = runtime.observed_address.peer_candidates.used;
+        runtime.reconcile();
+        assert!(
+            runtime.observed_address.peer_candidates.used > used_before,
+            "on: a reconcile tick must build the list with the peer's statement \
+             (last_reconcile_error={:?}, counters={:?})",
+            runtime.last_reconcile_error,
+            runtime.observed_address.peer_candidates
+        );
+        let _ = std::fs::remove_dir_all(test_dir);
+    }
+
+    /// Peer rendezvous, joint J2: every reason a peer's statement is not
+    /// used, at runtime level. The list comes back as it went in each time.
+    #[test]
+    fn peer_rendezvous_refuses_a_peer_statement_for_each_reason() {
+        use crate::observed_address::PeerRendezvousMode;
+        let now = unix_now();
+        let window = crate::peer_gossip::DEFAULT_FRESHNESS_WINDOW_SECS;
+        let central = || rendezvous_central("8.8.8.8:51820", 300);
+        let unchanged =
+            |runtime: &mut DaemonRuntime, exit_node: &NodeId, extra: &[TraversalCandidate]| {
+                let out = runtime.augment_direct_candidates(exit_node, central(), extra, now);
+                rendezvous_tuples(&out) == rendezvous_tuples(&central())
+            };
+
+        // A statement older than the freshness window at the time of use.
+        let (mut runtime, test_dir, exit_node) = rendezvous_runtime_with_peer_statement(
+            "rustynetd-rdv-j2-stale",
+            &["8.8.4.4:40123"],
+            now - window - 1,
+        );
+        runtime.observed_address.mode = PeerRendezvousMode::Augment;
+        assert!(unchanged(&mut runtime, &exit_node, &[]));
+        assert_eq!(runtime.observed_address.peer_candidates.stale, 1);
+        let _ = std::fs::remove_dir_all(test_dir);
+
+        let (mut runtime, test_dir, exit_node) = rendezvous_runtime_with_peer_statement(
+            "rustynetd-rdv-j2-refusals",
+            &[
+                "8.8.4.4:0",
+                "10.1.2.3:51820",
+                "9.9.9.77:51820",
+                "1.0.0.77:51820",
+                "9.9.9.9:51820",
+                "9.9.8.8:40000",
+                "8.8.8.8:51820",
+            ],
+            now,
+        );
+        runtime.observed_address.mode = PeerRendezvousMode::Augment;
+        runtime.local_host_candidates = node_owning("9.9.9.9");
+        // This node's own reflexive address counts as its own too.
+        runtime.local_stun_candidates = vec!["9.9.8.8:51820".parse().expect("stun addr")];
+        // Relays on addresses the reflexive rule itself would accept, so
+        // that only the relay rule can refuse them (the fixture's own relay
+        // is on documentation space, which that rule refuses anyway).
+        runtime.relay_fleet = Some(rendezvous_fleet(&[
+            ("203.0.113.10:40000", true),
+            ("9.9.9.77:40000", true),
+        ]));
+        let central_relay = TraversalCandidate {
+            candidate_type: TraversalCandidateType::Relay,
+            endpoint: "1.0.0.77:40000".parse().expect("relay addr"),
+            relay_id: Some("relay-eu-9".to_owned()),
+            priority: 20,
+        };
+        // A host entry, a private address, a fleet relay's address, the
+        // central bundle's relay address, this node's own interface address
+        // and its own reflexive address (on another port), and a
+        // tuple the central list already has: nothing is left to add.
+        assert!(unchanged(
+            &mut runtime,
+            &exit_node,
+            std::slice::from_ref(&central_relay)
+        ));
+        let counted = runtime.observed_address.peer_candidates;
+        assert_eq!(
+            (
+                counted.used,
+                counted.host_entry,
+                counted.wrong_class,
+                counted.relay_address,
+                counted.own_address,
+                counted.duplicate
+            ),
+            (0, 1, 1, 2, 2, 1)
+        );
+
+        // The peer is no longer Active in the verified membership.
+        let node = runtime.gossip_node.as_mut().expect("gossip node");
+        assert!(node.set_accepted_endpoints_for_test(
+            "node-exit",
+            vec!["8.8.4.4:40123".parse().expect("endpoint")],
+            now
+        ));
+        let out = runtime.augment_direct_candidates(&exit_node, central(), &[], now);
+        assert_eq!(out.len(), 2, "sanity: this statement is usable");
+        runtime
+            .membership_directory
+            .set_node_status("node-exit", super::MembershipStatus::Revoked);
+        assert!(unchanged(&mut runtime, &exit_node, &[]));
+        runtime
+            .membership_directory
+            .set_node_status("node-exit", super::MembershipStatus::Active);
+        // The peer is in the gossip layer's revoked set.
+        let node = runtime.gossip_node.as_mut().expect("gossip node");
+        let peer_id = node.member_peer_id_for_test("node-exit").expect("peer id");
+        node.revoked_peer_ids.insert(peer_id);
+        assert!(unchanged(&mut runtime, &exit_node, &[]));
+        assert_eq!(runtime.observed_address.peer_candidates.peer_not_active, 2);
+        // A peer nothing was accepted from, and no gossip layer at all.
+        let stranger = NodeId::new("node-stranger".to_owned()).expect("node id");
+        assert!(unchanged(&mut runtime, &stranger, &[]));
+        runtime.gossip_node = None;
+        assert!(unchanged(&mut runtime, &exit_node, &[]));
+        let _ = std::fs::remove_dir_all(test_dir);
+    }
+
+    /// Reserved IPv4 space (240.0.0.0/4) is not global unicast, so it is not
+    /// a reflexive candidate address; its neighbours are judged as before.
+    #[test]
+    fn reserved_ipv4_space_is_not_a_reflexive_candidate_address() {
+        let reflexive_ok = |text: &str| {
+            let ip: IpAddr = text.parse().expect("ip");
+            super::validate_traversal_candidate_ip(TraversalCandidateType::ServerReflexive, ip, 0)
+                .is_ok()
+        };
+        let global = |text: &str| super::is_global_unicast_ipv4(text.parse().expect("ipv4"));
+        for refused in [
+            "239.255.255.255",
+            "240.0.0.0",
+            "240.0.0.1",
+            "247.1.2.3",
+            "255.255.255.254",
+            "255.255.255.255",
+        ] {
+            assert!(!global(refused), "{refused} must not be global unicast");
+            assert!(
+                !reflexive_ok(refused),
+                "{refused} must not be a reflexive address"
+            );
+            // The IPv4-mapped spelling is judged as the IPv4 address.
+            assert!(!reflexive_ok(&format!("::ffff:{refused}")), "{refused}");
+        }
+        for accepted in ["8.8.8.8", "1.1.1.1", "223.255.255.1"] {
+            assert!(global(accepted), "{accepted}");
+            assert!(reflexive_ok(accepted), "{accepted}");
         }
     }
 
@@ -38171,37 +43698,43 @@ mod tests {
             ..DaemonConfig::default()
         };
         let mut runtime = DaemonRuntime::new(&config).expect("runtime should be created");
+        seed_fresh_direct_handshakes_for_fixture_peers(&mut runtime);
         runtime.bootstrap();
 
         let status = runtime.handle_command(IpcCommand::Status);
         assert!(status.ok);
         assert!(status.message.contains("restricted_safe_mode=false"));
         assert!(status.message.contains("managed_peer_endpoints_error=none"));
-        assert!(status.message.contains(
-            "managed_peer_endpoints=node-exit/203.0.113.77:443+node-relay/203.0.113.78:443"
-        ));
+        // A6: no relay client, so each peer is on its signed direct
+        // candidate; the relay candidates (relay CONTROL addresses
+        // 203.0.113.77/78:443) are never peer endpoints.
+        assert!(
+            status.message.contains(
+                "managed_peer_endpoints=node-exit/10.0.0.2:51820+node-relay/10.0.0.3:51820"
+            )
+        );
         assert!(status.message.contains("traversal_peer_count=2"));
         assert!(status.message.contains("traversal_probe_peer_count=2"));
-        assert!(status.message.contains("traversal_probe_relay_peers=2"));
+        assert!(status.message.contains("traversal_probe_relay_peers=0"));
         assert_eq!(
             runtime
                 .controller
                 .peer_path(&NodeId::new("node-exit".to_owned()).unwrap()),
-            Some(crate::phase10::PathMode::Relay)
+            Some(crate::phase10::PathMode::Direct)
         );
         assert_eq!(
             runtime
                 .controller
                 .peer_path(&NodeId::new("node-relay".to_owned()).unwrap()),
-            Some(crate::phase10::PathMode::Relay)
+            Some(crate::phase10::PathMode::Direct)
         );
         assert_eq!(
             runtime
                 .controller
                 .managed_peer_endpoint(&NodeId::new("node-exit".to_owned()).unwrap()),
             Some(SocketEndpoint {
-                addr: "203.0.113.77".parse().expect("ipv4 should parse"),
-                port: 443,
+                addr: "10.0.0.2".parse().expect("ipv4 should parse"),
+                port: 51820,
             })
         );
         assert_eq!(
@@ -38209,8 +43742,8 @@ mod tests {
                 .controller
                 .managed_peer_endpoint(&NodeId::new("node-relay".to_owned()).unwrap()),
             Some(SocketEndpoint {
-                addr: "203.0.113.78".parse().expect("ipv4 should parse"),
-                port: 443,
+                addr: "10.0.0.3".parse().expect("ipv4 should parse"),
+                port: 51820,
             })
         );
 
@@ -38218,7 +43751,7 @@ mod tests {
         assert!(netcheck.ok);
         assert!(netcheck.message.contains("traversal_peer_count=2"));
         assert!(netcheck.message.contains("candidate_count=4"));
-        assert!(netcheck.message.contains("traversal_probe_result=relay"));
+        assert!(netcheck.message.contains("traversal_probe_result=direct"));
         assert!(netcheck.message.contains("traversal_probe_peer_count=2"));
 
         let _ = std::fs::remove_dir_all(test_dir);
@@ -38298,6 +43831,7 @@ mod tests {
             ..DaemonConfig::default()
         };
         let mut runtime = DaemonRuntime::new(&config).expect("runtime should be created");
+        seed_fresh_direct_handshakes_for_fixture_peers(&mut runtime);
         runtime.bootstrap();
         assert!(
             matches!(
@@ -38437,6 +43971,7 @@ mod tests {
             ..DaemonConfig::default()
         };
         let mut runtime = DaemonRuntime::new(&config).expect("runtime should be created");
+        seed_fresh_direct_handshakes_for_fixture_peers(&mut runtime);
         runtime.bootstrap();
         assert!(matches!(
             runtime.controller.state(),
@@ -38589,6 +44124,7 @@ mod tests {
             ..DaemonConfig::default()
         };
         let mut runtime = DaemonRuntime::new(&config).expect("runtime should be created");
+        seed_fresh_direct_handshakes_for_fixture_peers(&mut runtime);
         runtime.bootstrap();
         assert!(matches!(
             runtime.controller.state(),
@@ -38798,6 +44334,7 @@ mod tests {
             ..DaemonConfig::default()
         };
         let mut runtime = DaemonRuntime::new(&config).expect("runtime should be created");
+        seed_fresh_direct_handshakes_for_fixture_peers(&mut runtime);
         runtime.bootstrap();
         assert!(
             runtime.bootstrap_error.is_none(),
@@ -38905,6 +44442,7 @@ mod tests {
             ..DaemonConfig::default()
         };
         let mut runtime = DaemonRuntime::new(&config).expect("runtime should be created");
+        seed_fresh_direct_handshakes_for_fixture_peers(&mut runtime);
         runtime.bootstrap();
 
         write_traversal_file(
@@ -39373,6 +44911,205 @@ mod tests {
         .expect("a global IPv6 relay stays acceptable");
     }
 
+    /// MED-5/MED-7 (hardening review): the three sibling watermark writers
+    /// judge their parent directory by the one shared rule WITH the owner
+    /// check (`ParentOwner::EffectiveUser`). A parent owned by another user
+    /// cannot be staged without root, so each call site is pinned in the
+    /// source, comments and whitespace aside: flip one to `ParentOwner::Any`
+    /// and a foreign-owned state directory is accepted by that writer only.
+    #[test]
+    fn the_sibling_watermark_writers_check_the_parent_owner() {
+        let source = include_str!("daemon.rs");
+        let code = &source[..source.find("\nmod tests {").expect("test module")];
+        for name in [
+            "persist_auto_tunnel_watermark",
+            "persist_dns_zone_watermark",
+            "persist_traversal_watermark",
+        ] {
+            let start = code
+                .find(&format!("\nfn {name}("))
+                .unwrap_or_else(|| panic!("{name} must exist"));
+            let body = &code[start..];
+            let body = &body[..body.find("\n}\n").expect("end of function")];
+            let compact: String = body
+                .lines()
+                .filter(|line| !line.trim_start().starts_with("//"))
+                .flat_map(str::split_whitespace)
+                .collect();
+            assert_eq!(
+                compact.matches("prepare_state_parent_dir(").count(),
+                1,
+                "{name}: one call of the shared rule"
+            );
+            assert!(
+                compact.contains("prepare_state_parent_dir(parent,ParentOwner::EffectiveUser)"),
+                "{name} must require the parent to be owned by the effective user: {compact}"
+            );
+            assert!(!compact.contains("ParentOwner::Any"), "{name}: {compact}");
+        }
+        // Nowhere in the daemon's production code is the owner check waived.
+        assert!(
+            !code
+                .lines()
+                .filter(|line| !line.trim_start().starts_with("//"))
+                .any(|line| line.contains("ParentOwner::Any")),
+            "the daemon never waives the parent owner check"
+        );
+    }
+
+    /// MED-10: `IpAddr::to_canonical` unwraps only the IPv4-MAPPED form
+    /// (`::ffff:0:0/96`). The other IPv4-embedded spellings survive as IPv6
+    /// and pass every class rule: the NAT64 well-known prefix
+    /// (`64:ff9b::a.b.c.d`, which routes to the embedded IPv4 wherever a NAT64
+    /// gateway exists), the local-use NAT64 prefix (`64:ff9b:1::/48`) and the
+    /// deprecated IPv4-compatible form (`::a.b.c.d`). A signed bundle could
+    /// therefore carry a private or loopback IPv4 destination past the guard.
+    /// No legitimate candidate uses these spellings, so every candidate type is
+    /// refused, by both validators. MUTANT: accept the embedded forms again
+    /// (drop the `is_ipv4_embedded_ipv6_special_form` check) and every case
+    /// below passes through.
+    #[test]
+    fn ipv4_embedded_ipv6_candidate_addresses_are_refused() {
+        for embedded in [
+            // NAT64 well-known prefix around a private, loopback and CGNAT IPv4.
+            "[64:ff9b::10.0.0.1]:443",
+            "[64:ff9b::7f00:1]:443",
+            "[64:ff9b::6440:a]:443",
+            // Even a public IPv4 behind NAT64 is not an address this mesh issues.
+            "[64:ff9b::203.0.113.77]:443",
+            // Local-use NAT64 prefix (RFC 8215), IPv4 embedded at any offset.
+            "[64:ff9b:1::a00:1]:443",
+            "[64:ff9b:1:0:0:0:a00:1]:443",
+            // Deprecated IPv4-compatible spelling.
+            "[::10.0.0.1]:443",
+            "[::127.0.0.2]:443",
+            "[::203.0.113.77]:443",
+        ] {
+            let endpoint: SocketAddr = embedded.parse().expect("embedded addr");
+            for candidate_type in [
+                TraversalCandidateType::Relay,
+                TraversalCandidateType::Host,
+                TraversalCandidateType::ServerReflexive,
+            ] {
+                super::validate_traversal_candidate_ip(candidate_type, endpoint.ip(), 0)
+                    .expect_err(&format!(
+                        "{embedded} must be refused at bundle parse as {candidate_type:?}"
+                    ));
+            }
+            super::validate_runtime_relay_candidate_endpoint(endpoint)
+                .expect_err("an IPv4-embedded IPv6 relay endpoint must be refused at runtime");
+        }
+        // The neighbouring native IPv6 space is untouched: just outside
+        // 64:ff9b::/96, outside the /48, and an ordinary global address.
+        for native in [
+            "[64:ff9a::1]:443",
+            "[64:ff9c::1]:443",
+            "[64:ff9b:2::1]:443",
+            "[2001:db8::1]:443",
+            "[2a00:1450:4001:80b::200e]:443",
+        ] {
+            let endpoint: SocketAddr = native.parse().expect("native addr");
+            super::validate_runtime_relay_candidate_endpoint(endpoint)
+                .unwrap_or_else(|err| panic!("{native} must stay acceptable: {err}"));
+            super::validate_traversal_candidate_ip(TraversalCandidateType::Relay, endpoint.ip(), 0)
+                .unwrap_or_else(|err| panic!("{native} must stay acceptable: {err:?}"));
+        }
+    }
+
+    /// Every form is refused by both validators, for every candidate type.
+    fn assert_candidates_refused(forms: &[&str]) {
+        for embedded in forms {
+            let endpoint: SocketAddr = embedded.parse().expect("embedded addr");
+            for candidate_type in [
+                TraversalCandidateType::Relay,
+                TraversalCandidateType::Host,
+                TraversalCandidateType::ServerReflexive,
+            ] {
+                super::validate_traversal_candidate_ip(candidate_type, endpoint.ip(), 0)
+                    .expect_err(&format!(
+                        "{embedded} must be refused at bundle parse as {candidate_type:?}"
+                    ));
+            }
+            super::validate_runtime_relay_candidate_endpoint(endpoint).expect_err(&format!(
+                "{embedded} must be refused as a runtime relay endpoint"
+            ));
+        }
+    }
+
+    /// MED-10, second half: 6to4 `2002::/16` carries the IPv4 address in bits
+    /// 16 to 47. MUTANT: drop the 6to4 range from
+    /// `is_ipv4_embedded_ipv6_special_form` and these pass through.
+    #[test]
+    fn six_to_four_candidate_addresses_are_refused() {
+        assert_candidates_refused(&[
+            // 6to4 of a private, a loopback and a public IPv4 address.
+            "[2002:a00:1::1]:443",
+            "[2002:7f00:1::1]:443",
+            "[2002:cb00:714d::1]:443",
+            // The edges of the /16.
+            "[2002::]:443",
+            "[2002:ffff:ffff:ffff:ffff:ffff:ffff:ffff]:443",
+        ]);
+    }
+
+    /// Teredo `2001:0000::/32` carries the server's and the client's IPv4
+    /// addresses. MUTANT: drop the Teredo range.
+    #[test]
+    fn teredo_candidate_addresses_are_refused() {
+        assert_candidates_refused(&[
+            // Teredo: server 65.54.227.120 (4136:e378), client obfuscated.
+            "[2001:0:4136:e378:8000:63bf:3fff:fdd2]:443",
+            "[2001:0:a00:1::1]:443",
+            // The edges of the /32.
+            "[2001::]:443",
+            "[2001:0:ffff:ffff:ffff:ffff:ffff:ffff]:443",
+        ]);
+    }
+
+    /// ISATAP carries the IPv4 address in the interface identifier
+    /// (`::5efe:a.b.c.d`, `::200:5efe:a.b.c.d`, and the same identifiers under
+    /// any prefix). MUTANT: drop either identifier form, or match it only
+    /// under the zero prefix.
+    #[test]
+    fn isatap_candidate_addresses_are_refused() {
+        assert_candidates_refused(&[
+            // The two interface-identifier forms under the zero prefix.
+            "[::5efe:10.0.0.1]:443",
+            "[::5efe:203.0.113.77]:443",
+            "[::200:5efe:10.0.0.1]:443",
+            "[::200:5efe:203.0.113.77]:443",
+            // ... and under a global prefix (the identifier is what marks it).
+            "[2a00:1450:4001:80b:0:5efe:a00:1]:443",
+            "[2a00:1450:4001:80b:200:5efe:cb00:714d]:443",
+        ]);
+    }
+
+    /// The tunnelling ranges are exact: ordinary public IPv6, the addresses
+    /// right outside each range and near-miss interface identifiers stay
+    /// acceptable.
+    #[test]
+    fn ordinary_public_ipv6_candidates_are_still_accepted_next_to_the_tunnelling_ranges() {
+        for native in [
+            "[2606:4700::1111]:443",
+            "[2a00:1450::1]:443",
+            "[2a00:1450:4001:80b::200e]:443",
+            // Just outside 2002::/16 and 2001:0000::/32.
+            "[2001:1::1]:443",
+            "[2003::1]:443",
+            "[2001:db8::1]:443",
+            // Interface identifiers that are not ISATAP's.
+            "[2a00:1450:4001:80b:1:5efe:a00:1]:443",
+            "[2a00:1450:4001:80b:0:5efd:a00:1]:443",
+            "[2a00:1450:4001:80b:100:5efe:a00:1]:443",
+        ] {
+            let endpoint: SocketAddr = native.parse().expect("native addr");
+            super::validate_runtime_relay_candidate_endpoint(endpoint)
+                .unwrap_or_else(|err| panic!("{native} must stay acceptable: {err}"));
+            super::validate_traversal_candidate_ip(TraversalCandidateType::Relay, endpoint.ip(), 0)
+                .unwrap_or_else(|err| panic!("{native} must stay acceptable: {err:?}"));
+        }
+    }
+
     #[test]
     fn runtime_relay_candidate_rejects_unsafe_transport_addresses() {
         for endpoint in [
@@ -39769,40 +45506,46 @@ mod tests {
         };
         let mut runtime = DaemonRuntime::new(&config).expect("runtime should be created");
         seed_local_probe_candidate(&mut runtime);
+        seed_fresh_direct_handshakes_for_fixture_peers(&mut runtime);
         runtime.bootstrap();
 
         let netcheck = runtime.handle_command(IpcCommand::Netcheck);
         assert!(netcheck.ok);
-        assert!(netcheck.message.contains("path_mode=relay_programmed"));
+        // A6: the bundle carries a relay candidate (`relay_candidates=1`),
+        // but without a relay client it is never programmed or armed.
+        assert!(netcheck.message.contains("path_mode=direct_active"));
         assert!(
             netcheck
                 .message
-                .contains("path_reason=relay_session_disabled")
+                .contains("path_reason=existing_fresh_handshake")
         );
         assert!(
             netcheck
                 .message
-                .contains("path_programmed_mode=relay_programmed")
+                .contains("path_programmed_mode=direct_programmed")
         );
         assert!(
             netcheck
                 .message
-                .contains("path_programmed_reason=relay_endpoint_programmed")
+                .contains("path_programmed_reason=traversal_authority")
         );
-        assert!(netcheck.message.contains("path_live_proven=false"));
+        assert!(netcheck.message.contains("path_live_proven=true"));
         assert!(netcheck.message.contains("relay_session_configured=false"));
         assert!(netcheck.message.contains("relay_session_state=disabled"));
         assert!(netcheck.message.contains("traversal_status=valid"));
         assert!(netcheck.message.contains("candidate_count=2"));
         assert!(netcheck.message.contains("host_candidates=1"));
         assert!(netcheck.message.contains("relay_candidates=1"));
-        assert!(netcheck.message.contains("traversal_probe_result=relay"));
+        assert!(netcheck.message.contains("traversal_probe_result=direct"));
         assert!(
             netcheck
                 .message
-                .contains("traversal_probe_reason=coordination_required_relay_armed")
+                .contains("traversal_probe_reason=existing_fresh_handshake")
         );
-        assert!(runtime.controller.has_armed_relay_path());
+        assert!(
+            !runtime.controller.has_armed_relay_path(),
+            "A6: without a relay client no relay path is armed"
+        );
 
         let _ = std::fs::remove_file(state_path);
         let _ = std::fs::remove_file(trust_path);
@@ -41586,6 +47329,7 @@ mod tests {
             ..DaemonConfig::default()
         };
         let mut runtime = DaemonRuntime::new(&config).expect("runtime should be created");
+        seed_fresh_direct_handshakes_for_fixture_peers(&mut runtime);
         runtime.bootstrap();
 
         let status = runtime.handle_command(IpcCommand::Status);
@@ -42156,6 +47900,7 @@ mod tests {
             ..DaemonConfig::default()
         };
         let mut runtime = DaemonRuntime::new(&config).expect("runtime should be created");
+        seed_fresh_direct_handshakes_for_fixture_peers(&mut runtime);
         runtime.bootstrap();
 
         let status = runtime.handle_command(IpcCommand::Status);
@@ -42249,6 +47994,7 @@ mod tests {
             ..DaemonConfig::default()
         };
         let mut runtime = DaemonRuntime::new(&config).expect("runtime should be created");
+        seed_fresh_direct_handshakes_for_fixture_peers(&mut runtime);
         runtime.bootstrap();
 
         let allowed = runtime.handle_command(IpcCommand::RouteAdvertise("0.0.0.0/0".to_owned()));
@@ -42346,6 +48092,7 @@ mod tests {
             ..DaemonConfig::default()
         };
         let mut runtime = DaemonRuntime::new(&config).expect("runtime should be created");
+        seed_fresh_direct_handshakes_for_fixture_peers(&mut runtime);
         runtime.bootstrap();
         match runtime.controller.system_mut_for_test() {
             RuntimeSystem::DryRun(system) => {
@@ -42453,6 +48200,7 @@ mod tests {
             ..DaemonConfig::default()
         };
         let mut runtime = DaemonRuntime::new(&config).expect("runtime should be created");
+        seed_fresh_direct_handshakes_for_fixture_peers(&mut runtime);
         runtime.bootstrap();
 
         let enabled = runtime.handle_command(IpcCommand::RouteAdvertise("0.0.0.0/0".to_owned()));
@@ -42608,6 +48356,7 @@ mod tests {
             relay_addr,
             "relay-test",
         );
+        seed_fresh_direct_handshakes_for_fixture_peers(&mut runtime);
 
         let state_path = runtime.state_path.clone();
         assert!(
@@ -42640,6 +48389,7 @@ mod tests {
         let relay_addr: SocketAddr = "203.0.113.42:40099".parse().expect("relay addr");
         let (mut runtime, test_dir) =
             build_runtime_with_custom_relay("rustynetd-state-heartbeat", relay_addr, "relay-test");
+        seed_fresh_direct_handshakes_for_fixture_peers(&mut runtime);
         let state_path = runtime.state_path.clone();
 
         runtime.reconcile();
@@ -43301,6 +49051,518 @@ mod tests {
         let _ = std::fs::remove_dir_all(test_dir);
     }
 
+    /// PF-1 on the file-fed paths. The fixture leaves the daemon in the state
+    /// a node is in when the revocation is on disk and verified but its peer
+    /// is still configured: the signed revoke was applied (files, watermark)
+    /// while the teardown failed. Nothing retried that teardown before; each
+    /// path that adopts membership from the files must now remove the peer.
+    fn runtime_with_revoked_peer_still_managed(
+        label: &str,
+    ) -> (
+        DaemonRuntime,
+        rustynet_backend_api::NodeId,
+        std::path::PathBuf,
+    ) {
+        runtime_with_revoked_peer_beside_active_peers(label, &[])
+    }
+
+    /// The same fixture with Active peers configured beside the revoked one
+    /// (`(node id, key byte)` each), so a test can tell a sweep that removes
+    /// exactly the inactive peers from one that removes too many.
+    fn runtime_with_revoked_peer_beside_active_peers(
+        label: &str,
+        active_peers: &[(&str, u8)],
+    ) -> (
+        DaemonRuntime,
+        rustynet_backend_api::NodeId,
+        std::path::PathBuf,
+    ) {
+        use crate::phase10::{ApplyOptions, TrustEvidence};
+        use rustynet_backend_api::{NodeId, PeerConfig, RuntimeContext, SocketEndpoint};
+        use rustynet_control::membership::MembershipOperation;
+
+        let test_dir = secure_test_dir(label);
+        let (mut runtime, state, keys) = build_multi_approver_membership_runtime(&test_dir);
+        let now_unix = unix_now();
+        let add_record =
+            build_add_node_record(&state, "node-revokee", 22, "update-add-revokee", now_unix);
+        let signed_add = sign_record(
+            &add_record,
+            &[("owner-1", &keys[0]), ("guardian-1", &keys[1])],
+        );
+        assert!(runtime.handle_command(encode_apply_command(&signed_add)).ok);
+        let peer_id = NodeId::new("node-revokee").expect("node id should parse");
+        let mut peers = vec![PeerConfig {
+            node_id: peer_id.clone(),
+            endpoint: SocketEndpoint {
+                addr: "203.0.113.10".parse().expect("ip should parse"),
+                port: 51820,
+            },
+            public_key: [22u8; 32],
+            allowed_ips: vec!["100.100.22.2/32".to_owned()],
+            persistent_keepalive_secs: None,
+            preshared_key: None,
+        }];
+        for (index, (active_id, key_byte)) in active_peers.iter().enumerate() {
+            let state_now = runtime
+                .membership_state
+                .clone()
+                .expect("membership state must refresh after add");
+            let record = build_add_node_record(
+                &state_now,
+                active_id,
+                *key_byte,
+                &format!("update-add-active-{index}"),
+                now_unix,
+            );
+            let signed = sign_record(&record, &[("owner-1", &keys[0]), ("guardian-1", &keys[1])]);
+            assert!(runtime.handle_command(encode_apply_command(&signed)).ok);
+            peers.push(PeerConfig {
+                node_id: NodeId::new(*active_id).expect("node id should parse"),
+                endpoint: SocketEndpoint {
+                    addr: "203.0.113.11".parse().expect("ip should parse"),
+                    port: 51820,
+                },
+                public_key: [*key_byte; 32],
+                allowed_ips: vec![format!("100.100.{key_byte}.2/32")],
+                persistent_keepalive_secs: None,
+                preshared_key: None,
+            });
+        }
+        runtime
+            .controller
+            .apply_dataplane_generation(
+                TrustEvidence {
+                    signed_control_valid: true,
+                    signed_data_age_secs: 20,
+                    clock_skew_secs: 10,
+                },
+                RuntimeContext {
+                    local_node: NodeId::new("daemon-local").expect("node id should parse"),
+                    interface_name: "rustynet0".to_owned(),
+                    mesh_cidr: "100.64.0.0/10".to_owned(),
+                    local_cidr: "100.64.0.1/32".to_owned(),
+                },
+                peers,
+                Vec::new(),
+                ApplyOptions::default(),
+            )
+            .expect("dataplane generation apply must succeed");
+        runtime.controller.fail_revocation_teardown_for_test();
+        let state_after_add = runtime
+            .membership_state
+            .clone()
+            .expect("membership state must refresh after add");
+        let revoke_record = build_node_membership_record(
+            &state_after_add,
+            MembershipOperation::RevokeNode {
+                node_id: "node-revokee".to_owned(),
+            },
+            "node-revokee",
+            "update-revoke-revokee",
+            now_unix,
+        );
+        let signed_revoke = sign_record(
+            &revoke_record,
+            &[("owner-1", &keys[0]), ("guardian-2", &keys[2])],
+        );
+        assert!(
+            !runtime
+                .handle_command(encode_apply_command(&signed_revoke))
+                .ok
+        );
+        assert!(
+            runtime.controller.managed_peer_ids().contains(&peer_id),
+            "fixture: the revoked peer must still be configured"
+        );
+        (runtime, peer_id, test_dir)
+    }
+
+    #[test]
+    fn reconcile_removes_a_peer_the_verified_membership_no_longer_lists_active() {
+        let (mut runtime, peer_id, test_dir) =
+            runtime_with_revoked_peer_still_managed("rustynetd-pf1-reconcile-sweep");
+        runtime.controller.restore_revocation_teardown_for_test();
+        runtime.reconcile();
+        assert!(
+            !runtime.controller.managed_peer_ids().contains(&peer_id),
+            "one reconcile tick must remove the revoked peer (last error: {:?})",
+            runtime.last_reconcile_error
+        );
+        let _ = std::fs::remove_dir_all(test_dir);
+    }
+
+    #[test]
+    fn reconcile_fails_closed_when_the_revoked_peer_cannot_be_removed() {
+        let (mut runtime, peer_id, test_dir) =
+            runtime_with_revoked_peer_still_managed("rustynetd-pf1-reconcile-sweep-fails");
+        let failures_before = runtime.reconcile_failures;
+        runtime.reconcile();
+        assert!(runtime.controller.managed_peer_ids().contains(&peer_id));
+        assert!(
+            runtime
+                .last_reconcile_error
+                .as_deref()
+                .is_some_and(|message| message.contains("revoked peer teardown failed")),
+            "the tick must report the failed teardown: {:?}",
+            runtime.last_reconcile_error
+        );
+        assert_eq!(runtime.reconcile_failures, failures_before + 1);
+        assert_eq!(
+            runtime.controller.state(),
+            crate::phase10::DataplaneState::FailClosed
+        );
+        // The fault clears: the next tick removes the peer.
+        runtime.controller.restore_revocation_teardown_for_test();
+        runtime.reconcile();
+        assert!(!runtime.controller.managed_peer_ids().contains(&peer_id));
+        let _ = std::fs::remove_dir_all(test_dir);
+    }
+
+    #[test]
+    fn the_start_path_removes_a_peer_membership_no_longer_lists_active() {
+        // At a real start nothing is configured yet, so there is nothing to
+        // remove; the call is there so that the start path cannot become the
+        // one file-fed path that adopts a membership without enforcing it.
+        let (mut runtime, peer_id, test_dir) =
+            runtime_with_revoked_peer_still_managed("rustynetd-pf1-bootstrap-sweep");
+        runtime.bootstrap();
+        assert!(
+            runtime.controller.managed_peer_ids().contains(&peer_id),
+            "while the teardown fails the peer is still counted as configured"
+        );
+        assert_eq!(
+            runtime.controller.state(),
+            crate::phase10::DataplaneState::FailClosed
+        );
+        runtime.controller.restore_revocation_teardown_for_test();
+        runtime.bootstrap();
+        assert!(!runtime.controller.managed_peer_ids().contains(&peer_id));
+        let _ = std::fs::remove_dir_all(test_dir);
+    }
+
+    #[test]
+    fn signed_state_refresh_removes_a_peer_membership_no_longer_lists_active() {
+        let (mut runtime, peer_id, test_dir) =
+            runtime_with_revoked_peer_still_managed("rustynetd-pf1-refresh-sweep");
+        // While the teardown still fails the refresh must say so.
+        let err = runtime
+            .refresh_signed_state_with_reason(false, SignedStateRefreshReason::Command)
+            .expect_err("a failed teardown must fail the refresh");
+        assert!(err.contains("revoked peer teardown failed"), "{err}");
+        assert!(runtime.controller.managed_peer_ids().contains(&peer_id));
+        runtime.controller.restore_revocation_teardown_for_test();
+        let _ = runtime.refresh_signed_state_with_reason(false, SignedStateRefreshReason::Command);
+        assert!(!runtime.controller.managed_peer_ids().contains(&peer_id));
+        let _ = std::fs::remove_dir_all(test_dir);
+    }
+
+    /// A controller membership that still lists the revoked peer as Active:
+    /// what a node that has not seen the new membership holds in its
+    /// controller while the verified file on disk already revokes the peer.
+    fn controller_membership_that_still_lists_the_revoked_peer_active()
+    -> rustynet_policy::MembershipDirectory {
+        let mut older = rustynet_policy::MembershipDirectory::default();
+        older.set_node_status("daemon-local", rustynet_policy::MembershipStatus::Active);
+        older.set_node_status("node-revokee", rustynet_policy::MembershipStatus::Active);
+        older
+    }
+
+    /// PF-1 for the node's SELECTED EXIT. A membership that revokes the exit
+    /// the node has selected is refused (a node may not run on an exit that is
+    /// not Active), but it is still a verified membership, and the peer it
+    /// revokes must not keep its tunnel. Before the fix the refusal came first
+    /// and the sweep never ran, so the revoked exit stayed configured.
+    #[test]
+    fn reconcile_removes_the_revoked_peer_that_is_the_selected_exit_and_fails_closed() {
+        let (mut runtime, peer_id, test_dir) =
+            runtime_with_revoked_peer_still_managed("rustynetd-pf1-exit-reconcile");
+        runtime.controller.restore_revocation_teardown_for_test();
+        runtime.selected_exit_node = Some("node-revokee".to_owned());
+        runtime.reconcile();
+        assert!(
+            !runtime.controller.managed_peer_ids().contains(&peer_id),
+            "the revoked selected-exit peer must be removed (last error: {:?})",
+            runtime.last_reconcile_error
+        );
+        assert!(
+            runtime
+                .last_reconcile_error
+                .as_deref()
+                .is_some_and(|message| message.contains("selected exit node is not active")),
+            "the exit refusal is still reported: {:?}",
+            runtime.last_reconcile_error
+        );
+        assert_eq!(
+            runtime.controller.state(),
+            crate::phase10::DataplaneState::FailClosed
+        );
+        assert_ne!(runtime.restriction_mode, RestrictionMode::None);
+        let _ = std::fs::remove_dir_all(test_dir);
+    }
+
+    #[test]
+    fn the_start_path_removes_the_revoked_peer_that_is_the_selected_exit_and_fails_closed() {
+        let (mut runtime, peer_id, test_dir) =
+            runtime_with_revoked_peer_still_managed("rustynetd-pf1-exit-bootstrap");
+        runtime.controller.restore_revocation_teardown_for_test();
+        // The start path restores the selected exit from the persisted state,
+        // so the selection has to be persisted for it to be in force there.
+        runtime.selected_exit_node = Some("node-revokee".to_owned());
+        runtime
+            .persist_state()
+            .expect("the selected exit must persist");
+        runtime.bootstrap();
+        assert!(
+            !runtime.controller.managed_peer_ids().contains(&peer_id),
+            "the revoked selected-exit peer must be removed (bootstrap error: {:?})",
+            runtime.bootstrap_error
+        );
+        assert!(
+            runtime
+                .bootstrap_error
+                .as_deref()
+                .is_some_and(|message| message.contains("selected exit node is not active")),
+            "the exit refusal is still reported: {:?}",
+            runtime.bootstrap_error
+        );
+        assert_eq!(
+            runtime.controller.state(),
+            crate::phase10::DataplaneState::FailClosed
+        );
+        let _ = std::fs::remove_dir_all(test_dir);
+    }
+
+    #[test]
+    fn signed_state_refresh_removes_the_revoked_peer_that_is_the_selected_exit() {
+        let (mut runtime, peer_id, test_dir) =
+            runtime_with_revoked_peer_still_managed("rustynetd-pf1-exit-refresh");
+        runtime.controller.restore_revocation_teardown_for_test();
+        runtime.selected_exit_node = Some("node-revokee".to_owned());
+        let err = runtime
+            .refresh_signed_state_with_reason(false, SignedStateRefreshReason::Command)
+            .expect_err("a refresh on a revoked selected exit must still fail");
+        assert!(err.contains("selected exit node is not active"), "{err}");
+        assert!(
+            !runtime.controller.managed_peer_ids().contains(&peer_id),
+            "the revoked selected-exit peer must be removed by the refresh"
+        );
+        let _ = std::fs::remove_dir_all(test_dir);
+    }
+
+    /// The refusal for the exit does not hide a teardown that fails: the peer
+    /// stays counted as configured, the error names both, the node is fail
+    /// closed, and the next tick (the fault gone) removes the peer.
+    #[test]
+    fn a_failed_teardown_of_the_revoked_selected_exit_is_reported_and_retried() {
+        let (mut runtime, peer_id, test_dir) =
+            runtime_with_revoked_peer_still_managed("rustynetd-pf1-exit-teardown-fails");
+        runtime.selected_exit_node = Some("node-revokee".to_owned());
+        runtime.reconcile();
+        assert!(runtime.controller.managed_peer_ids().contains(&peer_id));
+        let message = runtime
+            .last_reconcile_error
+            .clone()
+            .expect("the tick must report an error");
+        assert!(
+            message.contains("selected exit node is not active"),
+            "{message}"
+        );
+        assert!(
+            message.contains("revoked peer teardown failed"),
+            "{message}"
+        );
+        assert_eq!(
+            runtime.controller.state(),
+            crate::phase10::DataplaneState::FailClosed
+        );
+        runtime.controller.restore_revocation_teardown_for_test();
+        runtime.reconcile();
+        assert!(
+            !runtime.controller.managed_peer_ids().contains(&peer_id),
+            "the next tick removes the peer (last error: {:?})",
+            runtime.last_reconcile_error
+        );
+        let _ = std::fs::remove_dir_all(test_dir);
+    }
+
+    /// The sweep on the refused membership uses the membership that was just
+    /// verified, not whatever the controller held before: here the
+    /// controller still lists the revoked exit as Active.
+    #[test]
+    fn the_revoked_selected_exit_is_swept_with_the_membership_that_was_just_verified() {
+        let (mut runtime, peer_id, test_dir) =
+            runtime_with_revoked_peer_still_managed("rustynetd-pf1-exit-fresh-directory");
+        runtime.controller.restore_revocation_teardown_for_test();
+        runtime
+            .controller
+            .set_membership(controller_membership_that_still_lists_the_revoked_peer_active());
+        runtime.selected_exit_node = Some("node-revokee".to_owned());
+        runtime.reconcile();
+        assert!(
+            !runtime.controller.managed_peer_ids().contains(&peer_id),
+            "the sweep must use the verified membership (last error: {:?})",
+            runtime.last_reconcile_error
+        );
+        let _ = std::fs::remove_dir_all(test_dir);
+    }
+
+    /// The sweep on the refused membership removes the inactive peers and
+    /// only those: an Active peer configured beside the revoked exit stays.
+    #[test]
+    fn the_sweep_on_a_refused_exit_membership_keeps_the_active_peers() {
+        let (mut runtime, revoked_id, test_dir) = runtime_with_revoked_peer_beside_active_peers(
+            "rustynetd-pf1-exit-keeps-active",
+            &[("node-keeper", 23)],
+        );
+        let keeper_id = rustynet_backend_api::NodeId::new("node-keeper").expect("node id");
+        runtime.controller.restore_revocation_teardown_for_test();
+        runtime.selected_exit_node = Some("node-revokee".to_owned());
+        runtime.reconcile();
+        let managed = runtime.controller.managed_peer_ids();
+        assert!(
+            !managed.contains(&revoked_id),
+            "the revoked exit is removed (last error: {:?})",
+            runtime.last_reconcile_error
+        );
+        assert!(
+            managed.contains(&keeper_id),
+            "an Active peer must stay configured: {managed:?}"
+        );
+        let _ = std::fs::remove_dir_all(test_dir);
+    }
+
+    /// The sweep runs only on a membership that passed verification. A
+    /// membership the anti-rollback watermark rejects must not be swept on,
+    /// even with the selected exit revoked in it: a replayed or rolled-back
+    /// file may not remove peers.
+    #[test]
+    fn an_unverified_membership_is_not_swept_even_with_the_selected_exit_revoked() {
+        let (mut runtime, peer_id, test_dir) =
+            runtime_with_revoked_peer_still_managed("rustynetd-pf1-exit-unverified");
+        runtime.controller.restore_revocation_teardown_for_test();
+        runtime.selected_exit_node = Some("node-revokee".to_owned());
+        let current = rustynet_control::membership::load_membership_watermark(
+            &runtime.membership_watermark_path,
+        )
+        .expect("the watermark must load")
+        .expect("the fixture persisted a watermark");
+        // A watermark one epoch ahead of the files: the files now look like a
+        // rollback.
+        rustynet_control::membership::persist_membership_watermark(
+            &runtime.membership_watermark_path,
+            &rustynet_control::membership::MembershipWatermark {
+                epoch: current.epoch + 1,
+                state_root: current.state_root.clone(),
+            },
+        )
+        .expect("the watermark must persist");
+        runtime.reconcile();
+        assert!(
+            runtime
+                .last_reconcile_error
+                .as_deref()
+                .is_some_and(|message| message.contains("rollback")),
+            "fixture: the load must be refused as a rollback: {:?}",
+            runtime.last_reconcile_error
+        );
+        assert!(
+            runtime.controller.managed_peer_ids().contains(&peer_id),
+            "an unverified membership must not remove peers"
+        );
+        let _ = std::fs::remove_dir_all(test_dir);
+    }
+
+    /// Ordering pin for PF-1 on reconcile: the sweep runs BEFORE the
+    /// assignment is loaded. With auto-tunnel enforcement on and no bundle
+    /// configured the assignment load fails and the tick returns there; the
+    /// revoked peer must be gone anyway. A sweep placed after the assignment
+    /// load would reopen exactly the hole PF-1 closes (the tick returns
+    /// before anything removes the peer).
+    #[test]
+    fn reconcile_sweeps_the_revoked_peer_before_the_assignment_load_can_fail() {
+        let (mut runtime, peer_id, test_dir) =
+            runtime_with_revoked_peer_still_managed("rustynetd-pf1-order-reconcile");
+        runtime.controller.restore_revocation_teardown_for_test();
+        runtime.auto_tunnel_enforce = true;
+        runtime.reconcile();
+        assert!(
+            runtime
+                .last_reconcile_error
+                .as_deref()
+                .is_some_and(|message| message.contains("auto-tunnel")),
+            "fixture: the assignment load must fail: {:?}",
+            runtime.last_reconcile_error
+        );
+        assert!(
+            !runtime.controller.managed_peer_ids().contains(&peer_id),
+            "the revoked peer must be removed although the assignment load failed"
+        );
+        let _ = std::fs::remove_dir_all(test_dir);
+    }
+
+    /// Ordering pin: the controller's membership is replaced by the one just
+    /// loaded BEFORE the sweep, on reconcile. The controller here still holds
+    /// an older membership that lists the peer Active; a sweep on that
+    /// directory removes nothing. Auto-tunnel enforcement is on so that no
+    /// later apply (and no R0b removal) can mask a sweep that used the old
+    /// directory.
+    #[test]
+    fn reconcile_sweeps_with_the_membership_it_just_loaded_not_the_controllers_older_one() {
+        let (mut runtime, peer_id, test_dir) =
+            runtime_with_revoked_peer_still_managed("rustynetd-pf1-fresh-reconcile");
+        runtime.controller.restore_revocation_teardown_for_test();
+        runtime
+            .controller
+            .set_membership(controller_membership_that_still_lists_the_revoked_peer_active());
+        runtime.auto_tunnel_enforce = true;
+        runtime.reconcile();
+        assert!(
+            !runtime.controller.managed_peer_ids().contains(&peer_id),
+            "reconcile must sweep with the loaded membership (last error: {:?})",
+            runtime.last_reconcile_error
+        );
+        let _ = std::fs::remove_dir_all(test_dir);
+    }
+
+    /// The same ordering pin on the start path.
+    #[test]
+    fn the_start_path_sweeps_with_the_membership_it_just_loaded_not_the_controllers_older_one() {
+        let (mut runtime, peer_id, test_dir) =
+            runtime_with_revoked_peer_still_managed("rustynetd-pf1-fresh-bootstrap");
+        runtime.controller.restore_revocation_teardown_for_test();
+        runtime
+            .controller
+            .set_membership(controller_membership_that_still_lists_the_revoked_peer_active());
+        runtime.auto_tunnel_enforce = true;
+        runtime.bootstrap();
+        assert!(
+            !runtime.controller.managed_peer_ids().contains(&peer_id),
+            "bootstrap must sweep with the loaded membership (error: {:?})",
+            runtime.bootstrap_error
+        );
+        let _ = std::fs::remove_dir_all(test_dir);
+    }
+
+    /// The same ordering pin on the signed-state refresh.
+    #[test]
+    fn signed_state_refresh_sweeps_with_the_membership_it_just_loaded_not_the_controllers_older_one()
+     {
+        let (mut runtime, peer_id, test_dir) =
+            runtime_with_revoked_peer_still_managed("rustynetd-pf1-fresh-refresh");
+        runtime.controller.restore_revocation_teardown_for_test();
+        runtime
+            .controller
+            .set_membership(controller_membership_that_still_lists_the_revoked_peer_active());
+        runtime.auto_tunnel_enforce = true;
+        let _ = runtime.refresh_signed_state_with_reason(false, SignedStateRefreshReason::Command);
+        assert!(
+            !runtime.controller.managed_peer_ids().contains(&peer_id),
+            "refresh must sweep with the loaded membership"
+        );
+        let _ = std::fs::remove_dir_all(test_dir);
+    }
+
     #[test]
     fn membership_apply_via_ipc_rejects_sub_quorum_and_leaves_files_unchanged() {
         let test_dir = secure_test_dir("rustynetd-gap2-apply-subquorum");
@@ -43785,6 +50047,400 @@ mod tests {
             "/var/lib/rustynet/rustynetd.relay-fleet.watermark"
         );
     }
+
+    #[cfg(unix)]
+    fn watermark_file_identity(path: &std::path::Path) -> (u64, u64) {
+        use std::os::unix::fs::MetadataExt;
+        let metadata = std::fs::symlink_metadata(path).expect("stat watermark");
+        (metadata.dev(), metadata.ino())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn trust_watermark_with_unchanged_bytes_is_not_rewritten() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("trust.watermark");
+        let watermark = TrustWatermark {
+            updated_at_unix: 5,
+            nonce: 6,
+            payload_digest: Some([0x11u8; 32]),
+        };
+        persist_trust_watermark(&path, watermark).expect("first persist");
+        let before = watermark_file_identity(&path);
+        let first = std::fs::read_to_string(&path).expect("read watermark");
+        persist_trust_watermark(&path, watermark).expect("second persist");
+        assert_eq!(
+            watermark_file_identity(&path),
+            before,
+            "an identical trust watermark must not be fsynced again"
+        );
+        let changed = TrustWatermark {
+            updated_at_unix: 9,
+            nonce: 6,
+            payload_digest: Some([0x11u8; 32]),
+        };
+        persist_trust_watermark(&path, changed).expect("third persist");
+        assert_ne!(
+            watermark_file_identity(&path),
+            before,
+            "changed trust watermark bytes must be rewritten through a new file"
+        );
+        assert_ne!(
+            std::fs::read_to_string(&path).expect("read watermark"),
+            first
+        );
+        assert_eq!(
+            load_trust_watermark(&path)
+                .expect("watermark should load")
+                .expect("watermark should exist"),
+            changed
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn trust_watermark_symlink_at_destination_is_replaced_by_a_regular_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("trust.watermark");
+        let watermark = TrustWatermark {
+            updated_at_unix: 5,
+            nonce: 6,
+            payload_digest: Some([0x11u8; 32]),
+        };
+        persist_trust_watermark(&path, watermark).expect("first persist");
+        let elsewhere = dir.path().join("moved.watermark");
+        std::fs::rename(&path, &elsewhere).expect("move the watermark aside");
+        std::os::unix::fs::symlink(&elsewhere, &path).expect("symlink");
+        persist_trust_watermark(&path, watermark).expect("persist over a symlink");
+        let metadata = std::fs::symlink_metadata(&path).expect("stat watermark");
+        assert!(
+            metadata.is_file(),
+            "the destination must end up a regular file, never a symlink"
+        );
+        assert_ne!(
+            watermark_file_identity(&path),
+            watermark_file_identity(&elsewhere)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn trust_watermark_with_loose_mode_is_rewritten_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("trust.watermark");
+        let watermark = TrustWatermark {
+            updated_at_unix: 5,
+            nonce: 6,
+            payload_digest: Some([0x11u8; 32]),
+        };
+        persist_trust_watermark(&path, watermark).expect("first persist");
+        let before = watermark_file_identity(&path);
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644))
+            .expect("loosen the mode");
+        persist_trust_watermark(&path, watermark).expect("second persist");
+        assert_ne!(
+            watermark_file_identity(&path),
+            before,
+            "a watermark that is not 0600 must be rewritten"
+        );
+        let mode = std::fs::metadata(&path)
+            .expect("stat watermark")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn trust_watermark_unchanged_bytes_keep_rejecting_shared_parent() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let parent = dir.path().join("state");
+        std::fs::create_dir_all(&parent).expect("create parent");
+        let path = parent.join("trust.watermark");
+        let watermark = TrustWatermark {
+            updated_at_unix: 5,
+            nonce: 6,
+            payload_digest: Some([0x11u8; 32]),
+        };
+        persist_trust_watermark(&path, watermark).expect("first persist");
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o770))
+            .expect("make the parent group-writable");
+        assert!(
+            persist_trust_watermark(&path, watermark).is_err(),
+            "the parent-directory check must still refuse before unchanged bytes are skipped"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn auto_tunnel_watermark_with_unchanged_bytes_is_not_rewritten() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("auto-tunnel.watermark");
+        let watermark = super::AutoTunnelWatermark {
+            generated_at_unix: 5,
+            nonce: 6,
+            payload_digest: Some([0x21u8; 32]),
+        };
+        persist_auto_tunnel_watermark(&path, watermark).expect("first persist");
+        let before = watermark_file_identity(&path);
+        let first = std::fs::read_to_string(&path).expect("read watermark");
+        persist_auto_tunnel_watermark(&path, watermark).expect("second persist");
+        assert_eq!(
+            watermark_file_identity(&path),
+            before,
+            "an identical auto-tunnel watermark must not be fsynced again"
+        );
+        persist_auto_tunnel_watermark(
+            &path,
+            super::AutoTunnelWatermark {
+                generated_at_unix: 9,
+                nonce: 6,
+                payload_digest: Some([0x21u8; 32]),
+            },
+        )
+        .expect("third persist");
+        assert_ne!(
+            watermark_file_identity(&path),
+            before,
+            "changed auto-tunnel watermark bytes must be rewritten through a new file"
+        );
+        let third = std::fs::read_to_string(&path).expect("read watermark");
+        assert_ne!(third, first);
+        assert!(third.contains("generated_at_unix=9\n"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dns_zone_watermark_with_unchanged_bytes_is_not_rewritten() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("dns-zone.watermark");
+        let watermark = rustynet_dns_zone::DnsZoneWatermark {
+            version: 2,
+            generated_at_unix: 5,
+            nonce: 6,
+            payload_digest: [0x31u8; 32],
+        };
+        super::persist_dns_zone_watermark(&path, watermark).expect("first persist");
+        let before = watermark_file_identity(&path);
+        let first = std::fs::read_to_string(&path).expect("read watermark");
+        super::persist_dns_zone_watermark(&path, watermark).expect("second persist");
+        assert_eq!(
+            watermark_file_identity(&path),
+            before,
+            "an identical DNS-zone watermark must not be fsynced again"
+        );
+        super::persist_dns_zone_watermark(
+            &path,
+            rustynet_dns_zone::DnsZoneWatermark {
+                version: 2,
+                generated_at_unix: 9,
+                nonce: 6,
+                payload_digest: [0x31u8; 32],
+            },
+        )
+        .expect("third persist");
+        assert_ne!(
+            watermark_file_identity(&path),
+            before,
+            "changed DNS-zone watermark bytes must be rewritten through a new file"
+        );
+        let third = std::fs::read_to_string(&path).expect("read watermark");
+        assert_ne!(third, first);
+        assert!(third.contains("generated_at_unix=9\n"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn traversal_watermark_with_unchanged_bytes_is_not_rewritten() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("traversal.watermark");
+        let watermark = super::TraversalWatermark {
+            generated_at_unix: 5,
+            nonce: 6,
+            payload_digest: Some([0x41u8; 32]),
+        };
+        persist_traversal_watermark(&path, watermark).expect("first persist");
+        let before = watermark_file_identity(&path);
+        let first = std::fs::read_to_string(&path).expect("read watermark");
+        persist_traversal_watermark(&path, watermark).expect("second persist");
+        assert_eq!(
+            watermark_file_identity(&path),
+            before,
+            "an identical traversal watermark must not be fsynced again"
+        );
+        persist_traversal_watermark(
+            &path,
+            super::TraversalWatermark {
+                generated_at_unix: 9,
+                nonce: 6,
+                payload_digest: Some([0x41u8; 32]),
+            },
+        )
+        .expect("third persist");
+        assert_ne!(
+            watermark_file_identity(&path),
+            before,
+            "changed traversal watermark bytes must be rewritten through a new file"
+        );
+        let third = std::fs::read_to_string(&path).expect("read watermark");
+        assert_ne!(third, first);
+        assert!(third.contains("generated_at_unix=9\n"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn trust_watermark_skip_rule_holds_after_every_outcome() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("trust.watermark");
+        let first = TrustWatermark {
+            updated_at_unix: 5,
+            nonce: 6,
+            payload_digest: Some([0x11u8; 32]),
+        };
+        let second = TrustWatermark {
+            updated_at_unix: 9,
+            nonce: 6,
+            payload_digest: Some([0x11u8; 32]),
+        };
+        let write = |bytes_a: bool| {
+            persist_trust_watermark(&path, if bytes_a { first } else { second })
+                .map_err(|err| format!("{err:?}"))
+        };
+        crate::durable_sync::seam::assert_skip_protocol(&[path.clone()], 1, &write);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn auto_tunnel_watermark_skip_rule_holds_after_every_outcome() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("auto-tunnel.watermark");
+        let first = super::AutoTunnelWatermark {
+            generated_at_unix: 5,
+            nonce: 6,
+            payload_digest: Some([0x21u8; 32]),
+        };
+        let second = super::AutoTunnelWatermark {
+            generated_at_unix: 9,
+            nonce: 6,
+            payload_digest: Some([0x21u8; 32]),
+        };
+        let write = |bytes_a: bool| {
+            persist_auto_tunnel_watermark(&path, if bytes_a { first } else { second })
+                .map_err(|err| format!("{err:?}"))
+        };
+        crate::durable_sync::seam::assert_skip_protocol(&[path.clone()], 1, &write);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dns_zone_watermark_skip_rule_holds_after_every_outcome() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("dns-zone.watermark");
+        let first = rustynet_dns_zone::DnsZoneWatermark {
+            version: 2,
+            generated_at_unix: 5,
+            nonce: 6,
+            payload_digest: [0x31u8; 32],
+        };
+        let second = rustynet_dns_zone::DnsZoneWatermark {
+            version: 2,
+            generated_at_unix: 9,
+            nonce: 6,
+            payload_digest: [0x31u8; 32],
+        };
+        let write = |bytes_a: bool| {
+            super::persist_dns_zone_watermark(&path, if bytes_a { first } else { second })
+                .map_err(|err| format!("{err:?}"))
+        };
+        crate::durable_sync::seam::assert_skip_protocol(&[path.clone()], 1, &write);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn traversal_watermark_skip_rule_holds_after_every_outcome() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("traversal.watermark");
+        let first = super::TraversalWatermark {
+            generated_at_unix: 5,
+            nonce: 6,
+            payload_digest: Some([0x41u8; 32]),
+        };
+        let second = super::TraversalWatermark {
+            generated_at_unix: 9,
+            nonce: 6,
+            payload_digest: Some([0x41u8; 32]),
+        };
+        let write = |bytes_a: bool| {
+            persist_traversal_watermark(&path, if bytes_a { first } else { second })
+                .map_err(|err| format!("{err:?}"))
+        };
+        crate::durable_sync::seam::assert_skip_protocol(&[path.clone()], 1, &write);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn trust_watermark_refused_parent_forgets_the_durable_write() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("trust.watermark");
+        let watermark = TrustWatermark {
+            updated_at_unix: 5,
+            nonce: 6,
+            payload_digest: Some([0x11u8; 32]),
+        };
+        let _armed = crate::durable_sync::seam::arm(None, None);
+        persist_trust_watermark(&path, watermark).expect("first persist");
+        assert_eq!(crate::durable_sync::seam::counts(), (1, 1));
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o770))
+            .expect("loosen the parent");
+        assert!(
+            persist_trust_watermark(&path, watermark).is_err(),
+            "a group-writable parent must be refused"
+        );
+        assert_eq!(crate::durable_sync::seam::counts(), (1, 1));
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))
+            .expect("restore the parent");
+        persist_trust_watermark(&path, watermark).expect("persist after the refusal");
+        assert_eq!(
+            crate::durable_sync::seam::counts(),
+            (2, 2),
+            "a refused call must forget the durable write, so the next identical call is a full write"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn auto_tunnel_watermark_refused_parent_forgets_the_durable_write() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("auto-tunnel.watermark");
+        let watermark = super::AutoTunnelWatermark {
+            generated_at_unix: 5,
+            nonce: 6,
+            payload_digest: Some([0x21u8; 32]),
+        };
+        let _armed = crate::durable_sync::seam::arm(None, None);
+        persist_auto_tunnel_watermark(&path, watermark).expect("first persist");
+        assert_eq!(crate::durable_sync::seam::counts(), (1, 1));
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o777))
+            .expect("loosen the parent");
+        assert!(
+            persist_auto_tunnel_watermark(&path, watermark).is_err(),
+            "a world-writable parent must be refused"
+        );
+        assert_eq!(crate::durable_sync::seam::counts(), (1, 1));
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))
+            .expect("restore the parent");
+        persist_auto_tunnel_watermark(&path, watermark).expect("persist after the refusal");
+        assert_eq!(
+            crate::durable_sync::seam::counts(),
+            (2, 2),
+            "a refused call must forget the durable write, so the next identical call is a full write"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -43869,6 +50525,10 @@ mod lab_substrate_transit_wiring_tests {
     #[test]
     fn daemon_refuses_transit_on_blind_exit_and_on_an_egress_mismatch() {
         let dir = tempfile::tempdir().expect("tempdir");
+        // Mode set explicitly: under `umask 002` the tempdir is 0775 and the
+        // loader refuses it before the case under test is reached (F-12).
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))
+            .expect("chmod tempdir");
         let path = dir.path().join("substrate-transit");
         std::fs::write(&path, ATTESTATION).expect("write attestation");
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).expect("chmod");

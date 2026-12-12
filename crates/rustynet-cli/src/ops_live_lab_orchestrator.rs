@@ -717,6 +717,11 @@ fn parse_pass_fail_skip(value: &str, label: &str) -> Result<String, String> {
 /// has no entry hop and second client). Every other check keeps the stricter
 /// three-value [`parse_pass_fail_skip`], so `not_applicable` cannot be used to
 /// wave through a reboot, boot-id or refresh check.
+/// The observations line by which the reboot-recovery binary records that the
+/// stage declared the two-hop checks not applicable
+/// (`live_linux_reboot_recovery_test`: `two_hop_expectation=<mode>`).
+const TWO_HOP_NOT_APPLICABLE_DECLARATION: &str = "two_hop_expectation=not_applicable";
+
 fn parse_two_hop_check(value: &str, label: &str) -> Result<String, String> {
     if value.trim() == CHECK_NOT_APPLICABLE {
         Ok(CHECK_NOT_APPLICABLE.to_owned())
@@ -1961,6 +1966,25 @@ pub fn execute_ops_write_live_linux_reboot_recovery_report(
     let observations = fs::read(observations_path.as_path())
         .map(|bytes| String::from_utf8_lossy(bytes.as_slice()).to_string())
         .unwrap_or_default();
+
+    // `not_applicable` is a declaration, not an observation: it is accepted
+    // only when the observations of this same run carry the stage's
+    // declaration that the topology has no two-hop path. Without that line
+    // (a missing or unreadable observations file included) the value is
+    // refused, so a caller cannot take a two-hop check out of the verdict by
+    // writing `not_applicable` on the command line alone.
+    let claims_not_applicable = [&post_exit_twohop, &post_client_twohop, &salvage_twohop]
+        .iter()
+        .any(|value| value.as_str() == CHECK_NOT_APPLICABLE);
+    let declared_not_applicable = observations
+        .lines()
+        .any(|line| line.trim() == TWO_HOP_NOT_APPLICABLE_DECLARATION);
+    if claims_not_applicable && !declared_not_applicable {
+        return Err(format!(
+            "a two-hop check is {CHECK_NOT_APPLICABLE}, but the observations ({}) do not declare `{TWO_HOP_NOT_APPLICABLE_DECLARATION}`: refusing to write a report that leaves the two-hop checks out of the verdict",
+            observations_path.display()
+        ));
+    }
 
     let checks = [
         ("exit_reboot_returns", exit_return),
@@ -4966,6 +4990,61 @@ mod tests {
         let _ = fs::remove_file(observations_path.as_path());
     }
 
+    /// GLM chaos review of 0007, finding F1: a `not_applicable` two-hop value
+    /// needs the stage's declaration in the observations of the same run. An
+    /// undeclared one (another mode, no line, no file) is refused and no
+    /// report is written. MUTANT: drop the cross-check and each case here
+    /// writes a passing report.
+    #[test]
+    fn reboot_recovery_report_refuses_an_undeclared_not_applicable_two_hop() {
+        type Setter = fn(&mut WriteLiveLinuxRebootRecoveryReportConfig);
+        let claims: [(&str, Setter); 3] = [
+            ("post-exit", |c| {
+                c.post_exit_twohop = "not_applicable".to_owned();
+            }),
+            ("post-client", |c| {
+                c.post_client_twohop = "not_applicable".to_owned();
+            }),
+            ("salvage", |c| {
+                c.salvage_twohop = "not_applicable".to_owned();
+            }),
+        ];
+        let undeclared: [(&str, Option<&str>); 4] = [
+            ("required", Some("two_hop_expectation=required\n")),
+            ("inferred", Some("two_hop_expectation=inferred\n")),
+            (
+                "only a mention",
+                Some("note: two_hop_expectation=not_applicable was considered\n"),
+            ),
+            ("no observations file", None),
+        ];
+        for (claim, set) in claims {
+            for (label, observations) in undeclared {
+                let report_path = temp_path("reboot-report-twohop-na-undeclared");
+                let observations_path = temp_path("reboot-observations-twohop-na-undeclared");
+                let _ = fs::remove_file(report_path.as_path());
+                let _ = fs::remove_file(observations_path.as_path());
+                if let Some(body) = observations {
+                    fs::write(observations_path.as_path(), body).expect("write observations");
+                }
+                let mut config =
+                    reboot_report_config(report_path.as_path(), observations_path.as_path());
+                set(&mut config);
+                let err = execute_ops_write_live_linux_reboot_recovery_report(config)
+                    .expect_err("an undeclared not_applicable must be refused");
+                assert!(
+                    err.contains("do not declare `two_hop_expectation=not_applicable`"),
+                    "{claim} / {label}: {err}"
+                );
+                assert!(
+                    !report_path.exists(),
+                    "{claim} / {label}: no report may be written"
+                );
+                let _ = fs::remove_file(observations_path.as_path());
+            }
+        }
+    }
+
     /// `not_applicable` is accepted for the two-hop checks ONLY: it cannot be
     /// used to wave through a reboot, boot-id or refresh check, and a report
     /// whose every check is skipped or not applicable has proven nothing.
@@ -5015,6 +5094,13 @@ mod tests {
         assert!(err.contains("--post-exit-twohop"), "{err}");
 
         // Nothing but skipped / not_applicable: no evidence, so not a pass.
+        // (The not_applicable values are DECLARED here, so this case reaches
+        // the verdict and is not refused earlier by the declaration check.)
+        fs::write(
+            observations_path.as_path(),
+            "two_hop_expectation=not_applicable\n",
+        )
+        .expect("write observations");
         let mut empty = reboot_report_config(report_path.as_path(), observations_path.as_path());
         for field in [
             &mut empty.exit_return,

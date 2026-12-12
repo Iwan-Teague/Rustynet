@@ -22,10 +22,15 @@ mod live_lab_stage_triage;
 mod llm_cli;
 #[cfg(feature = "vm-lab")]
 mod ops_cross_network_preflight;
+#[cfg(test)]
+mod sysinfo_reach_audit;
 // Stays compiled without `vm-lab`: `ops_phase9`'s phase10 readiness
 // verifier calls its cross-network validators (gating would silently weaken
 // a release-readiness check). Its lab-facing `OpsCommand` surface IS gated,
 // so most items are dead in default builds.
+// The NAT enforcement witness and its judge, called by the cross-network
+// report validator below (and so compiled without `vm-lab`, like it).
+mod ops_cross_network_nat_witness;
 #[cfg_attr(not(feature = "vm-lab"), allow(dead_code))]
 mod ops_cross_network_reports;
 // Stays compiled without `vm-lab`: product paths call into it
@@ -43,6 +48,7 @@ mod ops_install_systemd;
 mod ops_install_systemd_exit;
 mod ops_install_systemd_relay;
 mod ops_install_systemd_service;
+mod root_exec;
 // Shared parsers (see crate::live_lab_extract). This binary only reaches them
 // through the vm-lab ops dispatch, so the declaration is gated to match; the
 // library keeps an UN-gated copy so the always-built live_* test bins can use it.
@@ -63,6 +69,7 @@ mod ops_release_manifest;
 mod ops_security_audit;
 // Product security-audit tooling; its live-lab-flavored `OpsCommand`
 // surface is gated behind `vm-lab`, leaving some items dead by default.
+mod ops_dns_floor;
 #[cfg_attr(not(feature = "vm-lab"), allow(dead_code))]
 mod ops_security_audit_workflows;
 mod ops_write_daemon_env;
@@ -78,6 +85,23 @@ mod security_audit_catalog;
 // build, exactly like `security_audit_catalog` above.
 #[cfg_attr(not(feature = "vm-lab"), allow(dead_code))]
 mod text_truncate;
+// CS4 (N12): the traversal stage reads the module's aggregate-key const, so
+// the module must exist in this crate root too — the binary compiles its own
+// module tree (the established pattern for this crate; see `vm_lab` below).
+// In the NON-TEST binary build its functions are dead here: the stage reads
+// only the const, and the live exposure binary uses the library copy. That
+// is an expectation, not a blanket allowance: it is scoped to the non-test
+// build (the test build compiles this module with full lint strength) and
+// it fails the `-D warnings` gate the day the module stops being dead.
+#[cfg(feature = "vm-lab")]
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the stage reads only EXPECTED_SET_AGGREGATE_KEY; the live exposure binary uses the library copy"
+    )
+)]
+mod ops_control_surface_expected_set;
 #[cfg(feature = "vm-lab")]
 mod vm_lab;
 // QH-74: the ONE runtime workspace-root derivation (see the module docs and
@@ -93,6 +117,9 @@ use std::collections::{HashMap, HashSet};
 // this declaration never shares diff context with the crate-root lint preamble.
 #[cfg(feature = "vm-lab")]
 mod ops_vm_lab_substrate_transit;
+// LAB-ONLY: the guest half of the vxlan NAT enforcement witness.
+#[cfg(feature = "vm-lab")]
+mod ops_vm_lab_nat_probe;
 use std::convert::TryFrom;
 use std::fs;
 use std::fs::OpenOptions;
@@ -494,6 +521,12 @@ enum AnchorCommand {
         /// tighten the default, never widen or disable it.
         max_attestation_age_secs: u64,
     },
+    /// Print one short-lived, one-use bundle-pull token minted from the
+    /// anchor's key file (the value `pull-bundle --token` carries). The key
+    /// is read from the file, never from the command line.
+    MintPullToken {
+        key_path: PathBuf,
+    },
     Init {
         config: AnchorInitConfig,
     },
@@ -592,13 +625,26 @@ enum MembershipCommand {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EnrollmentCliCommand {
     /// `rustynet enrollment mint --secret <path> --ttl <secs>
-    /// [--output <path>]` — generates a fresh URL-safe-base64 token
-    /// under the daemon's HMAC secret. Prints to stdout (or writes
-    /// to `--output`).
+    /// [--output <path>] [--creator <label>] [--scope enroll]
+    /// [--ledger <path>] [--no-journal]` — generates a fresh
+    /// URL-safe-base64 token under the daemon's HMAC secret and
+    /// journals its `created` record unconditionally (AMENDMENTS D7,
+    /// strict): the append happens under the exclusive enrollment
+    /// ledger lock to the journal path derived from the configured
+    /// (or default) enrollment ledger path, and a failed load or
+    /// append refuses the mint with no token printed or written.
+    /// `--no-journal` is the explicit operator opt-out: it prints a
+    /// loud warning and writes no record anywhere (fail-closed
+    /// reading — no half-journaled local-only mint record exists).
+    /// Prints to stdout (or writes to `--output`).
     Mint {
         secret_path: PathBuf,
         ttl_secs: u64,
         output_path: Option<PathBuf>,
+        creator: Option<String>,
+        scope: Option<String>,
+        ledger_path: Option<PathBuf>,
+        no_journal: bool,
     },
     /// `rustynet enrollment verify --secret <path> [--ledger
     /// <path>] --token <encoded>` — non-mutating sanity check.
@@ -645,6 +691,33 @@ pub enum EnrollmentCliCommand {
     /// refuses to touch anything when the keystore is unavailable or
     /// already holds a diverging value.
     MigrateSecret { secret_path: PathBuf },
+    /// `rustynet enrollment revoke --secret <path> --token <encoded>
+    /// [--ledger <path>]` — audit-first revocation (design 1004):
+    /// decodes and verifies the token tag under the resolved
+    /// enrollment secret BEFORE naming the id, so a garbage or
+    /// foreign-secret token refuses with the one fixed
+    /// `enrollment token rejected` string (no decode oracle). Under
+    /// the single exclusive enrollment ledger lock (AMENDMENTS 6
+    /// order: lock -> S2 load -> S1 load -> ledger load) the
+    /// `revoked` transition is appended to the S1 journal FIRST and
+    /// only then the full 16-byte id is added to the S2 revocation
+    /// set (retention max(expires_at, revoked_at) + 7 days, part A).
+    /// Revoking an already used, expired or revoked token is a typed
+    /// local refusal and writes no journal event (the terminal state
+    /// is already journalled; the part-A transition vocabulary has no
+    /// truthful no-transition class). Output redacts to the 8-hex id
+    /// prefix.
+    Revoke {
+        secret_path: PathBuf,
+        token: String,
+        ledger_path: Option<PathBuf>,
+    },
+    /// `rustynet enrollment list [--ledger <path>]` — read-only
+    /// lifecycle summary rendered from the S1 journal only (8-hex id
+    /// prefix, creator, scope, state, issued, expires, last event).
+    /// Takes no write lock and refuses a journal that fails its load
+    /// gates (fail closed: never renders a partial listing).
+    List { ledger_path: Option<PathBuf> },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -840,6 +913,7 @@ enum OpsCommand {
     BootstrapTunnelCustody,
     RefreshAssignment,
     StateRefreshIfSocketPresent,
+    ReleaseDnsFloor,
     CollectPhase1MeasuredInput,
     RunPhase1Baseline,
     PrepareAdvisoryDb {
@@ -983,6 +1057,10 @@ enum OpsCommand {
     },
     #[cfg(feature = "vm-lab")]
     VmLabRemoveSubstrateTransit,
+    #[cfg(feature = "vm-lab")]
+    VmLabNatProbe {
+        config: ops_vm_lab_nat_probe::VmLabNatProbeConfig,
+    },
     #[cfg(feature = "vm-lab")]
     ValidateCrossNetworkForensicsBundle {
         config: ops_live_lab_orchestrator::ValidateCrossNetworkForensicsBundleConfig,
@@ -2400,6 +2478,26 @@ fn parse_command(args: &[String]) -> CliCommand {
 /// v2) so the two can never drift.
 const OPS_VERIFY_RELEASE_MANIFEST_USAGE_LINE: &str = "  ops verify-release-manifest --manifest <path> (--pinned-verifier-key-hex <hex> | --pinned-verifier-key-file <path>) [--artifacts-dir <dir>] [--require-artifact <filename>]...";
 
+/// `ops` verbs whose own arm reads bare tokens (a verb word or a positional
+/// path), not only `--flag [value]` pairs. `parse_ops_command` first runs the
+/// generic whole-slice `OptionParser::parse`, which rejects any token that
+/// does not start with `--`, so a verb on this list must be let past that
+/// tokenizer or its arm is unreachable: `vm-lab-nat-probe observe ...` died
+/// with "invalid option token: observe" and the guest NAT probe never ran on
+/// a real guest. Listing a verb only skips the generic rejection; each of
+/// these verbs re-validates its whole argv strictly in its own arm or module
+/// parser and fails closed. The match is EXACT (never a prefix such as
+/// `vm-lab-`). The guard test
+/// `ops_verbs_that_read_raw_args_are_exempt_from_the_generic_tokenizer`
+/// fails when a verb arm reads raw args and is neither listed here nor on its
+/// reviewed flag-only list.
+const OPS_VERBS_WITH_BARE_POSITIONALS: &[&str] = &[
+    "prepare-advisory-db",
+    "create-release-provenance",
+    "vm-lab-launch-on-host",
+    "vm-lab-nat-probe",
+];
+
 fn parse_ops_command(args: &[String]) -> Result<OpsCommand, String> {
     if args.is_empty() {
         return Err("ops subcommand is required".to_owned());
@@ -2432,8 +2530,9 @@ fn parse_ops_command(args: &[String]) -> Result<OpsCommand, String> {
             // vm-lab-launch-on-host re-parses its own flags from the slice before
             // `--` and forwards everything after verbatim, so the whole-slice parse
             // here (which rejects the bare positionals an orchestrator passthrough
-            // can contain) must not block it.
-            if subcommand == "prepare-advisory-db" || subcommand == "vm-lab-launch-on-host" {
+            // can contain) must not block it. The same holds for every verb on
+            // `OPS_VERBS_WITH_BARE_POSITIONALS`: its arm parses its own argv.
+            if OPS_VERBS_WITH_BARE_POSITIONALS.contains(&subcommand) {
                 OptionParser::empty()
             } else {
                 return Err(err);
@@ -2486,6 +2585,12 @@ fn parse_ops_command(args: &[String]) -> Result<OpsCommand, String> {
                 );
             }
             Ok(OpsCommand::StateRefreshIfSocketPresent)
+        }
+        ops_dns_floor::RELEASE_DNS_FLOOR_SUBCOMMAND => {
+            if args.len() != 1 {
+                return Err("ops release-dns-floor does not accept options".to_owned());
+            }
+            Ok(OpsCommand::ReleaseDnsFloor)
         }
         "collect-phase1-measured-input" => {
             if args.len() != 1 {
@@ -2925,6 +3030,7 @@ fn parse_ops_command(args: &[String]) -> Result<OpsCommand, String> {
                     entry_status_line: parser.value("--entry-status-line"),
                     entry_status_uncaptured_reason: None,
                     evidence_notes: Vec::new(),
+                    nat_enforcement: None,
                 },
             })
         }
@@ -2963,6 +3069,10 @@ fn parse_ops_command(args: &[String]) -> Result<OpsCommand, String> {
             let required_nat_profiles = parser
                 .value("--required-nat-profiles")
                 .map_or_else(|| split_csv("baseline_lan".to_owned()), split_csv);
+            // The matrix always requires pass-status reports: a failing report is
+            // never matrix evidence. The flag is still accepted so the callers
+            // that pass it keep working, but it no longer selects anything.
+            let _ = parser.has_flag("--require-pass-status");
             Ok(OpsCommand::ValidateCrossNetworkNatMatrix {
                 config: ops_cross_network_reports::ValidateCrossNetworkNatMatrixConfig {
                     reports,
@@ -2973,7 +3083,6 @@ fn parse_ops_command(args: &[String]) -> Result<OpsCommand, String> {
                         ops_cross_network_reports::default_max_evidence_age_seconds(),
                     )?,
                     expected_git_commit: parser.value("--expected-git-commit"),
-                    require_pass_status: parser.has_flag("--require-pass-status"),
                     output: parser.optional_path("--output"),
                 },
             })
@@ -3162,6 +3271,12 @@ fn parse_ops_command(args: &[String]) -> Result<OpsCommand, String> {
             }
             Ok(OpsCommand::VmLabRemoveSubstrateTransit)
         }
+        #[cfg(feature = "vm-lab")]
+        "vm-lab-nat-probe" => Ok(OpsCommand::VmLabNatProbe {
+            config: ops_vm_lab_nat_probe::parse_vm_lab_nat_probe_args(
+                args.get(1..).unwrap_or(&[]),
+            )?,
+        }),
         #[cfg(feature = "vm-lab")]
         "validate-cross-network-forensics-bundle" => {
             Ok(OpsCommand::ValidateCrossNetworkForensicsBundle {
@@ -4548,6 +4663,42 @@ fn parse_ops_command(args: &[String]) -> Result<OpsCommand, String> {
             let inventory_opt = parser.optional_path("--inventory");
             workspace_root::init_workspace_root(inventory_opt.as_deref())?;
             let inventory_path = inventory_opt.unwrap_or_else(vm_lab::default_inventory_path);
+            // Both prebuilt lists are parsed before the config literal so the
+            // flag-level checks can see them together: the glibc floor and the
+            // source-mode/dirty-tree exclusions cover the union, and an alias
+            // listed in both architecture lists is refused here (each alias
+            // ships exactly one architecture).
+            let prebuilt_node_binaries = {
+                let raw = collect_repeated_option_values(&args[1..], "--prebuilt-node-binaries");
+                let mut out = Vec::with_capacity(raw.len());
+                for s in raw {
+                    out.push(
+                        vm_lab::orchestrator::stage::host_cross_build::parse_prebuilt_node_binaries_arg(&s)?,
+                    );
+                }
+                out
+            };
+            let prebuilt_node_binaries_aarch64 = {
+                let raw =
+                    collect_repeated_option_values(&args[1..], "--prebuilt-node-binaries-aarch64");
+                let mut out = Vec::with_capacity(raw.len());
+                for s in raw {
+                    out.push(
+                        vm_lab::orchestrator::stage::host_cross_build::parse_prebuilt_node_binaries_arg_for(
+                            &s,
+                            "--prebuilt-node-binaries-aarch64",
+                        )?,
+                    );
+                }
+                out
+            };
+            vm_lab::orchestrator::stage::host_cross_build::check_prebuilt_flags_for_arch(
+                parser.value("--source-mode").as_deref(),
+                &prebuilt_node_binaries,
+                &prebuilt_node_binaries_aarch64,
+                parser.value("--prebuilt-glibc-floor").as_deref(),
+                parser.has_flag("--allow-dirty"),
+            )?;
             Ok(OpsCommand::VmLabOrchestrateLiveLab {
                 config: Box::new(vm_lab::VmLabOrchestrateLiveLabConfig {
                     inventory_path,
@@ -4680,23 +4831,8 @@ fn parse_ops_command(args: &[String]) -> Result<OpsCommand, String> {
                         let raw = collect_repeated_option_values(&args[1..], "--skip-stage");
                         vm_lab::parse_skip_stages(&raw)?
                     },
-                    prebuilt_node_binaries: {
-                        let raw =
-                            collect_repeated_option_values(&args[1..], "--prebuilt-node-binaries");
-                        let mut out = Vec::with_capacity(raw.len());
-                        for s in raw {
-                            out.push(
-                                vm_lab::orchestrator::stage::host_cross_build::parse_prebuilt_node_binaries_arg(&s)?,
-                            );
-                        }
-                        vm_lab::orchestrator::stage::host_cross_build::check_prebuilt_flags(
-                            parser.value("--source-mode").as_deref(),
-                            &out,
-                            parser.value("--prebuilt-glibc-floor").as_deref(),
-                            parser.has_flag("--allow-dirty"),
-                        )?;
-                        out
-                    },
+                    prebuilt_node_binaries,
+                    prebuilt_node_binaries_aarch64,
                     prebuilt_glibc_floor: parser.value("--prebuilt-glibc-floor"),
                 }),
             })
@@ -6385,11 +6521,60 @@ fn parse_membership_generic_proposal(
     }
 }
 
+/// Where `ops install-systemd` (Linux) and the macOS anchor installer put
+/// the bundle-pull key file. Elsewhere pass `--key-path`.
+#[cfg(target_os = "macos")]
+const DEFAULT_ANCHOR_BUNDLE_PULL_KEY_PATH: &str =
+    "/usr/local/var/rustynet/anchor-bundle-pull.token";
+#[cfg(not(target_os = "macos"))]
+const DEFAULT_ANCHOR_BUNDLE_PULL_KEY_PATH: &str = "/var/lib/rustynet/anchor-bundle-pull.token";
+
+/// Verb-local argument check for `anchor mint-pull-token`. The generic
+/// OptionParser silently stores a value-less `--key-path` as a bare flag
+/// (falling back to the default key path) and silently ignores any other
+/// option or stray positional (including a secret passed as an unknown
+/// option), so this verb validates its own arguments BEFORE the generic
+/// parser runs. Positions in the messages count option/argument slots
+/// after the verb, 1-based; argument text itself is never echoed.
+fn validate_mint_pull_token_args(rest: &[String]) -> Result<(), String> {
+    let mut index = 0usize;
+    while index < rest.len() {
+        let arg = rest[index].as_str();
+        if arg == "--key-path" {
+            let has_value = index + 1 < rest.len() && !rest[index + 1].starts_with("--");
+            if !has_value {
+                return Err(
+                    "anchor mint-pull-token: --key-path requires a value (the path of the \
+                     bundle-pull key file)"
+                        .to_owned(),
+                );
+            }
+            index += 2;
+        } else if arg.starts_with("--") {
+            return Err(format!(
+                "anchor mint-pull-token: unknown option at position {} (only --key-path \
+                 <path> is accepted)",
+                index + 1
+            ));
+        } else {
+            return Err(format!(
+                "anchor mint-pull-token: unexpected argument at position {} (only --key-path \
+                 <path> is accepted)",
+                index + 1
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn parse_anchor_command(args: &[String]) -> Result<AnchorCommand, String> {
     if args.is_empty() {
         return Err("anchor subcommand is required".to_owned());
     }
     let subcommand = args[0].as_str();
+    if subcommand == "mint-pull-token" {
+        validate_mint_pull_token_args(&args[1..])?;
+    }
     let parser = OptionParser::parse(&args[1..])?;
     let paths = parser.membership_paths();
 
@@ -6444,6 +6629,11 @@ fn parse_anchor_command(args: &[String]) -> Result<AnchorCommand, String> {
                 max_attestation_age_secs,
             })
         }
+        "mint-pull-token" => Ok(AnchorCommand::MintPullToken {
+            key_path: parser
+                .optional_path("--key-path")
+                .unwrap_or_else(|| PathBuf::from(DEFAULT_ANCHOR_BUNDLE_PULL_KEY_PATH)),
+        }),
         "init" => {
             let defaults = AnchorInitConfig::default();
             Ok(AnchorCommand::Init {
@@ -6642,10 +6832,18 @@ fn parse_enrollment_command(args: &[String]) -> Result<EnrollmentCliCommand, Str
                 .parse::<u64>()
                 .map_err(|_| "--ttl must be a non-negative integer".to_owned())?;
             let output_path = parser.optional_path("--output");
+            let creator = parser.value("--creator");
+            let scope = parser.value("--scope");
+            let ledger_path = parser.optional_path("--ledger");
+            let no_journal = parser.has_flag("--no-journal");
             Ok(EnrollmentCliCommand::Mint {
                 secret_path: PathBuf::from(secret),
                 ttl_secs,
                 output_path,
+                creator,
+                scope,
+                ledger_path,
+                no_journal,
             })
         }
         "verify" => {
@@ -6768,6 +6966,24 @@ fn parse_enrollment_command(args: &[String]) -> Result<EnrollmentCliCommand, Str
             Ok(EnrollmentCliCommand::MigrateSecret {
                 secret_path: PathBuf::from(secret),
             })
+        }
+        "revoke" => {
+            let secret = parser
+                .required("--secret")
+                .map_err(|_| "--secret <path> is required".to_owned())?;
+            let token = parser
+                .required("--token")
+                .map_err(|_| "--token <encoded> is required".to_owned())?;
+            let ledger_path = parser.optional_path("--ledger");
+            Ok(EnrollmentCliCommand::Revoke {
+                secret_path: PathBuf::from(secret),
+                token,
+                ledger_path,
+            })
+        }
+        "list" => {
+            let ledger_path = parser.optional_path("--ledger");
+            Ok(EnrollmentCliCommand::List { ledger_path })
         }
         _ => Err(format!("unknown enrollment subcommand: {subcommand}")),
     }
@@ -7118,7 +7334,11 @@ fn execute_assignment(command: AssignmentCommand) -> Result<String, String> {
                     .collect::<Vec<_>>(),
             };
 
-            let core = ControlPlaneCore::new((*signing_secret).clone(), policy);
+            let core = ops_e2e::validated_control_plane_core(
+                (*signing_secret).clone(),
+                policy,
+                "assignment policy refused: ",
+            )?;
             for node in nodes {
                 core.nodes
                     .upsert(NodeMetadata {
@@ -7225,7 +7445,11 @@ fn execute_dns_zone_issue(command: DnsZoneIssueCommand) -> Result<String, String
             .collect::<Vec<_>>(),
     };
 
-    let core = ControlPlaneCore::new((*signing_secret).clone(), policy);
+    let core = ops_e2e::validated_control_plane_core(
+        (*signing_secret).clone(),
+        policy,
+        "policy refused: ",
+    )?;
     for node in nodes {
         core.nodes
             .upsert(NodeMetadata {
@@ -7316,7 +7540,11 @@ fn execute_traversal_issue(command: TraversalIssueCommand) -> Result<String, Str
             .collect::<Vec<_>>(),
     };
 
-    let core = ControlPlaneCore::new((*signing_secret).clone(), policy);
+    let core = ops_e2e::validated_control_plane_core(
+        (*signing_secret).clone(),
+        policy,
+        "policy refused: ",
+    )?;
     for node in nodes {
         core.nodes
             .upsert(NodeMetadata {
@@ -7865,6 +8093,18 @@ fn execute_anchor(command: AnchorCommand) -> Result<String, String> {
             } else {
                 Ok(format!("anchor nodes:\n{}", rows.join("\n")))
             }
+        }
+        AnchorCommand::MintPullToken { key_path } => {
+            // The key file is readable by the service account and root
+            // only, so this verb works for exactly those. The loader is the
+            // daemon's own (regular file, no symlink, size and shape rules).
+            let key = zeroize::Zeroizing::new(
+                rustynetd::daemon::load_anchor_bundle_pull_token(&key_path)
+                    .map_err(|err| format!("anchor mint-pull-token: {err}"))?,
+            );
+            rustynetd::bundle_pull_token::mint_pull_token(key.as_bytes(), unix_now()).map_err(
+                |_| "anchor mint-pull-token: the kernel random source is unavailable".to_owned(),
+            )
         }
         AnchorCommand::PullBundle {
             addr,
@@ -8478,13 +8718,329 @@ fn unix_now_nanos_for_temp_name() -> u128 {
         .unwrap_or(0)
 }
 
+// === LANE-B-1014 BEGIN ===
+const ENROLLMENT_MINT_NO_JOURNAL_WARNING: &str = "WARNING: --no-journal requested: minting this enrollment token WITHOUT any journal record; revocation checking and lifecycle auditing will not know this token existed.";
+
+#[cfg(target_os = "macos")]
+const DEFAULT_ENROLLMENT_LEDGER_PATH: &str = "/usr/local/var/rustynet/enrollment.ledger";
+#[cfg(all(not(windows), not(target_os = "macos")))]
+const DEFAULT_ENROLLMENT_LEDGER_PATH: &str = "/var/lib/rustynet/enrollment.ledger";
+#[cfg(windows)]
+const DEFAULT_ENROLLMENT_LEDGER_PATH: &str = "C:\\ProgramData\\RustyNet\\enrollment.ledger";
+
+/// Mints an enrollment token and journals its `created` record
+/// unconditionally (AMENDMENTS D7, strict reading): the record is
+/// appended under the exclusive enrollment ledger lock to the journal
+/// path derived from the configured (or default) enrollment ledger
+/// path, and a failed journal load or append refuses the whole mint so
+/// that no token is printed or written anywhere. `--no-journal` is the
+/// explicit opt-out: it prints a loud warning and writes no record
+/// anywhere — the fail-closed reading, because a "local-only"
+/// half-journaled mint record is not a journal and would create a
+/// second, unmonitored lifecycle trail.
+fn enrollment_mint_journaled(
+    secret: &[u8; rustynetd::enrollment_token::ENROLLMENT_SECRET_LEN],
+    ttl_secs: u64,
+    output_path: Option<&Path>,
+    creator: Option<&str>,
+    scope: Option<&str>,
+    ledger_path: &Path,
+    no_journal: bool,
+) -> Result<String, String> {
+    use rustynetd::enrollment_token_journal::{
+        ENROLLMENT_JOURNAL_SCOPE, EnrollmentMintOrigin, EnrollmentMintRecord,
+        EnrollmentTokenJournal, journal_path_for_ledger, validate_creator_label,
+    };
+    let creator: String = match creator {
+        Some(explicit) => explicit.to_string(),
+        None => std::env::var("USER")
+            .or_else(|_| std::env::var("LOGNAME"))
+            .unwrap_or_default(),
+    };
+    if validate_creator_label(&creator).is_err() {
+        return Err("enrollment creator label invalid".to_string());
+    }
+    if let Some(scope) = scope {
+        if scope != ENROLLMENT_JOURNAL_SCOPE {
+            return Err("enrollment scope must be enroll".to_string());
+        }
+    }
+    if no_journal {
+        eprintln!("{ENROLLMENT_MINT_NO_JOURNAL_WARNING}");
+        let (_token, encoded) = rustynetd::enrollment_token::mint_token(secret, ttl_secs)
+            .map_err(|err| err.to_string())?;
+        return write_enrollment_output(output_path, &encoded);
+    }
+    let _lock = rustynetd::enrollment_token::acquire_ledger_lock(ledger_path)
+        .map_err(|_| "enrollment ledger lock failed".to_string())?;
+    let journal_path = journal_path_for_ledger(ledger_path);
+    let mut journal = EnrollmentTokenJournal::load(&journal_path)
+        .map_err(|_| "enrollment mint journaling failed".to_string())?;
+    let (token, encoded) =
+        rustynetd::enrollment_token::mint_token(secret, ttl_secs).map_err(|err| err.to_string())?;
+    let record = EnrollmentMintRecord::new(
+        &token.token_id,
+        &creator,
+        token.issued_at_unix,
+        token.expires_at_unix,
+        EnrollmentMintOrigin::CliLocal,
+    );
+    let append_result = journal.append_mint_record(&journal_path, &record);
+    drop(_lock);
+    if append_result.is_err() {
+        return Err("enrollment mint journaling failed".to_string());
+    }
+    write_enrollment_output(output_path, &encoded)
+}
+
+fn write_enrollment_output(output_path: Option<&Path>, encoded: &str) -> Result<String, String> {
+    match output_path {
+        Some(path) => {
+            // ENR-13 / AUDIT-011: the minted token is a single-use bearer
+            // credential that admits a node to the mesh, so it gets the
+            // same 0o600 treatment as the enrollment secret and the ledger.
+            write_enrollment_token_file(path, format!("{encoded}\n").as_bytes())
+                .map_err(|err| format!("enrollment token write failed: {err}"))?;
+            Ok(format!("enrollment token written to {}", path.display()))
+        }
+        // Print the token alone (no extra prose) so it can be captured
+        // cleanly into a variable or QR code.
+        None => Ok(encoded.to_string()),
+    }
+}
+
+// === LANE-B-1014 END ===
+
+// === LANE-B-1016 START ===
+/// Fixed refusal vocabulary for the CLI revoke + list verbs (design
+/// 1004). Malformed and tag-mismatch verdicts share ONE string so the
+/// CLI is never a decode oracle for foreign-secret tokens; terminal
+/// states get distinct typed local refusals.
+const ENROLLMENT_REVOKE_TOKEN_REJECTED: &str = "enrollment token rejected";
+const ENROLLMENT_REVOKE_ISSUED_IN_FUTURE: &str = "enrollment token issued in the future";
+const ENROLLMENT_REVOKE_ALREADY_USED: &str = "enrollment token already used";
+const ENROLLMENT_REVOKE_ALREADY_EXPIRED: &str = "enrollment token expired";
+const ENROLLMENT_REVOKE_ALREADY_REVOKED: &str = "enrollment token already revoked";
+const ENROLLMENT_REVOKE_JOURNALING_FAILED: &str = "enrollment revocation journaling failed";
+const ENROLLMENT_REVOKE_PERSISTENCE_FAILED: &str = "enrollment revocation persistence failed";
+const ENROLLMENT_REVOKE_STORE_REFUSED: &str = "enrollment ledger persistence failed";
+const ENROLLMENT_LIST_JOURNAL_UNREADABLE: &str = "enrollment journal unreadable";
+
+/// Audit-first revocation (design 1004). The token tag is verified
+/// under `secret` before the id is named; the `revoked` transition is
+/// journalled BEFORE the id enters the revocation set, so a crash
+/// between the two writes still leaves a refusal verdict through the
+/// journal witness (`EnrollmentJournalWitness::Revoked`).
+fn enrollment_revoke_store_aware(
+    secret: &[u8; rustynetd::enrollment_token::ENROLLMENT_SECRET_LEN],
+    token: &str,
+    ledger_path: &Path,
+) -> Result<String, String> {
+    use rustynetd::enrollment_revocation::load_revocation_set;
+    use rustynetd::enrollment_revocation::write_revocation_set;
+    use rustynetd::enrollment_token::EnrollmentTokenError;
+    use rustynetd::enrollment_token::inspect_token_with_now;
+    use rustynetd::enrollment_token::load_ledger;
+    use rustynetd::enrollment_token_journal::EnrollmentJournalWitness;
+    use rustynetd::enrollment_token_journal::EnrollmentTokenJournal;
+    use rustynetd::enrollment_token_journal::EnrollmentTransitionRecord;
+    use rustynetd::enrollment_token_journal::journal_path_for_ledger;
+    use rustynetd::enrollment_token_journal::revocation_path_for_ledger;
+    use rustynetd::enrollment_token_journal::token_id_prefix_hex;
+
+    // AMENDMENTS 6 lock order: one exclusive ledger lock, then the S2
+    // load, the S1 load and the ledger load — before anything is
+    // named, decided or written.
+    let _lock = rustynetd::enrollment_token::acquire_ledger_lock(ledger_path)
+        .map_err(|_| ENROLLMENT_REVOKE_STORE_REFUSED.to_string())?;
+    let journal_path = journal_path_for_ledger(ledger_path);
+    let revocation_path = revocation_path_for_ledger(ledger_path);
+    let mut revocation = load_revocation_set(&revocation_path)
+        .map_err(|_| ENROLLMENT_REVOKE_STORE_REFUSED.to_string())?;
+    let mut journal = EnrollmentTokenJournal::load(&journal_path)
+        .map_err(|_| ENROLLMENT_REVOKE_STORE_REFUSED.to_string())?;
+    let ledger =
+        load_ledger(ledger_path).map_err(|_| ENROLLMENT_REVOKE_STORE_REFUSED.to_string())?;
+
+    // Verify the tag under the resolved secret BEFORE naming the id.
+    let now = unix_now();
+    let decoded = match inspect_token_with_now(token, secret, &ledger, now) {
+        Ok(inspection) => {
+            if inspection.already_consumed {
+                return Err(ENROLLMENT_REVOKE_ALREADY_USED.to_string());
+            }
+            // The tag is verified, so naming the id is safe; decode
+            // cannot fail here (inspect already decoded successfully).
+            rustynetd::enrollment_token::decode_token(token)
+                .map_err(|_| ENROLLMENT_REVOKE_TOKEN_REJECTED.to_string())?
+        }
+        Err(EnrollmentTokenError::Malformed(_)) | Err(EnrollmentTokenError::TagMismatch) => {
+            return Err(ENROLLMENT_REVOKE_TOKEN_REJECTED.to_string());
+        }
+        Err(EnrollmentTokenError::IssuedInFuture { .. }) => {
+            return Err(ENROLLMENT_REVOKE_ISSUED_IN_FUTURE.to_string());
+        }
+        Err(EnrollmentTokenError::Expired { .. }) => {
+            return Err(ENROLLMENT_REVOKE_ALREADY_EXPIRED.to_string());
+        }
+        Err(_) => return Err(ENROLLMENT_REVOKE_TOKEN_REJECTED.to_string()),
+    };
+
+    // Terminal states already journalled elsewhere: typed local
+    // refusal, no journal event (see the Revoke variant doc).
+    match journal.witness_for_token(&decoded.token_id) {
+        EnrollmentJournalWitness::Revoked => {
+            return Err(ENROLLMENT_REVOKE_ALREADY_REVOKED.to_string());
+        }
+        EnrollmentJournalWitness::Used => {
+            return Err(ENROLLMENT_REVOKE_ALREADY_USED.to_string());
+        }
+        EnrollmentJournalWitness::Expired => {
+            return Err(ENROLLMENT_REVOKE_ALREADY_EXPIRED.to_string());
+        }
+        EnrollmentJournalWitness::Unused => {}
+    }
+    if revocation.is_revoked(&decoded.token_id, now) {
+        return Err(ENROLLMENT_REVOKE_ALREADY_REVOKED.to_string());
+    }
+
+    // Audit-first: S1 transition lands before the S2 entry.
+    let transition = EnrollmentTransitionRecord::revoked(&decoded.token_id, now);
+    journal
+        .append_transition(&journal_path, &transition)
+        .map_err(|_| ENROLLMENT_REVOKE_JOURNALING_FAILED.to_string())?;
+    revocation.add_revocation(&decoded.token_id, now, Some(decoded.expires_at_unix));
+    write_revocation_set(&revocation_path, &revocation)
+        .map_err(|_| ENROLLMENT_REVOKE_PERSISTENCE_FAILED.to_string())?;
+    Ok(format!(
+        "enrollment token {} revoked",
+        token_id_prefix_hex(&decoded.token_id)
+    ))
+}
+
+/// Read-only lifecycle summary (design 1004). Rendered from the S1
+/// journal alone — S1 is the audit-first source of truth, and not
+/// reading S2 keeps the verb off the write path entirely. A journal
+/// that fails any load gate refuses the whole listing.
+fn enrollment_list_summary(ledger_path: &Path) -> Result<String, String> {
+    use rustynetd::enrollment_token_journal::EnrollmentJournalRecord;
+    use rustynetd::enrollment_token_journal::EnrollmentTokenJournal;
+    use rustynetd::enrollment_token_journal::EnrollmentTokenState;
+    use rustynetd::enrollment_token_journal::journal_path_for_ledger;
+
+    let journal_path = journal_path_for_ledger(ledger_path);
+    let journal = EnrollmentTokenJournal::load(&journal_path)
+        .map_err(|_| ENROLLMENT_LIST_JOURNAL_UNREADABLE.to_string())?;
+
+    let mut order: Vec<String> = Vec::new();
+    let mut creator: std::collections::HashMap<&str, &str> = Default::default();
+    let mut scope: std::collections::HashMap<&str, &str> = Default::default();
+    let mut issued: std::collections::HashMap<&str, u64> = Default::default();
+    let mut expires: std::collections::HashMap<&str, u64> = Default::default();
+    let mut state: std::collections::HashMap<&str, &str> = Default::default();
+    let mut last_event: std::collections::HashMap<&str, String> = Default::default();
+
+    for record in journal.records() {
+        match record {
+            EnrollmentJournalRecord::Mint(mint) => {
+                let prefix = mint.token_id_prefix_hex.as_str();
+                if !state.contains_key(prefix) {
+                    order.push(prefix.to_string());
+                    state.insert(prefix, "created");
+                    last_event.insert(prefix, format!("created@{}", mint.issued_at_unix));
+                }
+                creator.insert(prefix, mint.creator.as_str());
+                scope.insert(prefix, mint.scope.as_str());
+                issued.insert(prefix, mint.issued_at_unix);
+                expires.insert(prefix, mint.expires_at_unix);
+            }
+            EnrollmentJournalRecord::Transition(transition) => {
+                let prefix = transition.token_id_prefix_hex.as_str();
+                let to_state = match transition.to_state {
+                    EnrollmentTokenState::Created => "created",
+                    EnrollmentTokenState::Used => "used",
+                    EnrollmentTokenState::Expired => "expired",
+                    EnrollmentTokenState::Revoked => "revoked",
+                };
+                state.insert(prefix, to_state);
+                last_event.insert(prefix, format!("{}@{}", to_state, transition.event_at_unix));
+            }
+        }
+    }
+
+    let mut lines: Vec<String> = Vec::new();
+    for prefix in &order {
+        // `expect` is unreachable: every mint record fills all maps
+        // before any rendering happens.
+        let creator = creator.get(prefix.as_str()).copied().unwrap_or("unknown");
+        let scope = scope.get(prefix.as_str()).copied().unwrap_or("unknown");
+        let state = state.get(prefix.as_str()).copied().unwrap_or("created");
+        let issued = issued.get(prefix.as_str()).copied().unwrap_or(0);
+        let expires = expires.get(prefix.as_str()).copied().unwrap_or(0);
+        let last_event = last_event
+            .get(prefix.as_str())
+            .map(String::as_str)
+            .unwrap_or("none");
+        // Only the 8-hex id prefix ever leaves the spool; full ids
+        // and token bytes are never printed (part A keeps them out of
+        // the journal, and S2 is not read here at all).
+        lines.push(format!(
+            "{prefix} creator={creator} scope={scope} state={state} issued={issued} expires={expires} last_event={last_event}"
+        ));
+    }
+    Ok(lines.join("\n"))
+}
+// === LANE-B-1016 END ===
+
+/// Review fix M1: one stderr note for a mint/revoke that resolved the
+/// DEFAULT ledger path (the daemon may read a different ledger). The
+/// resolved store paths are not secrets; naming them lets the operator
+/// see which stores the verb actually touched.
+fn enrollment_default_ledger_note(ledger_path: &Path) -> String {
+    use rustynetd::enrollment_token_journal::{
+        journal_path_for_ledger, revocation_path_for_ledger,
+    };
+    format!(
+        "note: no --ledger given, using the default ledger path {}; the daemon may read a different ledger; resolved enrollment journal {}; revocation set {}",
+        ledger_path.display(),
+        journal_path_for_ledger(ledger_path).display(),
+        revocation_path_for_ledger(ledger_path).display(),
+    )
+}
+
+/// Review fix M1: append the resolved store paths to a SUCCESS line
+/// that already carries prose. A bare-token stdout line (mint without
+/// --output) is captured by scripts and must stay bare, and an
+/// unjournaled mint touched no store, so those pass `leave_unchanged`.
+fn enrollment_success_line_with_store_paths(
+    success: String,
+    ledger_path: &Path,
+    leave_unchanged: bool,
+) -> String {
+    use rustynetd::enrollment_token_journal::{
+        journal_path_for_ledger, revocation_path_for_ledger,
+    };
+    if leave_unchanged {
+        return success;
+    }
+    format!(
+        "{success}; enrollment journal {}; revocation set {}",
+        journal_path_for_ledger(ledger_path).display(),
+        revocation_path_for_ledger(ledger_path).display(),
+    )
+}
+
 fn execute_enrollment(command: EnrollmentCliCommand) -> Result<String, String> {
-    use rustynetd::enrollment_token::{inspect_token, load_ledger, mint_token};
+    use rustynetd::enrollment_token::{inspect_token, load_ledger};
     match command {
         EnrollmentCliCommand::Mint {
             secret_path,
             ttl_secs,
             output_path,
+            creator,
+            scope,
+            ledger_path,
+            no_journal,
         } => {
             // AQ-68: resolved through the OS-keystore custody path; a
             // plaintext secret file is refused unless the operator opted
@@ -8492,21 +9048,31 @@ fn execute_enrollment(command: EnrollmentCliCommand) -> Result<String, String> {
             let secret = rustynetd::enrollment_secret_custody::resolve_enrollment_secret_platform(
                 &secret_path,
             )?;
-            let (_token, encoded) = mint_token(&secret, ttl_secs).map_err(|err| err.to_string())?;
-            if let Some(path) = output_path {
-                // ENR-13 / AUDIT-011: the minted token is a single-use bearer
-                // credential that admits a node to the mesh, so it gets the
-                // same 0o600 treatment as the enrollment secret and the ledger
-                // — `std::fs::write` here applied only the process umask,
-                // which is commonly 0o022 and leaves the token world-readable.
-                write_enrollment_token_file(&path, format!("{encoded}\n").as_bytes())
-                    .map_err(|err| format!("enrollment token write failed: {err}"))?;
-                Ok(format!("enrollment token written to {}", path.display()))
-            } else {
-                // Print the token alone (no extra prose) so it can be
-                // captured cleanly into a variable or QR code.
-                Ok(encoded)
+            let (ledger_path, used_default_ledger) = match ledger_path {
+                Some(path) => (path, false),
+                None => (PathBuf::from(DEFAULT_ENROLLMENT_LEDGER_PATH), true),
+            };
+            // Review fix M1: a journaled mint against the default path
+            // can land in stores the daemon never reads — say so, once.
+            if used_default_ledger && !no_journal {
+                eprintln!("{}", enrollment_default_ledger_note(&ledger_path));
             }
+            let minted = enrollment_mint_journaled(
+                &secret,
+                ttl_secs,
+                output_path.as_deref(),
+                creator.as_deref(),
+                scope.as_deref(),
+                &ledger_path,
+                no_journal,
+            )?;
+            // The success line names the touched stores unless it is a
+            // bare token (captured stdout) or the mint was unjournaled.
+            Ok(enrollment_success_line_with_store_paths(
+                minted,
+                &ledger_path,
+                output_path.is_none() || no_journal,
+            ))
         }
         EnrollmentCliCommand::Verify {
             secret_path,
@@ -8573,6 +9139,36 @@ fn execute_enrollment(command: EnrollmentCliCommand) -> Result<String, String> {
                 secret_path.display()
             ))
         }
+        EnrollmentCliCommand::Revoke {
+            secret_path,
+            token,
+            ledger_path,
+        } => {
+            // AQ-68: same keystore-custody resolution as mint/admit.
+            let secret = rustynetd::enrollment_secret_custody::resolve_enrollment_secret_platform(
+                &secret_path,
+            )?;
+            let (ledger_path, used_default_ledger) = match ledger_path {
+                Some(path) => (path, false),
+                None => (PathBuf::from(DEFAULT_ENROLLMENT_LEDGER_PATH), true),
+            };
+            // Review fix M1: a revoke against the default path can hit
+            // stores the daemon never reads — say so, once.
+            if used_default_ledger {
+                eprintln!("{}", enrollment_default_ledger_note(&ledger_path));
+            }
+            let revoked = enrollment_revoke_store_aware(&secret, &token, &ledger_path)?;
+            Ok(enrollment_success_line_with_store_paths(
+                revoked,
+                &ledger_path,
+                false,
+            ))
+        }
+        EnrollmentCliCommand::List { ledger_path } => {
+            let ledger_path =
+                ledger_path.unwrap_or_else(|| PathBuf::from(DEFAULT_ENROLLMENT_LEDGER_PATH));
+            enrollment_list_summary(&ledger_path)
+        }
     }
 }
 
@@ -8589,14 +9185,78 @@ fn consume_enrollment_token_locked(
     token: &str,
     secret: &[u8; rustynetd::enrollment_token::ENROLLMENT_SECRET_LEN],
 ) -> Result<(), String> {
+    // LANE-B-1018: the locked consume is store-aware, exactly like the
+    // daemon path (AMENDMENTS 6 lock order: lock, S2 load, S1 load,
+    // ledger load; journal-as-second-witness; audit-first used event).
+    use rustynetd::enrollment_revocation::load_revocation_set;
     use rustynetd::enrollment_token::{
-        acquire_ledger_lock, load_ledger, verify_and_consume_token, write_ledger,
+        acquire_ledger_lock, decode_token, load_ledger,
+        verify_and_consume_token_with_now_and_revocation, write_ledger,
+    };
+    use rustynetd::enrollment_token_journal::{
+        EnrollmentJournalWitness, EnrollmentTokenJournal, EnrollmentTransitionRecord,
+        journal_path_for_ledger, revocation_path_for_ledger,
     };
     let _ledger_lock = acquire_ledger_lock(ledger_path)
         .map_err(|err| format!("enrollment ledger lock failed: {err}"))?;
+    // AMENDMENTS 6 order: revocation set, then journal, then ledger.
+    // A present-but-unreadable store refuses (fail closed); an absent
+    // store loads as empty, exactly like part A.
+    let revocation_set = load_revocation_set(&revocation_path_for_ledger(ledger_path))
+        .map_err(|err| format!("enrollment ledger persistence failed: {err}"))?;
+    let journal_path = journal_path_for_ledger(ledger_path);
+    let mut journal = EnrollmentTokenJournal::load(&journal_path)
+        .map_err(|err| format!("enrollment ledger persistence failed: {err}"))?;
     let mut ledger = load_ledger(ledger_path).map_err(|err| err.to_string())?;
-    verify_and_consume_token(token, secret, &mut ledger)
-        .map_err(|err| format!("enrollment token rejected: {err}"))?;
+    let now = unix_now();
+    // Consume-time sweep (same as the daemon path): expiry materialises
+    // with expired_at = expires_at, discovered_at = now; a sweep failure
+    // refuses the consume.
+    journal
+        .sweep_expired(&journal_path, now)
+        .map_err(|err| format!("enrollment ledger persistence failed: {err}"))?;
+    let decoded = decode_token(token).map_err(|err| format!("enrollment token rejected: {err}"))?;
+    // Tag, freshness, expiry, the revocation set and the consumed
+    // ledger are verified FIRST: the journal witness is state about an
+    // AUTHENTICATED token id. Consulting it before the tag check would
+    // let a caller stamp any 16-byte id with a junk tag and learn that
+    // id's state from the distinct refusal strings (review fix M2 —
+    // the same authenticate-then-consult order the daemon path and the
+    // revoke verb use). Every refusal for an unauthenticated token
+    // stays on the single "enrollment token rejected" string.
+    verify_and_consume_token_with_now_and_revocation(
+        token,
+        secret,
+        &mut ledger,
+        Some(&revocation_set),
+        now,
+    )
+    .map_err(|err| format!("enrollment token rejected: {err}"))?;
+    // Journal second witness (AMENDMENTS 3): consulted ONLY for a
+    // token whose tag has verified (e.g. the crash window where the
+    // revoke reached S1 but the S2 write was lost).
+    match journal.witness_for_token(&decoded.token_id) {
+        EnrollmentJournalWitness::Used => {
+            return Err(
+                "enrollment token rejected: enrollment token has already been redeemed".to_string(),
+            );
+        }
+        EnrollmentJournalWitness::Revoked => {
+            return Err("enrollment token rejected: enrollment token has been revoked".to_string());
+        }
+        EnrollmentJournalWitness::Expired => {
+            return Err("enrollment token rejected: enrollment token has expired".to_string());
+        }
+        EnrollmentJournalWitness::Unused => {}
+    }
+    // AUDIT-FIRST: the used transition is durable BEFORE the ledger
+    // write; a failed append leaves the token untouched and refuses.
+    journal
+        .append_transition(
+            &journal_path,
+            &EnrollmentTransitionRecord::used(&decoded.token_id, now),
+        )
+        .map_err(|err| format!("enrollment ledger persistence failed: {err}"))?;
     write_ledger(ledger_path, &ledger)
         .map_err(|err| format!("enrollment ledger persistence failed: {err}"))?;
     Ok(())
@@ -9118,6 +9778,7 @@ fn execute_ops(command: OpsCommand) -> Result<String, String> {
         OpsCommand::BootstrapTunnelCustody => execute_ops_bootstrap_wireguard_custody(),
         OpsCommand::RefreshAssignment => execute_ops_refresh_assignment(),
         OpsCommand::StateRefreshIfSocketPresent => execute_ops_state_refresh_if_socket_present(),
+        OpsCommand::ReleaseDnsFloor => execute_ops_release_dns_floor(),
         OpsCommand::CollectPhase1MeasuredInput => {
             ops_phase1::execute_ops_collect_phase1_measured_input()
         }
@@ -9284,6 +9945,10 @@ fn execute_ops(command: OpsCommand) -> Result<String, String> {
         #[cfg(feature = "vm-lab")]
         OpsCommand::VmLabRemoveSubstrateTransit => {
             ops_vm_lab_substrate_transit::execute_ops_vm_lab_remove_substrate_transit()
+        }
+        #[cfg(feature = "vm-lab")]
+        OpsCommand::VmLabNatProbe { config } => {
+            ops_vm_lab_nat_probe::execute_ops_vm_lab_nat_probe(config)
         }
         #[cfg(feature = "vm-lab")]
         OpsCommand::ValidateCrossNetworkForensicsBundle { config } => {
@@ -10331,7 +10996,7 @@ fn enforce_refresh_assignment_authority_gate(
     };
     let signing_secret =
         load_assignment_signing_secret(signing_secret_path, signing_secret_passphrase_path)?;
-    let local_verifier_key_hex = ops_e2e::assignment_verifier_key_hex(signing_secret.as_slice());
+    let local_verifier_key_hex = ops_e2e::assignment_verifier_key_hex(signing_secret.as_slice())?;
     match assignment_refresh_authority_decision(
         existing_pub_contents.as_str(),
         local_verifier_key_hex.as_str(),
@@ -10938,6 +11603,15 @@ fn execute_ops_state_refresh_if_socket_present() -> Result<String, String> {
     } else {
         Err(response.message)
     }
+}
+
+/// `ops release-dns-floor`: remove the origin DNS floor after rustynetd was
+/// stopped for good (see `ops_dns_floor`). Root only; refused while the
+/// daemon answers on its control socket.
+fn execute_ops_release_dns_floor() -> Result<String, String> {
+    require_root_execution()?;
+    let socket_path = env_path_or_default("RUSTYNET_SOCKET", DEFAULT_SOCKET_PATH)?;
+    ops_dns_floor::execute_ops_release_dns_floor(socket_path.as_path())
 }
 
 fn execute_ops_verify_runtime_binary_custody() -> Result<String, String> {
@@ -11946,11 +12620,14 @@ pub(crate) fn phase6_validate_platform_parity_report(report_path: &Path) -> Resu
                     "platform parity requirement failed for {platform}: {key} must be true"
                 ));
             }
-            let source_value = source_payload.get(key).and_then(Value::as_bool).ok_or_else(|| {
-                format!(
+            let source_value = source_payload
+                .get(key)
+                .and_then(Value::as_bool)
+                .ok_or_else(|| {
+                    format!(
                     "platform parity source requirement failed for {platform}: {key} must be true"
                 )
-            })?;
+                })?;
             if !source_value {
                 return Err(format!(
                     "platform parity source requirement failed for {platform}: {key} must be true"
@@ -13972,7 +14649,15 @@ fn remove_socket_if_present(path: &Path, label: &str) -> Result<bool, String> {
 }
 
 fn run_command_capture(program: &str, args: &[&str]) -> Result<std::process::Output, String> {
-    Command::new(program)
+    // RN-20 / owner decision D4(e): the programs of the reviewed root table go
+    // through the validated resolver (absolute path, pinned PATH); every other
+    // name keeps the PATH lookup it always had (macOS tools, lab probes).
+    let mut command = if crate::root_exec::candidates(program).is_some() {
+        crate::root_exec::command(program)?
+    } else {
+        Command::new(program)
+    };
+    command
         .args(args)
         .output()
         .map_err(|err| format!("invoke {} {} failed: {err}", program, args.join(" ")))
@@ -14932,7 +15617,7 @@ fn managed_dns_resolver_server_arg(addr: SocketAddr) -> Result<String, String> {
 }
 
 fn ensure_systemd_resolved_active() -> Result<(), String> {
-    let output = Command::new("systemctl")
+    let output = crate::root_exec::command("systemctl")?
         .arg("is-active")
         .arg("--quiet")
         .arg("systemd-resolved.service")
@@ -15113,7 +15798,7 @@ fn capture_managed_dns_failure_diagnostics(interface: &str) -> String {
 }
 
 fn run_resolvectl_action(args: &[&str]) -> Result<(), String> {
-    let output = Command::new("resolvectl")
+    let output = crate::root_exec::command("resolvectl")?
         .args(args)
         .output()
         .map_err(|err| format!("invoke resolvectl {} failed: {err}", args.join(" ")))?;
@@ -15552,7 +16237,7 @@ fn provision_linux_tunnel_passphrase_credential_blob(
     }
 
     let credential_name = format!("{}{}", "wg", "_key_passphrase");
-    let status = Command::new("systemd-creds")
+    let status = crate::root_exec::command("systemd-creds")?
         .arg("encrypt")
         .arg(format!("--name={credential_name}"))
         .arg(passphrase_source_path.as_os_str())
@@ -15585,7 +16270,7 @@ fn provision_linux_tunnel_passphrase_credential_blob(
 }
 
 fn disable_assignment_refresh_timer() -> Result<(), String> {
-    let status = Command::new("systemctl")
+    let status = crate::root_exec::command("systemctl")?
         .arg("disable")
         .arg("--now")
         .arg("rustynetd-assignment-refresh.timer")
@@ -15857,7 +16542,7 @@ fn assignment_refresh_available_ops(env_path: &Path) -> Result<bool, String> {
     // healthy node (live_lan_toggle_validation, run livelab-1787769995).
     // The other systemctl probes in this file use non-paging verbs
     // (is-active/is-enabled/start/stop/disable) and are unaffected.
-    let status = Command::new("systemctl")
+    let status = crate::root_exec::command("systemctl")?
         .arg("cat")
         .arg("--no-pager")
         .arg("rustynetd-assignment-refresh.service")
@@ -16173,7 +16858,7 @@ fn daemon_runtime_ready_from_status_text(status_text: &str) -> bool {
 }
 
 fn run_systemctl_action(action: &str, unit: &str) -> Result<(), String> {
-    let status = Command::new("systemctl")
+    let status = crate::root_exec::command("systemctl")?
         .arg(action)
         .arg(unit)
         .stdout(Stdio::null())
@@ -16386,7 +17071,7 @@ fn ensure_signing_passphrase_material_linux(
         return Err(err);
     }
 
-    let encrypt_status = Command::new("systemd-creds")
+    let encrypt_status = crate::root_exec::command("systemd-creds")?
         .arg("encrypt")
         .arg("--name=signing_key_passphrase")
         .arg(tmp_passphrase.as_os_str())
@@ -16478,7 +17163,7 @@ fn materialize_signing_passphrase_linux(
     })?;
     let temp_dir = create_secure_temp_directory(parent, "signing-passphrase.decrypt.")?;
     let temp_output = temp_dir.join("passphrase");
-    let decrypt_status = Command::new("systemd-creds")
+    let decrypt_status = crate::root_exec::command("systemd-creds")?
         .arg("decrypt")
         .arg("--name=signing_key_passphrase")
         .arg(config.signing_credential_blob_path.as_os_str())
@@ -16930,7 +17615,7 @@ fn apply_lan_blackhole_routes(
 ) -> Result<(), String> {
     for cidr in lan_routes {
         let is_ipv6 = cidr.contains(':');
-        let mut command = Command::new("ip");
+        let mut command = crate::root_exec::command("ip")?;
         if is_ipv6 {
             command.arg("-6");
         } else {
@@ -22230,6 +22915,9 @@ fn help_text() -> String {
         "  ops bootstrap-wireguard-custody",
         "  ops refresh-assignment",
         "  ops state-refresh-if-socket-present",
+        "  ops release-dns-floor",
+        "      Root only. Removes the origin DNS floor (nft table inet rustynet_protected_dns) after rustynetd was stopped for good. Refused while rustynetd answers on the RUSTYNET_SOCKET path or on the default control socket.",
+        "      The check and the removal are two steps: a daemon started between them is not seen (its next apply installs the floor again), and a daemon that has not bound its socket yet reads as not answering.",
         "  ops collect-phase1-measured-input",
         "  ops run-phase1-baseline",
         "  ops generate-attack-matrix --attacks <csv> --nodes <csv> --output <path> [--format <md|json>]",
@@ -22292,7 +22980,7 @@ fn help_text() -> String {
         "  ops run-live-lab-validations --repo-root <path> --ssh-password-file <path> --sudo-password-file <path> [--ssh-known-hosts-file <path>] [--validations <all|csv>] [--report-dir <path>] [--findings-output <path>] [--schema-output <path>] [--promotion-output <path>] [--summary-output <path>] [--dry-run] [--skip-ssh-reachability-preflight] [--exit-host <user@host>] [--client-host <user@host>] [--entry-host <user@host>] [--aux-host <user@host>] [--extra-host <user@host>] [--probe-host <user@host>] [--dns-bind-addr <host:port>] [--ssh-allow-cidrs <cidr[,cidr...]>] [--probe-port <port>] [--rogue-endpoint-ip <ipv4>] [--socket-path <path>] [--assignment-path <path>] [--connect-timeout-secs <secs>]",
         "  ops generate-cross-network-remote-exit-report --suite <suite> --report-path <path> --log-path <path> --status <pass|fail> [--failure-summary <text>] [--environment <label>] [--implementation-state <label>] [--source-artifact <path>]... [--log-artifact <path>]... [--client-host <host>] [--exit-host <host>] [--relay-host <host>] [--probe-host <host>] [--client-network-id <id>] [--exit-network-id <id>] [--relay-network-id <id>] [--nat-profile <profile>] [--impairment-profile <profile>] [--path-status-line <status-text>] [--path-evidence-report <path>] [--check <name=pass|fail>]...",
         "  ops validate-cross-network-remote-exit-reports [--reports <path[,path...]>] [--artifact-dir <path>] [--output <path>] [--max-evidence-age-seconds <secs>] [--expected-git-commit <sha>] [--require-pass-status]",
-        "  ops validate-cross-network-nat-matrix [--reports <path[,path...]>] [--artifact-dir <path>] [--required-nat-profiles <profile[,profile...]>] [--output <path>] [--max-evidence-age-seconds <secs>] [--expected-git-commit <sha>] [--require-pass-status]",
+        "  ops validate-cross-network-nat-matrix [--reports <path[,path...]>] [--artifact-dir <path>] [--required-nat-profiles <profile[,profile...]>] [--output <path>] [--max-evidence-age-seconds <secs>] [--expected-git-commit <sha>] [--require-pass-status] (--require-pass-status is accepted for compatibility and has no effect: the matrix always requires a pass status)",
         "  ops read-cross-network-report-fields --report-path <path> [--include-status] [--check <name>]... [--network-field <name>]... [--default-value <text>]",
         "  ops classify-cross-network-topology --ip-a <ip> --ip-b <ip> [--ipv4-prefix <n>] [--ipv6-prefix <n>]",
         "  ops choose-cross-network-roam-alias --exit-ip <ip> [--used-ip <ip>]... [--ipv4-prefix <n>] [--ipv6-prefix <n>]",
@@ -22359,9 +23047,10 @@ fn help_text() -> String {
         "  ops vm-lab-remove-substrate-transit  (idempotently remove /etc/rustynet/lab/substrate-transit)",
         "  ops vm-lab-write-live-lab-profile [--inventory <path>] --output <path> --ssh-identity-file <path> [--ssh-known-hosts-file <path>] (--exit-vm <alias>|--exit-target <user@host>) (--client-vm <alias>|--client-target <user@host>) [--entry-vm <alias>|--entry-target <user@host>] [--aux-vm <alias>|--aux-target <user@host>] [--extra-vm <alias>|--extra-target <user@host>] [--fifth-client-vm <alias>|--fifth-client-target <user@host>] [--linux-blind-exit-vm <alias>] [--require-same-network] [--ssh-allow-cidrs <cidrs>] [--network-id <id>] [--traversal-ttl-secs <secs>] [--cross-network-substrate <netns|vxlan|slirp>] [--cross-network-nat-profiles <csv>] [--cross-network-required-nat-profiles <csv>] [--cross-network-impairment-profile <profile>] [--backend <mode>] [--source-mode <mode>] [--repo-ref <ref>] [--report-dir <path>]",
         "  ops vm-lab-setup-live-lab [--inventory <path>] [--profile <path>] [--profile-output <path>] --report-dir <path> --ssh-identity-file <path> [--known-hosts-file <path>] [--exit-vm <alias>] [--client-vm <alias>] [--entry-vm <alias>] [--aux-vm <alias>] [--extra-vm <alias>] [--fifth-client-vm <alias>] [--linux-blind-exit-vm <alias>] [--require-same-network] [--source-mode <mode>] [--repo-ref <ref>] [--resume-from <stage>] [--rerun-stage <stage>] [--max-parallel-node-workers <n>] [--timeout-secs <secs>] [--stage-timeout-secs <secs>] [--dry-run]",
-        "  ops vm-lab-orchestrate-live-lab [--inventory <path>] [--profile <path>] [--profile-output <path>] [--network-profile <id>] --report-dir <path> --ssh-identity-file <path> [--known-hosts-file <path>] [--exit-vm <alias>] [--client-vm <alias>] [--entry-vm <alias>] [--aux-vm <alias>] [--extra-vm <alias>] [--fifth-client-vm <alias>] [--node <alias>:<role>]... [--setup-only] [--run-only] [--ssh-allow-cidrs <cidr[,cidr...]>] [--require-same-network] [--source-mode <local-head|working-tree>] [--repo-ref <ref>] [--rebuild-nodes <alias[,alias]>] [--max-parallel-node-workers <n>] [--skip-gates] [--skip-soak] [--skip-cross-network] [--cross-network-substrate <netns|vxlan|slirp>] [--cross-network-nat-profiles <csv>] [--cross-network-required-nat-profiles <csv>] [--cross-network-impairment-profile <profile>] [--skip-linux-live-suite] [--resume-from <stage>] [--rerun-stage <stage>] [--skip-stage <stage>]... [--utm-documents-root <path>] [--utmctl-path <path>] [--ssh-port <port>] [--discovery-timeout-secs <secs>] [--wait-ready-timeout-secs <secs>] [--timeout-secs <secs>] [--stage-timeout-secs <secs>] [--collect-artifacts-on-failure] [--skip-diagnose-on-failure] [--stop-after-ready] [--trust-inventory-ready] [--dry-run] [--validate-linux-daemon-state] [--windows-vm <alias>] [--windows-only] [--no-fail-on-authenticode] [--macos-vm <alias>] [--topology-profile <path>] [--exit-platform <linux|macos|windows>] [--relay-platform <linux|macos|windows>] [--anchor-platform <linux|macos|windows>] [--admin-platform <linux|macos|windows>] [--blind-exit-platform <linux|macos|windows>] [--lab-stun-servers <ip:port[,ip:port...]>] [--linux-backend <linux-wireguard|linux-wireguard-userspace-shared>] [--lab-throwaway-release-manifest] [--prebuilt-node-binaries <alias>=<abs-dir>]... [--prebuilt-glibc-floor <ver>]",
+        "  ops vm-lab-orchestrate-live-lab [--inventory <path>] [--profile <path>] [--profile-output <path>] [--network-profile <id>] --report-dir <path> --ssh-identity-file <path> [--known-hosts-file <path>] [--exit-vm <alias>] [--client-vm <alias>] [--entry-vm <alias>] [--aux-vm <alias>] [--extra-vm <alias>] [--fifth-client-vm <alias>] [--node <alias>:<role>]... [--setup-only] [--run-only] [--ssh-allow-cidrs <cidr[,cidr...]>] [--require-same-network] [--source-mode <local-head|working-tree>] [--repo-ref <ref>] [--rebuild-nodes <alias[,alias]>] [--max-parallel-node-workers <n>] [--skip-gates] [--skip-soak] [--skip-cross-network] [--cross-network-substrate <netns|vxlan|slirp>] [--cross-network-nat-profiles <csv>] [--cross-network-required-nat-profiles <csv>] [--cross-network-impairment-profile <profile>] [--skip-linux-live-suite] [--resume-from <stage>] [--rerun-stage <stage>] [--skip-stage <stage>]... [--utm-documents-root <path>] [--utmctl-path <path>] [--ssh-port <port>] [--discovery-timeout-secs <secs>] [--wait-ready-timeout-secs <secs>] [--timeout-secs <secs>] [--stage-timeout-secs <secs>] [--collect-artifacts-on-failure] [--skip-diagnose-on-failure] [--stop-after-ready] [--trust-inventory-ready] [--dry-run] [--validate-linux-daemon-state] [--windows-vm <alias>] [--windows-only] [--no-fail-on-authenticode] [--macos-vm <alias>] [--topology-profile <path>] [--exit-platform <linux|macos|windows>] [--relay-platform <linux|macos|windows>] [--anchor-platform <linux|macos|windows>] [--admin-platform <linux|macos|windows>] [--blind-exit-platform <linux|macos|windows>] [--lab-stun-servers <ip:port[,ip:port...]>] [--linux-backend <linux-wireguard|linux-wireguard-userspace-shared>] [--lab-throwaway-release-manifest] [--prebuilt-node-binaries <alias>=<abs-dir>]... [--prebuilt-node-binaries-aarch64 <alias>=<abs-dir>]... [--prebuilt-glibc-floor <ver>]",
         "      --skip-stage: RUNTIME omission of a planned stage in a FULL run (repeatable, CSV allowed). The named stage stays in the resolved plan and is recorded as a blocking not_run row with reason 'omitted by --skip-stage'; its dependents cascade-skip, the run verdict fails closed and the report can never claim a full-suite pass. Names are validated exactly against the Rust-native stage list (unknown names, case variants, empty entries and duplicates are hard errors before anything runs); always-run teardown stages cannot be skipped. Mutually exclusive with --setup-only/--run-only/--resume-from/--rerun-stage.",
         "      --prebuilt-node-binaries: <abs-dir> holds rustynetd, rustynet-cli, rustynet-relay (flat, x86_64 Linux, owned by you and not group/world-writable) and PREBUILT.json (scripts/lab/make_prebuilt_manifest.sh); PREBUILT.json's commit and sha256 are SELF-DECLARED by whoever wrote it (checked for consistency, label == HEAD and host->node transfer integrity, not that the build came from that commit); only the listed --node aliases skip the guest build, every other node still builds on its guest; excludes --source-mode host-cross-binary and --allow-dirty; --prebuilt-glibc-floor defaults to 2.39.",
+        "      --prebuilt-node-binaries-aarch64: the aarch64 counterpart of --prebuilt-node-binaries — the dir must hold aarch64 Linux ELF binaries (e_machine 0xb7, loader /lib/ld-linux-aarch64.so.1) for an aarch64 --node alias (the node's probed uname -m must agree); every other check is identical; an alias may appear in at most ONE of the two lists.",
         "      --ssh-allow-cidrs: REQUIRED when a selected node declares an inventory dataplane_endpoint (e.g. a cloud node managed over the tailnet): pass the orchestrator host's tailnet /32 plus the guests' management CIDR, because the /24 auto-derive is refused for such a node. --trust-inventory-ready: a controller-less SSH-only node (no start controller) is reported unready (not-reported-by-discovery) and cannot be restarted, so pass this flag to skip the restart and let bootstrap/live SSH decide.",
         "  ops vm-lab-overnight --ssh-identity-file <path> [--inventory <path>] [--known-hosts-file <path>] [--branch-prefix <name>] [--backlog <path>] [--max-duration-secs <secs>] [--max-attempts-per-cell <n>] [--rotation <breadth-first|deep-first>] [--auto-merge-safe-cells] [--agent-cmd <path>] [--agent-timeout-secs <secs>] [--seed-status <os:role=status,...>] [--dry-run]",
         "  ops vm-lab-validate-windows-security --inventory <path> --windows-vm <alias> --ssh-identity-file <path> [--known-hosts-file <path>] [--ssh-port <port>] [--utm-documents-root <path>] [--utmctl-path <path>] --report-dir <path> [--dry-run] [--skip-access-bootstrap] [--skip-install] [--no-fail-on-authenticode] [--distribute-windows-membership-bundle <path>] [--distribute-windows-assignment-bundle <path>] [--distribute-windows-traversal-bundle <path>] [--distribute-windows-dns-zone-bundle <path>]",
@@ -25163,6 +25852,108 @@ mod tests {
         with_kept_bundle_context, with_plan_context, write_encrypted_key_file,
         write_json_pretty_file,
     };
+
+    // ── RN-28 (X48 first half): the CLI's control-plane core gate ──────────
+
+    #[test]
+    fn rn28_control_plane_core_gate_refuses_allow_all() {
+        let error = super::ops_e2e::validated_control_plane_core(
+            vec![0x11_u8; 32],
+            super::PolicySet {
+                rules: vec![super::PolicyRule {
+                    src: "*".to_owned(),
+                    dst: "*".to_owned(),
+                    protocol: super::Protocol::Tcp,
+                    action: super::RuleAction::Allow,
+                }],
+            },
+            "assignment policy refused: ",
+        )
+        .expect_err("an allow-all policy must be refused before any core is built");
+        assert!(error.starts_with("assignment policy refused: "), "{error}");
+        assert!(error.contains("allow-all"), "{error}");
+    }
+
+    /// RN-28 review MED-1: the three commands that issue signed material
+    /// around a candidate policy (assignment issue, dns-zone issue, traversal
+    /// issue) build their `ControlPlaneCore` through
+    /// `ops_e2e::validated_control_plane_core` with the policy they just built
+    /// and propagate its refusal, and none of them constructs a core itself.
+    /// The gate is tested as a function above; this reads each command's body
+    /// (the commands need signing secrets and files), one body at a time, not
+    /// the whole file. MUTANTS: one site reverting to a raw
+    /// `ControlPlaneCore::new`; one site handing the gate another policy.
+    #[test]
+    fn rn28_the_issue_commands_build_their_core_through_the_allow_all_gate() {
+        let source = include_str!("main.rs");
+        for (command, signature, next, prefix) in [
+            (
+                "assignment issue",
+                "\nfn execute_assignment(command: AssignmentCommand) -> Result<String, String> {",
+                "\nfn execute_dns_zone_issue(",
+                "assignment policy refused: ",
+            ),
+            (
+                "dns-zone issue",
+                "\nfn execute_dns_zone_issue(command: DnsZoneIssueCommand) -> Result<String, String> {",
+                "\nfn execute_traversal_issue(",
+                "policy refused: ",
+            ),
+            (
+                "traversal issue",
+                "\nfn execute_traversal_issue(command: TraversalIssueCommand) -> Result<String, String> {",
+                "\nfn execute_assignment_verify(",
+                "policy refused: ",
+            ),
+        ] {
+            let start = source
+                .find(signature)
+                .unwrap_or_else(|| panic!("{command}: the command function exists"));
+            let end = source[start..]
+                .find(next)
+                .map(|offset| start + offset)
+                .unwrap_or_else(|| panic!("{command}: the next function marks its end"));
+            let code: String = source[start..end]
+                .lines()
+                .filter(|line| !line.trim_start().starts_with("//"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let compact: String = code.split_whitespace().collect();
+            assert!(
+                !compact.contains("ControlPlaneCore::new("),
+                "{command}: no raw constructor"
+            );
+            let gate: String = format!(
+                "ops_e2e::validated_control_plane_core((*signing_secret).clone(),policy,{prefix:?},)?;"
+            )
+            .split_whitespace()
+            .collect();
+            assert_eq!(
+                compact.matches(gate.as_str()).count(),
+                1,
+                "{command}: the core is built through the gate, from its own policy, and a \
+                 refusal is returned"
+            );
+        }
+    }
+
+    #[test]
+    fn rn28_control_plane_core_gate_builds_narrow_policies() {
+        let core = super::ops_e2e::validated_control_plane_core(
+            vec![0x11_u8; 32],
+            super::PolicySet {
+                rules: vec![super::PolicyRule {
+                    src: "node:client".to_owned(),
+                    dst: "node:exit".to_owned(),
+                    protocol: super::Protocol::Any,
+                    action: super::RuleAction::Allow,
+                }],
+            },
+            "policy refused: ",
+        )
+        .expect("a narrow node-pair policy must build the core");
+        assert_eq!(core.policy.rules.len(), 1);
+    }
     use rustynetd::ipc::IpcCommand;
     use serde_json::Value;
     use std::fs;
@@ -25465,6 +26256,419 @@ mod tests {
                 .expect("final ledger load")
                 .consumed_count(),
             1
+        );
+    }
+
+    // ---- Lifecycle review F3: invalid tokens must refuse through the REAL
+    // locked consume (`consume_enrollment_token_locked`), not only through the
+    // injected fake-spend closure the enr04 tests use. Each test runs the
+    // production locked consume inside the real admit pipeline (`enr04_run`)
+    // against a temp-dir ledger and pins, per refusal branch: the fixed
+    // refusal vocabulary, ZERO new journal entries, ZERO ledger writes and
+    // no output artifact.
+
+    /// Test-only: re-encode a minted token with one flipped HMAC-tag byte so
+    /// it stays structurally decodable but fails the tag check.
+    fn enrollment_token_with_flipped_tag_byte(encoded: &str) -> String {
+        use base64::Engine as _;
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        let mut raw = URL_SAFE_NO_PAD
+            .decode(encoded.as_bytes())
+            .expect("minted token must decode");
+        let last = raw.len() - 1;
+        raw[last] ^= 0x01;
+        URL_SAFE_NO_PAD.encode(&raw)
+    }
+
+    #[test]
+    fn cli_enrollment_admit_refuses_a_tag_bad_token_through_the_real_locked_consume() {
+        use rustynetd::enrollment_token::{
+            ConsumedTokenLedger, ENROLLMENT_SECRET_LEN, decode_token, load_ledger,
+            mint_token_with_clock, write_ledger,
+        };
+        use rustynetd::enrollment_token_journal::{
+            EnrollmentTokenJournal, journal_path_for_ledger,
+        };
+        use tempfile::TempDir;
+
+        let dir = TempDir::new().expect("tempdir");
+        let ledger_path = dir.path().join("enrollment.ledger");
+        let secret = [0x5au8; ENROLLMENT_SECRET_LEN];
+        let (_, encoded) =
+            mint_token_with_clock(&secret, 3600, unix_now()).expect("mint enrollment token");
+        let tag_bad = enrollment_token_with_flipped_tag_byte(&encoded);
+        // Structurally decodable: the refusal below must come from the REAL
+        // tag verification inside the locked consume, not from the parser.
+        assert!(
+            decode_token(&tag_bad).is_ok(),
+            "fixture must stay structurally decodable"
+        );
+        write_ledger(&ledger_path, &ConsumedTokenLedger::new()).expect("seed ledger");
+
+        let mut fixture = enr04_fixture("admit-tagbad");
+        fixture.config.ledger_path = ledger_path.clone();
+        let out = fixture.config.output_path.clone();
+        let err = enr04_run(fixture.config, || {
+            consume_enrollment_token_locked(&ledger_path, &tag_bad, &secret)
+        })
+        .expect_err("a tag-bad token must be refused by the real locked consume");
+        assert!(
+            err.starts_with("enrollment token rejected"),
+            "fixed refusal vocabulary, got: {err}"
+        );
+        assert!(
+            !out.exists(),
+            "a refused admit must release no signed update and leave no probe file"
+        );
+        assert_eq!(
+            load_ledger(&ledger_path)
+                .expect("ledger reload")
+                .consumed_count(),
+            0,
+            "a tag-bad token must not be consumed"
+        );
+        let journal = EnrollmentTokenJournal::load(&journal_path_for_ledger(&ledger_path))
+            .expect("journal reload");
+        assert_eq!(
+            journal.entry_count(),
+            0,
+            "a tag-bad token must not reach the journal witness check or append anything"
+        );
+    }
+
+    #[test]
+    fn cli_enrollment_admit_refuses_an_s2_revoked_token_through_the_real_locked_consume() {
+        use rustynetd::enrollment_revocation::{
+            EnrollmentTokenRevocationSet, write_revocation_set,
+        };
+        use rustynetd::enrollment_token::{
+            ConsumedTokenLedger, ENROLLMENT_SECRET_LEN, load_ledger, mint_token_with_clock,
+            write_ledger,
+        };
+        use rustynetd::enrollment_token_journal::{
+            EnrollmentTokenJournal, journal_path_for_ledger, revocation_path_for_ledger,
+        };
+        use tempfile::TempDir;
+
+        let dir = TempDir::new().expect("tempdir");
+        let ledger_path = dir.path().join("enrollment.ledger");
+        let secret = [0x5bu8; ENROLLMENT_SECRET_LEN];
+        let now = unix_now();
+        let (token, encoded) = mint_token_with_clock(&secret, 3600, now).expect("mint");
+        // Revoke through the revocation set (S2) on disk.
+        let mut revocations = EnrollmentTokenRevocationSet::new();
+        revocations.add_revocation(&token.token_id, now, Some(token.expires_at_unix));
+        write_revocation_set(&revocation_path_for_ledger(&ledger_path), &revocations)
+            .expect("write revocation set");
+        write_ledger(&ledger_path, &ConsumedTokenLedger::new()).expect("seed ledger");
+
+        let mut fixture = enr04_fixture("admit-s2-revoked");
+        fixture.config.ledger_path = ledger_path.clone();
+        let out = fixture.config.output_path.clone();
+        let err = enr04_run(fixture.config, || {
+            consume_enrollment_token_locked(&ledger_path, &encoded, &secret)
+        })
+        .expect_err("an S2-revoked token must be refused by the real locked consume");
+        assert!(
+            err.starts_with("enrollment token rejected"),
+            "fixed refusal vocabulary, got: {err}"
+        );
+        assert!(
+            err.contains("enrollment token has been revoked"),
+            "revocation must be the stated reason, got: {err}"
+        );
+        assert!(
+            !out.exists(),
+            "a refused admit must release no signed update and leave no probe file"
+        );
+        assert_eq!(
+            load_ledger(&ledger_path)
+                .expect("ledger reload")
+                .consumed_count(),
+            0,
+            "an S2-revoked token must not be consumed"
+        );
+        let journal = EnrollmentTokenJournal::load(&journal_path_for_ledger(&ledger_path))
+            .expect("journal reload");
+        assert_eq!(
+            journal.entry_count(),
+            0,
+            "an S2-revoked refusal must append nothing to the journal"
+        );
+    }
+
+    #[test]
+    fn cli_enrollment_admit_refuses_a_journal_revoked_token_through_the_real_locked_consume() {
+        use rustynetd::enrollment_token::{
+            ConsumedTokenLedger, ENROLLMENT_SECRET_LEN, load_ledger, mint_token_with_clock,
+            write_ledger,
+        };
+        use rustynetd::enrollment_token_journal::{
+            EnrollmentTokenJournal, EnrollmentTransitionRecord, journal_path_for_ledger,
+        };
+        use tempfile::TempDir;
+
+        let dir = TempDir::new().expect("tempdir");
+        let ledger_path = dir.path().join("enrollment.ledger");
+        let journal_path = journal_path_for_ledger(&ledger_path);
+        let secret = [0x5cu8; ENROLLMENT_SECRET_LEN];
+        let now = unix_now();
+        let (token, encoded) = mint_token_with_clock(&secret, 3600, now).expect("mint");
+        // Revoke ONLY in the journal: the crash window where the revoke
+        // reached S1 but the S2 write was lost.
+        let mut journal = EnrollmentTokenJournal::new();
+        journal
+            .append_transition(
+                &journal_path,
+                &EnrollmentTransitionRecord::revoked(&token.token_id, now),
+            )
+            .expect("journal the revoke");
+        write_ledger(&ledger_path, &ConsumedTokenLedger::new()).expect("seed ledger");
+
+        let mut fixture = enr04_fixture("admit-journal-revoked");
+        fixture.config.ledger_path = ledger_path.clone();
+        let out = fixture.config.output_path.clone();
+        let err = enr04_run(fixture.config, || {
+            consume_enrollment_token_locked(&ledger_path, &encoded, &secret)
+        })
+        .expect_err("a journal-revoked token must be refused by the real locked consume");
+        assert!(
+            err.starts_with("enrollment token rejected"),
+            "fixed refusal vocabulary, got: {err}"
+        );
+        assert!(
+            err.contains("enrollment token has been revoked"),
+            "revocation must be the stated reason, got: {err}"
+        );
+        assert!(
+            !out.exists(),
+            "a refused admit must release no signed update and leave no probe file"
+        );
+        assert_eq!(
+            load_ledger(&ledger_path)
+                .expect("ledger reload")
+                .consumed_count(),
+            0,
+            "a journal-revoked token must not be consumed"
+        );
+        let journal = EnrollmentTokenJournal::load(&journal_path).expect("journal reload");
+        assert_eq!(
+            journal.entry_count(),
+            1,
+            "only the pre-existing revoked record: no used transition and no bounded rejection may be appended"
+        );
+    }
+
+    #[test]
+    fn cli_enrollment_admit_refuses_a_replayed_token_without_a_new_journal_event() {
+        use rustynetd::enrollment_token::{
+            ConsumedTokenLedger, ENROLLMENT_SECRET_LEN, load_ledger, mint_token_with_clock,
+            write_ledger,
+        };
+        use rustynetd::enrollment_token_journal::{
+            EnrollmentTokenJournal, journal_path_for_ledger,
+        };
+        use tempfile::TempDir;
+
+        let dir = TempDir::new().expect("tempdir");
+        let ledger_path = dir.path().join("enrollment.ledger");
+        let journal_path = journal_path_for_ledger(&ledger_path);
+        let secret = [0x5du8; ENROLLMENT_SECRET_LEN];
+        let (_, encoded) =
+            mint_token_with_clock(&secret, 3600, unix_now()).expect("mint enrollment token");
+        write_ledger(&ledger_path, &ConsumedTokenLedger::new()).expect("seed ledger");
+        let fixture = enr04_fixture("admit-replay");
+        let first_config = {
+            let mut config = fixture.config.clone();
+            config.ledger_path = ledger_path.clone();
+            config
+        };
+        let first_out = first_config.output_path.clone();
+        enr04_run(first_config, || {
+            consume_enrollment_token_locked(&ledger_path, &encoded, &secret)
+        })
+        .expect("the first admit must redeem the token");
+        assert!(
+            first_out.exists(),
+            "the redeemed admit released its signed update"
+        );
+        assert_eq!(
+            load_ledger(&ledger_path)
+                .expect("ledger after the first admit")
+                .consumed_count(),
+            1
+        );
+
+        let mut replay_config = fixture.config.clone();
+        replay_config.ledger_path = ledger_path.clone();
+        replay_config.output_path = fixture.dir.join("out").join("admit-replay.update");
+        let replay_out = replay_config.output_path.clone();
+        let err = enr04_run(replay_config, || {
+            consume_enrollment_token_locked(&ledger_path, &encoded, &secret)
+        })
+        .expect_err("a replayed token must be refused by the real locked consume");
+        assert!(
+            err.starts_with("enrollment token rejected"),
+            "fixed refusal vocabulary, got: {err}"
+        );
+        assert!(
+            err.contains("already been redeemed"),
+            "replay must be the stated reason, got: {err}"
+        );
+        assert!(
+            !replay_out.exists(),
+            "a refused replay must release no signed update and leave no probe file"
+        );
+        assert_eq!(
+            load_ledger(&ledger_path)
+                .expect("ledger after the replay")
+                .consumed_count(),
+            1,
+            "the replay must not consume anything new"
+        );
+        let journal = EnrollmentTokenJournal::load(&journal_path).expect("journal reload");
+        assert_eq!(
+            journal.entry_count(),
+            1,
+            "the replay must not append any new journal event"
+        );
+    }
+
+    #[test]
+    fn cli_enrollment_admit_refuses_a_used_token_through_the_journal_witness_crash_window() {
+        // RSA-0023 crash window: the `used` transition reached the journal
+        // but the ledger write never landed. The journal witness must still
+        // refuse the replay.
+        use rustynetd::enrollment_token::{
+            ConsumedTokenLedger, ENROLLMENT_SECRET_LEN, load_ledger, mint_token_with_clock,
+            write_ledger,
+        };
+        use rustynetd::enrollment_token_journal::{
+            EnrollmentTokenJournal, EnrollmentTransitionRecord, journal_path_for_ledger,
+        };
+        use tempfile::TempDir;
+
+        let dir = TempDir::new().expect("tempdir");
+        let ledger_path = dir.path().join("enrollment.ledger");
+        let journal_path = journal_path_for_ledger(&ledger_path);
+        let secret = [0x5eu8; ENROLLMENT_SECRET_LEN];
+        let now = unix_now();
+        let (token, encoded) = mint_token_with_clock(&secret, 3600, now).expect("mint");
+        // Reconstruct the crash window: journal says `used`, the ledger on
+        // disk does not know the id yet.
+        let mut journal = EnrollmentTokenJournal::new();
+        journal
+            .append_transition(
+                &journal_path,
+                &EnrollmentTransitionRecord::used(&token.token_id, now),
+            )
+            .expect("journal the used transition");
+        write_ledger(&ledger_path, &ConsumedTokenLedger::new()).expect("seed empty ledger");
+
+        let mut fixture = enr04_fixture("admit-crash-window");
+        fixture.config.ledger_path = ledger_path.clone();
+        let out = fixture.config.output_path.clone();
+        let err = enr04_run(fixture.config, || {
+            consume_enrollment_token_locked(&ledger_path, &encoded, &secret)
+        })
+        .expect_err("a token journaled as used must be refused even when the ledger missed it");
+        assert!(
+            err.starts_with("enrollment token rejected"),
+            "fixed refusal vocabulary, got: {err}"
+        );
+        assert!(
+            err.contains("already been redeemed"),
+            "the journal witness must be the stated reason, got: {err}"
+        );
+        assert!(
+            !out.exists(),
+            "a refused admit must release no signed update and leave no probe file"
+        );
+        assert_eq!(
+            load_ledger(&ledger_path)
+                .expect("ledger reload")
+                .consumed_count(),
+            0,
+            "the refused consume must not write the ledger"
+        );
+        let journal = EnrollmentTokenJournal::load(&journal_path).expect("journal reload");
+        assert_eq!(
+            journal.entry_count(),
+            1,
+            "the refused consume must not append a second used transition"
+        );
+    }
+
+    #[test]
+    fn cli_enrollment_admit_still_refuses_a_replay_through_the_ledger_when_the_journal_is_lost() {
+        // The consumed ledger is the single-use backstop: deleting the
+        // journal file must NOT let an already-redeemed token be admitted
+        // again. With the ledger's used-token check skipped this flow would
+        // re-mint a `used` journal entry, consume the token and release the
+        // signed credential.
+        use rustynetd::enrollment_token::{
+            ConsumedTokenLedger, ENROLLMENT_SECRET_LEN, load_ledger, mint_token_with_clock,
+            write_ledger,
+        };
+        use rustynetd::enrollment_token_journal::{
+            EnrollmentTokenJournal, journal_path_for_ledger,
+        };
+        use tempfile::TempDir;
+
+        let dir = TempDir::new().expect("tempdir");
+        let ledger_path = dir.path().join("enrollment.ledger");
+        let journal_path = journal_path_for_ledger(&ledger_path);
+        let secret = [0x5fu8; ENROLLMENT_SECRET_LEN];
+        let (_, encoded) =
+            mint_token_with_clock(&secret, 3600, unix_now()).expect("mint enrollment token");
+        write_ledger(&ledger_path, &ConsumedTokenLedger::new()).expect("seed ledger");
+        let fixture = enr04_fixture("admit-journal-loss");
+        let first_config = {
+            let mut config = fixture.config.clone();
+            config.ledger_path = ledger_path.clone();
+            config
+        };
+        enr04_run(first_config, || {
+            consume_enrollment_token_locked(&ledger_path, &encoded, &secret)
+        })
+        .expect("the first admit must redeem the token");
+
+        // Hostile deletion / loss of the journal: the ledger must still
+        // refuse the replay.
+        std::fs::remove_file(&journal_path).expect("remove journal");
+
+        let mut replay_config = fixture.config.clone();
+        replay_config.ledger_path = ledger_path.clone();
+        replay_config.output_path = fixture.dir.join("out").join("admit-lost-journal.update");
+        let replay_out = replay_config.output_path.clone();
+        let err = enr04_run(replay_config, || {
+            consume_enrollment_token_locked(&ledger_path, &encoded, &secret)
+        })
+        .expect_err("a consumed token must be refused through the ledger alone");
+        assert!(
+            err.starts_with("enrollment token rejected"),
+            "fixed refusal vocabulary, got: {err}"
+        );
+        assert!(
+            err.contains("already been redeemed"),
+            "replay must be the stated reason, got: {err}"
+        );
+        assert!(
+            !replay_out.exists(),
+            "a refused replay must release no signed update and leave no probe file"
+        );
+        assert_eq!(
+            load_ledger(&ledger_path)
+                .expect("ledger after the replay")
+                .consumed_count(),
+            1,
+            "the replay must not consume anything new"
+        );
+        let journal = EnrollmentTokenJournal::load(&journal_path).expect("journal reload");
+        assert_eq!(
+            journal.entry_count(),
+            0,
+            "the refused replay must not re-mint a journal entry for the consumed token"
         );
     }
 
@@ -26972,6 +28176,29 @@ mod tests {
         let list = parse_command(&["anchor".to_owned(), "list".to_owned()]);
         assert!(matches!(list, CliCommand::Anchor(_)));
 
+        for (args, expected_path) in [
+            (
+                vec!["--key-path", "/tmp/pull.key"],
+                PathBuf::from("/tmp/pull.key"),
+            ),
+            (
+                vec![],
+                PathBuf::from(super::DEFAULT_ANCHOR_BUNDLE_PULL_KEY_PATH),
+            ),
+        ] {
+            let mut argv = vec!["anchor".to_owned(), "mint-pull-token".to_owned()];
+            argv.extend(args.into_iter().map(str::to_owned));
+            match parse_command(&argv) {
+                CliCommand::Anchor(command) => assert_eq!(
+                    *command,
+                    AnchorCommand::MintPullToken {
+                        key_path: expected_path
+                    }
+                ),
+                other => panic!("expected Anchor command, got {other:?}"),
+            }
+        }
+
         let pull = parse_command(&[
             "anchor".to_owned(),
             "pull-bundle".to_owned(),
@@ -27046,6 +28273,142 @@ mod tests {
             CliCommand::Anchor(command)
                 if matches!(*command, AnchorCommand::Init { .. })
         ));
+    }
+
+    /// `anchor mint-pull-token` prints a token the listener's verifier
+    /// accepts exactly once, never the key, and fails closed on a key file
+    /// the daemon itself would refuse.
+    #[test]
+    fn anchor_mint_pull_token_prints_a_one_use_token_and_never_the_key() {
+        use rustynetd::bundle_pull_token::{ConsumedPullTokens, PullTokenRefusal};
+        const KEY: &str = "abcdefghijklmnopqrstuvwxyz012345";
+        let dir = tempfile::tempdir().expect("tempdir");
+        let key_path = dir.path().join("pull.key");
+        std::fs::write(&key_path, format!("{KEY}\n")).expect("write key");
+        let mint = || {
+            execute_anchor(AnchorCommand::MintPullToken {
+                key_path: key_path.clone(),
+            })
+        };
+        let before = unix_now();
+        let token = mint().expect("mint");
+        assert!(!token.contains(KEY), "the key must never be printed");
+        assert!(!token.contains(char::is_whitespace), "{token:?}");
+        let mut consumed = ConsumedPullTokens::new(before);
+        assert_eq!(
+            consumed.verify_and_consume(KEY.as_bytes(), &token, unix_now()),
+            Ok(())
+        );
+        assert_eq!(
+            consumed.verify_and_consume(KEY.as_bytes(), &token, unix_now()),
+            Err(PullTokenRefusal::AlreadyUsed)
+        );
+        let second = mint().expect("mint");
+        assert_ne!(second, token);
+        assert_eq!(
+            consumed.verify_and_consume(KEY.as_bytes(), &second, unix_now()),
+            Ok(())
+        );
+
+        std::fs::write(&key_path, "tooshort\n").expect("write short key");
+        let err = mint().expect_err("a key the daemon refuses mints nothing");
+        assert!(err.starts_with("anchor mint-pull-token: "), "{err}");
+        std::fs::remove_file(&key_path).expect("remove key");
+        let err = mint().expect_err("no key file, no token");
+        assert!(err.starts_with("anchor mint-pull-token: "), "{err}");
+    }
+
+    /// `anchor mint-pull-token` refuses malformed arguments BEFORE the
+    /// generic parser runs: a value-less `--key-path` (which the parser
+    /// would silently turn into the default key path), an unknown option
+    /// carrying a secret (which the parser would silently drop), and a
+    /// stray positional all produce a usage error whose text names the
+    /// POSITION but never echoes the argument text itself.
+    #[test]
+    fn anchor_mint_pull_token_rejects_malformed_arguments_without_echoing_them() {
+        const SECRET: &str = "hush-this-secret-value-must-never-appear";
+        // --key-path with no value: silently minting from the default key
+        // path is exactly the bug this pins against.
+        match parse_command(&[
+            "anchor".to_owned(),
+            "mint-pull-token".to_owned(),
+            "--key-path".to_owned(),
+        ]) {
+            CliCommand::UsageError(message) => {
+                assert!(
+                    message.contains("--key-path requires a value"),
+                    "expected the value-less --key-path refusal, got: {message}"
+                );
+            }
+            other => panic!("expected a usage error for --key-path with no value, got {other:?}"),
+        }
+        // --key-path followed by another option: still no value.
+        match parse_command(&[
+            "anchor".to_owned(),
+            "mint-pull-token".to_owned(),
+            "--key-path".to_owned(),
+            "--node-id".to_owned(),
+        ]) {
+            CliCommand::UsageError(message) => {
+                assert!(message.contains("--key-path requires a value"), "{message}");
+            }
+            other => {
+                panic!("expected a usage error for --key-path before --node-id, got {other:?}")
+            }
+        }
+        // An unknown option carrying a secret: refused, and the secret is
+        // never echoed into the message.
+        match parse_command(&[
+            "anchor".to_owned(),
+            "mint-pull-token".to_owned(),
+            "--key".to_owned(),
+            SECRET.to_owned(),
+        ]) {
+            CliCommand::UsageError(message) => {
+                assert!(
+                    message.contains("unknown option at position"),
+                    "expected the unknown-option refusal, got: {message}"
+                );
+                assert!(
+                    !message.contains(SECRET),
+                    "the message must not echo the secret: {message}"
+                );
+            }
+            other => panic!("expected a usage error for unknown --key option, got {other:?}"),
+        }
+        // A stray positional: refused by position, never echoed.
+        match parse_command(&[
+            "anchor".to_owned(),
+            "mint-pull-token".to_owned(),
+            "stray-positional".to_owned(),
+        ]) {
+            CliCommand::UsageError(message) => {
+                assert!(
+                    message.contains("unexpected argument at position"),
+                    "expected the unexpected-argument refusal, got: {message}"
+                );
+                assert!(
+                    !message.contains("stray-positional"),
+                    "the message must not echo the argument: {message}"
+                );
+            }
+            other => panic!("expected a usage error for a stray positional, got {other:?}"),
+        }
+        // The happy path is unchanged: --key-path <path> parses through.
+        match parse_command(&[
+            "anchor".to_owned(),
+            "mint-pull-token".to_owned(),
+            "--key-path".to_owned(),
+            "/tmp/pull.key".to_owned(),
+        ]) {
+            CliCommand::Anchor(command) => match *command {
+                AnchorCommand::MintPullToken { key_path } => {
+                    assert_eq!(key_path, PathBuf::from("/tmp/pull.key"));
+                }
+                other => panic!("expected mint-pull-token, got {other:?}"),
+            },
+            other => panic!("expected Anchor command, got {other:?}"),
+        }
     }
 
     // ── A4: anchor pull-bundle head-attestation enforcement ─────────────
@@ -28065,6 +29428,52 @@ mod tests {
                 panic!("demoted --relay-forward-candidate-endpoint must be refused, got {other:?}")
             }
         }
+    }
+
+    /// Patch 0431 made the NAT matrix always require pass-status reports and
+    /// dropped the knob from its config: the `--require-pass-status` flag must
+    /// stay accepted (so existing callers keep working) but must not change
+    /// anything. Whatever its form — bare flag or flag with an explicit
+    /// value — the parsed command must be identical to the parse without it.
+    /// The behaviour this used to select is pinned at the executor level by
+    /// `nat_matrix_command_refuses_a_failed_report_and_does_not_count_it` in
+    /// ops_cross_network_reports.rs (a failed report never fills a cell).
+    #[cfg(feature = "vm-lab")]
+    #[test]
+    fn nat_matrix_ignores_require_pass_status_whatever_its_form() {
+        let base = vec![
+            "ops".to_owned(),
+            "validate-cross-network-nat-matrix".to_owned(),
+            "--artifact-dir".to_owned(),
+            "artifacts/phase10".to_owned(),
+            "--required-nat-profiles".to_owned(),
+            "baseline_lan".to_owned(),
+            "--expected-git-commit".to_owned(),
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_owned(),
+        ];
+        let without = parse_command(&base);
+        let mut with_bare_flag = base.clone();
+        with_bare_flag.push("--require-pass-status".to_owned());
+        let with_bare_flag = parse_command(&with_bare_flag);
+        let mut with_false_value = base.clone();
+        with_false_value.push("--require-pass-status".to_owned());
+        with_false_value.push("false".to_owned());
+        let with_false_value = parse_command(&with_false_value);
+        let rendered_without = format!("{without:?}");
+        assert_eq!(rendered_without, format!("{with_bare_flag:?}"));
+        assert_eq!(rendered_without, format!("{with_false_value:?}"));
+        assert!(!rendered_without.contains("require_pass_status"));
+        // The help text must stop advertising the flag as a choice: the
+        // nat-matrix usage line states the compatibility-only contract.
+        let help = help_text();
+        let nat_line = help
+            .lines()
+            .find(|line| line.contains("ops validate-cross-network-nat-matrix"))
+            .expect("nat-matrix usage line in help");
+        assert!(
+            nat_line.contains("accepted for compatibility and has no effect"),
+            "{nat_line}"
+        );
     }
 
     /// Lab-robot ops parsing lives behind the `vm-lab` feature (RNQ-17);
@@ -29851,9 +31260,81 @@ mod tests {
 
     #[cfg(feature = "vm-lab")]
     #[test]
+    fn parse_orchestrate_prebuilt_node_binaries_aarch64() {
+        // Absent by default; parsed and repeatable when given.
+        let none = format!("{:?}", parse_command(&orchestrate_args_with(&[])));
+        assert!(
+            none.contains("prebuilt_node_binaries_aarch64: []"),
+            "{none}"
+        );
+        let two = format!(
+            "{:?}",
+            parse_command(&orchestrate_args_with(&[
+                "--prebuilt-node-binaries-aarch64",
+                "arm-1=/opt/pb/arm",
+                "--prebuilt-node-binaries-aarch64",
+                "arm-2=/opt/pb/arm2",
+            ]))
+        );
+        assert!(two.contains("\"arm-1\", \"/opt/pb/arm\""), "{two}");
+        assert!(two.contains("\"arm-2\", \"/opt/pb/arm2\""), "{two}");
+
+        let usage_error = |extra: &[&str]| match parse_command(&orchestrate_args_with(extra)) {
+            CliCommand::UsageError(message) => message,
+            other => panic!("expected a usage error, got {other:?}"),
+        };
+        // The same alias in both lists is refused.
+        let msg = usage_error(&[
+            "--prebuilt-node-binaries",
+            "a=/x",
+            "--prebuilt-node-binaries-aarch64",
+            "a=/y",
+        ]);
+        assert!(msg.contains("listed with both"), "{msg}");
+        // A duplicate within the aarch64 list is refused.
+        let msg = usage_error(&[
+            "--prebuilt-node-binaries-aarch64",
+            "a=/x",
+            "--prebuilt-node-binaries-aarch64",
+            "a=/y",
+        ]);
+        assert!(
+            msg.contains("--prebuilt-node-binaries-aarch64 lists alias 'a' more than once"),
+            "{msg}"
+        );
+        // Malformed and relative values name the new flag.
+        let msg = usage_error(&["--prebuilt-node-binaries-aarch64", "arm-1"]);
+        assert!(
+            msg.contains("invalid --prebuilt-node-binaries-aarch64 value"),
+            "{msg}"
+        );
+        assert!(
+            usage_error(&["--prebuilt-node-binaries-aarch64", "arm-1=rel/dir"])
+                .contains("--prebuilt-node-binaries-aarch64")
+        );
+        // A floor over only the aarch64 list is accepted.
+        let ok = format!(
+            "{:?}",
+            parse_command(&orchestrate_args_with(&[
+                "--prebuilt-node-binaries-aarch64",
+                "arm-1=/opt/pb/arm",
+                "--prebuilt-glibc-floor",
+                "2.35",
+            ]))
+        );
+        assert!(ok.contains("prebuilt_glibc_floor: Some(\"2.35\")"), "{ok}");
+    }
+
+    #[cfg(feature = "vm-lab")]
+    #[test]
     fn help_text_documents_prebuilt_node_binaries() {
         let help = help_text();
         assert!(help.contains("[--prebuilt-node-binaries <alias>=<abs-dir>]..."));
+        assert!(
+            help.contains("[--prebuilt-node-binaries-aarch64 <alias>=<abs-dir>]..."),
+            "{help}"
+        );
+        assert!(help.contains("aarch64"), "{help}");
         assert!(help.contains("[--prebuilt-glibc-floor <ver>]"));
         // The "only listed aliases skip the guest build" contract is stated.
         assert!(help.contains("every other node still builds on its guest"));
@@ -30328,7 +31809,8 @@ mod tests {
         let foreign_pub = format!("{}\n", "cd".repeat(32));
         assert_ne!(
             foreign_pub.trim(),
-            super::ops_e2e::assignment_verifier_key_hex(&secret_bytes),
+            super::ops_e2e::assignment_verifier_key_hex(&secret_bytes)
+                .expect("assignment verifier key"),
             "fixture pub must differ from the local secret's verifier key"
         );
         fs::write(&pub_path, &foreign_pub).expect("write foreign pub fixture");
@@ -30369,6 +31851,7 @@ mod tests {
         let local_pub = format!(
             "{}\n",
             super::ops_e2e::assignment_verifier_key_hex(&secret_bytes)
+                .expect("assignment verifier key")
         );
         fs::write(&pub_path, &local_pub).expect("write matched pub fixture");
 
@@ -30611,7 +32094,8 @@ mod tests {
         let foreign_pub = format!("{}\n", "cd".repeat(32));
         assert_ne!(
             foreign_pub.trim(),
-            super::ops_e2e::assignment_verifier_key_hex(&secret_bytes),
+            super::ops_e2e::assignment_verifier_key_hex(&secret_bytes)
+                .expect("assignment verifier key"),
             "fixture pub must differ from the local secret's verifier key"
         );
         fs::write(&pub_path, &foreign_pub).expect("write foreign pub fixture");
@@ -30783,6 +32267,7 @@ mod tests {
                     format!(
                         "{}\n",
                         super::ops_e2e::assignment_verifier_key_hex(&secret_bytes)
+                            .expect("assignment verifier key")
                     ),
                 )
                 .expect("write local pub");
@@ -33095,6 +34580,436 @@ mod tests {
         }
     }
 
+    // ---- bare-positional ops verbs vs the generic tokenizer (patch 1401) ----
+    //
+    // `parse_ops_command` runs the generic `OptionParser::parse` (every token
+    // must start with `--`) before its match. A verb whose own parser reads a
+    // bare token (`vm-lab-nat-probe observe`, `create-release-provenance
+    // <artifact> <track> <out>`) was unreachable: its arm never ran, and the
+    // guest NAT probe failed on a real guest with "invalid option token:
+    // observe". The module parser's own unit tests call it directly, which is
+    // why nothing saw it. These tests go through `parse_ops_command`, the
+    // real entry.
+
+    fn bare_verb_argv(parts: &[&str]) -> Vec<String> {
+        parts.iter().map(|part| (*part).to_owned()).collect()
+    }
+
+    #[cfg(feature = "vm-lab")]
+    fn nat_probe_addr(text: &str) -> std::net::SocketAddrV4 {
+        text.parse().expect("test address parses")
+    }
+
+    #[test]
+    #[cfg(feature = "vm-lab")]
+    fn ops_vm_lab_nat_probe_observe_parses_through_parse_ops_command() {
+        let tag = "0123456789abcdef0123456789abcdef";
+        let argv = bare_verb_argv(&[
+            "vm-lab-nat-probe",
+            "observe",
+            "--bind",
+            "172.20.10.250:38471",
+            "--bind",
+            "198.18.10.250:38471",
+            "--tag",
+            tag,
+            "--wait-ms",
+            "4000",
+            "--ready",
+            "/run/rn-natprobe-x.ready",
+            "--out",
+            "/run/rn-natprobe-x.out",
+        ]);
+        match super::parse_ops_command(&argv) {
+            Ok(OpsCommand::VmLabNatProbe { config }) => assert_eq!(
+                config,
+                super::ops_vm_lab_nat_probe::VmLabNatProbeConfig::Observe {
+                    binds: vec![
+                        nat_probe_addr("172.20.10.250:38471"),
+                        nat_probe_addr("198.18.10.250:38471"),
+                    ],
+                    tags: vec![tag.to_owned()],
+                    wait_ms: 4000,
+                    ready: Some(PathBuf::from("/run/rn-natprobe-x.ready")),
+                    out: Some(PathBuf::from("/run/rn-natprobe-x.out")),
+                }
+            ),
+            other => {
+                panic!("`ops vm-lab-nat-probe observe ...` must parse to the probe: {other:?}")
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "vm-lab")]
+    fn ops_vm_lab_nat_probe_send_parses_through_parse_ops_command() {
+        let tag = "0123456789abcdef0123456789abcdef";
+        let argv = bare_verb_argv(&[
+            "vm-lab-nat-probe",
+            "send",
+            "--bind",
+            "198.18.10.250:38480",
+            "--to",
+            "172.20.10.250:38471",
+            "--to",
+            "198.18.10.250:38471",
+            "--tag",
+            tag,
+        ]);
+        match super::parse_ops_command(&argv) {
+            Ok(OpsCommand::VmLabNatProbe { config }) => assert_eq!(
+                config,
+                super::ops_vm_lab_nat_probe::VmLabNatProbeConfig::Send {
+                    bind: nat_probe_addr("198.18.10.250:38480"),
+                    to: vec![
+                        nat_probe_addr("172.20.10.250:38471"),
+                        nat_probe_addr("198.18.10.250:38471"),
+                    ],
+                    tag: tag.to_owned(),
+                }
+            ),
+            other => panic!("`ops vm-lab-nat-probe send ...` must parse to the probe: {other:?}"),
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "vm-lab")]
+    fn ops_vm_lab_nat_probe_malformed_input_still_fails_closed_in_the_module_parser() {
+        // Letting the verb word past the generic tokenizer must not loosen
+        // anything: the module parser is still strict, and the error that
+        // comes back is ITS error (never the tokenizer's, which would mean the
+        // input did not even reach it).
+        let tag = "0123456789abcdef0123456789abcdef";
+        let bind = "172.20.10.250:38471";
+        for (case, argv, expected) in [
+            ("no verb at all", vec!["vm-lab-nat-probe"], "needs a verb"),
+            (
+                "an option where the verb belongs",
+                vec!["vm-lab-nat-probe", "--bind", bind],
+                "requires a value",
+            ),
+            (
+                "an unknown verb",
+                vec!["vm-lab-nat-probe", "listen", "--bind", bind],
+                "unknown ops vm-lab-nat-probe verb",
+            ),
+            (
+                "an unknown option",
+                vec![
+                    "vm-lab-nat-probe",
+                    "observe",
+                    "--bind",
+                    bind,
+                    "--tag",
+                    tag,
+                    "--wait-ms",
+                    "4000",
+                    "--frobnicate",
+                    "1",
+                ],
+                "unknown ops vm-lab-nat-probe option",
+            ),
+            (
+                "a bare token after the options",
+                vec![
+                    "vm-lab-nat-probe",
+                    "observe",
+                    "--bind",
+                    bind,
+                    "--tag",
+                    tag,
+                    "--wait-ms",
+                    "4000",
+                    "stray",
+                ],
+                "stray",
+            ),
+            (
+                "a bare token between the options",
+                vec![
+                    "vm-lab-nat-probe",
+                    "observe",
+                    "--bind",
+                    bind,
+                    "stray",
+                    "--tag",
+                    tag,
+                    "--wait-ms",
+                    "4000",
+                ],
+                "stray",
+            ),
+            (
+                "observe without --wait-ms",
+                vec!["vm-lab-nat-probe", "observe", "--bind", bind, "--tag", tag],
+                "observe needs --wait-ms",
+            ),
+            (
+                "observe with --to",
+                vec![
+                    "vm-lab-nat-probe",
+                    "observe",
+                    "--bind",
+                    bind,
+                    "--tag",
+                    tag,
+                    "--wait-ms",
+                    "4000",
+                    "--to",
+                    bind,
+                ],
+                "observe takes no --to",
+            ),
+            (
+                "send without --to",
+                vec!["vm-lab-nat-probe", "send", "--bind", bind, "--tag", tag],
+                "send needs 1..=16 --to",
+            ),
+            (
+                "send with --wait-ms",
+                vec![
+                    "vm-lab-nat-probe",
+                    "send",
+                    "--bind",
+                    bind,
+                    "--to",
+                    bind,
+                    "--tag",
+                    tag,
+                    "--wait-ms",
+                    "4000",
+                ],
+                "send takes no",
+            ),
+            (
+                "a relative ready path",
+                vec![
+                    "vm-lab-nat-probe",
+                    "observe",
+                    "--bind",
+                    bind,
+                    "--tag",
+                    tag,
+                    "--wait-ms",
+                    "4000",
+                    "--ready",
+                    "x.ready",
+                ],
+                "must be an absolute path",
+            ),
+            (
+                "an upper-case tag",
+                vec![
+                    "vm-lab-nat-probe",
+                    "observe",
+                    "--bind",
+                    bind,
+                    "--tag",
+                    "BAD",
+                    "--wait-ms",
+                    "4000",
+                ],
+                "may only hold",
+            ),
+        ] {
+            let err = super::parse_ops_command(&bare_verb_argv(&argv))
+                .expect_err(&format!("{case} must be refused"));
+            assert!(
+                !err.contains("invalid option token"),
+                "{case}: the input must reach the module parser, got the tokenizer error: {err}"
+            );
+            assert!(
+                err.contains(expected),
+                "{case}: expected the module parser's error containing {expected:?}, got {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn ops_generic_tokenizer_still_rejects_bare_tokens_for_every_other_verb() {
+        // The exemption is EXACT. A verb that is not on the list, a prefix of
+        // a listed verb, a longer name, and the rest of the `vm-lab-` family
+        // all still meet the generic tokenizer and still fail on the first
+        // bare token.
+        for (argv, bare) in [
+            (vec!["generate-release-sbom", "stray"], "stray"),
+            (
+                vec!["write-daemon-env", "stray", "--config-path", "/tmp/c"],
+                "stray",
+            ),
+            (vec!["no-such-verb", "stray"], "stray"),
+            (vec!["vm-lab-list", "observe"], "observe"),
+            (vec!["vm-lab-nat-probes", "observe"], "observe"),
+            (vec!["vm-lab-nat-probe-x", "observe"], "observe"),
+            (vec!["vm-lab-nat-prob", "observe"], "observe"),
+            (vec!["vm-lab-launch-on-host-x", "stray"], "stray"),
+            (vec!["prepare-advisory-db-x", "/tmp/db"], "/tmp/db"),
+            (vec!["create-release-provenance-x", "a", "beta", "b"], "a"),
+        ] {
+            let err = super::parse_ops_command(&bare_verb_argv(&argv))
+                .expect_err(&format!("{argv:?} must be refused by the tokenizer"));
+            assert_eq!(
+                err,
+                format!("invalid option token: {bare}"),
+                "{argv:?}: a verb off the exemption list must keep the generic tokenizer error"
+            );
+        }
+    }
+
+    #[test]
+    fn ops_create_release_provenance_positionals_parse_through_parse_ops_command() {
+        // Same defect class as the nat probe: three bare positionals the
+        // generic tokenizer rejected, so `phase5_gates` and
+        // `create_provenance` could never reach this arm.
+        let argv = bare_verb_argv(&[
+            "create-release-provenance",
+            "target/debug/rustynetd",
+            "beta",
+            "artifacts/release/rustynetd.provenance.json",
+        ]);
+        match super::parse_ops_command(&argv) {
+            Ok(OpsCommand::CreateReleaseProvenance { config }) => {
+                assert_eq!(
+                    config.artifact_path,
+                    PathBuf::from("target/debug/rustynetd")
+                );
+                assert_eq!(config.track, "beta");
+                assert_eq!(
+                    config.output_json,
+                    PathBuf::from("artifacts/release/rustynetd.provenance.json")
+                );
+            }
+            other => panic!("create-release-provenance must parse its positionals: {other:?}"),
+        }
+        // The arm stays strict: exactly three positionals.
+        for argv in [
+            vec!["create-release-provenance"],
+            vec!["create-release-provenance", "a", "beta"],
+            vec!["create-release-provenance", "a", "beta", "b", "extra"],
+        ] {
+            let err = super::parse_ops_command(&bare_verb_argv(&argv))
+                .expect_err(&format!("{argv:?} must be a usage error"));
+            assert!(
+                err.starts_with("usage: ops create-release-provenance"),
+                "{argv:?}: the arm's own usage error expected, got {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn ops_verbs_that_read_raw_args_are_exempt_from_the_generic_tokenizer() {
+        // The guard for the whole class. Read the verb arms of
+        // `parse_ops_command` and find every arm that reads the raw argument
+        // slice itself (an `args[N]` positional, `args.get(1..)`, `&args[1..]`
+        // handed to its own parser, or a loop over `args`) rather than only
+        // asking the tokenized `parser` or a `--flag` collector. Such an arm
+        // is unreachable unless its verb is on `OPS_VERBS_WITH_BARE_POSITIONALS`
+        // (the tokenizer would reject its bare tokens first) or on the
+        // reviewed flag-only list below (it only ever reads `--flags`, which
+        // the tokenizer accepts).
+        const FLAG_ONLY_RAW_ARG_VERBS: &[&str] = &[
+            // Reviewed 2026-11-18: each of the install-* verbs loops over its
+            // tokens and rejects any token that is not `--uninstall` or
+            // `--dry-run`; verify-release-manifest only looks for `--help`
+            // and reads everything else through the tokenized parser.
+            "install-systemd-relay",
+            "install-macos-relay",
+            "install-macos-anchor",
+            "install-systemd-exit",
+            "install-macos-exit",
+            "verify-release-manifest",
+        ];
+        let source = include_str!("main.rs");
+        let start = source
+            .find("\nfn parse_ops_command(")
+            .expect("parse_ops_command exists");
+        let end = start
+            + source[start..]
+                .find("\nfn parse_membership_command(")
+                .expect("the next function marks the end of parse_ops_command");
+        let function = &source[start..end];
+        let match_at = function
+            .find("\n    match subcommand {")
+            .expect("parse_ops_command matches on the subcommand");
+        // An arm starts at exactly eight spaces then a quote; its verb names
+        // are the quoted strings before the `=>`.
+        let mut arms: Vec<(Vec<String>, String)> = Vec::new();
+        for line in function[match_at..].lines() {
+            if line.starts_with("        \"") {
+                let head = line.split("=>").next().unwrap_or(line);
+                let verbs: Vec<String> = head
+                    .split('"')
+                    .enumerate()
+                    .filter(|(index, _)| index % 2 == 1)
+                    .map(|(_, verb)| verb.to_owned())
+                    .collect();
+                arms.push((verbs, String::new()));
+            }
+            if let Some((_, text)) = arms.last_mut() {
+                text.push_str(line);
+                text.push('\n');
+            }
+        }
+        assert!(
+            arms.len() > 100,
+            "the arm scan must find the whole verb table, found {} arms",
+            arms.len()
+        );
+        let reads_raw_args = |arm: &str| -> bool {
+            let code: String = arm
+                .lines()
+                .filter(|line| !line.trim_start().starts_with("//"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let mut compact: String = code.split_whitespace().collect();
+            // `--flag value` collectors ignore every other token, so a call
+            // to one is not a raw read.
+            for collector in [
+                "collect_repeated_option_values(&args[1..]",
+                "collect_repeated_option_values_allow_leading_dash(&args[1..]",
+                "collect_repeated_option_values(args.get(1..)",
+            ] {
+                compact = compact.replace(collector, "");
+            }
+            compact.contains("args[1..]")
+                || compact.contains("args.get(1..")
+                || (1..=9).any(|index| compact.contains(&format!("args[{index}]")))
+        };
+        let verbs_that_read_raw_args: Vec<&str> = arms
+            .iter()
+            .filter(|(_, text)| reads_raw_args(text))
+            .flat_map(|(verbs, _)| verbs.iter().map(String::as_str))
+            .collect();
+        for verb in &verbs_that_read_raw_args {
+            assert!(
+                super::OPS_VERBS_WITH_BARE_POSITIONALS.contains(verb)
+                    || FLAG_ONLY_RAW_ARG_VERBS.contains(verb),
+                "`ops {verb}` reads raw args in its arm but is not on \
+                 OPS_VERBS_WITH_BARE_POSITIONALS: the generic tokenizer rejects \
+                 its bare tokens before the arm runs. Add it there if it takes a \
+                 positional or verb word, or to the flag-only list if it only \
+                 reads `--flags`."
+            );
+        }
+        // Neither list may rot: every entry names a real arm that reads raw
+        // args, and no verb is on both.
+        for verb in super::OPS_VERBS_WITH_BARE_POSITIONALS
+            .iter()
+            .chain(FLAG_ONLY_RAW_ARG_VERBS)
+        {
+            assert!(
+                verbs_that_read_raw_args.contains(verb),
+                "`{verb}` is on an exemption list but has no verb arm that reads raw args"
+            );
+        }
+        for verb in super::OPS_VERBS_WITH_BARE_POSITIONALS {
+            assert!(
+                !FLAG_ONLY_RAW_ARG_VERBS.contains(verb),
+                "`{verb}` is on both lists"
+            );
+        }
+    }
+
     #[test]
     #[cfg(feature = "vm-lab")]
     fn ops_vm_lab_orchestrate_without_help_still_parses_to_the_run() {
@@ -34496,5 +36411,1044 @@ mod fb05_trust_refresh_tests {
             2,
             "both authority keys must be resolved from the merged body: {body}"
         );
+    }
+
+    mod lane_b_1018_tests {
+        use super::super::{
+            consume_enrollment_token_locked, enrollment_default_ledger_note,
+            enrollment_mint_journaled, enrollment_revoke_store_aware,
+            enrollment_success_line_with_store_paths, unix_now,
+        };
+        use rustynetd::enrollment_token::{
+            ENROLLMENT_SECRET_LEN, load_ledger, mint_token_with_clock,
+        };
+        use rustynetd::enrollment_token_journal::{
+            EnrollmentMintOrigin, EnrollmentMintRecord, EnrollmentTokenJournal,
+            EnrollmentTransitionRecord, journal_path_for_ledger,
+        };
+
+        fn mint_journaled(ledger: &std::path::Path) -> String {
+            enrollment_mint_journaled(
+                &[0x41u8; ENROLLMENT_SECRET_LEN],
+                3_600,
+                None,
+                Some("operator"),
+                None,
+                ledger,
+                false,
+            )
+            .expect("journaled mint")
+        }
+
+        #[test]
+        fn locked_consume_refuses_a_revoked_token_and_writes_nothing() {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let ledger = dir.path().join("enrollment.ledger");
+            let secret = [0x41u8; ENROLLMENT_SECRET_LEN];
+            let encoded = mint_journaled(&ledger);
+            enrollment_revoke_store_aware(&secret, &encoded, &ledger).expect("revoke");
+            let err = consume_enrollment_token_locked(&ledger, &encoded, &secret)
+                .expect_err("a revoked token must refuse");
+            assert!(err.contains("enrollment token rejected"), "{err}");
+            assert!(err.contains("revoked"), "{err}");
+            let after = load_ledger(&ledger).expect("ledger still loads");
+            assert_eq!(after.consumed_count(), 0, "no ledger entry may appear");
+        }
+
+        #[test]
+        fn locked_consume_refuses_via_journal_witness_when_s2_write_was_lost() {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let ledger = dir.path().join("enrollment.ledger");
+            let secret = [0x41u8; ENROLLMENT_SECRET_LEN];
+            let encoded = mint_journaled(&ledger);
+            // Crash window: the revoke reached S1 but S2 was never written.
+            let journal_path = journal_path_for_ledger(&ledger);
+            let mut journal = EnrollmentTokenJournal::load(&journal_path).expect("load");
+            let decoded = rustynetd::enrollment_token::decode_token(&encoded).expect("decode");
+            journal
+                .append_transition(
+                    &journal_path,
+                    &EnrollmentTransitionRecord::revoked(&decoded.token_id, unix_now()),
+                )
+                .expect("crash-window append");
+            let err = consume_enrollment_token_locked(&ledger, &encoded, &secret)
+                .expect_err("the journal witness must refuse");
+            assert!(err.contains("enrollment token rejected"), "{err}");
+            assert!(err.contains("revoked"), "{err}");
+            assert_eq!(load_ledger(&ledger).expect("ledger").consumed_count(), 0);
+        }
+
+        #[test]
+        fn locked_consume_redeems_a_fresh_token_once_and_journals_used_once() {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let ledger = dir.path().join("enrollment.ledger");
+            let secret = [0x41u8; ENROLLMENT_SECRET_LEN];
+            let encoded = mint_journaled(&ledger);
+            consume_enrollment_token_locked(&ledger, &encoded, &secret)
+                .expect("first admit must redeem");
+            let journal_path = journal_path_for_ledger(&ledger);
+            let journal = EnrollmentTokenJournal::load(&journal_path).expect("load");
+            assert_eq!(journal.records().len(), 2, "one mint + one used");
+            assert!(
+                journal.records().iter().any(|record| matches!(
+                    record,
+                    rustynetd::enrollment_token_journal::EnrollmentJournalRecord::Transition(
+                        t
+                    ) if t.to_state == rustynetd::enrollment_token_journal::EnrollmentTokenState::Used
+                )),
+                "the used transition must be journalled"
+            );
+            assert_eq!(
+                load_ledger(&ledger).expect("ledger").consumed_count(),
+                1,
+                "the ledger carries the entry"
+            );
+            let replay = consume_enrollment_token_locked(&ledger, &encoded, &secret)
+                .expect_err("a replay must refuse");
+            assert!(replay.contains("enrollment token rejected"), "{replay}");
+            let journal = EnrollmentTokenJournal::load(&journal_path).expect("load");
+            assert_eq!(journal.records().len(), 2, "a replay writes no event");
+        }
+
+        /// A tag-bad twin of a real token: same id and timestamps, the
+        /// 32-byte tag XOR-flipped so verification must fail.
+        fn tag_bad_twin(encoded: &str) -> String {
+            use base64::Engine;
+            let raw = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .decode(encoded)
+                .expect("minted token decodes");
+            assert_eq!(raw.len(), 64, "token wire form is 64 bytes");
+            let mut twin = raw;
+            for byte in twin.iter_mut().skip(32) {
+                *byte ^= 0xff;
+            }
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&twin)
+        }
+
+        /// A tag-bad token carrying an id no store has ever seen.
+        fn unknown_tag_bad_token(now_unix: u64) -> String {
+            use base64::Engine;
+            let mut raw = [0u8; 64];
+            raw[..16].copy_from_slice(&[0x9e; 16]);
+            raw[16..24].copy_from_slice(&now_unix.to_be_bytes());
+            raw[24..32].copy_from_slice(&now_unix.saturating_add(3_600).to_be_bytes());
+            raw[32..].copy_from_slice(&[0x11; 32]);
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw)
+        }
+
+        #[test]
+        fn tag_bad_tokens_leak_no_id_state_and_all_refuse_identically() {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let ledger = dir.path().join("enrollment.ledger");
+            let secret = [0x41u8; ENROLLMENT_SECRET_LEN];
+            let used_encoded = mint_journaled(&ledger);
+            consume_enrollment_token_locked(&ledger, &used_encoded, &secret)
+                .expect("the fresh token redeems once");
+
+            // A second token whose journal history says revoked while
+            // the S2 write was lost (the crash window): the journal
+            // witness holds Revoked for its id.
+            let revoked_encoded = mint_journaled(&ledger);
+            let journal_path = journal_path_for_ledger(&ledger);
+            let mut journal = EnrollmentTokenJournal::load(&journal_path).expect("load");
+            let revoked_id = rustynetd::enrollment_token::decode_token(&revoked_encoded)
+                .expect("decode")
+                .token_id;
+            journal
+                .append_transition(
+                    &journal_path,
+                    &EnrollmentTransitionRecord::revoked(&revoked_id, unix_now()),
+                )
+                .expect("crash-window append");
+
+            // A caller that stamps a junk tag on ANY 16-byte id must
+            // learn nothing: all three refusals are the identical
+            // unauthenticated string, none of them names state.
+            let used_twin = tag_bad_twin(&used_encoded);
+            let revoked_twin = tag_bad_twin(&revoked_encoded);
+            let unknown = unknown_tag_bad_token(unix_now());
+            let err_used = consume_enrollment_token_locked(&ledger, &used_twin, &secret)
+                .expect_err("a tag-bad token must refuse");
+            let err_revoked = consume_enrollment_token_locked(&ledger, &revoked_twin, &secret)
+                .expect_err("a tag-bad token must refuse");
+            let err_unknown = consume_enrollment_token_locked(&ledger, &unknown, &secret)
+                .expect_err("a tag-bad token must refuse");
+            assert_eq!(
+                err_used, err_revoked,
+                "a junk tag must not reveal that the id was used"
+            );
+            assert_eq!(
+                err_used, err_unknown,
+                "a junk tag must not reveal journal history for any id"
+            );
+            assert!(!err_used.contains("already been redeemed"), "{err_used}");
+            assert!(!err_used.contains("has been revoked"), "{err_used}");
+            assert!(!err_used.contains("has expired"), "{err_used}");
+
+            // The AUTHENTICATED token of a used id still refuses with
+            // the distinct string: the distinct-string contract is
+            // kept for real token holders, only the unauthenticated
+            // oracle is closed.
+            let err_auth = consume_enrollment_token_locked(&ledger, &used_encoded, &secret)
+                .expect_err("an authenticated used token must refuse");
+            assert!(
+                err_auth.contains("already been redeemed"),
+                "distinct refusal kept for authenticated tokens: {err_auth}"
+            );
+        }
+
+        #[test]
+        fn poisoned_journal_is_not_consulted_for_a_tag_bad_token() {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let ledger = dir.path().join("enrollment.ledger");
+            let secret = [0x41u8; ENROLLMENT_SECRET_LEN];
+            let encoded = mint_journaled(&ledger);
+            let journal_path = journal_path_for_ledger(&ledger);
+            std::fs::write(&journal_path, "version=9\ngarbage\n").expect("poison journal");
+            let twin = tag_bad_twin(&encoded);
+            let err = consume_enrollment_token_locked(&ledger, &twin, &secret)
+                .expect_err("a tag-bad token must refuse");
+            // The refusal is the store-refusal, never a derived
+            // id-state string: a poisoned journal is not consulted.
+            assert!(err.contains("ledger persistence failed"), "{err}");
+            assert!(!err.contains("already been redeemed"), "{err}");
+            assert!(!err.contains("has been revoked"), "{err}");
+            assert!(!err.contains("has expired"), "{err}");
+        }
+
+        #[test]
+        fn mint_and_revoke_success_lines_name_the_resolved_store_paths() {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let ledger = dir.path().join("enrollment.ledger");
+            // A prose success line (file-output mint, any revoke) must
+            // name the stores the verb touched (review fix M1).
+            let annotated = enrollment_success_line_with_store_paths(
+                "enrollment token written to /tmp/out".to_string(),
+                &ledger,
+                false,
+            );
+            assert!(annotated.contains("; enrollment journal "), "{annotated}");
+            assert!(
+                annotated.contains("enrollment-journal.ledger"),
+                "{annotated}"
+            );
+            assert!(
+                annotated.contains("enrollment-revoked.ledger"),
+                "{annotated}"
+            );
+            // A bare-token stdout line (mint without --output) is
+            // captured by scripts and must stay bare.
+            let bare =
+                enrollment_success_line_with_store_paths("RAW.TOKEN".to_string(), &ledger, true);
+            assert_eq!(bare, "RAW.TOKEN", "a bare token line must gain no prose");
+        }
+
+        #[test]
+        fn default_ledger_note_names_the_resolved_store_paths() {
+            let note = enrollment_default_ledger_note(std::path::Path::new(
+                "/var/lib/rustynet/enrollment.ledger",
+            ));
+            assert!(note.starts_with("note: no --ledger given"), "{note}");
+            assert!(
+                note.contains("/var/lib/rustynet/enrollment.ledger"),
+                "the default ledger path is named: {note}"
+            );
+            assert!(note.contains("enrollment-journal.ledger"), "{note}");
+            assert!(note.contains("enrollment-revoked.ledger"), "{note}");
+        }
+
+        #[test]
+        #[cfg(unix)]
+        fn locked_consume_refuses_a_present_but_unreadable_store() {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = tempfile::tempdir().expect("tempdir");
+            let ledger = dir.path().join("enrollment.ledger");
+            let secret = [0x41u8; ENROLLMENT_SECRET_LEN];
+            let encoded = mint_journaled(&ledger);
+            for corrupt in [
+                journal_path_for_ledger(&ledger),
+                rustynetd::enrollment_token_journal::revocation_path_for_ledger(&ledger),
+            ] {
+                std::fs::write(&corrupt, b"version=9\ngarbage\n").expect("corrupt store");
+                std::fs::set_permissions(&corrupt, std::fs::Permissions::from_mode(0o600))
+                    .expect("perm");
+                let err = consume_enrollment_token_locked(&ledger, &encoded, &secret)
+                    .expect_err("an unreadable store must refuse");
+                assert!(
+                    err.contains("enrollment ledger persistence failed"),
+                    "{err}"
+                );
+                assert_eq!(load_ledger(&ledger).expect("ledger").consumed_count(), 0);
+                std::fs::remove_file(&corrupt).expect("cleanup");
+            }
+        }
+
+        #[test]
+        fn locked_consume_of_an_expired_token_sweeps_then_refuses() {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let ledger = dir.path().join("enrollment.ledger");
+            let secret = [0x41u8; ENROLLMENT_SECRET_LEN];
+            let now = unix_now();
+            let (token, encoded) =
+                mint_token_with_clock(&secret, 600, now - 1_200).expect("expired mint");
+            let journal_path = journal_path_for_ledger(&ledger);
+            let mut journal = EnrollmentTokenJournal::new();
+            journal
+                .append_mint_record(
+                    &journal_path,
+                    &EnrollmentMintRecord::new(
+                        &token.token_id,
+                        "operator",
+                        now - 1_200,
+                        now - 600,
+                        EnrollmentMintOrigin::CliLocal,
+                    ),
+                )
+                .expect("mint append");
+            let err = consume_enrollment_token_locked(&ledger, &encoded, &secret)
+                .expect_err("an expired token must refuse");
+            assert!(err.contains("enrollment token rejected"), "{err}");
+            assert!(err.contains("expired"), "{err}");
+            let journal = EnrollmentTokenJournal::load(&journal_path).expect("load");
+            assert_eq!(journal.records().len(), 2, "mint + swept expired event");
+            assert!(journal.records().iter().any(|record| matches!(
+                record,
+                rustynetd::enrollment_token_journal::EnrollmentJournalRecord::Transition(
+                    t
+                ) if t.to_state == rustynetd::enrollment_token_journal::EnrollmentTokenState::Expired
+                    && t.deterministic_at_unix == Some(now - 600)
+            )));
+        }
+    }
+
+    mod lane_b_1016_tests {
+        //! Design 1004 behaviour pins: CLI `enrollment revoke` is
+        //! audit-first (S1 before S2), tag-verified before the id is
+        //! named, refuses terminal states with typed local errors and
+        //! redacts to the 8-hex prefix; `enrollment list` renders
+        //! 8-hex prefixes only and refuses an unreadable journal.
+        use crate::{
+            DEFAULT_ENROLLMENT_LEDGER_PATH, ENROLLMENT_LIST_JOURNAL_UNREADABLE,
+            ENROLLMENT_REVOKE_ALREADY_EXPIRED, ENROLLMENT_REVOKE_ALREADY_REVOKED,
+            ENROLLMENT_REVOKE_ALREADY_USED, ENROLLMENT_REVOKE_JOURNALING_FAILED,
+            ENROLLMENT_REVOKE_PERSISTENCE_FAILED, ENROLLMENT_REVOKE_TOKEN_REJECTED,
+            enrollment_list_summary, enrollment_mint_journaled, enrollment_revoke_store_aware,
+            unix_now,
+        };
+        use rustynetd::enrollment_revocation::{
+            EnrollmentTokenRevocationSet, load_revocation_set, write_revocation_set,
+        };
+        use rustynetd::enrollment_token::{
+            ConsumedTokenLedger, ENROLLMENT_SECRET_LEN, EnrollmentTokenError, decode_token,
+            load_ledger, mint_token_with_clock, verify_and_consume_token_with_now_and_revocation,
+            write_ledger,
+        };
+        use rustynetd::enrollment_token_journal::{
+            EnrollmentJournalRecord, EnrollmentJournalWitness, EnrollmentTokenJournal,
+            EnrollmentTokenState, journal_path_for_ledger, revocation_path_for_ledger,
+            token_id_prefix_hex,
+        };
+        use std::path::PathBuf;
+
+        const LANE_SECRET: [u8; ENROLLMENT_SECRET_LEN] = [0x5au8; ENROLLMENT_SECRET_LEN];
+
+        fn mint_into(ledger: &std::path::Path) -> String {
+            enrollment_mint_journaled(
+                &LANE_SECRET,
+                3600,
+                None,
+                Some("operator"),
+                Some("enroll"),
+                ledger,
+                false,
+            )
+            .expect("mint")
+        }
+
+        fn hex_of(token_id: &[u8; 16]) -> String {
+            token_id.iter().map(|byte| format!("{byte:02x}")).collect()
+        }
+
+        fn revoked_transitions(
+            ledger: &std::path::Path,
+        ) -> Vec<rustynetd::enrollment_token_journal::EnrollmentTransitionRecord> {
+            let journal = EnrollmentTokenJournal::load(&journal_path_for_ledger(ledger))
+                .expect("journal loads");
+            journal
+                .records()
+                .iter()
+                .filter_map(|record| match record {
+                    EnrollmentJournalRecord::Transition(transition) => Some(transition.clone()),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        fn mint_record_count(ledger: &std::path::Path) -> usize {
+            let journal = EnrollmentTokenJournal::load(&journal_path_for_ledger(ledger))
+                .expect("journal loads");
+            journal
+                .records()
+                .iter()
+                .filter(|record| matches!(record, EnrollmentJournalRecord::Mint(_)))
+                .count()
+        }
+
+        #[test]
+        fn parse_enrollment_revoke_and_list_flags_round_trip() {
+            let parsed = super::super::parse_enrollment_command(&[
+                "revoke".to_owned(),
+                "--secret".to_owned(),
+                "/keys/enrollment.secret".to_owned(),
+                "--token".to_owned(),
+                "TOKEN".to_owned(),
+                "--ledger".to_owned(),
+                "/tmp/enrollment.ledger".to_owned(),
+            ])
+            .expect("valid revoke should parse");
+            let super::super::EnrollmentCliCommand::Revoke {
+                secret_path,
+                token,
+                ledger_path,
+            } = parsed
+            else {
+                panic!("expected a revoke command");
+            };
+            assert_eq!(secret_path, PathBuf::from("/keys/enrollment.secret"));
+            assert_eq!(token, "TOKEN");
+            assert_eq!(ledger_path, Some(PathBuf::from("/tmp/enrollment.ledger")));
+
+            let parsed = super::super::parse_enrollment_command(&["list".to_owned()])
+                .expect("valid list should parse");
+            let super::super::EnrollmentCliCommand::List { ledger_path } = parsed else {
+                panic!("expected a list command");
+            };
+            assert_eq!(ledger_path, None);
+            let _ = DEFAULT_ENROLLMENT_LEDGER_PATH;
+        }
+
+        #[test]
+        fn revoke_journals_revoked_transition_then_adds_id_to_revocation_set() {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let ledger = dir.path().join("enrollment.ledger");
+            let encoded = mint_into(&ledger);
+            let token_id = decode_token(&encoded).expect("decode").token_id;
+            let prefix = token_id_prefix_hex(&token_id);
+
+            let out = enrollment_revoke_store_aware(&LANE_SECRET, &encoded, &ledger)
+                .expect("revoke succeeds");
+            assert!(
+                out.contains(&prefix),
+                "output names the 8-hex prefix: {out}"
+            );
+            assert!(
+                !out.contains(&hex_of(&token_id)),
+                "output must not contain the full 32-hex id: {out}"
+            );
+            assert!(!out.contains(&encoded), "output must not contain the token");
+
+            let transitions = revoked_transitions(&ledger);
+            assert_eq!(transitions.len(), 1, "exactly one revoked transition");
+            assert_eq!(transitions[0].token_id_prefix_hex, prefix);
+            assert!(matches!(
+                transitions[0].from_state,
+                EnrollmentTokenState::Created
+            ));
+            assert!(matches!(
+                transitions[0].to_state,
+                EnrollmentTokenState::Revoked
+            ));
+            assert!(transitions[0].outcome_class.is_none());
+            assert!(transitions[0].deterministic_at_unix.is_none());
+            assert_eq!(mint_record_count(&ledger), 1);
+
+            let set = load_revocation_set(&revocation_path_for_ledger(&ledger)).expect("S2 loads");
+            assert!(set.is_revoked(&token_id, unix_now()), "id is in S2");
+            assert_eq!(set.len(), 1);
+        }
+
+        #[test]
+        fn revoke_refuses_garbage_token_with_fixed_string_and_mutates_nothing() {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let ledger = dir.path().join("enrollment.ledger");
+            let journal_path = journal_path_for_ledger(&ledger);
+            let rev_path = revocation_path_for_ledger(&ledger);
+
+            let err =
+                enrollment_revoke_store_aware(&LANE_SECRET, "definitely-not-a-token", &ledger)
+                    .expect_err("garbage token refused");
+            assert_eq!(err, ENROLLMENT_REVOKE_TOKEN_REJECTED);
+            assert!(!journal_path.exists(), "no journal written");
+            assert!(!rev_path.exists(), "no revocation set written");
+            assert!(!ledger.exists(), "no ledger written");
+        }
+
+        #[test]
+        fn revoke_refuses_foreign_secret_token_with_same_fixed_string() {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let ledger = dir.path().join("enrollment.ledger");
+            let encoded = mint_into(&ledger);
+            let journal_path = journal_path_for_ledger(&ledger);
+            let before = std::fs::read(&journal_path).expect("journal bytes");
+            let rev_path = revocation_path_for_ledger(&ledger);
+            assert!(!rev_path.exists());
+
+            let foreign = [0x77u8; ENROLLMENT_SECRET_LEN];
+            let err = enrollment_revoke_store_aware(&foreign, &encoded, &ledger)
+                .expect_err("foreign-secret token refused");
+            assert_eq!(err, ENROLLMENT_REVOKE_TOKEN_REJECTED);
+            let after = std::fs::read(&journal_path).expect("journal bytes");
+            assert_eq!(before, after, "journal unchanged");
+            assert!(!rev_path.exists(), "no revocation set written");
+        }
+
+        #[test]
+        fn revoked_token_is_refused_by_the_daemon_consume_chain() {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let ledger = dir.path().join("enrollment.ledger");
+            let encoded = mint_into(&ledger);
+            let token_id = decode_token(&encoded).expect("decode").token_id;
+
+            enrollment_revoke_store_aware(&LANE_SECRET, &encoded, &ledger).expect("revoke");
+
+            // The daemon consume path refuses through BOTH witnesses:
+            // the S1 journal witness and the S2 revocation set.
+            let journal = EnrollmentTokenJournal::load(&journal_path_for_ledger(&ledger))
+                .expect("journal loads");
+            assert!(matches!(
+                journal.witness_for_token(&token_id),
+                EnrollmentJournalWitness::Revoked
+            ));
+            let set = load_revocation_set(&revocation_path_for_ledger(&ledger)).expect("S2 loads");
+            let mut consumed = load_ledger(&ledger).expect("ledger loads");
+            let err = verify_and_consume_token_with_now_and_revocation(
+                &encoded,
+                &LANE_SECRET,
+                &mut consumed,
+                Some(&set),
+                unix_now(),
+            )
+            .expect_err("revoked token must not consume");
+            assert!(matches!(err, EnrollmentTokenError::Revoked));
+            assert_eq!(
+                rustynetd::enrollment_consume::enrollment_consume_error_message(
+                    &rustynetd::enrollment_consume::ConsumeError::Token(
+                        EnrollmentTokenError::Revoked
+                    )
+                ),
+                "enrollment token rejected",
+                "daemon error map keeps the one fixed rejection string"
+            );
+        }
+
+        #[test]
+        fn revoke_of_ledger_consumed_token_is_a_typed_used_refusal() {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let ledger = dir.path().join("enrollment.ledger");
+            let encoded = mint_into(&ledger);
+
+            let mut consumed = ConsumedTokenLedger::new();
+            verify_and_consume_token_with_now_and_revocation(
+                &encoded,
+                &LANE_SECRET,
+                &mut consumed,
+                None,
+                unix_now(),
+            )
+            .expect("consume succeeds");
+            write_ledger(&ledger, &consumed).expect("ledger write");
+
+            let err = enrollment_revoke_store_aware(&LANE_SECRET, &encoded, &ledger)
+                .expect_err("used token refused");
+            assert_eq!(err, ENROLLMENT_REVOKE_ALREADY_USED);
+            assert_eq!(
+                revoked_transitions(&ledger).len(),
+                0,
+                "no revoked event for a used token"
+            );
+        }
+
+        #[test]
+        fn revoke_of_expired_token_is_a_typed_expired_refusal() {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let ledger = dir.path().join("enrollment.ledger");
+            let journal_path = journal_path_for_ledger(&ledger);
+            let now = unix_now();
+            let (_token, encoded) =
+                mint_token_with_clock(&LANE_SECRET, 600, now.saturating_sub(1200))
+                    .expect("expired token mint");
+
+            let err = enrollment_revoke_store_aware(&LANE_SECRET, &encoded, &ledger)
+                .expect_err("expired token refused");
+            assert_eq!(err, ENROLLMENT_REVOKE_ALREADY_EXPIRED);
+            assert!(!journal_path.exists(), "no journal written");
+        }
+
+        #[test]
+        fn revoke_twice_second_is_typed_already_revoked_and_writes_no_extra_event() {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let ledger = dir.path().join("enrollment.ledger");
+            let encoded = mint_into(&ledger);
+
+            enrollment_revoke_store_aware(&LANE_SECRET, &encoded, &ledger).expect("first revoke");
+            let err = enrollment_revoke_store_aware(&LANE_SECRET, &encoded, &ledger)
+                .expect_err("second revoke refused");
+            assert_eq!(err, ENROLLMENT_REVOKE_ALREADY_REVOKED);
+            assert_eq!(
+                revoked_transitions(&ledger).len(),
+                1,
+                "still exactly one revoked transition"
+            );
+        }
+
+        #[test]
+        fn revoke_writes_journal_before_revocation_set_when_s2_write_fails() {
+            // Fault injection: seed S2 with 19064 fixed-width entries
+            // (17 + 55*19064 = 1048537 bytes, just under the 1 MiB
+            // cap with 39 bytes of headroom < 55 bytes per entry), so
+            // the S2 WRITE refuses with "enrollment revocation set is
+            // full" while the S2 LOAD still succeeds. Audit-first
+            // ordering means the journal already carries the revoked
+            // transition, which alone refuses the consume path.
+            let dir = tempfile::tempdir().expect("tempdir");
+            let ledger = dir.path().join("enrollment.ledger");
+            let encoded = mint_into(&ledger);
+            let rev_path = revocation_path_for_ledger(&ledger);
+            let token_id = decode_token(&encoded).expect("decode").token_id;
+
+            let mut seeded = EnrollmentTokenRevocationSet::new();
+            for index in 0..19064u64 {
+                let mut seeded_id = [0u8; 16];
+                seeded_id[..8].copy_from_slice(&index.to_be_bytes());
+                seeded.add_revocation(&seeded_id, 1_700_000_000, Some(1_700_000_600));
+            }
+            write_revocation_set(&rev_path, &seeded).expect("seeded S2 under the cap");
+
+            let err = enrollment_revoke_store_aware(&LANE_SECRET, &encoded, &ledger)
+                .expect_err("over-cap S2 write refuses the revoke");
+            assert_eq!(err, ENROLLMENT_REVOKE_PERSISTENCE_FAILED);
+
+            // Audit-first: S1 carries the transition even though the
+            // S2 write failed, so the consume witness refuses.
+            let transitions = revoked_transitions(&ledger);
+            assert_eq!(transitions.len(), 1);
+            let journal = EnrollmentTokenJournal::load(&journal_path_for_ledger(&ledger))
+                .expect("journal loads");
+            assert!(matches!(
+                journal.witness_for_token(&token_id),
+                EnrollmentJournalWitness::Revoked
+            ));
+            let on_disk = load_revocation_set(&rev_path).expect("S2 still loads");
+            assert_eq!(on_disk.len(), 19064, "S2 unchanged on disk");
+        }
+
+        #[test]
+        fn revoke_journal_append_failure_refuses_with_typed_error() {
+            // Over-cap S1 journal (saturated exactly like the 1014
+            // mint test): the revoked transition append refuses.
+            let dir = tempfile::tempdir().expect("tempdir");
+            let ledger = dir.path().join("enrollment.ledger");
+            let (_token, encoded) =
+                mint_token_with_clock(&LANE_SECRET, 3600, unix_now()).expect("mint");
+            saturate_journal(&journal_path_for_ledger(&ledger));
+
+            let err = enrollment_revoke_store_aware(&LANE_SECRET, &encoded, &ledger)
+                .expect_err("journal append refuses");
+            assert_eq!(err, ENROLLMENT_REVOKE_JOURNALING_FAILED);
+            let rev_path = revocation_path_for_ledger(&ledger);
+            assert!(!rev_path.exists(), "S2 never written when S1 fails");
+        }
+
+        /// Replicates the journal chain (genesis sha256, per-entry
+        /// sha256 over prev||payload) to fill the file to its 1 MiB
+        /// cap, mirroring the saturated-journal builder from 1014.
+        fn saturate_journal(journal_path: &std::path::Path) {
+            use sha2::{Digest, Sha256};
+            let genesis = Sha256::digest(b"rustynet:enrollment-journal:genesis:v1");
+            let mut prev_raw = genesis;
+            let mut body = String::new();
+            let header = "version=1\n";
+            let mut seq = 0u64;
+            loop {
+                seq += 1;
+                let id_hex: String = seq.to_be_bytes()[4..]
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect();
+                let mut token_id = [0u8; 16];
+                token_id[..8].copy_from_slice(&seq.to_be_bytes());
+                let id_digest = rustynetd::enrollment_token_journal::token_id_digest_hex(&token_id);
+                let payload =
+                    format!("mint|{id_hex}|{id_digest}|c|enroll|1|2000000000|1|cli-local");
+                let digest = Sha256::digest([&prev_raw[..], payload.as_bytes()].concat());
+                let prev_hex: String = prev_raw.iter().map(|b| format!("{b:02x}")).collect();
+                let digest_hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+                let line = format!("entry={seq}|{prev_hex}|{digest_hex}|{payload}");
+                if header.len() + body.len() + line.len() + 1 > 1024 * 1024 {
+                    break;
+                }
+                body.push_str(&line);
+                body.push('\n');
+                prev_raw = digest;
+            }
+            std::fs::write(journal_path, format!("{header}{body}")).expect("saturated journal");
+            // Journal load gates refuse group/world-readable files;
+            // the real append path writes 0o600, so mirror that here.
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(journal_path, std::fs::Permissions::from_mode(0o600))
+                    .expect("set journal permissions");
+            }
+            // The fixture must itself load: a stale payload shape would make every
+            // saturation test pass or fail for the wrong reason (load refusal).
+            EnrollmentTokenJournal::load(journal_path)
+                .expect("saturated journal fixture must load as a valid chain");
+        }
+
+        #[test]
+        fn list_renders_only_8hex_prefixes() {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let ledger = dir.path().join("enrollment.ledger");
+            let first = mint_into(&ledger);
+            let second = mint_into(&ledger);
+            assert_ne!(first, second);
+            enrollment_revoke_store_aware(&LANE_SECRET, &first, &ledger).expect("revoke");
+
+            let out = enrollment_list_summary(&ledger).expect("list succeeds");
+            let lines: Vec<&str> = out.lines().collect();
+            assert_eq!(lines.len(), 2, "one line per mint record: {out}");
+            for line in &lines {
+                let prefix = line.split(' ').next().expect("id field");
+                assert_eq!(prefix.len(), 8, "id field is exactly 8 hex: {line}");
+                assert!(
+                    prefix.bytes().all(|b| b.is_ascii_hexdigit()),
+                    "id field is hex: {line}"
+                );
+                assert!(line.contains("creator=operator"), "{line}");
+                assert!(line.contains("scope=enroll"), "{line}");
+            }
+            assert!(
+                lines.iter().any(|l| l.contains("state=revoked")),
+                "revoked token shows revoked: {out}"
+            );
+            assert!(
+                lines.iter().any(|l| l.contains("state=created")),
+                "live token shows created: {out}"
+            );
+            for id in [
+                decode_token(&first).expect("decode").token_id,
+                decode_token(&second).expect("decode").token_id,
+            ] {
+                assert!(!out.contains(&hex_of(&id)), "no full id in listing: {out}");
+            }
+            assert!(!out.contains(&first) && !out.contains(&second));
+
+            // An empty journal lists as an empty summary, not an error.
+            let empty_dir = tempfile::tempdir().expect("tempdir");
+            let empty_ledger = empty_dir.path().join("enrollment.ledger");
+            let empty_out = enrollment_list_summary(&empty_ledger).expect("empty list");
+            assert_eq!(empty_out, "");
+        }
+
+        #[test]
+        fn list_refuses_a_corrupt_journal_without_rendering() {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let ledger = dir.path().join("enrollment.ledger");
+            mint_into(&ledger);
+            let journal_path = journal_path_for_ledger(&ledger);
+            std::fs::write(&journal_path, "version=1\nentry=not-a-chain\n")
+                .expect("corrupt journal");
+
+            let err = enrollment_list_summary(&ledger).expect_err("corrupt journal refused");
+            assert_eq!(err, ENROLLMENT_LIST_JOURNAL_UNREADABLE);
+        }
+    }
+
+    mod lane_b_1014_tests {
+        use super::super::{ENROLLMENT_MINT_NO_JOURNAL_WARNING, enrollment_mint_journaled};
+        use rustynetd::enrollment_token::decode_token;
+        use rustynetd::enrollment_token_journal::{
+            EnrollmentJournalRecord, EnrollmentMintOrigin, EnrollmentTokenJournal,
+            journal_path_for_ledger, token_id_prefix_hex, validate_creator_label,
+        };
+        use std::path::PathBuf;
+
+        fn secret() -> [u8; 32] {
+            [0x5au8; 32]
+        }
+
+        /// Rebuilds a valid, full-to-cap journal chain so that any real
+        /// mint append exceeds MAX_JOURNAL_FILE_BYTES and must refuse.
+        fn saturate_enrollment_journal(path: &std::path::Path) {
+            use sha2::{Digest, Sha256};
+            const HEADER: &str = "version=1\n";
+            let cap = 1_048_576u64;
+            let mut prev: [u8; 32] =
+                Sha256::digest(b"rustynet:enrollment-journal:genesis:v1").into();
+            let mut body = String::from(HEADER);
+            let mut seq: u64 = 1;
+            loop {
+                let seed = Sha256::digest(seq.to_le_bytes());
+                let mut prefix = String::with_capacity(8);
+                for byte in &seed[..4] {
+                    prefix.push_str(&format!("{byte:02x}"));
+                }
+                let mut token_id = [0u8; 16];
+                token_id[..8].copy_from_slice(&seq.to_be_bytes());
+                let id_digest = rustynetd::enrollment_token_journal::token_id_digest_hex(&token_id);
+                let payload =
+                    format!("mint|{prefix}|{id_digest}|c|enroll|1|2000000000|1|cli-local");
+                let mut hasher = Sha256::new();
+                hasher.update(prev);
+                hasher.update(payload.as_bytes());
+                let digest: [u8; 32] = hasher.finalize().into();
+                let mut prevhex = String::with_capacity(64);
+                for byte in &prev {
+                    prevhex.push_str(&format!("{byte:02x}"));
+                }
+                let mut dighex = String::with_capacity(64);
+                for byte in &digest {
+                    dighex.push_str(&format!("{byte:02x}"));
+                }
+                let line = format!("entry={seq}|{prevhex}|{dighex}|{payload}");
+                let new_total = HEADER.len() + (body.len() - HEADER.len()) + line.len() + 1;
+                if new_total as u64 > cap {
+                    break;
+                }
+                body.push_str(&line);
+                body.push('\n');
+                prev = digest;
+                seq += 1;
+            }
+            std::fs::write(path, body).unwrap();
+            // The journal load gates refuse group/world-readable files;
+            // the fixture must pass those gates so the saturated-journal
+            // tests exercise the real append-failure branch instead of
+            // refusing at load time.
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+                    .expect("saturated journal fixture must be chmod 0o600");
+            }
+            rustynetd::enrollment_token_journal::EnrollmentTokenJournal::load(path)
+                .expect("saturated journal fixture must load as a valid chain");
+        }
+
+        #[test]
+        fn mint_journals_exactly_one_created_record_with_exact_fields() {
+            let dir = tempfile::tempdir().unwrap();
+            let ledger = dir.path().join("enrollment.ledger");
+            let encoded = enrollment_mint_journaled(
+                &secret(),
+                3600,
+                None,
+                Some("alice"),
+                Some("enroll"),
+                &ledger,
+                false,
+            )
+            .expect("journaled mint should succeed");
+            let journal_path = journal_path_for_ledger(&ledger);
+            assert_eq!(
+                journal_path.file_name().unwrap(),
+                "enrollment-journal.ledger",
+                "journal must be the sibling of the ledger path"
+            );
+            assert!(journal_path.exists(), "created record must be on disk");
+            let journal = EnrollmentTokenJournal::load(&journal_path).unwrap();
+            let records = journal.records();
+            assert_eq!(records.len(), 1, "exactly one record expected");
+            let EnrollmentJournalRecord::Mint(mint) = &records[0] else {
+                panic!("expected a mint record");
+            };
+            let decoded = decode_token(&encoded).unwrap();
+            assert_eq!(
+                mint.token_id_prefix_hex,
+                token_id_prefix_hex(&decoded.token_id)
+            );
+            assert_eq!(mint.creator, "alice");
+            assert_eq!(mint.scope, "enroll");
+            assert_eq!(mint.max_uses, 1);
+            assert_eq!(mint.issued_at_unix, decoded.issued_at_unix);
+            assert_eq!(mint.expires_at_unix, decoded.expires_at_unix);
+            assert_eq!(mint.expires_at_unix - mint.issued_at_unix, 3600);
+            assert!(matches!(mint.mint_origin, EnrollmentMintOrigin::CliLocal));
+        }
+
+        #[test]
+        fn mint_refuses_and_writes_nothing_when_journal_append_fails() {
+            let dir = tempfile::tempdir().unwrap();
+            let ledger = dir.path().join("enrollment.ledger");
+            let journal_path = journal_path_for_ledger(&ledger);
+            saturate_enrollment_journal(&journal_path);
+            let before = std::fs::read(&journal_path).unwrap();
+            let out = dir.path().join("token.txt");
+            let err = enrollment_mint_journaled(
+                &secret(),
+                3600,
+                Some(&out),
+                Some("alice"),
+                Some("enroll"),
+                &ledger,
+                false,
+            )
+            .expect_err("a saturated journal must refuse the mint");
+            assert_eq!(err, "enrollment mint journaling failed");
+            let after = std::fs::read(&journal_path).unwrap();
+            assert_eq!(
+                before, after,
+                "journal must stay byte-identical after refusal"
+            );
+            assert!(
+                !out.exists(),
+                "no token file may be written when journaling fails"
+            );
+        }
+
+        #[test]
+        fn mint_no_journal_optout_writes_nothing_and_warns() {
+            let dir = tempfile::tempdir().unwrap();
+            let ledger = dir.path().join("enrollment.ledger");
+            let out = dir.path().join("token.txt");
+            let encoded = enrollment_mint_journaled(
+                &secret(),
+                60,
+                Some(&out),
+                Some("alice"),
+                Some("enroll"),
+                &ledger,
+                true,
+            )
+            .expect("--no-journal mint should still mint");
+            assert!(!encoded.is_empty());
+            assert!(
+                !journal_path_for_ledger(&ledger).exists(),
+                "--no-journal must write no journal record anywhere"
+            );
+            assert!(!ledger.exists(), "--no-journal must not create the ledger");
+            assert!(
+                !dir.path().join("enrollment.ledger.lock").exists(),
+                "--no-journal must not take the ledger lock"
+            );
+            assert!(out.exists(), "the --output file is still written");
+            assert!(ENROLLMENT_MINT_NO_JOURNAL_WARNING.starts_with("WARNING:"));
+            assert!(
+                ENROLLMENT_MINT_NO_JOURNAL_WARNING.contains("--no-journal"),
+                "warning must name the opt-out flag"
+            );
+            let src = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/main.rs"))
+                .unwrap();
+            assert!(
+                src.contains("eprintln!(\"{ENROLLMENT_MINT_NO_JOURNAL_WARNING}\")"),
+                "the opt-out must print the loud warning on stderr"
+            );
+        }
+
+        #[test]
+        fn mint_refuses_invalid_creator_with_fixed_string() {
+            let dir = tempfile::tempdir().unwrap();
+            let ledger = dir.path().join("enrollment.ledger");
+            let err = enrollment_mint_journaled(
+                &secret(),
+                60,
+                None,
+                Some("bad name!"),
+                Some("enroll"),
+                &ledger,
+                false,
+            )
+            .expect_err("invalid creator label must refuse");
+            assert_eq!(err, "enrollment creator label invalid");
+            assert!(
+                !journal_path_for_ledger(&ledger).exists(),
+                "a refused mint must leave no journal"
+            );
+        }
+
+        #[test]
+        fn mint_refuses_scope_other_than_enroll_with_fixed_string() {
+            let dir = tempfile::tempdir().unwrap();
+            let ledger = dir.path().join("enrollment.ledger");
+            let err = enrollment_mint_journaled(
+                &secret(),
+                60,
+                None,
+                Some("alice"),
+                Some("admin"),
+                &ledger,
+                false,
+            )
+            .expect_err("scope other than the constant must refuse");
+            assert_eq!(err, "enrollment scope must be enroll");
+            assert!(!journal_path_for_ledger(&ledger).exists());
+        }
+
+        #[test]
+        fn mint_creator_defaults_to_the_os_username() {
+            let dir = tempfile::tempdir().unwrap();
+            let ledger = dir.path().join("enrollment.ledger");
+            let os_user = std::env::var("USER")
+                .or_else(|_| std::env::var("LOGNAME"))
+                .unwrap_or_default();
+            let result = enrollment_mint_journaled(&secret(), 60, None, None, None, &ledger, false);
+            let journal_path = journal_path_for_ledger(&ledger);
+            if validate_creator_label(&os_user).is_ok() {
+                result.expect("valid OS username must mint");
+                let journal = EnrollmentTokenJournal::load(&journal_path).unwrap();
+                let records = journal.records();
+                assert_eq!(records.len(), 1);
+                let EnrollmentJournalRecord::Mint(mint) = &records[0] else {
+                    panic!("expected a mint record");
+                };
+                assert_eq!(mint.creator, os_user);
+            } else {
+                let err = result.expect_err("invalid OS username must refuse");
+                assert_eq!(err, "enrollment creator label invalid");
+                assert!(!journal_path.exists());
+            }
+        }
+
+        #[test]
+        fn parse_enrollment_mint_carries_journaling_flags() {
+            let parsed = super::super::parse_enrollment_command(&[
+                "mint".to_owned(),
+                "--secret".to_owned(),
+                "/keys/enrollment.secret".to_owned(),
+                "--ttl".to_owned(),
+                "3600".to_owned(),
+                "--creator".to_owned(),
+                "alice".to_owned(),
+                "--scope".to_owned(),
+                "enroll".to_owned(),
+                "--ledger".to_owned(),
+                "/var/lib/rustynet/enrollment.ledger".to_owned(),
+                "--no-journal".to_owned(),
+            ])
+            .expect("valid mint should parse");
+            let super::super::EnrollmentCliCommand::Mint {
+                secret_path,
+                ttl_secs,
+                output_path,
+                creator,
+                scope,
+                ledger_path,
+                no_journal,
+            } = parsed
+            else {
+                panic!("expected a mint command");
+            };
+            assert_eq!(secret_path, PathBuf::from("/keys/enrollment.secret"));
+            assert_eq!(ttl_secs, 3600);
+            assert_eq!(output_path, None);
+            assert_eq!(creator, Some("alice".to_owned()));
+            assert_eq!(scope, Some("enroll".to_owned()));
+            assert_eq!(
+                ledger_path,
+                Some(PathBuf::from("/var/lib/rustynet/enrollment.ledger"))
+            );
+            assert!(no_journal);
+        }
     }
 }

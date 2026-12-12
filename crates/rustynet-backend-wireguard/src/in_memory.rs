@@ -22,6 +22,43 @@ use rustynet_backend_api::{
 
 const WG_LATEST_HANDSHAKES_MAX_BYTES: usize = 64 * 1024;
 
+/// RN-20: hardcoded absolute `wg` candidates mirroring the daemon's
+/// `PrivilegedCommandProgram::Wg` table. Never a `PATH` lookup: spawning the
+/// bare `wg` name lets an unprivileged user shadow the binary. Unused in a
+/// non-unix non-test build (the not(unix) resolver fails closed without
+/// candidates), hence the targeted allow so Windows stays warning-clean.
+#[cfg_attr(all(not(unix), not(test)), allow(dead_code))]
+const WG_BINARY_CANDIDATES: &[&str] = &["/usr/bin/wg", "/usr/sbin/wg", "/sbin/wg"];
+
+/// RN-20: resolve `wg` through the shared root-owned/non-writable/
+/// root-ancestor gauntlet before anything spawns. Kept under the existing
+/// "wg show failed" error prefix so callers see one error shape.
+#[cfg(unix)]
+fn resolve_wg_binary() -> Result<std::path::PathBuf, BackendError> {
+    resolve_wg_candidate(crate::binary_validation::resolve_first_valid_candidate)
+}
+
+/// RN-20 follow-up: the single seam that maps a shared-resolver answer to the
+/// backend error. The answer is final: a refused or missing candidate is an
+/// error, never a fallback to the bare `wg` name (a `PATH` lookup an
+/// unprivileged user can shadow).
+#[cfg(unix)]
+fn resolve_wg_candidate(
+    resolve: fn(&str, &[&str]) -> Result<std::path::PathBuf, String>,
+) -> Result<std::path::PathBuf, BackendError> {
+    resolve("wg", WG_BINARY_CANDIDATES)
+        .map_err(|err| BackendError::internal(format!("wg show failed: {err}")))
+}
+
+/// RN-20: non-unix has no validated candidate policy, so resolution fails
+/// closed instead of falling back to a bare `PATH` spawn.
+#[cfg(not(unix))]
+fn resolve_wg_binary() -> Result<std::path::PathBuf, BackendError> {
+    Err(BackendError::internal(
+        "wg show failed: wg binary resolution is unsupported on this platform",
+    ))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RecordedAuthoritativeTransportOperationKind {
     RoundTrip,
@@ -112,7 +149,8 @@ impl WireguardBackend {
             }
         };
 
-        let output = Command::new("wg")
+        let wg_binary = resolve_wg_binary()?;
+        let output = Command::new(&wg_binary)
             .arg("show")
             .arg(interface_name)
             .arg("latest-handshakes")
@@ -656,6 +694,120 @@ mod tests {
     use rustynet_backend_api::{BackendErrorKind, RouteKind, SocketEndpoint};
 
     use super::*;
+
+    // RN-20 source audit: the production half of this file must never spawn a
+    // bare `Command::new("wg")` (a PATH lookup an unprivileged user can
+    // shadow); every spawn resolves through the shared validation gauntlet
+    // first.
+    #[test]
+    fn production_half_resolves_wg_instead_of_spawning_a_bare_path_name() {
+        let source = include_str!("in_memory.rs");
+        let production = source
+            .split("#[cfg(test)]\nmod tests {")
+            .next()
+            .unwrap_or_default();
+        assert!(
+            !production.contains("Command::new(\""),
+            "production must never spawn a bare string program (RN-20), found: {}",
+            production
+                .lines()
+                .find(|line| line.contains("Command::new(\""))
+                .unwrap_or("<none>")
+                .trim()
+        );
+        assert!(
+            production.contains("resolve_wg_binary()"),
+            "the wg spawn must resolve through the validated candidate list"
+        );
+        // RN-20 follow-up (qwen4 review LOW-MEDIUM-4): positively pin the
+        // spawn variable. A mutant that resolves correctly but then spawns a
+        // bare name held in a VARIABLE (no `Command::new("` literal, so the
+        // negative audit above stays green) must fail this count.
+        assert_eq!(
+            production.matches("Command::new(&wg_binary)").count(),
+            1,
+            "exactly one spawn may exist and it must spawn the validated \
+             wg_binary variable, not a name"
+        );
+        // The candidates themselves are pinned: absolute, no PATH fallback,
+        // and exactly the reviewed set (dropping one must fail this audit).
+        assert_eq!(
+            WG_BINARY_CANDIDATES,
+            &["/usr/bin/wg", "/usr/sbin/wg", "/sbin/wg"],
+            "wg candidates must stay exactly the reviewed set"
+        );
+        for candidate in WG_BINARY_CANDIDATES {
+            assert!(
+                candidate.starts_with('/'),
+                "wg candidate {candidate} must be absolute"
+            );
+        }
+    }
+
+    // RN-20 follow-up (reviewer mutant M9 shape): the wg seam must turn a
+    // refusing resolver into the backend error, never into the bare `wg`
+    // name. `wg_resolution_keeps_the_error_prefix_and_internal_kind` below
+    // only sees a refusal on a host without a valid wg binary.
+    #[cfg(unix)]
+    #[test]
+    fn wg_resolution_has_no_fallback_when_the_resolver_refuses() {
+        let err = resolve_wg_candidate(|_, _| Err("all candidates rejected".to_string()))
+            .expect_err("a refused resolver answer must not become a spawn path");
+        assert_eq!(err.kind, BackendErrorKind::Internal);
+        assert_eq!(err.message, "wg show failed: all candidates rejected");
+        // Wiring pin: the unix resolver hands the shared resolver to the
+        // seam exactly once.
+        let source = include_str!("in_memory.rs");
+        let production = source
+            .split("#[cfg(test)]\nmod tests {")
+            .next()
+            .unwrap_or_default();
+        let compact: String = production
+            .chars()
+            .filter(|ch| !ch.is_whitespace())
+            .collect();
+        assert!(
+            compact.contains(
+                "{resolve_wg_candidate(crate::binary_validation::resolve_first_valid_candidate)}"
+            ),
+            "resolve_wg_binary must resolve through the seam with the shared resolver"
+        );
+        assert_eq!(
+            production.matches("resolve_wg_candidate(").count(),
+            2,
+            "the production half must hold the seam definition and exactly one call"
+        );
+    }
+
+    // RN-20 behaviour: resolution keeps the "wg show failed" error prefix and
+    // the Internal kind (so callers see one error shape), and where a wg
+    // binary exists it is the validated canonical absolute path.
+    #[test]
+    fn wg_resolution_keeps_the_error_prefix_and_internal_kind() {
+        match resolve_wg_binary() {
+            Ok(path) => {
+                assert!(path.is_absolute(), "resolved wg must be absolute");
+                assert!(
+                    path.file_name().is_some_and(|name| name == "wg"),
+                    "resolved file name must stay wg, got: {}",
+                    path.display()
+                );
+            }
+            Err(err) => {
+                assert_eq!(err.kind, BackendErrorKind::Internal);
+                assert!(
+                    err.message.starts_with("wg show failed"),
+                    "resolution failure must keep the wg show failed prefix, got: {}",
+                    err.message
+                );
+                assert!(
+                    err.message.contains("/usr/bin/wg"),
+                    "resolution failure must list the attempted candidates, got: {}",
+                    err.message
+                );
+            }
+        }
+    }
 
     fn runtime_context() -> RuntimeContext {
         RuntimeContext {

@@ -1750,12 +1750,212 @@ printf '%s|%s|%s|%s|%s|%s|%s|%s|%s|%s' \
         assert!(BOOTSTRAP_SCRIPT.contains(" clang nft conntrack wg "));
         assert!(BOOTSTRAP_SCRIPT.contains("install_rustup_hardened"));
         assert!(BOOTSTRAP_SCRIPT.contains("${HOME}/.cargo/bin:/usr/local/sbin"));
-        assert!(BOOTSTRAP_SCRIPT.contains("rustup-init.sha256"));
-        assert!(BOOTSTRAP_SCRIPT.contains("sha256sum -c rustup-init.sha256"));
+        // D5 (owner answer 5): the same-origin .sha256 sidecar idiom is NOT a pin. The
+        // script must fetch rustup-init through pinned_download with a literal
+        // per-architecture digest of rustup-init 1.29.3 from the versioned
+        // archive URL. Mutation caught: restoring the sidecar fetch (or the
+        // floating rustup/dist URL) goes red on the two negative asserts.
+        assert!(BOOTSTRAP_SCRIPT.contains("pinned_download() {"));
+        assert!(BOOTSTRAP_SCRIPT.contains("RUSTUP_INIT_VERSION=\"1.29.3\""));
+        assert!(
+            BOOTSTRAP_SCRIPT
+                .contains("b1c8cb14e30889e7e2999e6b69e62d9e9b9ffc0f4df8180564d306d9680e6c55")
+        );
+        assert!(
+            BOOTSTRAP_SCRIPT
+                .contains("9f608c142e0e38a78957d0661ba1dfaf0b6fb37184cfaa4b9a0aa57af6184282")
+        );
+        assert!(BOOTSTRAP_SCRIPT.contains("rustup/archive/"));
+        assert!(BOOTSTRAP_SCRIPT.contains("aarch64|arm64)"));
+        assert!(BOOTSTRAP_SCRIPT.contains("x86_64|amd64)"));
+        assert!(BOOTSTRAP_SCRIPT.contains(
+            "pinned_download \"${base_url}/rustup-init\" \"${tmp_dir}/rustup-init\" \"${rustup_sha256}\""
+        ));
+        assert!(
+            !BOOTSTRAP_SCRIPT.contains("rustup-init.sha256"),
+            "the same-origin .sha256 sidecar is not a pin (D5 owner answer 5)"
+        );
+        assert!(
+            !BOOTSTRAP_SCRIPT.contains("rustup/dist/"),
+            "the floating rustup/dist URL cannot carry a stable pin (D5 owner answer 5)"
+        );
         assert!(
             !BOOTSTRAP_SCRIPT.contains("wireguard-tools rustup"),
             "Rocky repositories do not provide a rustup RPM; rustup must use the checksum-verified installer"
         );
+    }
+
+    /// D5 B5 behavioural harness for `pinned_download` itself, word-for-word
+    /// the harness in script_template.rs's B4 test. The stub curl is a shell
+    /// function defined BEFORE the eval so it shadows the binary: it records
+    /// every argument it saw in a flag file, writes fixed bytes to the word
+    /// after `-o`, and returns 0 — or returns STUB_CURL_RC (22 in the
+    /// curl-failure scenario) instead. `$1` is the real embedded bootstrap
+    /// script, `$2` the scenario; only the awk-sliced function ever runs.
+    #[cfg(target_os = "linux")]
+    const PINNED_DOWNLOAD_HARNESS: &str = r#"set -euo pipefail
+curl() {
+  printf '%s\n' "$@" > "${STUB_FLAG_FILE}"
+  if [ "${STUB_CURL_RC:-0}" != "0" ]; then
+    return "${STUB_CURL_RC}"
+  fi
+  local out="" prev=""
+  for arg in "$@"; do
+    if [ "${prev}" = "-o" ]; then out="${arg}"; fi
+    prev="${arg}"
+  done
+  if [ -n "${out}" ]; then
+    printf 'pinned-download-test-payload\n' > "${out}"
+  fi
+  return 0
+}
+eval "$(awk '/^pinned_download\(\) \{/,/^\}$/ {print}' "$1")"
+scenario="$2"
+work="$(mktemp -d)"
+dest="${work}/payload"
+export STUB_FLAG_FILE="${work}/curl-flags"
+payload_sha="$(printf 'pinned-download-test-payload\n' | sha256sum | cut -d' ' -f1)"
+case "${scenario}" in
+  good)
+    rc=0
+    pinned_download "https://example.invalid/rustup-init" "${dest}" "${payload_sha}" || rc=$?
+    [ "${rc}" = "0" ] || { echo "good: rc=${rc}" >&2; exit 1; }
+    [ -f "${dest}" ] || { echo "good: destination missing" >&2; exit 1; }
+    ;;
+  wrongsha)
+    rc=0
+    pinned_download "https://example.invalid/rustup-init" "${dest}" "0000000000000000000000000000000000000000000000000000000000000000" || rc=$?
+    [ "${rc}" = "1" ] || { echo "wrongsha: rc=${rc}" >&2; exit 1; }
+    [ ! -e "${dest}" ] || { echo "wrongsha: mismatching file survived" >&2; exit 1; }
+    ;;
+  malformed)
+    for bad in "${payload_sha%?}" "$(printf '%s' "${payload_sha}" | tr 'a-f' 'A-F')" "" \
+        "${payload_sha}"$'\n'"${payload_sha}" $'\n'"${payload_sha}" "${payload_sha}"$'\n'; do
+      rm -f "${STUB_FLAG_FILE}"
+      rc=0
+      pinned_download "https://example.invalid/rustup-init" "${dest}" "${bad}" || rc=$?
+      [ "${rc}" = "2" ] || { echo "malformed: rc=${rc}" >&2; exit 1; }
+      [ ! -e "${STUB_FLAG_FILE}" ] || { echo "malformed: curl ran" >&2; exit 1; }
+      [ ! -e "${dest}" ] || { echo "malformed: destination exists" >&2; exit 1; }
+    done
+    ;;
+  curlfail)
+    export STUB_CURL_RC=22
+    rc=0
+    pinned_download "https://example.invalid/rustup-init" "${dest}" "${payload_sha}" || rc=$?
+    [ "${rc}" = "1" ] || { echo "curlfail: rc=${rc}" >&2; exit 1; }
+    [ ! -e "${dest}" ] || { echo "curlfail: destination exists" >&2; exit 1; }
+    ;;
+  flags)
+    rc=0
+    pinned_download "https://example.invalid/rustup-init" "${dest}" "${payload_sha}" || rc=$?
+    [ "${rc}" = "0" ] || { echo "flags: rc=${rc}" >&2; exit 1; }
+    for want in --proto =https --tlsv1.2 --fail --location -o; do
+      grep -qxF -- "${want}" "${STUB_FLAG_FILE}" || { echo "flags: missing ${want}" >&2; exit 1; }
+    done
+    ;;
+  *)
+    echo "unknown scenario: ${scenario}" >&2
+    exit 1
+    ;;
+esac
+rm -rf "${work}"
+echo OK
+"#;
+
+    #[cfg(target_os = "linux")]
+    fn run_pinned_download_scenario(scenario: &str) -> std::process::Output {
+        use std::process::Command;
+        let script_path = write_rsa0068_test_file(
+            "rn_bootstrap_d5b_pinned_download.sh",
+            BOOTSTRAP_SCRIPT.as_bytes(),
+            0o700,
+        );
+        let output = Command::new("bash")
+            .arg("-c")
+            .arg(PINNED_DOWNLOAD_HARNESS)
+            .arg("rn_d5b_pinned_download")
+            .arg(script_path.as_os_str())
+            .arg(scenario)
+            .output()
+            .expect("run the pinned_download harness under bash");
+        let _ = std::fs::remove_file(&script_path);
+        output
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pinned_download_accepts_a_matching_pinned_digest() {
+        // Mutation caught: deleting pinned_download leaves the awk slice empty
+        // and the harness fails; a fetch that never writes the destination (or
+        // a verifier that deletes the file on SUCCESS) fails the -f check.
+        let output = run_pinned_download_scenario("good");
+        assert!(
+            output.status.success(),
+            "a matching pinned digest must verify: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "OK");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pinned_download_rejects_a_wrong_digest_and_removes_the_file() {
+        // Mutation caught: removing the post-fetch `sha256sum -c -` comparison
+        // (fetch-and-trust, the pre-D5 sidecar trust model) returns 0 here and
+        // leaves the mismatching file on disk for the caller to execute.
+        let output = run_pinned_download_scenario("wrongsha");
+        assert!(
+            output.status.success(),
+            "a wrong digest must return 1 and delete the file: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "OK");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pinned_download_refuses_malformed_digests_before_fetching() {
+        // Mutation caught: dropping the 64-lowercase-hex guard lets a 63-char,
+        // uppercase or empty digest reach curl (the flag file appears) and
+        // return 1 instead of 2 — a malformed pin would trigger a real fetch.
+        let output = run_pinned_download_scenario("malformed");
+        assert!(
+            output.status.success(),
+            "malformed digests must return 2 without fetching: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "OK");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pinned_download_fails_closed_when_curl_fails() {
+        // Mutation caught: ignoring curl's exit status (no status check after
+        // the fetch) returns 0 on a failed transfer and leaves whatever partial
+        // bytes arrived for the caller to execute.
+        let output = run_pinned_download_scenario("curlfail");
+        assert!(
+            output.status.success(),
+            "a failing curl must return 1 and leave no file: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "OK");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pinned_download_fetches_with_https_only_and_fail() {
+        // Mutation caught: dropping `--proto '=https'` (protocol downgrade) or
+        // `--fail` (HTTP error bodies saved as the payload) removes the token
+        // from the stub's flag file.
+        let output = run_pinned_download_scenario("flags");
+        assert!(
+            output.status.success(),
+            "the fetch must carry --proto =https --fail --location -o: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "OK");
     }
 
     /// b30 (live 2026-09-27, rocky-utm-1 / Rocky Linux 10 aarch64): the EL

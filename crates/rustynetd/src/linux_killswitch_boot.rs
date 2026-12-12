@@ -582,6 +582,18 @@ fn map_boot_install_step_error(argv: &[String], err: String) -> String {
     }
 }
 
+/// RN-20: resolve `nft` to a validated absolute binary instead of a bare
+/// `PATH` lookup. Candidates mirror the `PrivilegedCommandProgram::Nft`
+/// table in `privileged_helper`; each one must pass the shared root-owned,
+/// non-group/other-writable, root-ancestor gauntlet before anything spawns.
+#[cfg(target_os = "linux")]
+fn resolve_nft_binary() -> Result<PathBuf, String> {
+    crate::binary_validation::resolve_first_valid_candidate(
+        "nft",
+        &["/usr/sbin/nft", "/sbin/nft", "/usr/bin/nft"],
+    )
+}
+
 /// Linux-only executor for the ordered boot argv sequence: re-assert the
 /// boot table and base chain in place (idempotent `add`), flush the
 /// chain while `policy drop` is in force, then exec each rule argv in
@@ -591,7 +603,9 @@ fn map_boot_install_step_error(argv: &[String], err: String) -> String {
 fn install_boot_killswitch_rule_sequence(rule_argvs: &[Vec<String>]) -> Result<(), String> {
     // Argv-only helper: no shell construction, args are separate tokens.
     fn nft(args: &[&str]) -> Result<(), String> {
-        let out = std::process::Command::new("nft")
+        let nft =
+            resolve_nft_binary().map_err(|err| format!("nft binary resolution failed: {err}"))?;
+        let out = std::process::Command::new(&nft)
             .args(args)
             .output()
             .map_err(|e| format!("nft spawn failed: {e}"))?;
@@ -1024,10 +1038,16 @@ fn collect_linux_killswitch_boot_report_inner(iface_name: &str) -> LinuxKillswit
     let tunnel_interface_present = tunnel_path.exists();
 
     let ruleset_source = "nft list ruleset".to_string();
-    let output = std::process::Command::new("nft")
-        .arg("list")
-        .arg("ruleset")
-        .output();
+    // RN-20: same validated resolution as the install executor. A resolution
+    // failure degrades exactly like a spawn failure: the report records an
+    // empty ruleset body and the evaluator treats the host as unprobed.
+    let output = match resolve_nft_binary() {
+        Ok(nft) => std::process::Command::new(&nft)
+            .arg("list")
+            .arg("ruleset")
+            .output(),
+        Err(err) => Err(std::io::Error::other(err)),
+    };
     let body: String = match output {
         Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout).to_string(),
         _ => String::new(),
@@ -1069,6 +1089,87 @@ fn collect_linux_killswitch_boot_report_inner(iface_name: &str) -> LinuxKillswit
 
 #[cfg(test)]
 mod tests {
+    // RN-20 source audit: the production half must never spawn a bare `nft`
+    // program name (a PATH lookup an unprivileged user can shadow); both
+    // production spawn sites resolve through the shared validation gauntlet
+    // first, with the same absolute candidates as PrivilegedCommandProgram::Nft.
+    #[test]
+    fn killswitch_boot_spawns_only_resolved_absolute_nft() {
+        let source = include_str!("linux_killswitch_boot.rs");
+        let production = source
+            .split("#[cfg(test)]\nmod tests {")
+            .next()
+            .unwrap_or_default();
+        let bare_nft = ["Command::new(", "\"nft\")"].concat();
+        assert!(
+            !production.contains(&bare_nft),
+            "the boot executor and the report collector must never spawn a PATH-resolved nft (RN-20)"
+        );
+        // Definition + the two production call sites (executor + collector).
+        assert!(
+            production.matches("resolve_nft_binary()").count() == 3,
+            "both production nft spawn sites must resolve through the candidate list"
+        );
+        for candidate in ["/usr/sbin/nft", "/sbin/nft", "/usr/bin/nft"] {
+            assert!(
+                production.contains(&format!("\"{candidate}\"")),
+                "resolver candidate table must keep the pinned absolute path {candidate}"
+            );
+        }
+        // The resolver label feeds the fail-closed error text; pin the exact
+        // label argument so a renamed label ("nftables") cannot drift the
+        // error contract even on hosts where nft resolves successfully.
+        // The executor prefix ("nft binary resolution failed") is observable
+        // only when nft is absent, so pin the exact production text too: a
+        // renamed prefix must fail the audit even where nft resolves.
+        assert!(
+            production
+                .contains("resolve_nft_binary().map_err(|err| format!(\"nft binary resolution failed: {err}\"))?;"),
+            "install executor must keep the distinct nft resolution-failure prefix"
+        );
+        assert!(
+            production.contains("\"nft\",\n        &[\"/usr/sbin/nft\""),
+            "resolver must pass the exact label \"nft\" next to the pinned candidate list"
+        );
+    }
+
+    // RN-20 behaviour: the nft resolver is label-correct, lists every
+    // candidate when it fails closed, and resolves to the validated absolute
+    // path where nft exists. Also pins the executor's distinct
+    // "resolution failed" error prefix so a resolution failure is never
+    // misreported as a spawn failure.
+    #[test]
+    fn nft_resolver_is_label_correct_and_executor_prefix_is_distinct() {
+        match super::resolve_nft_binary() {
+            Ok(path) => {
+                assert!(path.is_absolute(), "resolved nft must be absolute");
+                assert!(
+                    path.file_name().is_some_and(|name| name == "nft"),
+                    "resolved file name must stay nft, got: {}",
+                    path.display()
+                );
+            }
+            Err(err) => {
+                assert!(
+                    err.contains("nft binary not found among candidates"),
+                    "failure must name the label, got: {err}"
+                );
+                assert!(
+                    err.contains("/usr/sbin/nft") && err.contains("/sbin/nft"),
+                    "failure must list every candidate, got: {err}"
+                );
+                // Host has no nft: the executor must surface the resolution
+                // failure under its own prefix, not the spawn-failure prefix.
+                let exec_err = super::install_boot_killswitch_rule_sequence(&[])
+                    .expect_err("no nft on host must abort the install");
+                assert!(
+                    exec_err.contains("nft binary resolution failed"),
+                    "executor must keep the distinct resolution prefix, got: {exec_err}"
+                );
+            }
+        }
+    }
+
     /// QH-60 drift pin: the boot parser must reject exactly the shapes the
     /// daemon's ManagementCidr rejects — the two consume the SAME env value,
     /// and their earlier drift let a 0.0.0.0/0 install an unrestricted
