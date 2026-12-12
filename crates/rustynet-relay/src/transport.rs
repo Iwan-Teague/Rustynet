@@ -1825,7 +1825,14 @@ impl RelayTransport {
             return Err(RelayForwardError::SessionExpired);
         };
 
-        let Some(session) = self.sessions.get(&session_id) else {
+        // Fetch the session ONCE for the expiry check and the RLY-09 phases
+        // below (efficiency review 2026-12-12, EFF-4). The expired arm does
+        // not use `session` after the check, so its mutable borrow of
+        // `self.sessions` has ended (non-lexical lifetimes) by the time
+        // `remove_session` takes `&mut self`; a missing session still fails
+        // closed with `SessionNotFound`, an expired one is still removed and
+        // reported `SessionExpired`, in the same order as before.
+        let Some(session) = self.sessions.get_mut(&session_id) else {
             return Err(RelayForwardError::SessionNotFound);
         };
         if session.expires_at_unix <= now_unix {
@@ -1834,13 +1841,6 @@ impl RelayTransport {
         }
 
         {
-            // The entry was confirmed above and nothing removes it before
-            // this point; a `None` still fails closed with the same error a
-            // missing session always gets.
-            let session = self
-                .sessions
-                .get_mut(&session_id)
-                .ok_or(RelayForwardError::SessionNotFound)?;
             // RLY-09: three strictly ordered phases. (1) Decide, WITHOUT
             // mutating anything, whether this source tuple is authorised and
             // whether it would claim the first-packet bind. (2) Spend rate
@@ -4419,6 +4419,85 @@ mod tests {
         assert_eq!(err, RelayForwardError::SessionExpired);
         assert!(!transport.has_session(sid_a));
         assert!(transport.has_session(sid_b));
+    }
+
+    /// EFF-4 (efficiency review 2026-12-12): `forward_packet` now fetches the
+    /// session once. An id the transport does not hold must still fail closed
+    /// with `SessionNotFound` and must buy no state: no session is added,
+    /// removed or touched, and no rate bucket is created for anyone.
+    #[test]
+    fn forward_packet_unknown_session_is_not_found_and_changes_nothing() {
+        let (sk, _) = make_test_keypair();
+        let mut transport = make_transport(&sk);
+        let sid_a = accept_hello_from(
+            &mut transport,
+            &sk,
+            "node-a",
+            "node-b",
+            observed_addr([198, 51, 100, 21], 40_200),
+        );
+        let sid_b = accept_hello_from(
+            &mut transport,
+            &sk,
+            "node-b",
+            "node-a",
+            observed_addr([203, 0, 113, 32], 41_200),
+        );
+        let sessions_before: Vec<(SessionId, Option<SocketAddr>, Instant)> = [sid_a, sid_b]
+            .iter()
+            .map(|sid| {
+                let session = transport.sessions.get(sid).expect("session should exist");
+                (*sid, session.bound_peer_addr, session.last_packet_at)
+            })
+            .collect();
+        let session_count = transport.sessions.len();
+        let bucket_count = transport.rate_limiter.bucket_count();
+
+        let mut unknown_bytes = [0u8; 16];
+        unknown_bytes[0] = 0xEE;
+        let unknown = SessionId::from(unknown_bytes);
+        assert!(!transport.has_session(unknown));
+        let err = transport
+            .forward_packet(unknown, b"stray", observed_addr([198, 51, 100, 21], 51_900))
+            .expect_err("an unknown session must not forward");
+        assert_eq!(err, RelayForwardError::SessionNotFound);
+
+        assert_eq!(transport.sessions.len(), session_count);
+        assert_eq!(
+            transport.rate_limiter.bucket_count(),
+            bucket_count,
+            "an unknown session must not create a rate bucket"
+        );
+        for (sid, bound, seen) in sessions_before {
+            let session = transport.sessions.get(&sid).expect("session should exist");
+            assert_eq!(session.bound_peer_addr, bound, "bind must be untouched");
+            assert_eq!(session.last_packet_at, seen, "activity must be untouched");
+        }
+    }
+
+    /// EFF-4 source pin: RLY-15's fail-closed clock check must stay the FIRST
+    /// fallible step of `forward_packet`, ahead of the (now single) session
+    /// lookup, so an unusable clock reports `SessionExpired` for every id,
+    /// known or not. The failing branch needs a pre-1970 host clock, so like
+    /// `no_consumer_substitutes_a_value_for_an_unavailable_clock` this pins the
+    /// source order instead.
+    #[test]
+    fn forward_packet_checks_the_clock_before_the_session_lookup() {
+        let source = include_str!("transport.rs").replace("\r\n", "\n");
+        let start = source
+            .find(&format!("pub fn {}(", "forward_packet"))
+            .expect("forward_packet must exist");
+        let body = &source[start..];
+        let clock = body
+            .find(&format!("{}()", "now_unix_checked"))
+            .expect("forward_packet must read the checked clock");
+        let lookup = body
+            .find(&format!("self.sessions.{}(&session_id)", "get_mut"))
+            .expect("forward_packet must look the session up");
+        assert!(
+            clock < lookup,
+            "the RLY-15 clock check must precede the session lookup in forward_packet"
+        );
     }
 
     // ── Session cleanup ───────────────────────────────────────────────────────
