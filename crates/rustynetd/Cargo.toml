@@ -47,7 +47,7 @@ libc = "0.2"
 rustynet-tun = { path = "../../third_party/rustynet-tun" }
 
 [target.'cfg(unix)'.dependencies]
-signal-hook = { version = "0.3", default-features = false }
+signal-hook = { version = "0.4", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
 windows-service = "0.8"
