@@ -19,6 +19,8 @@
 //! orchestrator's `MacosDaemonProbe` adapter dispatches the
 //! `RuntimeAcls` op to this subcommand.
 
+#[cfg(target_os = "macos")]
+use crate::platform::{resolve_gid_for_groupname, resolve_uid_for_username};
 use serde::{Deserialize, Serialize};
 
 const MACOS_RUNTIME_ACL_ROOTS: &[(&str, &str, u32, &str, &str)] = &[
@@ -252,22 +254,6 @@ fn inspect_runtime_root_status(
              macos-runtime-acls-check is not meaningful off-macOS"
         ),
     }
-}
-
-#[cfg(target_os = "macos")]
-fn resolve_uid_for_username(username: &str) -> Option<u32> {
-    nix::unistd::User::from_name(username)
-        .ok()
-        .flatten()
-        .map(|user| user.uid.as_raw())
-}
-
-#[cfg(target_os = "macos")]
-fn resolve_gid_for_groupname(groupname: &str) -> Option<u32> {
-    nix::unistd::Group::from_name(groupname)
-        .ok()
-        .flatten()
-        .map(|group| group.gid.as_raw())
 }
 
 #[cfg(test)]

@@ -1,4 +1,16 @@
 #![forbid(unsafe_code)]
+// AQ-08 step 3b: deny the panic-family lints in this module's non-test
+// code. The crate-wide Cargo.toml [lints] table replaces this at the end
+// of AQ-08 step 3.
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::indexing_slicing
+    )
+)]
 
 //! D2.7 — Enrollment tokens.
 //!
@@ -223,6 +235,10 @@ fn compute_tag(
     issued_at_unix: u64,
     expires_at_unix: u64,
 ) -> [u8; TOKEN_TAG_LEN] {
+    // HMAC-SHA256 is defined over keys of ANY length (RFC 2104), so
+    // `new_from_slice` cannot fail for the `&[u8; ENROLLMENT_SECRET_LEN]`
+    // key argument: failure is impossible by construction (AQ-08 step 3b).
+    #[allow(clippy::expect_used)]
     let mut mac = HmacSha256::new_from_slice(secret).expect("HMAC accepts any key length");
     mac.update(ENROLLMENT_TOKEN_DOMAIN);
     mac.update(token_id);
@@ -331,22 +347,26 @@ pub fn decode_token(encoded: &str) -> Result<EnrollmentToken, EnrollmentTokenErr
             .decode(trimmed)
             .map_err(|e| EnrollmentTokenError::Malformed(format!("base64 decode: {e}")))?,
     );
-    if bytes.len() != TOKEN_BINARY_LEN {
-        return Err(EnrollmentTokenError::Malformed(format!(
-            "expected {TOKEN_BINARY_LEN} bytes after base64 decode, got {}",
-            bytes.len()
-        )));
-    }
+    // Same refutable condition and error text as the
+    // `len() != TOKEN_BINARY_LEN` gate it replaces: try_from fails
+    // exactly when the decoded length differs.
+    let raw: [u8; TOKEN_BINARY_LEN] = <[u8; TOKEN_BINARY_LEN]>::try_from(bytes.as_slice())
+        .map_err(|_| {
+            EnrollmentTokenError::Malformed(format!(
+                "expected {TOKEN_BINARY_LEN} bytes after base64 decode, got {}",
+                bytes.len()
+            ))
+        })?;
     let mut token_id = [0u8; TOKEN_ID_LEN];
-    token_id.copy_from_slice(&bytes[..TOKEN_ID_LEN]);
+    token_id.copy_from_slice(&raw[..TOKEN_ID_LEN]);
     let mut issued_at_bytes = [0u8; 8];
-    issued_at_bytes.copy_from_slice(&bytes[TOKEN_ID_LEN..TOKEN_ID_LEN + 8]);
+    issued_at_bytes.copy_from_slice(&raw[TOKEN_ID_LEN..TOKEN_ID_LEN + 8]);
     let issued_at_unix = u64::from_be_bytes(issued_at_bytes);
     let mut expires_at_bytes = [0u8; 8];
-    expires_at_bytes.copy_from_slice(&bytes[TOKEN_ID_LEN + 8..TOKEN_ID_LEN + 16]);
+    expires_at_bytes.copy_from_slice(&raw[TOKEN_ID_LEN + 8..TOKEN_ID_LEN + 16]);
     let expires_at_unix = u64::from_be_bytes(expires_at_bytes);
     let mut tag = [0u8; TOKEN_TAG_LEN];
-    tag.copy_from_slice(&bytes[TOKEN_ID_LEN + 16..]);
+    tag.copy_from_slice(&raw[TOKEN_ID_LEN + 16..]);
     Ok(EnrollmentToken {
         token_id,
         issued_at_unix,
@@ -359,9 +379,23 @@ pub fn decode_token(encoded: &str) -> Result<EnrollmentToken, EnrollmentTokenErr
 /// expiry so expired entries can be pruned instead of growing forever.
 /// Persisted via the daemon's watermark spool pattern so single-use
 /// survives restart.
-#[derive(Debug, Default, Clone)]
+#[derive(Default, Clone)]
 pub struct ConsumedTokenLedger {
     inner: HashMap<[u8; TOKEN_ID_LEN], u64>,
+}
+
+// AQ-115/F3: the ledger keys are consumed EnrollmentToken token ids —
+// bearer halves of an enrollment secret — so the blanket `Debug` derive is
+// replaced by a redacting impl that exposes only the entry count. The type
+// is pinned on FORBIDDEN_DEBUG_SECRET_TYPES in secret_log_audit, so a
+// future re-derive fails the X3 no-secret-leakage gate. There are no
+// `{:?}` call sites for this type in the workspace.
+impl std::fmt::Debug for ConsumedTokenLedger {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConsumedTokenLedger")
+            .field("consumed_count", &self.inner.len())
+            .finish()
+    }
 }
 
 /// Expiry recorded for entries migrated from ledger format v1, which
@@ -489,6 +523,46 @@ fn ensure_regular_file_no_symlink(path: &Path) -> Result<(), EnrollmentSpoolErro
     Ok(())
 }
 
+/// The `Corrupt` reasons for one consumed-list flavour. They stay `'static`
+/// because `EnrollmentSpoolError::Corrupt` carries `&'static str`.
+struct ConsumedEntryLabels {
+    wrong_hex_length: &'static str,
+    not_ascii: &'static str,
+    not_valid_hex: &'static str,
+}
+
+const LEGACY_CONSUMED_ENTRY: ConsumedEntryLabels = ConsumedEntryLabels {
+    wrong_hex_length: "ledger consumed entry has wrong hex length",
+    not_ascii: "ledger consumed entry is not ASCII",
+    not_valid_hex: "ledger consumed entry is not valid hex",
+};
+
+const CONSUMED_EXP_ENTRY: ConsumedEntryLabels = ConsumedEntryLabels {
+    wrong_hex_length: "ledger consumed_exp entry has wrong hex length",
+    not_ascii: "ledger consumed_exp entry is not ASCII",
+    not_valid_hex: "ledger consumed_exp entry is not valid hex",
+};
+
+/// Parse one consumed token id: `TOKEN_ID_LEN` bytes as 32 hex characters.
+fn parse_consumed_token_id(
+    entry: &str,
+    labels: &ConsumedEntryLabels,
+) -> Result<[u8; TOKEN_ID_LEN], EnrollmentSpoolError> {
+    if entry.len() != TOKEN_ID_LEN * 2 {
+        return Err(EnrollmentSpoolError::Corrupt(labels.wrong_hex_length));
+    }
+    let mut id = [0u8; TOKEN_ID_LEN];
+    // The wrong-hex-length gate above makes chunks(2) yield exactly
+    // TOKEN_ID_LEN chunks, so the zip covers every slot.
+    for (chunk, slot) in entry.as_bytes().chunks(2).zip(id.iter_mut()) {
+        let hex = std::str::from_utf8(chunk)
+            .map_err(|_| EnrollmentSpoolError::Corrupt(labels.not_ascii))?;
+        *slot = u8::from_str_radix(hex, 16)
+            .map_err(|_| EnrollmentSpoolError::Corrupt(labels.not_valid_hex))?;
+    }
+    Ok(id)
+}
+
 /// Read a consumed-token ledger from disk. Returns `Ok(default)`
 /// when the file is absent (fresh daemon). Returns
 /// `Err(Corrupt)` on any structural mismatch.
@@ -557,20 +631,7 @@ pub fn load_ledger(path: &std::path::Path) -> Result<ConsumedTokenLedger, Enroll
                 }
                 legacy_consumed_nonempty = true;
                 for entry in value.split(',') {
-                    if entry.len() != TOKEN_ID_LEN * 2 {
-                        return Err(EnrollmentSpoolError::Corrupt(
-                            "ledger consumed entry has wrong hex length",
-                        ));
-                    }
-                    let mut id = [0u8; TOKEN_ID_LEN];
-                    for (i, chunk) in entry.as_bytes().chunks(2).enumerate() {
-                        let hex = std::str::from_utf8(chunk).map_err(|_| {
-                            EnrollmentSpoolError::Corrupt("ledger consumed entry is not ASCII")
-                        })?;
-                        id[i] = u8::from_str_radix(hex, 16).map_err(|_| {
-                            EnrollmentSpoolError::Corrupt("ledger consumed entry is not valid hex")
-                        })?;
-                    }
+                    let id = parse_consumed_token_id(entry, &LEGACY_CONSUMED_ENTRY)?;
                     ledger.record_consumed(id, NO_EXPIRY_RECORDED);
                 }
             }
@@ -588,22 +649,7 @@ pub fn load_ledger(path: &std::path::Path) -> Result<ConsumedTokenLedger, Enroll
                             "ledger consumed_exp entry missing expiry",
                         ));
                     };
-                    if id_hex.len() != TOKEN_ID_LEN * 2 {
-                        return Err(EnrollmentSpoolError::Corrupt(
-                            "ledger consumed_exp entry has wrong hex length",
-                        ));
-                    }
-                    let mut id = [0u8; TOKEN_ID_LEN];
-                    for (i, chunk) in id_hex.as_bytes().chunks(2).enumerate() {
-                        let hex = std::str::from_utf8(chunk).map_err(|_| {
-                            EnrollmentSpoolError::Corrupt("ledger consumed_exp entry is not ASCII")
-                        })?;
-                        id[i] = u8::from_str_radix(hex, 16).map_err(|_| {
-                            EnrollmentSpoolError::Corrupt(
-                                "ledger consumed_exp entry is not valid hex",
-                            )
-                        })?;
-                    }
+                    let id = parse_consumed_token_id(id_hex, &CONSUMED_EXP_ENTRY)?;
                     let expires_at_unix = exp.parse::<u64>().map_err(|_| {
                         EnrollmentSpoolError::Corrupt(
                             "ledger consumed_exp entry has invalid expiry",
@@ -647,6 +693,47 @@ pub fn load_ledger(path: &std::path::Path) -> Result<ConsumedTokenLedger, Enroll
     Ok(ledger)
 }
 
+/// Write `bytes` to `path` atomically through a fresh 0o600 temp file in the
+/// same directory: create-new, write, fsync, then rename over `path`. The
+/// temp file is removed on every failure.
+fn atomic_write_0600(path: &std::path::Path, bytes: &[u8]) -> Result<(), EnrollmentSpoolError> {
+    use std::fs;
+    use std::io::Write;
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let temp_path = path.with_extension(format!(
+        "tmp.{}.{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut temp = options
+        .open(&temp_path)
+        .map_err(|err| EnrollmentSpoolError::Io(err.to_string()))?;
+    if let Err(err) = temp.write_all(bytes) {
+        let _ = fs::remove_file(&temp_path);
+        return Err(EnrollmentSpoolError::Io(err.to_string()));
+    }
+    if let Err(err) = temp.sync_all() {
+        let _ = fs::remove_file(&temp_path);
+        return Err(EnrollmentSpoolError::Io(err.to_string()));
+    }
+    drop(temp);
+    if let Err(err) = fs::rename(&temp_path, path) {
+        let _ = fs::remove_file(&temp_path);
+        return Err(EnrollmentSpoolError::Io(err.to_string()));
+    }
+    Ok(())
+}
+
 /// Atomically write the consumed-token ledger. Mirrors the membership
 /// watermark spool pattern: write to a temp file, fsync, rename. The
 /// parent directory is locked to 0o700 on Unix; the file itself is
@@ -656,8 +743,6 @@ pub fn write_ledger(
     ledger: &ConsumedTokenLedger,
 ) -> Result<(), EnrollmentSpoolError> {
     use std::fs;
-    use std::io::Write;
-    use std::time::{SystemTime, UNIX_EPOCH};
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|err| EnrollmentSpoolError::Io(err.to_string()))?;
         #[cfg(unix)]
@@ -694,37 +779,7 @@ pub fn write_ledger(
              tokens are outstanding, then retry",
         ));
     }
-    let temp_path = path.with_extension(format!(
-        "tmp.{}.{}",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0)
-    ));
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut temp = options
-        .open(&temp_path)
-        .map_err(|err| EnrollmentSpoolError::Io(err.to_string()))?;
-    if let Err(err) = temp.write_all(payload.as_bytes()) {
-        let _ = fs::remove_file(&temp_path);
-        return Err(EnrollmentSpoolError::Io(err.to_string()));
-    }
-    if let Err(err) = temp.sync_all() {
-        let _ = fs::remove_file(&temp_path);
-        return Err(EnrollmentSpoolError::Io(err.to_string()));
-    }
-    drop(temp);
-    if let Err(err) = fs::rename(&temp_path, path) {
-        let _ = fs::remove_file(&temp_path);
-        return Err(EnrollmentSpoolError::Io(err.to_string()));
-    }
+    atomic_write_0600(path, payload.as_bytes())?;
     #[cfg(unix)]
     if let Some(parent) = path.parent() {
         let parent_dir =
@@ -924,8 +979,6 @@ pub fn write_secret(
     secret: &[u8; ENROLLMENT_SECRET_LEN],
 ) -> Result<(), EnrollmentSpoolError> {
     use std::fs;
-    use std::io::Write;
-    use std::time::{SystemTime, UNIX_EPOCH};
     if path.exists() {
         return Err(EnrollmentSpoolError::Corrupt(
             "enrollment secret file already exists; refusing to overwrite",
@@ -939,37 +992,7 @@ pub fn write_secret(
             let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
         }
     }
-    let temp_path = path.with_extension(format!(
-        "tmp.{}.{}",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0)
-    ));
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut temp = options
-        .open(&temp_path)
-        .map_err(|err| EnrollmentSpoolError::Io(err.to_string()))?;
-    if let Err(err) = temp.write_all(secret) {
-        let _ = fs::remove_file(&temp_path);
-        return Err(EnrollmentSpoolError::Io(err.to_string()));
-    }
-    if let Err(err) = temp.sync_all() {
-        let _ = fs::remove_file(&temp_path);
-        return Err(EnrollmentSpoolError::Io(err.to_string()));
-    }
-    drop(temp);
-    if let Err(err) = fs::rename(&temp_path, path) {
-        let _ = fs::remove_file(&temp_path);
-        return Err(EnrollmentSpoolError::Io(err.to_string()));
-    }
+    atomic_write_0600(path, secret)?;
     Ok(())
 }
 
@@ -996,11 +1019,12 @@ pub fn verify_and_consume_token(
     verify_and_consume_token_with_now(encoded, secret, ledger, now)
 }
 
-/// Test-friendly variant taking an explicit "now".
-pub fn verify_and_consume_token_with_now(
+/// Decode a token and check its authenticity and freshness window: the tag
+/// first (constant-time), then not-issued-in-the-future, then not expired.
+/// No ledger state is read or changed here.
+fn decode_and_verify_freshness(
     encoded: &str,
     secret: &[u8; ENROLLMENT_SECRET_LEN],
-    ledger: &mut ConsumedTokenLedger,
     now_unix: u64,
 ) -> Result<EnrollmentToken, EnrollmentTokenError> {
     let token = decode_token(encoded)?;
@@ -1026,6 +1050,17 @@ pub fn verify_and_consume_token_with_now(
             expired_secs_ago: now_unix - token.expires_at_unix,
         });
     }
+    Ok(token)
+}
+
+/// Test-friendly variant taking an explicit "now".
+pub fn verify_and_consume_token_with_now(
+    encoded: &str,
+    secret: &[u8; ENROLLMENT_SECRET_LEN],
+    ledger: &mut ConsumedTokenLedger,
+    now_unix: u64,
+) -> Result<EnrollmentToken, EnrollmentTokenError> {
+    let token = decode_and_verify_freshness(encoded, secret, now_unix)?;
     if ledger.was_consumed(&token.token_id) {
         return Err(EnrollmentTokenError::AlreadyConsumed);
     }
@@ -1062,26 +1097,7 @@ pub fn inspect_token_with_now(
     ledger: &ConsumedTokenLedger,
     now_unix: u64,
 ) -> Result<TokenInspection, EnrollmentTokenError> {
-    let token = decode_token(encoded)?;
-    let expected = compute_tag(
-        secret,
-        &token.token_id,
-        token.issued_at_unix,
-        token.expires_at_unix,
-    );
-    if expected.ct_eq(&token.tag).unwrap_u8() != 1 {
-        return Err(EnrollmentTokenError::TagMismatch);
-    }
-    if token.issued_at_unix > now_unix.saturating_add(ISSUED_AT_FUTURE_TOLERANCE_SECS) {
-        return Err(EnrollmentTokenError::IssuedInFuture {
-            drift_secs: token.issued_at_unix - now_unix,
-        });
-    }
-    if token.expires_at_unix <= now_unix {
-        return Err(EnrollmentTokenError::Expired {
-            expired_secs_ago: now_unix - token.expires_at_unix,
-        });
-    }
+    let token = decode_and_verify_freshness(encoded, secret, now_unix)?;
     let already_consumed = ledger.was_consumed(&token.token_id);
     let remaining_secs = token.expires_at_unix.saturating_sub(now_unix);
     Ok(TokenInspection {
@@ -1327,6 +1343,26 @@ mod tests {
         let err = verify_and_consume_token_with_now(&encoded, &secret, &mut ledger, 1_700_000_600)
             .expect_err("expiry exactly now must be rejected");
         assert!(matches!(err, EnrollmentTokenError::Expired { .. }));
+    }
+
+    #[test]
+    fn consumed_token_ledger_debug_output_redacts_consumed_token_ids() {
+        // AQ-126: liveness witness for the `ConsumedTokenLedger` entry in
+        // secret_log_audit::REVIEWED_REDACTING_DEBUG_IMPLS. The ledger is
+        // populated with a fixed marker token id; the redacting Debug must
+        // keep the count field live and never print the consumed ids
+        // (bearer halves) in decimal or hex.
+        let mut ledger = ConsumedTokenLedger::default();
+        ledger.record_consumed([0xABu8; TOKEN_ID_LEN], 1_700_000_000);
+        let rendered = format!("{ledger:?}");
+        assert!(
+            rendered.contains("consumed_count: 1"),
+            "Debug must keep the consumed_count field live: {rendered}"
+        );
+        assert!(
+            !rendered.contains("171") && !rendered.to_lowercase().contains("ab"),
+            "ConsumedTokenLedger Debug must not surface consumed token ids: {rendered}"
+        );
     }
 
     #[test]

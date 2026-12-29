@@ -3,6 +3,7 @@ use std::fs;
 use std::path::Path;
 use std::time::Duration;
 
+use crate::vm_lab::orchestrator::adapter::decode_wireguard_pubkey_to_hex;
 use crate::vm_lab::orchestrator::adapter::node_adapter::MeshClientNatSession;
 use crate::vm_lab::orchestrator::adapter::ssh;
 use crate::vm_lab::orchestrator::adapter::validated_args::ValidatedArg;
@@ -1086,8 +1087,9 @@ pub fn issue_bundles_to_dir(
     use crate::vm_lab::orchestrator::adapter::windows_install::{WINDOWS_STAGING_DIR, ps_quote};
     use std::io::Write as IoWrite;
     let pid = std::process::id();
-    let remote_env = format!(r"{WINDOWS_STAGING_DIR}\rn_issue_env_{pid}.env");
-    let remote_issue_dir = format!(r"{WINDOWS_STAGING_DIR}\rn_issue_{pid}");
+    let token = super::unique_temp_token();
+    let remote_env = format!(r"{WINDOWS_STAGING_DIR}\rn_issue_env_{pid}_{token}.env");
+    let remote_issue_dir = format!(r"{WINDOWS_STAGING_DIR}\rn_issue_{pid}_{token}");
 
     let issue_subcmd = match kind {
         crate::vm_lab::orchestrator::error::BundleKind::Assignment => {
@@ -1107,7 +1109,7 @@ pub fn issue_bundles_to_dir(
     };
 
     let mut env_tmp = std::env::temp_dir();
-    env_tmp.push(format!("rn_issue_env_{pid}.env"));
+    env_tmp.push(format!("rn_issue_env_{pid}_{token}.env"));
     {
         let mut f = std::fs::File::create(&env_tmp).map_err(|e| AdapterError::Io {
             message: format!("create env tmp: {e}"),
@@ -1185,63 +1187,6 @@ pub fn issue_bundles_to_dir(
 /// (`validated_args.rs`); the formerly duplicated copy in
 /// `linux_traffic.rs` resolves to the same function.
 pub(crate) use super::validated_args::validate_ip_arg;
-
-fn decode_wireguard_pubkey_to_hex(value: &str) -> Result<String, String> {
-    let decoded = base64_decode_simple(value.as_bytes())
-        .map_err(|err| format!("base64 decode of WireGuard public key failed: {err}"))?;
-    if decoded.len() != 32 {
-        return Err(format!(
-            "expected 32-byte WireGuard public key, got {} bytes",
-            decoded.len()
-        ));
-    }
-    let mut out = String::with_capacity(64);
-    for byte in decoded {
-        out.push_str(&format!("{byte:02x}"));
-    }
-    Ok(out)
-}
-
-/// Minimal base64 decode (standard alphabet A-Z a-z 0-9 + /).
-fn base64_decode_simple(encoded: &[u8]) -> Result<Vec<u8>, String> {
-    let filtered: Vec<u8> = encoded
-        .iter()
-        .copied()
-        .filter(|b| !b.is_ascii_whitespace())
-        .collect();
-    if filtered.is_empty() {
-        return Err("empty base64 input".to_owned());
-    }
-    let mut table = [255u8; 256];
-    for (i, ch) in b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
-        .iter()
-        .enumerate()
-    {
-        table[*ch as usize] = i as u8;
-    }
-    table[b'=' as usize] = 64;
-
-    let mut output = Vec::with_capacity((filtered.len() * 3) / 4);
-    let mut i = 0;
-    while i + 3 < filtered.len() {
-        let a = table[filtered[i] as usize];
-        let b = table[filtered[i + 1] as usize];
-        let c = table[filtered[i + 2] as usize];
-        let d = table[filtered[i + 3] as usize];
-        if a == 255 || b == 255 {
-            return Err(format!("invalid base64 character at position {i}"));
-        }
-        output.push((a << 2) | (b >> 4));
-        if c != 64 {
-            output.push(((b & 0xf) << 4) | (c >> 2));
-        }
-        if d != 64 {
-            output.push(((c & 0x3) << 6) | d);
-        }
-        i += 4;
-    }
-    Ok(output)
-}
 
 /// Assert that the collected artifact zip at `path` contains no key material.
 /// Key material patterns: paths containing `keys\` or `keys/`, or ending with

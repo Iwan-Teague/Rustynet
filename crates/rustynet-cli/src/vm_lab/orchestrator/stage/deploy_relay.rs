@@ -39,10 +39,12 @@ const REPORTED_SKIPS_FILENAME: &str = "relay_deploy.reported_skips.json";
 ///
 /// # What it does per Linux Relay node
 ///
-///   1. Derives the relay `--verifier-key` (raw 32 bytes) from the assignment
-///      authority public key the orchestrator already distributed to the node
-///      as `/etc/rustynet/assignment.pub` (hex). That is a PUBLIC verifier key,
-///      never secret; reusing it avoids minting/distributing new trust material.
+///   1. Derives the relay `--verifier-key` (raw 32 bytes) from the traversal
+///      (endpoint-hint) authority public key the orchestrator already
+///      distributed to the node as `/etc/rustynet/traversal.pub` (hex): relay
+///      session tokens are signed under that key, not the assignment key. That
+///      is a PUBLIC verifier key, never secret; reusing it avoids
+///      minting/distributing new trust material.
 ///   2. Installs it at the unit's fail-closed-checked path
 ///      (`/etc/rustynet/relay-verifier.pub`, mode 0644).
 ///   3. Installs + enables + starts `rustynet-relay.service` via the shared
@@ -174,31 +176,20 @@ fn write_relay_deploy_witness(
     )
 }
 
-/// Decide the stage outcome from the per-node tally — a pure function so the
-/// skip-vs-pass-vs-fail decision is unit-testable without constructing a
-/// per-OS adapter (whose `platform()` would otherwise have to be Windows for
-/// the reported-skip case).
-///
-/// Honest cross-OS posture (Wave 1):
-///   * any hard failure ⇒ `Failed` (a deploy/construction error trumps a skip);
-///   * else any reported-skip — a relay node on a platform with no relay-deploy
-///     adapter (Windows today) — ⇒ `Skipped`, so the run goes
-///     `RunStatus::Partial` instead of falsely green. The skipped
-///     `(alias, platform)` pairs are named in the side-car note written above;
-///   * else (no failures, no reported-skips — a genuine all-Linux deploy; the
-///     empty-relay-lab no-op is handled before this is called) ⇒ `Passed`.
-fn outcome_for(failures: &[String], reported_skips: &[(String, String)]) -> StageOutcome {
-    if !failures.is_empty() {
-        StageOutcome::Failed(failures.join("; "))
-    } else if !reported_skips.is_empty() {
-        StageOutcome::Skipped(format!(
-            "no node executed this validation; {} node(s) reported a runtime skip",
-            reported_skips.len()
-        ))
-    } else {
-        StageOutcome::Passed
-    }
-}
+// Decide the stage outcome from the per-node tally — a pure function so the
+// skip-vs-pass-vs-fail decision is unit-testable without constructing a
+// per-OS adapter (whose `platform()` would otherwise have to be Windows for
+// the reported-skip case).
+//
+// Honest cross-OS posture (Wave 1):
+//   * any hard failure ⇒ `Failed` (a deploy/construction error trumps a skip);
+//   * else any reported-skip — a relay node on a platform with no relay-deploy
+//     adapter (Windows today) — ⇒ `Skipped`, so the run goes
+//     `RunStatus::Partial` instead of falsely green. The skipped
+//     `(alias, platform)` pairs are named in the side-car note written above;
+//   * else (no failures, no reported-skips — a genuine all-Linux deploy; the
+//     empty-relay-lab no-op is handled before this is called) ⇒ `Passed`.
+use super::role_transition_ordering_eval::aggregate_outcome as outcome_for;
 
 /// Serialize the reported-skip note as pretty JSON bytes. Pure (no I/O) so a
 /// unit test can assert the content without touching the filesystem.
@@ -259,6 +250,7 @@ mod tests {
             macos_role_transition_elected: false,
             macos_reboot_recovery_elected: false,
             relay_forwarding_validation_elected: false,
+            relay_forward_candidate_endpoint: None,
         }
     }
 

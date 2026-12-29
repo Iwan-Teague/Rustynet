@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
-// AQ-08 (rev-04 S2.1 / R-ENF-6): unit-test code may use unwrap/expect/panic
-// freely; production code in this crate may not (see Cargo.toml [lints]).
+// AQ-08 step 1: test code is exempt from the panic-family lints (deny via [lints]
+// in Cargo.toml); non-test code must propagate errors instead.
 #![cfg_attr(
     test,
     allow(
@@ -186,12 +186,12 @@ impl PolicySet {
         request: &AccessRequest,
         membership: &MembershipDirectory,
     ) -> Decision {
-        if !membership_request_allowed(request.src.as_str(), request.dst.as_str(), membership) {
+        if !membership_selectors_allowed(request.src.as_str(), request.dst.as_str(), membership) {
             return Decision::Deny;
         }
 
         for rule in &self.rules {
-            if !membership_rule_allowed(rule.src.as_str(), rule.dst.as_str(), membership) {
+            if !membership_selectors_allowed(rule.src.as_str(), rule.dst.as_str(), membership) {
                 continue;
             }
             if !selector_matches(&rule.src, &request.src) {
@@ -258,12 +258,12 @@ impl ContextualPolicySet {
         request: &ContextualAccessRequest,
         membership: &MembershipDirectory,
     ) -> Decision {
-        if !membership_request_allowed(request.src.as_str(), request.dst.as_str(), membership) {
+        if !membership_selectors_allowed(request.src.as_str(), request.dst.as_str(), membership) {
             return Decision::Deny;
         }
 
         for rule in &self.rules {
-            if !membership_rule_allowed(rule.src.as_str(), rule.dst.as_str(), membership) {
+            if !membership_selectors_allowed(rule.src.as_str(), rule.dst.as_str(), membership) {
                 continue;
             }
             if !selector_matches(&rule.src, &request.src) {
@@ -628,16 +628,7 @@ fn context_matches(allowed_contexts: &[TrafficContext], candidate: TrafficContex
     allowed_contexts.contains(&candidate)
 }
 
-fn membership_rule_allowed(
-    src_selector: &str,
-    dst_selector: &str,
-    membership: &MembershipDirectory,
-) -> bool {
-    selector_membership_allowed(src_selector, membership)
-        && selector_membership_allowed(dst_selector, membership)
-}
-
-fn membership_request_allowed(src: &str, dst: &str, membership: &MembershipDirectory) -> bool {
+fn membership_selectors_allowed(src: &str, dst: &str, membership: &MembershipDirectory) -> bool {
     selector_membership_allowed(src, membership) && selector_membership_allowed(dst, membership)
 }
 
@@ -663,28 +654,20 @@ fn selector_membership_allowed(selector: &str, membership: &MembershipDirectory)
         // `SelectorKind::Cidr` — an explicitly enumerated allow, not a
         // fallthrough, and unchanged in behaviour from before this fix.
         SelectorKind::Cidr(_) => return true,
-        SelectorKind::Node(_)
-        | SelectorKind::User(_)
-        | SelectorKind::Group(_)
-        | SelectorKind::Tag(_) => {}
+        // The directory key is the bare node id; the `node:` prefix is part
+        // of the selector syntax, not part of the key.
+        SelectorKind::Node(node_id) => {
+            return membership.node_status(node_id) == MembershipStatus::Active;
+        }
+        SelectorKind::User(_) | SelectorKind::Group(_) | SelectorKind::Tag(_) => {}
     }
-    let Some(node_id) = selector_node_id(selector) else {
-        let Some(members) = membership.selector_members(selector) else {
-            return false;
-        };
-        return !members.is_empty()
-            && members
-                .iter()
-                .all(|node_id| membership.node_status(node_id) == MembershipStatus::Active);
+    let Some(members) = membership.selector_members(selector) else {
+        return false;
     };
-    membership.node_status(node_id) == MembershipStatus::Active
-}
-
-fn selector_node_id(selector: &str) -> Option<&str> {
-    match parse_selector(selector) {
-        Some(SelectorKind::Node(id)) => Some(id),
-        _ => None,
-    }
+    !members.is_empty()
+        && members
+            .iter()
+            .all(|node_id| membership.node_status(node_id) == MembershipStatus::Active)
 }
 
 /// Every selector form this engine recognises.
@@ -2042,9 +2025,9 @@ mod tests {
         let mut active = MembershipDirectory::default();
         // DOCUMENTED CONVENTION (probed empirically): a `node:X`
         // selector is resolved against the DIRECTORY KEY X — the
-        // `node:` prefix is stripped by selector_node_id before
-        // lookup. Callers must therefore register membership under
-        // the bare node id.
+        // `node:` prefix is part of the selector syntax, and the bare
+        // id X is what gets looked up. Callers must therefore register
+        // membership under the bare node id.
         active.set_node_status("a", MembershipStatus::Active);
         assert_eq!(
             set.evaluate_with_membership(&request, &active),

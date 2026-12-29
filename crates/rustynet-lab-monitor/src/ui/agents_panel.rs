@@ -13,6 +13,7 @@ use serde_json::Value;
 
 use crate::app::AgentsRow;
 use crate::app::{AgentsCol, App, Panel};
+use crate::data::run_verification::read_json;
 
 /// Durable running-cost ledger, reconciled from the raw per-run artifacts on
 /// every load and persisted to disk. Unlike re-summing the raw files each
@@ -669,7 +670,7 @@ fn find_latest_review_events(root: &Path) -> Option<std::path::PathBuf> {
 }
 
 fn agent_model_from_config(repo_root: &Path, agent: &str) -> Option<String> {
-    let json = read_json(&repo_root.join(".opencode/opencode.json"))?;
+    let json: Value = read_json(&repo_root.join(".opencode/opencode.json"))?;
     json.get("agent")?
         .get(agent)?
         .get("model")?
@@ -678,17 +679,12 @@ fn agent_model_from_config(repo_root: &Path, agent: &str) -> Option<String> {
 }
 
 fn agent_variant_from_config(repo_root: &Path, agent: &str) -> Option<String> {
-    let json = read_json(&repo_root.join(".opencode/opencode.json"))?;
+    let json: Value = read_json(&repo_root.join(".opencode/opencode.json"))?;
     json.get("agent")?
         .get(agent)?
         .get("variant")?
         .as_str()
         .map(str::to_owned)
-}
-
-fn read_json(path: &Path) -> Option<Value> {
-    let raw = std::fs::read_to_string(path).ok()?;
-    serde_json::from_str(&raw).ok()
 }
 
 fn read_jsonl(path: &Path) -> Vec<Value> {

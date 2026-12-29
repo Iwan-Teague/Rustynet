@@ -10,7 +10,10 @@
 //! evidence the host is prepared for the `exit` preset.
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
+
+use crate::ops_install_launchd_common::{
+    domain_target, run_launchctl, validate_launchd_target, write_plist_atomic,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LaunchdExitMode {
@@ -85,7 +88,12 @@ impl InstallMacosExitReport {
 pub fn execute_install_macos_exit(
     config: InstallMacosExitConfig,
 ) -> Result<InstallMacosExitReport, String> {
-    validate_launchd_target(&config)?;
+    validate_launchd_target(
+        &config.label,
+        &config.domain,
+        &config.dest_plist_path,
+        config.dry_run,
+    )?;
     let mut steps = Vec::new();
 
     match config.mode {
@@ -105,7 +113,11 @@ pub fn execute_install_macos_exit(
             ));
 
             if !config.dry_run {
-                write_plist_atomic(&config.dest_plist_path, &plist_body)?;
+                write_plist_atomic(
+                    &config.dest_plist_path,
+                    &plist_body,
+                    "com.rustynet.exit.plist",
+                )?;
             }
             steps.push(format!(
                 "{} plist at {}",
@@ -118,7 +130,7 @@ pub fn execute_install_macos_exit(
             ));
 
             run_launchctl(
-                &["bootout", &domain_target(&config)],
+                &["bootout", &domain_target(&config.domain, &config.label)],
                 config.dry_run,
                 &mut steps,
                 true,
@@ -131,7 +143,11 @@ pub fn execute_install_macos_exit(
                 false,
             )?;
             run_launchctl(
-                &["kickstart", "-k", &domain_target(&config)],
+                &[
+                    "kickstart",
+                    "-k",
+                    &domain_target(&config.domain, &config.label),
+                ],
                 config.dry_run,
                 &mut steps,
                 false,
@@ -139,7 +155,7 @@ pub fn execute_install_macos_exit(
         }
         LaunchdExitMode::DisableAndRemove => {
             run_launchctl(
-                &["bootout", &domain_target(&config)],
+                &["bootout", &domain_target(&config.domain, &config.label)],
                 config.dry_run,
                 &mut steps,
                 true,
@@ -170,47 +186,6 @@ pub fn execute_install_macos_exit(
     })
 }
 
-fn validate_launchd_target(config: &InstallMacosExitConfig) -> Result<(), String> {
-    validate_label(&config.label)?;
-    validate_domain(&config.domain)?;
-    if !config.dry_run && !config.dest_plist_path.is_absolute() {
-        return Err(format!(
-            "launchd destination must be absolute: {}",
-            config.dest_plist_path.display()
-        ));
-    }
-    Ok(())
-}
-
-fn validate_label(label: &str) -> Result<(), String> {
-    if label.is_empty()
-        || !label.contains('.')
-        || !label
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
-    {
-        return Err("launchd label must be a reverse-DNS ASCII identifier".to_owned());
-    }
-    Ok(())
-}
-
-fn validate_domain(domain: &str) -> Result<(), String> {
-    if domain == "system" {
-        return Ok(());
-    }
-    if let Some(uid) = domain.strip_prefix("gui/")
-        && !uid.is_empty()
-        && uid.bytes().all(|b| b.is_ascii_digit())
-    {
-        return Ok(());
-    }
-    Err("launchd domain must be `system` or `gui/<uid>`".to_owned())
-}
-
-fn domain_target(config: &InstallMacosExitConfig) -> String {
-    format!("{}/{}", config.domain, config.label)
-}
-
 /// The reviewed exit launchd unit, embedded at compile time. `role set exit`
 /// invokes this installer ON THE NODE (e.g. a lab guest), where the repo source
 /// tree is NOT present at the CWD-relative `scripts/launchd/` path — reading the
@@ -229,64 +204,6 @@ fn read_source_plist(path: &Path) -> Result<String, String> {
             .map_err(|err| format!("read source plist at {} failed: {err}", path.display()));
     }
     Ok(REVIEWED_EXIT_PLIST.to_owned())
-}
-
-fn write_plist_atomic(dest: &Path, body: &str) -> Result<(), String> {
-    let parent = dest
-        .parent()
-        .ok_or_else(|| format!("destination {} has no parent directory", dest.display()))?;
-    let tmp = parent.join(format!(
-        ".{}.tmp",
-        dest.file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or("com.rustynet.exit.plist")
-    ));
-    std::fs::write(&tmp, body.as_bytes())
-        .map_err(|err| format!("write {} failed: {err}", tmp.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o644));
-    }
-    std::fs::rename(&tmp, dest).map_err(|err| {
-        format!(
-            "rename {} -> {} failed: {err}",
-            tmp.display(),
-            dest.display()
-        )
-    })?;
-    Ok(())
-}
-
-fn run_launchctl(
-    args: &[&str],
-    dry_run: bool,
-    steps: &mut Vec<String>,
-    allow_failure: bool,
-) -> Result<(), String> {
-    if dry_run {
-        steps.push(format!("would run: launchctl {}", args.join(" ")));
-        return Ok(());
-    }
-    let output = Command::new("launchctl")
-        .args(args)
-        .output()
-        .map_err(|err| format!("launchctl exec failed: {err}"))?;
-    let summary = format!(
-        "launchctl {} (exit={})",
-        args.join(" "),
-        output.status.code().unwrap_or(-1)
-    );
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        if allow_failure {
-            steps.push(format!("{summary}; ignored: {}", stderr.trim()));
-            return Ok(());
-        }
-        return Err(format!("{summary}: {stderr}"));
-    }
-    steps.push(summary);
-    Ok(())
 }
 
 #[cfg(test)]

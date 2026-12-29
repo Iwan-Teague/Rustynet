@@ -3,12 +3,13 @@ use std::path::Path;
 use std::time::Duration;
 
 use crate::vm_lab::VmGuestPlatform;
+use crate::vm_lab::orchestrator::adapter::base64_decode;
 use crate::vm_lab::orchestrator::adapter::macos_install::{
     MACOS_MEMBERSHIP_OWNER_PUBKEY_PATH, MACOS_MEMBERSHIP_SNAPSHOT_PATH,
     MACOS_OWNER_SIGNING_KEY_PATH, MACOS_RUSTYNET_PATH, MACOS_STATE_ROOT,
 };
 use crate::vm_lab::orchestrator::adapter::ssh;
-use crate::vm_lab::orchestrator::adapter::validated_args::ValidatedArg;
+use crate::vm_lab::orchestrator::adapter::validated_args::{ValidatedArg, hex_32_safe_arg};
 use crate::vm_lab::orchestrator::connection::NodeConnection;
 use crate::vm_lab::orchestrator::error::{
     AdapterError, BundleKind, GossipIdentity, MembershipOwnerKey, MembershipSnapshot,
@@ -851,49 +852,6 @@ fn membership_log_header() -> String {
 // (shell_safe_arg was superseded by the QH-01 validated seam: node ids
 // validate through `ValidatedArg::node_id` and capability CSVs through
 // `ValidatedArg::capability_csv` — see validated_args.rs.)
-
-fn hex_32_safe_arg(value: &str) -> Result<String, AdapterError> {
-    if NodeMembershipPeer::is_valid_public_key_hex(value) {
-        Ok(value.to_owned())
-    } else {
-        Err(AdapterError::Protocol {
-            message: "WireGuard public key must be 64 hex chars".to_owned(),
-        })
-    }
-}
-
-fn base64_decode(encoded: &str) -> Result<Vec<u8>, AdapterError> {
-    base64_std_decode(encoded).map_err(|err| AdapterError::Protocol {
-        message: format!("base64 decode of membership snapshot failed: {err}"),
-    })
-}
-
-fn base64_std_decode(encoded: &str) -> Result<Vec<u8>, String> {
-    let clean: String = encoded
-        .chars()
-        .filter(|c| !c.is_ascii_whitespace())
-        .collect();
-    use std::io::Write;
-    use std::process::{Command, Stdio};
-    let output = Command::new("base64")
-        .arg("-d")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .and_then(|mut child| {
-            if let Some(mut stdin) = child.stdin.take() {
-                let _ = stdin.write_all(clean.as_bytes());
-            }
-            child.wait_with_output()
-        })
-        .map_err(|err| format!("base64 -d spawn failed: {err}"))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-        return Err(format!("base64 -d failed: {stderr}"));
-    }
-    Ok(output.stdout)
-}
 
 #[cfg(test)]
 mod tests {

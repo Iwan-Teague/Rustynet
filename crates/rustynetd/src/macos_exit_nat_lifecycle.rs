@@ -20,13 +20,13 @@
 //!
 //! Wired through the CLI as `rustynetd macos-exit-nat-lifecycle-snapshot`.
 
+use crate::platform::current_unix_seconds;
 use serde::{Deserialize, Serialize};
 // `Command` is only used by the macOS-gated capture fns below; gating the import
 // avoids an unused-import warning on non-macOS builds (which would fail the
 // `clippy -D warnings` gate on Linux).
 #[cfg(target_os = "macos")]
 use std::process::Command;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Schema version for both the producer snapshot and the merged
 /// artefact. Bumping requires an orchestrator-side bump too.
@@ -171,13 +171,6 @@ pub fn merge_macos_exit_nat_lifecycle_artifact(
             "forwarding_restored": forwarding_restored,
         },
     })
-}
-
-fn current_unix_seconds() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
 }
 
 /// Interpret a pf-anchor capture result FAIL-CLOSED (RSA-0031). A `pfctl`

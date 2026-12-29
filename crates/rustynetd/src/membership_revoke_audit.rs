@@ -35,16 +35,17 @@
 //! regression this exists to catch) or either negative case is wrongly
 //! accepted (a broken/over-permissive fix).
 
-use ed25519_dalek::SigningKey;
 use serde::{Deserialize, Serialize};
 
 use rustynet_control::membership::{
-    MEMBERSHIP_SCHEMA_VERSION, MembershipApprover, MembershipApproverRole,
-    MembershipApproverStatus, MembershipNode, MembershipNodeStatus, MembershipOperation,
-    MembershipReplayCache, MembershipSignature, MembershipState, MembershipUpdateRecord,
-    SignedMembershipUpdate, apply_signed_update, preview_next_state, sign_update_record,
+    MEMBERSHIP_SCHEMA_VERSION, MembershipApproverRole, MembershipNode, MembershipNodeStatus,
+    MembershipOperation, MembershipReplayCache, MembershipState, MembershipUpdateRecord,
+    SignedMembershipUpdate, apply_signed_update, preview_next_state,
 };
 use rustynet_control::roles::RoleCapability;
+
+use crate::key_material::hex_lower;
+use crate::membership_signature_audit::{approver, quorum_signatures};
 
 const MEMBERSHIP_REVOKE_AUDIT_SCHEMA_VERSION: u32 = 1;
 const AUDIT_NETWORK_ID: &str = "revoke-audit-net";
@@ -77,37 +78,11 @@ pub struct RevokeAuditCaseResult {
     pub passed: bool,
 }
 
-fn hex_lower(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        out.push_str(&format!("{byte:02x}"));
-    }
-    out
-}
-
-fn key(seed: u8) -> SigningKey {
-    SigningKey::from_bytes(&[seed; 32])
-}
-
-fn pubkey_hex(seed: u8) -> String {
-    hex_lower(key(seed).verifying_key().as_bytes())
-}
-
-fn approver(id: &str, seed: u8, role: MembershipApproverRole) -> MembershipApprover {
-    MembershipApprover {
-        approver_id: id.to_owned(),
-        approver_pubkey_hex: pubkey_hex(seed),
-        role,
-        status: MembershipApproverStatus::Active,
-        created_at_unix: 100,
-    }
-}
-
 fn node(node_id: &str, pubkey_byte: u8, status: MembershipNodeStatus) -> MembershipNode {
     MembershipNode {
         node_id: node_id.to_owned(),
         node_pubkey_hex: hex_lower(&[pubkey_byte; 32]),
-        owner: "revoke-audit-owner@example.local".to_owned(),
+        owner: "revoke-audit-owner".to_owned(),
         status,
         roles: vec!["tag:servers".to_owned()],
         capabilities: vec![RoleCapability::Anchor],
@@ -131,15 +106,6 @@ fn synthetic_state(node_status: MembershipNodeStatus) -> MembershipState {
         metadata_hash: None,
         tombstones: Vec::new(),
     }
-}
-
-fn quorum_signatures(record: &MembershipUpdateRecord) -> Result<Vec<MembershipSignature>, String> {
-    Ok(vec![
-        sign_update_record(record, "owner-1", &key(1))
-            .map_err(|err| format!("owner sign failed: {err}"))?,
-        sign_update_record(record, "guardian-1", &key(2))
-            .map_err(|err| format!("guardian sign failed: {err}"))?,
-    ])
 }
 
 /// Builds and signs a well-formed update: created at `AUDIT_CREATED_AT_UNIX`

@@ -1,3 +1,12 @@
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::indexing_slicing
+    )
+)]
 //! AEAD-encrypted, per-peer-namespaced, quota-enforced object store
 //! (NAS design §3.1/§3.3).
 //!
@@ -276,6 +285,7 @@ impl NasStore {
                 store.ensure_private_dir(&store.data_root.join(sub))?;
             }
             store.verify_or_init_keycheck()?;
+            store.reconcile_peer_quotas()?;
             Ok(store)
         }
     }
@@ -457,6 +467,14 @@ impl NasStore {
         for entry in read_dir {
             let entry = entry.map_err(|err| NasStoreError::Io(err.to_string()))?;
             let name = entry.file_name().to_string_lossy().into_owned();
+            // `write_sealed_file_atomic` leaves `.{name}.tmp` behind
+            // when a commit is interrupted before the rename. A
+            // valid snapshot id can never start with '.', so any
+            // dot-prefixed name is an interrupted write, not a
+            // snapshot.
+            if name.starts_with('.') {
+                continue;
+            }
             if let Some(base) = name.strip_suffix(".deleted") {
                 entries.push(SnapshotEntry {
                     snapshot_id: base.to_owned(),
@@ -526,6 +544,66 @@ impl NasStore {
         self.write_sealed_file_atomic(&self.quota_path(peer_id), &blob)
     }
 
+    /// Heal quota records left stale by an interrupted `put_chunk`:
+    /// the object blob is written before the quota record, so a crash
+    /// in between leaves a blob on disk that `used_bytes` never
+    /// counted — and the content-addressed dedup path in `put_chunk`
+    /// returns early forever without re-counting it. The object
+    /// directory is the source of truth, so every open re-sums each
+    /// peer's sealed blobs (plaintext size = file length minus nonce
+    /// and tag) and rewrites the record when they disagree. Dot-
+    /// prefixed names are interrupted atomic-write tmp files and are
+    /// skipped, exactly like in `list_snapshots`.
+    fn reconcile_peer_quotas(&self) -> Result<(), NasStoreError> {
+        let objects_dir = self.data_root.join("objects");
+        if !objects_dir.exists() {
+            return Ok(());
+        }
+        let read_dir = fs::read_dir(&objects_dir)
+            .map_err(|err| NasStoreError::Io(format!("{}: {err}", objects_dir.display())))?;
+        for entry in read_dir {
+            let entry = entry.map_err(|err| NasStoreError::Io(err.to_string()))?;
+            let peer_id = entry.file_name().to_string_lossy().into_owned();
+            if validate_peer_id(&peer_id).is_ok() {
+                self.reconcile_peer_quota(&peer_id)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn reconcile_peer_quota(&self, peer_id: &str) -> Result<(), NasStoreError> {
+        let dir = self.object_dir(peer_id);
+        if !dir.exists() {
+            return Ok(());
+        }
+        let mut total: u64 = 0;
+        let read_dir = fs::read_dir(&dir)
+            .map_err(|err| NasStoreError::Io(format!("{}: {err}", dir.display())))?;
+        for entry in read_dir {
+            let entry = entry.map_err(|err| NasStoreError::Io(err.to_string()))?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with('.') {
+                continue;
+            }
+            let metadata = fs::symlink_metadata(entry.path())
+                .map_err(|err| NasStoreError::Io(format!("{}: {err}", entry.path().display())))?;
+            if metadata.file_type().is_symlink() || !metadata.is_file() {
+                continue;
+            }
+            let len = metadata.len() as usize;
+            if len < SEALED_NONCE_LEN + AEAD_TAG_LEN {
+                continue;
+            }
+            total = total.saturating_add((len - SEALED_NONCE_LEN - AEAD_TAG_LEN) as u64);
+        }
+        let mut quota = self.load_quota(peer_id)?;
+        if quota.used_bytes != total {
+            quota.used_bytes = total;
+            self.store_quota(peer_id, &quota)?;
+        }
+        Ok(())
+    }
+
     /// Sealed-file layout: nonce(24) || ciphertext. `max_ciphertext`
     /// bounds the read before allocation (attacker-resident disk
     /// state must not drive unbounded allocation either).
@@ -551,11 +629,19 @@ impl NasStore {
         }
         let bytes = fs::read(path)
             .map_err(|err| NasStoreError::Io(format!("{}: {err}", path.display())))?;
+        let Some((nonce_bytes, ciphertext_bytes)) = bytes.split_at_checked(SEALED_NONCE_LEN) else {
+            // Unreachable: the length guard above requires at least
+            // SEALED_NONCE_LEN + AEAD_TAG_LEN bytes.
+            return Err(NasStoreError::Io(format!(
+                "{}: sealed file shorter than its nonce",
+                path.display()
+            )));
+        };
         let mut nonce = [0u8; SEALED_NONCE_LEN];
-        nonce.copy_from_slice(&bytes[..SEALED_NONCE_LEN]);
+        nonce.copy_from_slice(nonce_bytes);
         Ok(AeadSealedBlob {
             nonce,
-            ciphertext: bytes[SEALED_NONCE_LEN..].to_vec(),
+            ciphertext: ciphertext_bytes.to_vec(),
         })
     }
 
@@ -841,6 +927,77 @@ mod tests {
                 requested: 80,
             }
         ));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn quota_reconciles_stale_usage_after_interrupted_put_on_reopen() {
+        let root = test_root("quota-reconcile");
+        let store = open_store(&root);
+        let chunk = vec![0x77; 48];
+        let hash = content_hash_hex(&chunk);
+        store.set_quota_limit(PEER_A, 100).unwrap();
+        store.put_chunk(PEER_A, &hash, &chunk).unwrap();
+        assert_eq!(store.usage(PEER_A).unwrap().used_bytes, 48);
+
+        // Simulate the crash window inside `put_chunk`: the object
+        // blob is on disk but the quota record was never advanced
+        // past the pre-put value, and the content-addressed dedup
+        // path would never re-count the blob.
+        store
+            .store_quota(
+                PEER_A,
+                &QuotaRecord {
+                    limit_bytes: 100,
+                    used_bytes: 0,
+                },
+            )
+            .unwrap();
+        assert_eq!(store.usage(PEER_A).unwrap().used_bytes, 0);
+
+        // Re-opening heals the record from the object directory and
+        // keeps the owner-set limit.
+        let reopened = open_store(&root);
+        let usage = reopened.usage(PEER_A).unwrap();
+        assert_eq!(usage.used_bytes, 48);
+        assert_eq!(usage.limit_bytes, 100);
+
+        // The healed record is stable: a dedup re-put of the same
+        // hash does not double-count.
+        reopened.put_chunk(PEER_A, &hash, &chunk).unwrap();
+        assert_eq!(reopened.usage(PEER_A).unwrap().used_bytes, 48);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn list_snapshots_ignores_interrupted_atomic_write_tmp_files() {
+        let root = test_root("snapshot-tmp");
+        let store = open_store(&root);
+        store.commit_snapshot(PEER_A, "snap-001", b"one").unwrap();
+        store.commit_snapshot(PEER_A, "snap-002", b"two").unwrap();
+
+        // An interrupted commit leaves `.{name}.tmp` behind in the
+        // snapshot directory; the listing must not surface it.
+        let dir = root.join("snapshots").join(PEER_A);
+        fs::write(dir.join(".snap-001.tmp"), b"partial").unwrap();
+
+        let listed = store.list_snapshots(PEER_A).unwrap();
+        assert_eq!(listed.len(), 2);
+        assert!(listed.iter().all(|entry| !entry.soft_deleted));
+        assert!(listed.iter().any(|entry| entry.snapshot_id == "snap-001"));
+        assert!(listed.iter().any(|entry| entry.snapshot_id == "snap-002"));
+
+        // Soft-delete still surfaces through the `.deleted` marker,
+        // and the tmp file stays ignored.
+        store.delete_snapshot(PEER_A, "snap-001").unwrap();
+        let listed = store.list_snapshots(PEER_A).unwrap();
+        assert_eq!(listed.len(), 2);
+        let snap_one = listed
+            .iter()
+            .find(|entry| entry.snapshot_id == "snap-001")
+            .unwrap();
+        assert!(snap_one.soft_deleted);
+        assert_eq!(store.get_snapshot(PEER_A, "snap-002").unwrap(), b"two");
         let _ = fs::remove_dir_all(&root);
     }
 

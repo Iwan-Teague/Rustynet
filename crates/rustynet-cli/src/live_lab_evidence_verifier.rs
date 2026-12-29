@@ -64,9 +64,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::live_lab_run_matrix::{default_live_lab_node_run_matrix_path, parse_csv_record};
+use crate::live_lab_run_matrix::{
+    default_live_lab_node_run_matrix_path, parse_csv_record, path_display,
+};
 use crate::live_lab_stage_manifest::{StageManifest, read_stage_manifest};
 use crate::live_lab_stage_recorder::{STAGES_TSV_RELATIVE_PATH, read_rows};
+use crate::live_lab_stage_registry::strip_node_alias;
 use crate::vm_lab::{file_sha256_hex, sha256_hex_bytes};
 
 pub const REPORT_STATE_RELATIVE_PATH: &str = "state/report_state.json";
@@ -183,12 +186,6 @@ fn is_taxonomy_violation(raw: &str) -> bool {
     classify_status(raw) == StatusClass::Unknown
 }
 
-/// Node-path recorded stage names may be alias-qualified
-/// (`debian-1::validate_x`); plan membership is by the bare name.
-fn strip_alias_prefix(stage: &str) -> &str {
-    stage.rsplit("::").next().unwrap_or(stage)
-}
-
 // ── Report structures ───────────────────────────────────────────────────────
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -282,16 +279,6 @@ pub struct VerifierConfig {
 
 // ── Verifier ────────────────────────────────────────────────────────────────
 
-/// Canonical display form of a path — the same normalization the run-matrix
-/// writer applies to `report_dir` before recording it, so string comparison
-/// against CSV cells is well-defined.
-fn canonical_display(path: &Path) -> String {
-    path.canonicalize()
-        .unwrap_or_else(|_| path.to_path_buf())
-        .display()
-        .to_string()
-}
-
 fn json_bool(value: &serde_json::Value, key: &str) -> bool {
     value.get(key).and_then(serde_json::Value::as_bool) == Some(true)
 }
@@ -324,7 +311,7 @@ pub fn verify(config: &VerifierConfig) -> Result<VerdictReport, String> {
             report_dir.display()
         ));
     }
-    let report_dir_display = canonical_display(report_dir);
+    let report_dir_display = path_display(report_dir);
 
     let mut p41 = PropertyCheck::passing();
     let mut p42 = PropertyCheck::passing();
@@ -505,7 +492,7 @@ pub fn verify(config: &VerifierConfig) -> Result<VerdictReport, String> {
         let manifest_names: BTreeSet<&str> =
             manifest.stages.iter().map(|s| s.name.as_str()).collect();
         for name in merged.keys() {
-            if !manifest_names.contains(strip_alias_prefix(name)) {
+            if !manifest_names.contains(strip_node_alias(name)) {
                 p42.fail(format!(
                     "recorded stage '{name}' is not in the run's stage manifest"
                 ));
@@ -521,7 +508,7 @@ pub fn verify(config: &VerifierConfig) -> Result<VerdictReport, String> {
     // §4.1 below.)
     let recorded_stripped: BTreeSet<String> = merged
         .keys()
-        .map(|name| strip_alias_prefix(name).to_owned())
+        .map(|name| strip_node_alias(name).to_owned())
         .collect();
     let mut synthesized_aborted: Vec<String> = Vec::new();
     if let Some(manifest) = manifest.as_ref()
@@ -616,7 +603,7 @@ pub fn verify(config: &VerifierConfig) -> Result<VerdictReport, String> {
             let mut tsv_terminal: BTreeSet<&str> = BTreeSet::new();
             let mut tsv_nonterminal: BTreeSet<&str> = BTreeSet::new();
             for row in &tsv_rows {
-                let bare = strip_alias_prefix(&row.stage);
+                let bare = strip_node_alias(&row.stage);
                 if classify_status(&row.status).is_terminal() {
                     tsv_terminal.insert(bare);
                 } else {
@@ -1144,7 +1131,7 @@ mod tests {
     fn write_marker(dir: &Path, run_complete: bool, run_passed: bool) {
         let state = dir.join("state");
         std::fs::create_dir_all(&state).expect("mkdir state");
-        let path = canonical_display(dir);
+        let path = path_display(dir);
         let marker = serde_json::json!({
             "version": 1,
             "created_at_unix": 0,
@@ -1185,7 +1172,7 @@ mod tests {
             "2026-07-23T00:00:00Z",
             "2026-07-23T01:00:00Z",
             "deadbeef",
-            canonical_display(dir).as_str(),
+            path_display(dir).as_str(),
             "vm-lab-orchestrate-live-lab",
             overall_result,
             first_failed,
@@ -1602,7 +1589,7 @@ mod tests {
             "2026-07-23T00:00:00Z",
             "2026-07-23T01:00:00Z",
             "0000000",
-            canonical_display(&report_dir).as_str(),
+            path_display(&report_dir).as_str(),
             "vm-lab-orchestrate-live-lab",
             "pass",
             "",

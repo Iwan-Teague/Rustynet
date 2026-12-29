@@ -21,12 +21,12 @@
 //! Wired through the CLI as
 //! `rustynetd linux-exit-nat-lifecycle-snapshot`.
 
+use crate::platform::current_unix_seconds;
 use serde::{Deserialize, Serialize};
 #[cfg(target_os = "linux")]
 use std::fs;
 #[cfg(target_os = "linux")]
 use std::process::Command;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const LINUX_EXIT_NAT_LIFECYCLE_SCHEMA_VERSION: u32 = 1;
 
@@ -171,13 +171,6 @@ pub fn merge_linux_exit_nat_lifecycle_artifact(
             "ipv6_forwarding_restored": ipv6_forwarding_restored,
         },
     })
-}
-
-fn current_unix_seconds() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
 }
 
 /// Interpret an `nft list table` capture result FAIL-CLOSED (RSA-0031 / F0.1).

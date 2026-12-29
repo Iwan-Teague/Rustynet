@@ -13,6 +13,8 @@
 //!   `windows_traffic.rs` (identical charset allowlist).
 //! - [`validate_utun_name`] — was `macos_install.rs`.
 //! - [`validate_windows_path`] — was `windows_install.rs`.
+//! - [`hex_32_safe_arg`] — was duplicated in `linux_membership.rs`,
+//!   `macos_membership.rs` and `windows_membership.rs` (there `hex_32_arg`).
 //!
 //! Deliberately NOT hoisted: `macos_traffic.rs::validate_ip_arg` parses the
 //! value as an [`std::net::IpAddr`] and rejects unspecified/multicast/broadcast
@@ -28,7 +30,7 @@
 use std::fmt;
 use std::net::IpAddr;
 
-use crate::vm_lab::orchestrator::error::AdapterError;
+use crate::vm_lab::orchestrator::error::{AdapterError, NodeMembershipPeer};
 use crate::vm_lab::shell_quote;
 
 /// A rejected orchestrator argument: names the argument class and the rule it
@@ -398,6 +400,22 @@ pub(crate) fn validate_utun_name(name: &str) -> Result<(), AdapterError> {
 /// quoting. Hoisted from `windows_install.rs`.
 pub(crate) fn validate_windows_path(path: &str) -> Result<(), AdapterError> {
     windows_path(path).map_err(AdapterError::from)
+}
+
+// ── Hoisted adapter validator ────────────────────────────────────────────────
+
+/// Require a 64-hex-character WireGuard public key, rejecting shell-dangerous
+/// characters to prevent injection via alias strings. (The per-value shape
+/// guard is layered on top of the QH-01 seam classes: node ids and
+/// capability CSVs validate through `ValidatedArg`.)
+pub(super) fn hex_32_safe_arg(value: &str) -> Result<String, AdapterError> {
+    if NodeMembershipPeer::is_valid_public_key_hex(value) {
+        Ok(value.to_owned())
+    } else {
+        Err(AdapterError::Protocol {
+            message: "WireGuard public key must be 64 hex chars".to_owned(),
+        })
+    }
 }
 
 // ── Validated argument values ────────────────────────────────────────────────

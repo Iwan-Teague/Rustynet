@@ -1,4 +1,6 @@
 #![allow(dead_code)]
+use super::{default_ssh_user, stderr_snippet};
+
 pub mod netns;
 pub mod scenario;
 pub mod slirp;
@@ -15,7 +17,6 @@ use std::io::Write;
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 const DEFAULT_PROFILE: &str = "baseline_lan";
 const DEFAULT_IMPAIRMENT_PROFILE: &str = "none";
@@ -343,7 +344,7 @@ fn run_preflight(ctx: &OrchestrationContext, stage_name: &str) -> StageOutcome {
     if let Err(err) = write_nodes_tsv(ctx, nodes_tsv.as_path()) {
         return StageOutcome::Failed(err);
     }
-    let reference_unix = unix_now().to_string();
+    let reference_unix = crate::secret_material::unix_now().to_string();
     let output = stage_dir.join("cross_network_preflight_report.json");
     let mut cmd = cargo_ops_command("write-cross-network-preflight-report");
     cmd.arg("--nodes-tsv")
@@ -862,7 +863,8 @@ fn run_ported_scenario_profile(
     // the orchestrator process was given. Overriding it here would let this
     // stage stamp a commit the run was not actually pinned to.
     let host = scenario::host::LocalScenarioHost::new(repo_root())
-        .with_known_hosts_file(Some(topology.client.known_hosts.clone()));
+        .with_known_hosts_file(Some(topology.client.known_hosts.clone()))
+        .with_ssh_identity_file(Some(topology.client.identity_file.clone()));
 
     let (suite, outcome) = match kind {
         CrossNetworkStageKind::DirectRemoteExit => (
@@ -1052,7 +1054,7 @@ fn write_cross_network_scenario_report(
         impairment_profile: options.impairment_profile.clone(),
         check_overrides: outcome.checks.as_report_args(),
         path_status_line: outcome.path_status_line.clone(),
-        path_evidence_report: None,
+        path_evidence_report: outcome.path_evidence_report.as_deref().map(PathBuf::from),
     };
     if let Err(err) =
         crate::ops_cross_network_reports::execute_ops_generate_cross_network_remote_exit_report(
@@ -1449,7 +1451,7 @@ fn command_failure_outcome(
                 Some(StageOutcome::Failed(format!(
                     "{label} exited with {}: {}",
                     output.status,
-                    stderr_snippet(&output.stderr)
+                    failure_snippet(&output.stderr, &output.stdout)
                 )))
             }
         }
@@ -1540,7 +1542,7 @@ fn run_command(mut cmd: Command, label: &str) -> StageOutcome {
         Ok(output) => StageOutcome::Failed(format!(
             "{label} exited with {}: {}",
             output.status,
-            stderr_snippet(&output.stderr)
+            failure_snippet(&output.stderr, &output.stdout)
         )),
         Err(err) => StageOutcome::Failed(format!("failed to run {label}: {err}")),
     }
@@ -1573,33 +1575,31 @@ fn git_head_commit() -> Result<String, String> {
     }
 }
 
-fn unix_now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
-}
-
-fn default_ssh_user(platform: VmGuestPlatform) -> &'static str {
-    match platform {
-        VmGuestPlatform::Windows => "administrator",
-        VmGuestPlatform::Macos => "admin",
-        _ => "debian",
+/// The failure text of a helper command. The `rustynet` CLI reports its errors
+/// on STDOUT (`error [code]: ...`) and leaves stderr empty, so a stderr-only
+/// snippet rendered every validator refusal as `exited with exit status: 1: `
+/// (katana-xnet-14/16/37/44/61). Fall back to stdout when stderr is empty.
+fn failure_snippet(stderr: &[u8], stdout: &[u8]) -> String {
+    let from_stderr = stderr_snippet(stderr);
+    if from_stderr.is_empty() {
+        stderr_snippet(stdout)
+    } else {
+        from_stderr
     }
-}
-
-fn stderr_snippet(stderr: &[u8]) -> String {
-    String::from_utf8_lossy(stderr)
-        .chars()
-        .take(500)
-        .collect::<String>()
-        .replace('\n', " ")
-        .trim()
-        .to_owned()
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn failure_snippet_falls_back_to_stdout_when_stderr_is_empty() {
+        assert_eq!(
+            failure_snippet(b"", b"error [generic_failure (1)]: reason\n"),
+            "error [generic_failure (1)]: reason"
+        );
+        assert_eq!(failure_snippet(b"boom\n", b"ignored"), "boom");
+        assert_eq!(failure_snippet(b"", b""), "");
+    }
+
     use super::*;
 
     /// The profile names as plain strings, so assertions stay readable now
@@ -2028,7 +2028,7 @@ mod tests {
             "cn_witness_{label}_{}_{}",
             std::process::id(),
             std::time::SystemTime::now()
-                .duration_since(UNIX_EPOCH)
+                .duration_since(std::time::UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_nanos()
         ));

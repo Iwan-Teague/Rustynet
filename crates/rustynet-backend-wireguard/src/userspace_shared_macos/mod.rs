@@ -185,7 +185,8 @@ impl MacosUserspaceSharedBackend {
     }
 
     fn bind_authoritative_socket(&self) -> Result<AuthoritativeSocket, BackendError> {
-        #[cfg(any(test, feature = "test-harness"))]
+        // Test seam: binds loopback without the protect step. Never compiled for Android.
+        #[cfg(all(any(test, feature = "test-harness"), not(target_os = "android")))]
         if self.bind_loopback_for_test {
             return AuthoritativeSocket::bind_loopback_for_test();
         }
@@ -358,10 +359,6 @@ impl MacosUserspaceSharedBackend {
         }
 
         Ok(())
-    }
-
-    fn validate_endpoint(endpoint: SocketEndpoint) -> Result<(), BackendError> {
-        runtime::validate_macos_userspace_endpoint(endpoint)
     }
 
     fn validate_runtime_context(&self, context: &RuntimeContext) -> Result<(), BackendError> {
@@ -565,7 +562,7 @@ impl TunnelBackend for MacosUserspaceSharedBackend {
         node_id: &NodeId,
         endpoint: SocketEndpoint,
     ) -> Result<(), BackendError> {
-        Self::validate_endpoint(endpoint)?;
+        runtime::validate_macos_userspace_endpoint(endpoint)?;
         let mut updated_peer = self
             .desired_peers
             .get(node_id)
@@ -662,7 +659,7 @@ impl TunnelBackend for MacosUserspaceSharedBackend {
     ) -> Result<AuthoritativeTransportResponse, BackendError> {
         let payload = payload.to_vec();
         self.with_runtime_recovery(|control| {
-            control.authoritative_transport_round_trip(remote_addr, payload.clone(), timeout)
+            control.authoritative_round_trip(remote_addr, payload.clone(), timeout)
         })
     }
 
@@ -673,7 +670,7 @@ impl TunnelBackend for MacosUserspaceSharedBackend {
     ) -> Result<AuthoritativeTransportIdentity, BackendError> {
         let payload = payload.to_vec();
         self.with_runtime_recovery(|control| {
-            control.authoritative_transport_send(remote_addr, payload.clone())
+            control.authoritative_send(remote_addr, payload.clone())
         })
     }
 
@@ -706,25 +703,6 @@ impl TunnelBackend for MacosUserspaceSharedBackend {
                 Err(Self::combine_cleanup_error(err, cleanup_err))
             }
         }
-    }
-}
-
-impl RuntimeControl {
-    fn authoritative_transport_round_trip(
-        &self,
-        remote_addr: SocketAddr,
-        payload: Vec<u8>,
-        timeout: Duration,
-    ) -> Result<AuthoritativeTransportResponse, BackendError> {
-        self.authoritative_round_trip(remote_addr, payload, timeout)
-    }
-
-    fn authoritative_transport_send(
-        &self,
-        remote_addr: SocketAddr,
-        payload: Vec<u8>,
-    ) -> Result<AuthoritativeTransportIdentity, BackendError> {
-        self.authoritative_send(remote_addr, payload)
     }
 }
 
@@ -2723,6 +2701,7 @@ mod tests {
             public_key,
             allowed_ips: allowed_ips.into_iter().map(str::to_owned).collect(),
             persistent_keepalive_secs: None,
+            preshared_key: None,
         }
     }
 

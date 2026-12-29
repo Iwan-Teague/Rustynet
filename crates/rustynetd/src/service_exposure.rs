@@ -3,10 +3,20 @@
 //!
 //! Canonical design:
 //! `documents/operations/active/NodeRoleTaxonomyExtension_2026-06-11.md` §5
-//! (six fail-closed rules) and §8 (controls E1–E4). This module is
-//! the one hardened path both sibling services ride; the per-role
-//! crates (`rustynet-nas`, `rustynet-llm-gateway`) never implement
-//! their own exposure, identity, or authorisation logic.
+//! (six fail-closed rules) and §8 (controls E1–E4).
+//!
+//! STATUS (RSA-0024): this module is the canonical hardened path, but it is
+//! currently UNWIRED — neither `rustynet-nas` nor `rustynet-llm-gateway`
+//! depends on `rustynetd`, and both enforce E1/E2/E3-equivalents inline
+//! instead: NAS re-checks `peers.v1`/`grants.v1` from the tunnel source on
+//! EVERY frame (default-deny, revocation at the next frame), and the gateway
+//! gates on its own `EnforcementState` scope lines. What this controller
+//! still adds over those inline equivalents — authoritative E1 bind validation
+//! against signed state, fail-closed health gating, and session-token
+//! issuance — needs new daemon↔service contracts (D13 service hosting), so
+//! it stays scaffold until that lands. Until then, treat the inline
+//! per-crate enforcement as the live path and this module as the design of
+//! record for the wiring.
 //!
 //! What lives here (pure, deterministic, transport-agnostic):
 //!
@@ -625,7 +635,7 @@ mod tests {
         MembershipNode {
             node_id: node_id.to_owned(),
             node_pubkey_hex: "0a".repeat(32),
-            owner: "owner@example.local".to_owned(),
+            owner: "owner".to_owned(),
             status,
             roles: vec!["tag:servers".to_owned()],
             capabilities,

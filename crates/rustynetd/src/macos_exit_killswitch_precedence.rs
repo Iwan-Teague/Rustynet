@@ -476,7 +476,7 @@ fn collect_macos_exit_killswitch_precedence_report(
 
     let mut restore_error: Option<String> = None;
     let tampered_result = (|| {
-        run_pfctl_status(&["-a", anchor.as_str(), "-F", "all"])?;
+        run_pfctl(&["-a", anchor.as_str(), "-F", "all"]).map(|_| ())?;
         let tampered_rules = run_pfctl(&["-a", anchor.as_str(), "-s", "rules"])?;
         Ok::<_, String>(build_macos_killswitch_assert_report(
             tampered_rules.as_str(),
@@ -538,7 +538,7 @@ fn collect_macos_exit_killswitch_precedence_report(
 }
 
 #[cfg(target_os = "macos")]
-fn run_pfctl(args: &[&str]) -> Result<String, String> {
+pub(crate) fn run_pfctl(args: &[&str]) -> Result<String, String> {
     let output = Command::new("/sbin/pfctl")
         .args(args)
         .output()
@@ -552,11 +552,6 @@ fn run_pfctl(args: &[&str]) -> Result<String, String> {
         ));
     }
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
-}
-
-#[cfg(target_os = "macos")]
-fn run_pfctl_status(args: &[&str]) -> Result<(), String> {
-    run_pfctl(args).map(|_| ())
 }
 
 #[cfg(target_os = "macos")]

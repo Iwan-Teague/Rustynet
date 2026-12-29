@@ -2,7 +2,9 @@
 use std::path::Path;
 use std::time::Duration;
 
+use crate::vm_lab::orchestrator::adapter::base64_decode;
 use crate::vm_lab::orchestrator::adapter::ssh;
+use crate::vm_lab::orchestrator::adapter::validated_args::hex_32_safe_arg;
 use crate::vm_lab::orchestrator::adapter::windows_install::{
     WINDOWS_MEMBERSHIP_OWNER_PUBKEY_PATH, WINDOWS_MEMBERSHIP_SNAPSHOT_PATH, WINDOWS_STAGING_DIR,
     WINDOWS_STATE_ROOT, ps_quote, run_remote_ps,
@@ -90,7 +92,7 @@ pub fn init_membership_snapshot(
         if peer.role == NodeRole::Exit {
             continue;
         }
-        let pubkey_hex = hex_32_arg(&peer.public_key_hex)?;
+        let pubkey_hex = hex_32_safe_arg(&peer.public_key_hex)?;
         let capabilities = role_capability_csv(&peer.capabilities);
         let add_script = build_add_peer_script(
             WINDOWS_RUSTYNETD_PATH,
@@ -345,49 +347,6 @@ fn build_add_peer_script(
     ))
 }
 
-fn hex_32_arg(value: &str) -> Result<String, AdapterError> {
-    if NodeMembershipPeer::is_valid_public_key_hex(value) {
-        Ok(value.to_owned())
-    } else {
-        Err(AdapterError::Protocol {
-            message: "WireGuard public key must be 64 hex chars".to_owned(),
-        })
-    }
-}
-
-fn base64_decode(encoded: &str) -> Result<Vec<u8>, AdapterError> {
-    base64_std_decode(encoded).map_err(|err| AdapterError::Protocol {
-        message: format!("base64 decode of membership snapshot failed: {err}"),
-    })
-}
-
-fn base64_std_decode(encoded: &str) -> Result<Vec<u8>, String> {
-    let clean: String = encoded
-        .chars()
-        .filter(|c| !c.is_ascii_whitespace())
-        .collect();
-    use std::io::Write;
-    use std::process::{Command, Stdio};
-    let output = Command::new("base64")
-        .arg("-d")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .and_then(|mut child| {
-            if let Some(mut stdin) = child.stdin.take() {
-                let _ = stdin.write_all(clean.as_bytes());
-            }
-            child.wait_with_output()
-        })
-        .map_err(|err| format!("base64 -d spawn failed: {err}"))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-        return Err(format!("base64 -d failed: {stderr}"));
-    }
-    Ok(output.stdout)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -550,10 +509,10 @@ mod tests {
 
     #[test]
     fn hex_32_arg_requires_64_hex_chars() {
-        assert!(hex_32_arg(&"a".repeat(64)).is_ok());
-        assert!(hex_32_arg("").is_err());
-        assert!(hex_32_arg(&"g".repeat(64)).is_err());
-        assert!(hex_32_arg(&"a".repeat(63)).is_err());
+        assert!(hex_32_safe_arg(&"a".repeat(64)).is_ok());
+        assert!(hex_32_safe_arg("").is_err());
+        assert!(hex_32_safe_arg(&"g".repeat(64)).is_err());
+        assert!(hex_32_safe_arg(&"a".repeat(63)).is_err());
     }
 
     #[test]

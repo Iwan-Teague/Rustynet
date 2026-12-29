@@ -7,6 +7,7 @@
 //! No `route-to` / `reply-to` / `dup-to` rules are allowed because they
 //! would silently route around the reviewed final-hop path.
 
+use crate::macos_exit_nat::contains_forbidden_route_primitive;
 use std::net::IpAddr;
 
 pub const DEFAULT_MACOS_BLIND_EXIT_PF_ANCHOR: &str = "com.rustynet/blind_exit";
@@ -381,12 +382,6 @@ fn normalize_pf_rule(line: &str) -> String {
         .replace(" flags s/sa keep state", " keep state")
         .replace(" from any to any ", " to any ")
         .replace(" port = ", " port ")
-}
-
-fn contains_forbidden_route_primitive(lines: &[String]) -> bool {
-    lines.iter().any(|line| {
-        line.contains(" route-to ") || line.contains(" reply-to ") || line.contains(" dup-to ")
-    })
 }
 
 fn is_pass_out_rule(line: &str) -> bool {

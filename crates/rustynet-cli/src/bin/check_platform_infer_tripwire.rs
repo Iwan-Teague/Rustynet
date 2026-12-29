@@ -209,10 +209,10 @@ fn scan_source(path: &Path, source: &str, violations: &mut Vec<Violation>) {
                     // sits on a different line.
                     if !saw_unwrap_line_has_linux {
                         violations.push(Violation {
-                                path: path.to_path_buf(),
-                                line: unwrap_line,
-                                reason: "multi-line infer( statement composed with unwrap_or yielding a Linux default — resolve the unknown explicitly instead".to_owned(),
-                            });
+                            path: path.to_path_buf(),
+                            line: unwrap_line,
+                            reason: "multi-line infer( statement composed with unwrap_or yielding a Linux default — resolve the unknown explicitly instead".to_owned(),
+                        });
                     }
                 }
             }

@@ -3,6 +3,15 @@
 //! Implements JSON-RPC 2.0 over stdio per the MCP specification.
 //! Each binary server registers tools and runs the main loop via `run_server`.
 
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::indexing_slicing
+    )
+)]
 #![forbid(unsafe_code)]
 
 use serde::{Deserialize, Serialize};
@@ -503,7 +512,7 @@ pub fn truncate_tail(text: &str, max_lines: usize, max_bytes: usize) -> String {
     let lines: Vec<&str> = text.lines().collect();
     let total = lines.len();
     let mut out = if total > max_lines {
-        let tail = lines[total - max_lines..].join("\n");
+        let tail = lines.split_at(total - max_lines).1.join("\n");
         format!("... (truncated: showing last {max_lines} of {total} lines)\n{tail}")
     } else {
         text.to_string()
@@ -619,8 +628,13 @@ pub fn run_with_timeout(
     })
 }
 
+/// TERM-then-KILL the child's whole process group (a spawned command may have
+/// its own workers; killing only the leader orphans them). Only invoked
+/// on a genuine wall-clock timeout — a normal exit never reaches here.
+/// `process_group(0)` at spawn makes the child a process-group leader, so
+/// `-pid` targets the tree.
 #[cfg(unix)]
-fn kill_child_tree(child: &mut Child) {
+pub fn kill_child_tree(child: &mut Child) {
     let group = format!("-{}", child.id());
     let _ = Command::new("kill")
         .args(["-TERM", "--", &group])
@@ -639,7 +653,7 @@ fn kill_child_tree(child: &mut Child) {
 }
 
 #[cfg(not(unix))]
-fn kill_child_tree(child: &mut Child) {
+pub fn kill_child_tree(child: &mut Child) {
     let _ = child.kill();
 }
 
@@ -753,7 +767,7 @@ pub fn tail_file(path: &Path, lines: usize) -> Result<String, String> {
     };
     let all: Vec<&str> = text.lines().collect();
     let from = all.len().saturating_sub(lines);
-    Ok(all[from..].join("\n"))
+    Ok(all.split_at(from).1.join("\n"))
 }
 
 /// Read at most `max_bytes` of a file as UTF-8 (lossy), appending a note if the
@@ -773,6 +787,82 @@ pub fn read_file_capped(path: &Path, max_bytes: usize) -> Result<String, String>
         ));
     }
     Ok(out)
+}
+
+// ── Shared helpers for the MCP bins ─────────────────────────────────
+
+/// Job-id charset: ASCII alphanumeric, '-', '_' ONLY, non-empty, <=128
+/// bytes. Rejects '.' and '/' (so `../x` can never traverse out of the
+/// jobs dir when joined into `<job_id>.json` / `<job_id>.log`), shell
+/// metachars, and whitespace — validated BEFORE any path is built. The one
+/// gate behind every job-record read / write / prune and the lab_job_log
+/// tool of the ai_agent and lab_state bins; real ids look like
+/// `labrun-<millis>-<pid>-<seq>`, `edit-<millis>-<pid>-<seq>` or
+/// `ll-<millis>-<pid>-<seq>`, well inside this charset.
+pub fn validate_job_id(job_id: &str) -> Result<(), String> {
+    if job_id.is_empty()
+        || job_id.len() > 128
+        || !job_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(format!(
+            "invalid job_id '{job_id}': only ASCII letters, digits, '-' and '_' allowed"
+        ));
+    }
+    Ok(())
+}
+
+/// Minimal quote-aware single-line CSV splitter (RFC4180-style: handles
+/// "quoted, fields" and `""` escapes) so a row reads the right columns even
+/// when later columns (notes, specs) contain commas.
+pub fn split_csv_line(line: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        if in_quotes {
+            if c == '"' {
+                if chars.peek() == Some(&'"') {
+                    cur.push('"');
+                    chars.next();
+                } else {
+                    in_quotes = false;
+                }
+            } else {
+                cur.push(c);
+            }
+        } else {
+            match c {
+                '"' => in_quotes = true,
+                ',' => out.push(std::mem::take(&mut cur)),
+                _ => cur.push(c),
+            }
+        }
+    }
+    out.push(cur);
+    out
+}
+
+/// `key` read as a string out of an optional JSON tool-arguments object.
+pub fn arg_str<'a>(args: Option<&'a Value>, key: &str) -> Option<&'a str> {
+    args.and_then(|a| a.get(key)).and_then(|v| v.as_str())
+}
+
+/// Current wall-clock time as unix seconds (0 on a clock-before-epoch error).
+/// Used to stamp persisted job records (started/finished).
+pub fn now_unix() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Path to the utmctl binary (env override, else the standard UTM.app location).
+pub fn utmctl_path() -> String {
+    std::env::var("RUSTYNET_UTMCTL_PATH")
+        .unwrap_or_else(|_| "/Applications/UTM.app/Contents/MacOS/utmctl".to_string())
 }
 
 // ── Server trait ──────────────────────────────────────────────────────
@@ -856,7 +946,8 @@ fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> BoundedLin
                 reader.consume(newline_pos + 1);
                 return BoundedLine::TooLong;
             }
-            buf.extend_from_slice(&available[..newline_pos]);
+            let (before_newline, _) = available.split_at(newline_pos);
+            buf.extend_from_slice(before_newline);
             reader.consume(newline_pos + 1);
             return BoundedLine::Line(String::from_utf8_lossy(&buf).into_owned());
         }
@@ -1644,5 +1735,213 @@ mod tests {
         assert!(out.contains("truncated"));
         assert!(out.len() < 700);
         let _ = std::fs::remove_file(&p);
+    }
+
+    // ── AQ-08 step 5 differential harness ────────────────────────────────
+    // The verbatim pre-rewrite logic runs against the post-rewrite logic over
+    // seeded mutations, so the equivalence is tested, not only read.
+
+    /// Seeded xorshift64* (same PRNG family the step-4 review harness used).
+    struct Xs(u64);
+    impl Xs {
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x >> 12;
+            x ^= x << 25;
+            x ^= x >> 27;
+            self.0 = x;
+            x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        }
+    }
+
+    /// `truncate_tail` as it was before the AQ-08 step-5 rewrite (verbatim).
+    fn truncate_tail_old(text: &str, max_lines: usize, max_bytes: usize) -> String {
+        let lines: Vec<&str> = text.lines().collect();
+        let total = lines.len();
+        let mut out = if total > max_lines {
+            let tail = lines[total - max_lines..].join("\n");
+            format!("... (truncated: showing last {max_lines} of {total} lines)\n{tail}")
+        } else {
+            text.to_string()
+        };
+        if out.len() > max_bytes {
+            // Keep the tail: drop from the front, on a UTF-8 char boundary.
+            let mut start = out.len() - max_bytes;
+            while start < out.len() && !out.is_char_boundary(start) {
+                start += 1;
+            }
+            out = format!(
+                "... (truncated: output exceeded byte limit)\n{}",
+                &out[start..]
+            );
+        }
+        out
+    }
+
+    /// The `tail_file` tail-join, old indexing vs new `split_at`, isolated as
+    /// pure expressions (the surrounding file IO is unchanged).
+    fn tail_join_old(text: &str, n: usize) -> String {
+        let all: Vec<&str> = text.lines().collect();
+        let from = all.len().saturating_sub(n);
+        all[from..].join("\n")
+    }
+
+    fn tail_join_new(text: &str, n: usize) -> String {
+        let all: Vec<&str> = text.lines().collect();
+        let from = all.len().saturating_sub(n);
+        all.split_at(from).1.join("\n")
+    }
+
+    #[test]
+    fn aq08_step5_truncate_tail_differential_matches_old() {
+        let mut rng = Xs(0xA0805EED5EEDBEEF);
+        // Seed pool: line counts, byte limits, and multibyte/empty-line content
+        // so both the line path and the byte-boundary path are exercised.
+        let pieces = [
+            "Compiling crate-7\n",
+            "error[E0599]: no method `foo`\n",
+            "test result: FAILED\n",
+            "",
+            "héllo — multibyte\n",
+            "\tTabbed\tcolumns\t\n",
+            "…ellipsis…\n",
+        ];
+        for case in 0..20_000u64 {
+            let line_count = (rng.next() % 40) as usize;
+            let mut s = String::new();
+            for _ in 0..line_count {
+                s.push_str(pieces[(rng.next() as usize) % pieces.len()]);
+            }
+            if rng.next() % 8 == 0 {
+                s.push_str("unterminated tail");
+            }
+            let max_lines = (rng.next() % 45) as usize;
+            let max_bytes = match rng.next() % 4 {
+                0 => 0,
+                1 => 1,
+                2 => (rng.next() % 300) as usize,
+                _ => 1_000_000,
+            };
+            let old = truncate_tail_old(&s, max_lines, max_bytes);
+            let new = truncate_tail(&s, max_lines, max_bytes);
+            assert_eq!(
+                old, new,
+                "case {case}: text={s:?} max_lines={max_lines} max_bytes={max_bytes}"
+            );
+        }
+    }
+
+    #[test]
+    fn aq08_step5_tail_join_differential_matches_old() {
+        let mut rng = Xs(0xB0805EED5EEDCAFE);
+        for case in 0..20_000u64 {
+            let line_count = (rng.next() % 30) as usize;
+            let mut s = String::new();
+            for i in 0..line_count {
+                s.push_str(&format!(
+                    "L{i}{}",
+                    if rng.next() % 4 == 0 { "é" } else { "" }
+                ));
+                s.push('\n');
+            }
+            let n = (rng.next() % 35) as usize;
+            assert_eq!(
+                tail_join_old(&s, n),
+                tail_join_new(&s, n),
+                "case {case}: text={s:?} n={n}"
+            );
+        }
+    }
+
+    /// `read_bounded_line` as it was before the AQ-08 step-5 rewrite
+    /// (verbatim; only the name differs). The single rewrite site is the
+    /// `available[..newline_pos]` extend, now a `split_at`.
+    fn read_bounded_line_old<R: BufRead>(reader: &mut R, max_bytes: usize) -> BoundedLine {
+        let mut buf: Vec<u8> = Vec::new();
+        loop {
+            let available = match reader.fill_buf() {
+                Ok(chunk) => chunk,
+                Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return BoundedLine::Io(e),
+            };
+            if available.is_empty() {
+                // EOF: emit a trailing unterminated line if any was buffered.
+                return if buf.is_empty() {
+                    BoundedLine::Eof
+                } else {
+                    BoundedLine::Line(String::from_utf8_lossy(&buf).into_owned())
+                };
+            }
+            if let Some(newline_pos) = available.iter().position(|&b| b == b'\n') {
+                if buf.len() + newline_pos > max_bytes {
+                    reader.consume(newline_pos + 1);
+                    return BoundedLine::TooLong;
+                }
+                buf.extend_from_slice(&available[..newline_pos]);
+                reader.consume(newline_pos + 1);
+                return BoundedLine::Line(String::from_utf8_lossy(&buf).into_owned());
+            }
+            // No newline in this chunk yet.
+            if buf.len() + available.len() > max_bytes {
+                let consume_len = available.len();
+                reader.consume(consume_len);
+                drain_to_newline(reader);
+                return BoundedLine::TooLong;
+            }
+            buf.extend_from_slice(available);
+            let consume_len = available.len();
+            reader.consume(consume_len);
+        }
+    }
+
+    fn describe_bounded(b: BoundedLine) -> String {
+        match b {
+            BoundedLine::Line(l) => format!("Line({l:?})"),
+            BoundedLine::TooLong => "TooLong".to_string(),
+            BoundedLine::Eof => "Eof".to_string(),
+            BoundedLine::Io(e) => format!("Io({e})"),
+        }
+    }
+
+    #[test]
+    fn aq08_step5_read_bounded_line_differential_matches_old() {
+        let mut rng = Xs(0xC0805EED5EEDABCD);
+        for case in 0..2_000u64 {
+            // Seeded stream: random bytes, biased to newlines, split at random
+            // chunk boundaries so fill_buf() hands out varying slices. Small
+            // caps force the TooLong path.
+            let stream_len = (rng.next() % 200) as usize;
+            let mut stream: Vec<u8> = (0..stream_len)
+                .map(|_| {
+                    if rng.next() % 3 == 0 {
+                        b'\n'
+                    } else {
+                        b'a' + (rng.next() % 26) as u8
+                    }
+                })
+                .collect();
+            if rng.next() % 4 == 0 {
+                stream.push(b'\n');
+            }
+            let max_bytes = match rng.next() % 3 {
+                0 => 0,
+                1 => 1 + (rng.next() % 8) as usize,
+                _ => 1_000_000,
+            };
+            let chunk_size = 1 + (rng.next() % 30) as usize;
+            let mut r_old = BufReader::with_capacity(chunk_size, std::io::Cursor::new(&stream));
+            let mut r_new = BufReader::with_capacity(chunk_size, std::io::Cursor::new(&stream));
+            loop {
+                let old = describe_bounded(read_bounded_line_old(&mut r_old, max_bytes));
+                let new = describe_bounded(read_bounded_line(&mut r_new, max_bytes));
+                assert_eq!(
+                    old, new,
+                    "case {case}: stream={stream:?} max_bytes={max_bytes} chunk={chunk_size}"
+                );
+                if old == "Eof" {
+                    break;
+                }
+            }
+        }
     }
 }

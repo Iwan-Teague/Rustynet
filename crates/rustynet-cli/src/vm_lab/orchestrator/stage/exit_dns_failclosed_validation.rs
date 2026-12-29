@@ -5,7 +5,7 @@ use crate::vm_lab::orchestrator::error::StageOutcome;
 use crate::vm_lab::orchestrator::evidence::append_stage_evidence_line;
 use crate::vm_lab::orchestrator::role::NodeRole;
 use crate::vm_lab::orchestrator::role_validation::exit_dns_failclosed::{
-    exit_dns_failclosed_runtime_implemented, validate_linux_exit_dns_failclosed,
+    EVIDENCE_SUBDIR, exit_dns_failclosed_runtime_implemented, validate_linux_exit_dns_failclosed,
 };
 use crate::vm_lab::orchestrator::stage::{OrchestrationStage, StageFanout, StageId};
 
@@ -112,6 +112,7 @@ impl OrchestrationStage for ExitDnsFailclosedValidationStage {
                     daemon_path,
                     &alias,
                     &mesh_hostname,
+                    &ctx.report_dir.join(EVIDENCE_SUBDIR),
                 ) {
                     Ok(()) => Vec::new(),
                     Err(e) => vec![format!("{alias}: {e}")],
@@ -181,18 +182,7 @@ fn mesh_hostname_for_node_id(node_id: &str) -> Result<String, String> {
     Ok(format!("{node_id}.rustynet"))
 }
 
-fn outcome_for(failures: &[String], reported_skips: &[(String, String)]) -> StageOutcome {
-    if !failures.is_empty() {
-        StageOutcome::Failed(failures.join("; "))
-    } else if !reported_skips.is_empty() {
-        StageOutcome::Skipped(format!(
-            "no node executed this validation; {} node(s) reported a runtime skip",
-            reported_skips.len()
-        ))
-    } else {
-        StageOutcome::Passed
-    }
-}
+use super::role_transition_ordering_eval::aggregate_outcome as outcome_for;
 
 fn reported_skips_json_bytes(reported_skips: &[(String, String)]) -> Vec<u8> {
     let skipped: Vec<serde_json::Value> = reported_skips

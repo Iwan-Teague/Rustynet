@@ -1,6 +1,29 @@
 #![forbid(unsafe_code)]
-
+// AQ-08 step 3c: deny the panic-family lints in this module's non-test code.
+// The crate-wide Cargo.toml [lints] table replaces this at the end of AQ-08 step 3.
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::indexing_slicing
+    )
+)]
+// AQ-08 step 3 finish: test-only code is exempt from the crate-wide
+// panic-family deny table (crates/rustynetd/Cargo.toml [lints.clippy]),
+// the steps 1-2 pattern.
+#![cfg_attr(
+    test,
+    allow(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::indexing_slicing
+    )
+)]
 use rustynet_crypto::{KeyCustodyPermissionPolicy, write_encrypted_key_file};
+use rustynet_dns_zone::canonicalize_dns_zone_name;
 use rustynetd::daemon::{
     ANCHOR_BUNDLE_PULL_ADDR_ENV, ANCHOR_BUNDLE_PULL_ALLOW_LAN_ENV,
     ANCHOR_BUNDLE_PULL_TOKEN_PATH_ENV, ANCHOR_ENROLLMENT_ADDR_ENV, ANCHOR_ENROLLMENT_ALLOW_LAN_ENV,
@@ -279,10 +302,9 @@ fn run_anchor_bundle_pull_bind_check_command(args: &[String]) -> Result<(), Stri
         "actual": actual,
         "reason": reason,
     });
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&report).expect("bind-check report must serialize")
-    );
+    let report_json = serde_json::to_string_pretty(&report)
+        .map_err(|err| format!("bind-check report failed to serialize: {err}"))?;
+    println!("{report_json}");
     if status == "pass" {
         Ok(())
     } else {
@@ -312,6 +334,11 @@ fn run() -> Result<(), String> {
             [cmd, rest @ ..] if cmd == "daemon" => {
                 let config = parse_daemon_config(rest)?;
                 init_daemon_logging(daemon_log_file_path(&config).as_deref());
+                // AQ-40 (B8 / R-SEC-15): disable core dumps + debugger-friendly
+                // dumpable state BEFORE any key material is loaded. Fatal on
+                // failure (fail-closed); RUSTYNET_ALLOW_CORE_DUMPS=1 is the
+                // reviewed lab-debugging opt-out.
+                rustynetd::core_hardening::apply_startup_hardening()?;
                 run_daemon(config).map_err(|err| {
                     log::error!("rustynetd startup: daemon exited fatally: {err}");
                     err.to_string()
@@ -403,6 +430,18 @@ fn run() -> Result<(), String> {
             }
             [cmd, rest @ ..] if cmd == "linux-killswitch-boot-check" => {
                 run_linux_killswitch_boot_check_command(rest)
+            }
+            // LAB-ONLY (AQ-256): the lab tool's capability probe. Exists only
+            // in a `lab-substrate` build; it reads no attestation, touches no
+            // nft and needs no root. Without the feature the subcommand is
+            // unknown, which the lab tool reads as "capability missing".
+            #[cfg(all(target_os = "linux", feature = "lab-substrate"))]
+            [cmd] if cmd == "lab-substrate-capability" => {
+                println!(
+                    "{}",
+                    rustynetd::lab_substrate_transit::LAB_SUBSTRATE_CAPABILITY_LINE
+                );
+                Ok(())
             }
             [cmd, rest @ ..] if cmd == "linux-authenticode-check" => {
                 run_linux_authenticode_check_command(rest)
@@ -535,6 +574,9 @@ fn init_daemon_logging(log_file: Option<&Path>) {
 fn run_service_daemon_args(args: &[String]) -> Result<(), String> {
     let config = parse_daemon_config(args)?;
     init_daemon_logging(daemon_log_file_path(&config).as_deref());
+    // AQ-40 (B8 / R-SEC-15): same Linux core-dump hardening as the standard
+    // daemon arm; the Windows SCM host must carry the identical posture.
+    rustynetd::core_hardening::apply_startup_hardening()?;
     run_daemon(config).map_err(|err| {
         // A fatal startup error is otherwise returned only to the SCM (and lost
         // — the Windows service discards stderr), leaving the durable log
@@ -545,18 +587,18 @@ fn run_service_daemon_args(args: &[String]) -> Result<(), String> {
 }
 
 fn run_key_command(args: &[String]) -> Result<(), String> {
-    if args.is_empty() {
+    let Some((subcommand, rest)) = args.split_first() else {
         return Err(
             "key subcommand is required (supported: init, init-gossip, show-gossip-key, migrate, store-passphrase)"
                 .to_owned(),
         );
-    }
-    match args[0].as_str() {
-        "init" => run_key_init(&args[1..]),
-        "init-gossip" => run_key_init_gossip(&args[1..]),
-        "show-gossip-key" => run_key_show_gossip_key(&args[1..]),
-        "migrate" => run_key_migrate(&args[1..]),
-        "store-passphrase" => run_key_store_passphrase(&args[1..]),
+    };
+    match subcommand.as_str() {
+        "init" => run_key_init(rest),
+        "init-gossip" => run_key_init_gossip(rest),
+        "show-gossip-key" => run_key_show_gossip_key(rest),
+        "migrate" => run_key_migrate(rest),
+        "store-passphrase" => run_key_store_passphrase(rest),
         other => Err(format!("unknown key subcommand: {other}")),
     }
 }
@@ -795,6 +837,104 @@ fn run_privileged_helper_command(args: &[String]) -> Result<(), String> {
     run_privileged_helper(config)
 }
 
+/// Shapes the drift-gate error detail shared by the `*-check` commands:
+/// the recorded drift reasons joined with "; ", or the site's own
+/// placeholder text when the report recorded none.
+fn join_drift_reasons(reasons: &[String], when_empty: &str) -> String {
+    if reasons.is_empty() {
+        when_empty.to_owned()
+    } else {
+        reasons.join("; ")
+    }
+}
+
+/// Argv loop shared by the check/audit subcommands whose only flag is
+/// `--no-fail-on-drift`: consumes it, rejects anything else with the
+/// subcommand's own `unknown <command> argument: <flag>` text.
+fn parse_fail_on_drift_only(args: &[String], command: &str) -> Result<bool, String> {
+    let mut fail_on_drift = true;
+    let mut index = 0usize;
+    while index < args.len() {
+        match args.get(index).map(String::as_str) {
+            Some("--no-fail-on-drift") => {
+                fail_on_drift = false;
+                index += 1;
+            }
+            Some(flag) => return Err(format!("unknown {command} argument: {flag}")),
+            None => break,
+        }
+    }
+    Ok(fail_on_drift)
+}
+
+/// The argv flags shared by the windows/linux/macos `*-mesh-status-check`
+/// commands; each command keeps its own extra flags in its own loop.
+#[derive(Default)]
+struct MeshStatusCommonFlags {
+    state_path: Option<std::path::PathBuf>,
+    expected_peer_ids: Vec<String>,
+    max_age_seconds: Option<i64>,
+}
+
+/// Handles the three shared mesh-status flags, read at `args[index]`:
+/// `Some(Ok(advance))` = the flag matched and consumed `advance` tokens,
+/// `Some(Err(err))` = that flag's own error text, `None` = another flag
+/// for the caller's own match to classify.
+fn apply_mesh_status_common_flag(
+    flag: &str,
+    args: &[String],
+    index: usize,
+    common: &mut MeshStatusCommonFlags,
+) -> Option<Result<usize, String>> {
+    match flag {
+        "--state-path" => {
+            let value = args
+                .get(index + 1)
+                .ok_or_else(|| "--state-path requires a value".to_owned());
+            Some(value.map(|value| {
+                common.state_path = Some(std::path::PathBuf::from(value));
+                2
+            }))
+        }
+        "--expected-peer-id" => {
+            let value = args
+                .get(index + 1)
+                .ok_or_else(|| "--expected-peer-id requires a value".to_owned());
+            Some(value.map(|value| {
+                common.expected_peer_ids.push(value.clone());
+                2
+            }))
+        }
+        "--max-age-seconds" => {
+            let value = args
+                .get(index + 1)
+                .ok_or_else(|| "--max-age-seconds requires a value".to_owned());
+            Some(value.and_then(|value| {
+                let parsed: i64 = value
+                    .parse()
+                    .map_err(|err| format!("invalid --max-age-seconds value: {err}"))?;
+                if parsed < 0 {
+                    return Err("--max-age-seconds must be non-negative".to_owned());
+                }
+                common.max_age_seconds = Some(parsed);
+                Ok(2)
+            }))
+        }
+        _ => None,
+    }
+}
+
+/// Pretty-print `document` on stdout; `noun` names it in the serialize
+/// error exactly as the in-line code did (e.g. "linux runtime-acls report").
+fn print_json_document<T: serde::Serialize>(noun: &str, document: &T) -> Result<(), String> {
+    println!(
+        "{}",
+        serde_json::to_string_pretty(document)
+            .map_err(|err| format!("serialize {noun} failed: {err}"))?
+    );
+    Ok(())
+}
+
 fn run_windows_runtime_boundary_check_command(args: &[String]) -> Result<(), String> {
     #[cfg(not(windows))]
     {
@@ -824,11 +964,7 @@ fn run_windows_runtime_boundary_check_command(args: &[String]) -> Result<(), Str
             }
         }
         let report = run_windows_runtime_boundary_check(state_root.as_path())?;
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&report)
-                .map_err(|err| format!("serialize runtime-boundary report failed: {err}"))?
-        );
+        print_json_document("runtime-boundary report", &report)?;
         Ok(())
     }
 }
@@ -892,11 +1028,7 @@ fn run_windows_tunnel_smoke_command(args: &[String]) -> Result<(), String> {
         }
 
         let report = run_windows_tunnel_smoke(&options)?;
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&report)
-                .map_err(|err| format!("serialize tunnel-smoke report failed: {err}"))?
-        );
+        print_json_document("tunnel-smoke report", &report)?;
         if !report.overall_ok {
             return Err(
                 "windows-tunnel-smoke reported the tunnel did not come up cleanly".to_owned(),
@@ -980,11 +1112,7 @@ fn run_windows_killswitch_smoke_command(args: &[String]) -> Result<(), String> {
         }
 
         let report = run_windows_killswitch_smoke(&options)?;
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&report)
-                .map_err(|err| format!("serialize killswitch-smoke report failed: {err}"))?
-        );
+        print_json_document("killswitch-smoke report", &report)?;
         if !report.overall_ok {
             return Err(
                 "windows-killswitch-smoke reported the killswitch did not apply/rollback cleanly"
@@ -997,9 +1125,7 @@ fn run_windows_killswitch_smoke_command(args: &[String]) -> Result<(), String> {
 
 fn run_windows_mesh_status_check_command(args: &[String]) -> Result<(), String> {
     let mut fail_on_drift = true;
-    let mut state_path: Option<std::path::PathBuf> = None;
-    let mut expected_peer_ids: Vec<String> = Vec::new();
-    let mut max_age_seconds: Option<i64> = None;
+    let mut common = MeshStatusCommonFlags::default();
     let mut index = 0usize;
     while index < args.len() {
         match args.get(index).map(String::as_str) {
@@ -1007,61 +1133,30 @@ fn run_windows_mesh_status_check_command(args: &[String]) -> Result<(), String> 
                 fail_on_drift = false;
                 index += 1;
             }
-            Some("--state-path") => {
-                let value = args
-                    .get(index + 1)
-                    .ok_or_else(|| "--state-path requires a value".to_owned())?;
-                state_path = Some(std::path::PathBuf::from(value));
-                index += 2;
-            }
-            Some("--expected-peer-id") => {
-                let value = args
-                    .get(index + 1)
-                    .ok_or_else(|| "--expected-peer-id requires a value".to_owned())?;
-                expected_peer_ids.push(value.clone());
-                index += 2;
-            }
-            Some("--max-age-seconds") => {
-                let value = args
-                    .get(index + 1)
-                    .ok_or_else(|| "--max-age-seconds requires a value".to_owned())?;
-                let parsed: i64 = value
-                    .parse()
-                    .map_err(|err| format!("invalid --max-age-seconds value: {err}"))?;
-                if parsed < 0 {
-                    return Err("--max-age-seconds must be non-negative".to_owned());
+            Some(flag) => match apply_mesh_status_common_flag(flag, args, index, &mut common) {
+                Some(Ok(advance)) => index += advance,
+                Some(Err(err)) => return Err(err),
+                None => {
+                    return Err(format!(
+                        "unknown windows-mesh-status-check argument: {flag}"
+                    ));
                 }
-                max_age_seconds = Some(parsed);
-                index += 2;
-            }
-            Some(flag) => {
-                return Err(format!(
-                    "unknown windows-mesh-status-check argument: {flag}"
-                ));
-            }
+            },
             None => break,
         }
     }
     let options = WindowsMeshStatusOptions {
-        state_path,
-        expected_peer_ids,
-        max_age_seconds,
+        state_path: common.state_path,
+        expected_peer_ids: common.expected_peer_ids,
+        max_age_seconds: common.max_age_seconds,
     };
     let report = collect_windows_mesh_status_report(&options);
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&report)
-            .map_err(|err| format!("serialize mesh-status report failed: {err}"))?
-    );
+    print_json_document("mesh-status report", &report)?;
     if fail_on_drift && !report.overall_ok {
         return Err(format!(
             "windows-mesh-status-check failed for {}: {}",
             report.state_path,
-            if report.drift_reasons.is_empty() {
-                "no drift_reasons recorded".to_owned()
-            } else {
-                report.drift_reasons.join("; ")
-            }
+            join_drift_reasons(&report.drift_reasons, "no drift_reasons recorded")
         ));
     }
     Ok(())
@@ -1095,48 +1190,21 @@ fn run_windows_authenticode_check_command(args: &[String]) -> Result<(), String>
     let target_path = binary_path
         .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Program Files\RustyNet\rustynetd.exe"));
     let report = inspect_authenticode_signature(target_path.as_path());
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&report)
-            .map_err(|err| format!("serialize authenticode report failed: {err}"))?
-    );
+    print_json_document("authenticode report", &report)?;
     if fail_on_drift && !report.overall_ok {
         return Err(format!(
             "windows-authenticode-check failed for {}: {}",
             report.binary_path,
-            if report.drift_reasons.is_empty() {
-                "no signature present".to_owned()
-            } else {
-                report.drift_reasons.join("; ")
-            }
+            join_drift_reasons(&report.drift_reasons, "no signature present")
         ));
     }
     Ok(())
 }
 
 fn run_windows_key_custody_check_command(args: &[String]) -> Result<(), String> {
-    let mut fail_on_drift = true;
-    let mut index = 0usize;
-    while index < args.len() {
-        match args.get(index).map(String::as_str) {
-            Some("--no-fail-on-drift") => {
-                fail_on_drift = false;
-                index += 1;
-            }
-            Some(flag) => {
-                return Err(format!(
-                    "unknown windows-key-custody-check argument: {flag}"
-                ));
-            }
-            None => break,
-        }
-    }
+    let fail_on_drift = parse_fail_on_drift_only(args, "windows-key-custody-check")?;
     let report = collect_windows_key_custody_snapshot();
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&report)
-            .map_err(|err| format!("serialize key-custody report failed: {err}"))?
-    );
+    print_json_document("key-custody report", &report)?;
     if fail_on_drift && !report.overall_ok {
         return Err(
             "windows-key-custody-check reported drift in the live RustyNet key custody state"
@@ -1147,29 +1215,10 @@ fn run_windows_key_custody_check_command(args: &[String]) -> Result<(), String> 
 }
 
 fn run_windows_service_hardening_check_command(args: &[String]) -> Result<(), String> {
-    let mut fail_on_drift = true;
-    let mut index = 0usize;
-    while index < args.len() {
-        match args.get(index).map(String::as_str) {
-            Some("--no-fail-on-drift") => {
-                fail_on_drift = false;
-                index += 1;
-            }
-            Some(flag) => {
-                return Err(format!(
-                    "unknown windows-service-hardening-check argument: {flag}"
-                ));
-            }
-            None => break,
-        }
-    }
+    let fail_on_drift = parse_fail_on_drift_only(args, "windows-service-hardening-check")?;
     let snapshot = collect_windows_service_hardening_snapshot()?;
     let report = build_windows_service_hardening_report(snapshot);
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&report)
-            .map_err(|err| format!("serialize service-hardening report failed: {err}"))?
-    );
+    print_json_document("service-hardening report", &report)?;
     if fail_on_drift && !report.overall_ok {
         return Err(
             "windows-service-hardening-check reported drift in the live RustyNet service registration".to_owned(),
@@ -1179,28 +1228,9 @@ fn run_windows_service_hardening_check_command(args: &[String]) -> Result<(), St
 }
 
 fn run_windows_runtime_acls_check_command(args: &[String]) -> Result<(), String> {
-    let mut fail_on_drift = true;
-    let mut index = 0usize;
-    while index < args.len() {
-        match args.get(index).map(String::as_str) {
-            Some("--no-fail-on-drift") => {
-                fail_on_drift = false;
-                index += 1;
-            }
-            Some(flag) => {
-                return Err(format!(
-                    "unknown windows-runtime-acls-check argument: {flag}"
-                ));
-            }
-            None => break,
-        }
-    }
+    let fail_on_drift = parse_fail_on_drift_only(args, "windows-runtime-acls-check")?;
     let report = collect_windows_runtime_acl_report();
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&report)
-            .map_err(|err| format!("serialize runtime-acls report failed: {err}"))?
-    );
+    print_json_document("runtime-acls report", &report)?;
     if fail_on_drift && !report.overall_ok {
         return Err(
             "windows-runtime-acls-check reported drift on at least one reviewed runtime root"
@@ -1242,11 +1272,7 @@ fn run_windows_named_pipe_acls_check_command(args: &[String]) -> Result<(), Stri
         }
     }
     let report = collect_windows_named_pipe_acl_report(service_sid.as_deref());
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&report)
-            .map_err(|err| format!("serialize named-pipe-acls report failed: {err}"))?
-    );
+    print_json_document("named-pipe-acls report", &report)?;
     if fail_on_drift && !report.overall_ok {
         return Err(
             "windows-named-pipe-acls-check reported drift on at least one reviewed named pipe"
@@ -1264,28 +1290,9 @@ fn run_windows_registry_acls_check_command(args: &[String]) -> Result<(), String
     // capture the report shape on a host where the collector isn't
     // wired yet; default-on, the gate fails closed.
     use rustynetd::windows_registry_acls::collect_windows_registry_acl_report;
-    let mut fail_on_drift = true;
-    let mut index = 0usize;
-    while index < args.len() {
-        match args.get(index).map(String::as_str) {
-            Some("--no-fail-on-drift") => {
-                fail_on_drift = false;
-                index += 1;
-            }
-            Some(flag) => {
-                return Err(format!(
-                    "unknown windows-registry-acls-check argument: {flag}"
-                ));
-            }
-            None => break,
-        }
-    }
+    let fail_on_drift = parse_fail_on_drift_only(args, "windows-registry-acls-check")?;
     let report = collect_windows_registry_acl_report();
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&report)
-            .map_err(|err| format!("serialize windows registry-acls report failed: {err}"))?
-    );
+    print_json_document("windows registry-acls report", &report)?;
     if fail_on_drift && !report.overall_ok {
         return Err(
             "windows-registry-acls-check reported drift on at least one reviewed registry key"
@@ -1296,28 +1303,9 @@ fn run_windows_registry_acls_check_command(args: &[String]) -> Result<(), String
 }
 
 fn run_linux_service_hardening_check_command(args: &[String]) -> Result<(), String> {
-    let mut fail_on_drift = true;
-    let mut index = 0usize;
-    while index < args.len() {
-        match args.get(index).map(String::as_str) {
-            Some("--no-fail-on-drift") => {
-                fail_on_drift = false;
-                index += 1;
-            }
-            Some(flag) => {
-                return Err(format!(
-                    "unknown linux-service-hardening-check argument: {flag}"
-                ));
-            }
-            None => break,
-        }
-    }
+    let fail_on_drift = parse_fail_on_drift_only(args, "linux-service-hardening-check")?;
     let report = collect_linux_service_hardening_report();
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&report)
-            .map_err(|err| format!("serialize linux service-hardening report failed: {err}"))?
-    );
+    print_json_document("linux service-hardening report", &report)?;
     if fail_on_drift && !report.overall_ok {
         return Err(
             "linux-service-hardening-check reported drift in the live RustyNet service hardening posture".to_owned(),
@@ -1327,29 +1315,10 @@ fn run_linux_service_hardening_check_command(args: &[String]) -> Result<(), Stri
 }
 
 fn run_linux_dns_failclosed_check_command(args: &[String]) -> Result<(), String> {
-    let mut fail_on_drift = true;
-    let mut index = 0usize;
-    while index < args.len() {
-        match args.get(index).map(String::as_str) {
-            Some("--no-fail-on-drift") => {
-                fail_on_drift = false;
-                index += 1;
-            }
-            Some(flag) => {
-                return Err(format!(
-                    "unknown linux-dns-failclosed-check argument: {flag}"
-                ));
-            }
-            None => break,
-        }
-    }
+    let fail_on_drift = parse_fail_on_drift_only(args, "linux-dns-failclosed-check")?;
     let snapshot = collect_linux_dns_failclosed_snapshot();
     let report = build_linux_dns_failclosed_report(snapshot);
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&report)
-            .map_err(|err| format!("serialize linux dns-failclosed report failed: {err}"))?
-    );
+    print_json_document("linux dns-failclosed report", &report)?;
     if fail_on_drift && !report.overall_ok {
         return Err(
             "linux-dns-failclosed-check reported drift in the live RustyNet DNS fail-closed posture".to_owned(),
@@ -1407,12 +1376,7 @@ fn run_linux_blind_exit_dataplane_check_command(args: &[String]) -> Result<(), S
     }
     let report =
         rustynetd::linux_blind_exit_dataplane::collect_linux_blind_exit_dataplane_report(options);
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&report).map_err(|err| {
-            format!("serialize linux blind-exit dataplane report failed: {err}")
-        })?
-    );
+    print_json_document("linux blind-exit dataplane report", &report)?;
     if fail_on_drift && !report.overall_ok {
         return Err(
             "linux-blind-exit-dataplane-check reported drift in the live nft blind_exit posture"
@@ -1427,29 +1391,15 @@ fn run_linux_authenticode_check_command(args: &[String]) -> Result<(), String> {
     // The subcommand still parses `--no-fail-on-drift` for argv parity
     // with the Windows side; both flags are no-ops here because the
     // verifier always emits `applicable=false, overall_ok=true`.
-    let mut index = 0usize;
-    while index < args.len() {
-        match args.get(index).map(String::as_str) {
-            Some("--no-fail-on-drift") => index += 1,
-            Some(flag) => {
-                return Err(format!("unknown linux-authenticode-check argument: {flag}"));
-            }
-            None => break,
-        }
-    }
+    parse_fail_on_drift_only(args, "linux-authenticode-check")?;
     let report = collect_linux_authenticode_report();
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&report)
-            .map_err(|err| format!("serialize linux authenticode report failed: {err}"))?
-    );
+    print_json_document("linux authenticode report", &report)?;
     Ok(())
 }
 
 fn run_linux_killswitch_boot_check_command(args: &[String]) -> Result<(), String> {
     use rustynetd::linux_killswitch_boot::{
         BootSshCidr, BootTraversalEndpoint, collect_linux_killswitch_boot_report,
-        install_linux_boot_killswitch,
     };
     let mut fail_on_drift = true;
     let mut iface_name: String = "rustynet0".to_owned();
@@ -1559,26 +1509,38 @@ fn run_linux_killswitch_boot_check_command(args: &[String]) -> Result<(), String
         }
     }
 
+    // LAB-ONLY (AQ-256): validate the vxlan substrate transit attestation
+    // BEFORE anything below execs nft, so an invalid attestation exits
+    // non-zero with the boot table untouched. Absent file: transit off.
+    #[cfg(all(target_os = "linux", feature = "lab-substrate"))]
+    let substrate_transit = rustynetd::lab_substrate_transit::load_for_boot_check()?;
+
     // Install the pre-protective boot-time killswitch before running the
     // L8 drift check.  The boot table name (rustynet_boot) is distinct from
     // the reviewed daemon tables (rustynet / rustynet_g<N>) so the verifier
     // below is unaffected.
     if install_boot {
-        install_linux_boot_killswitch(
+        #[cfg(not(all(target_os = "linux", feature = "lab-substrate")))]
+        rustynetd::linux_killswitch_boot::install_linux_boot_killswitch(
             iface_name.as_str(),
             ssh_allow,
             &ssh_cidrs,
             wg_listen_port,
             &traversal_endpoints,
         )?;
+        #[cfg(all(target_os = "linux", feature = "lab-substrate"))]
+        rustynetd::linux_killswitch_boot::install_linux_boot_killswitch_with_substrate_transit(
+            iface_name.as_str(),
+            ssh_allow,
+            &ssh_cidrs,
+            wg_listen_port,
+            &traversal_endpoints,
+            substrate_transit.as_ref(),
+        )?;
     }
 
     let report = collect_linux_killswitch_boot_report(iface_name.as_str());
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&report)
-            .map_err(|err| format!("serialize linux killswitch-boot report failed: {err}"))?
-    );
+    print_json_document("linux killswitch-boot report", &report)?;
     if fail_on_drift && !report.overall_ok {
         return Err(
             "linux-killswitch-boot-check reported drift; the killswitch is not in a \
@@ -1590,26 +1552,9 @@ fn run_linux_killswitch_boot_check_command(args: &[String]) -> Result<(), String
 }
 
 fn run_linux_key_custody_check_command(args: &[String]) -> Result<(), String> {
-    let mut fail_on_drift = true;
-    let mut index = 0usize;
-    while index < args.len() {
-        match args.get(index).map(String::as_str) {
-            Some("--no-fail-on-drift") => {
-                fail_on_drift = false;
-                index += 1;
-            }
-            Some(flag) => {
-                return Err(format!("unknown linux-key-custody-check argument: {flag}"));
-            }
-            None => break,
-        }
-    }
+    let fail_on_drift = parse_fail_on_drift_only(args, "linux-key-custody-check")?;
     let report = collect_linux_key_custody_report();
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&report)
-            .map_err(|err| format!("serialize linux key-custody report failed: {err}"))?
-    );
+    print_json_document("linux key-custody report", &report)?;
     if fail_on_drift && !report.overall_ok {
         return Err(
             "linux-key-custody-check reported drift in the live RustyNet key custody state"
@@ -1621,9 +1566,7 @@ fn run_linux_key_custody_check_command(args: &[String]) -> Result<(), String> {
 
 fn run_linux_mesh_status_check_command(args: &[String]) -> Result<(), String> {
     let mut fail_on_drift = true;
-    let mut state_path: Option<std::path::PathBuf> = None;
-    let mut expected_peer_ids: Vec<String> = Vec::new();
-    let mut max_age_seconds: Option<i64> = None;
+    let mut common = MeshStatusCommonFlags::default();
     let mut index = 0usize;
     while index < args.len() {
         match args.get(index).map(String::as_str) {
@@ -1631,85 +1574,37 @@ fn run_linux_mesh_status_check_command(args: &[String]) -> Result<(), String> {
                 fail_on_drift = false;
                 index += 1;
             }
-            Some("--state-path") => {
-                let value = args
-                    .get(index + 1)
-                    .ok_or_else(|| "--state-path requires a value".to_owned())?;
-                state_path = Some(std::path::PathBuf::from(value));
-                index += 2;
-            }
-            Some("--expected-peer-id") => {
-                let value = args
-                    .get(index + 1)
-                    .ok_or_else(|| "--expected-peer-id requires a value".to_owned())?;
-                expected_peer_ids.push(value.clone());
-                index += 2;
-            }
-            Some("--max-age-seconds") => {
-                let value = args
-                    .get(index + 1)
-                    .ok_or_else(|| "--max-age-seconds requires a value".to_owned())?;
-                let parsed: i64 = value
-                    .parse()
-                    .map_err(|err| format!("invalid --max-age-seconds value: {err}"))?;
-                if parsed < 0 {
-                    return Err("--max-age-seconds must be non-negative".to_owned());
+            Some(flag) => match apply_mesh_status_common_flag(flag, args, index, &mut common) {
+                Some(Ok(advance)) => index += advance,
+                Some(Err(err)) => return Err(err),
+                None => {
+                    return Err(format!("unknown linux-mesh-status-check argument: {flag}"));
                 }
-                max_age_seconds = Some(parsed);
-                index += 2;
-            }
-            Some(flag) => {
-                return Err(format!("unknown linux-mesh-status-check argument: {flag}"));
-            }
+            },
             None => break,
         }
     }
     let options = LinuxMeshStatusOptions {
-        state_path,
-        expected_peer_ids,
-        max_age_seconds,
+        state_path: common.state_path,
+        expected_peer_ids: common.expected_peer_ids,
+        max_age_seconds: common.max_age_seconds,
     };
     let report = collect_linux_mesh_status_report(&options);
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&report)
-            .map_err(|err| format!("serialize linux mesh-status report failed: {err}"))?
-    );
+    print_json_document("linux mesh-status report", &report)?;
     if fail_on_drift && !report.overall_ok {
         return Err(format!(
             "linux-mesh-status-check failed for {}: {}",
             report.state_path,
-            if report.drift_reasons.is_empty() {
-                "no drift_reasons recorded".to_owned()
-            } else {
-                report.drift_reasons.join("; ")
-            }
+            join_drift_reasons(&report.drift_reasons, "no drift_reasons recorded")
         ));
     }
     Ok(())
 }
 
 fn run_linux_runtime_acls_check_command(args: &[String]) -> Result<(), String> {
-    let mut fail_on_drift = true;
-    let mut index = 0usize;
-    while index < args.len() {
-        match args.get(index).map(String::as_str) {
-            Some("--no-fail-on-drift") => {
-                fail_on_drift = false;
-                index += 1;
-            }
-            Some(flag) => {
-                return Err(format!("unknown linux-runtime-acls-check argument: {flag}"));
-            }
-            None => break,
-        }
-    }
+    let fail_on_drift = parse_fail_on_drift_only(args, "linux-runtime-acls-check")?;
     let report = collect_linux_runtime_acl_report();
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&report)
-            .map_err(|err| format!("serialize linux runtime-acls report failed: {err}"))?
-    );
+    print_json_document("linux runtime-acls report", &report)?;
     if fail_on_drift && !report.overall_ok {
         return Err(
             "linux-runtime-acls-check reported drift on at least one reviewed runtime root"
@@ -1720,26 +1615,9 @@ fn run_linux_runtime_acls_check_command(args: &[String]) -> Result<(), String> {
 }
 
 fn run_macos_runtime_acls_check_command(args: &[String]) -> Result<(), String> {
-    let mut fail_on_drift = true;
-    let mut index = 0usize;
-    while index < args.len() {
-        match args.get(index).map(String::as_str) {
-            Some("--no-fail-on-drift") => {
-                fail_on_drift = false;
-                index += 1;
-            }
-            Some(flag) => {
-                return Err(format!("unknown macos-runtime-acls-check argument: {flag}"));
-            }
-            None => break,
-        }
-    }
+    let fail_on_drift = parse_fail_on_drift_only(args, "macos-runtime-acls-check")?;
     let report = collect_macos_runtime_acl_report();
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&report)
-            .map_err(|err| format!("serialize macos runtime-acls report failed: {err}"))?
-    );
+    print_json_document("macos runtime-acls report", &report)?;
     if fail_on_drift && !report.overall_ok {
         return Err(
             "macos-runtime-acls-check reported drift on at least one reviewed runtime root"
@@ -1750,28 +1628,9 @@ fn run_macos_runtime_acls_check_command(args: &[String]) -> Result<(), String> {
 }
 
 fn run_macos_service_hardening_check_command(args: &[String]) -> Result<(), String> {
-    let mut fail_on_drift = true;
-    let mut index = 0usize;
-    while index < args.len() {
-        match args.get(index).map(String::as_str) {
-            Some("--no-fail-on-drift") => {
-                fail_on_drift = false;
-                index += 1;
-            }
-            Some(flag) => {
-                return Err(format!(
-                    "unknown macos-service-hardening-check argument: {flag}"
-                ));
-            }
-            None => break,
-        }
-    }
+    let fail_on_drift = parse_fail_on_drift_only(args, "macos-service-hardening-check")?;
     let report = collect_macos_service_hardening_report();
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&report)
-            .map_err(|err| format!("serialize macos service-hardening report failed: {err}"))?
-    );
+    print_json_document("macos service-hardening report", &report)?;
     if fail_on_drift && !report.overall_ok {
         return Err(
             "macos-service-hardening-check reported drift in the live RustyNet service hardening posture".to_owned(),
@@ -1781,26 +1640,9 @@ fn run_macos_service_hardening_check_command(args: &[String]) -> Result<(), Stri
 }
 
 fn run_macos_key_custody_check_command(args: &[String]) -> Result<(), String> {
-    let mut fail_on_drift = true;
-    let mut index = 0usize;
-    while index < args.len() {
-        match args.get(index).map(String::as_str) {
-            Some("--no-fail-on-drift") => {
-                fail_on_drift = false;
-                index += 1;
-            }
-            Some(flag) => {
-                return Err(format!("unknown macos-key-custody-check argument: {flag}"));
-            }
-            None => break,
-        }
-    }
+    let fail_on_drift = parse_fail_on_drift_only(args, "macos-key-custody-check")?;
     let report = collect_macos_key_custody_report();
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&report)
-            .map_err(|err| format!("serialize macos key-custody report failed: {err}"))?
-    );
+    print_json_document("macos key-custody report", &report)?;
     if fail_on_drift && !report.overall_ok {
         return Err(
             "macos-key-custody-check reported drift in the live RustyNet key custody state"
@@ -1814,30 +1656,15 @@ fn run_macos_authenticode_check_command(args: &[String]) -> Result<(), String> {
     // Gatekeeper operates at launch time; runtime binary attestation is not
     // applicable on macOS. `--no-fail-on-drift` is accepted for argv parity;
     // the verifier always emits `applicable=false, overall_ok=true`.
-    let mut index = 0usize;
-    while index < args.len() {
-        match args.get(index).map(String::as_str) {
-            Some("--no-fail-on-drift") => index += 1,
-            Some(flag) => {
-                return Err(format!("unknown macos-authenticode-check argument: {flag}"));
-            }
-            None => break,
-        }
-    }
+    parse_fail_on_drift_only(args, "macos-authenticode-check")?;
     let report = collect_macos_authenticode_report();
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&report)
-            .map_err(|err| format!("serialize macos authenticode report failed: {err}"))?
-    );
+    print_json_document("macos authenticode report", &report)?;
     Ok(())
 }
 
 fn run_macos_mesh_status_check_command(args: &[String]) -> Result<(), String> {
     let mut fail_on_drift = true;
-    let mut state_path: Option<std::path::PathBuf> = None;
-    let mut expected_peer_ids: Vec<String> = Vec::new();
-    let mut max_age_seconds: Option<i64> = None;
+    let mut common = MeshStatusCommonFlags::default();
     let mut expected_node_ids: Vec<String> = Vec::new();
     let mut membership_snapshot_path: Option<std::path::PathBuf> = None;
     let mut index = 0usize;
@@ -1846,33 +1673,6 @@ fn run_macos_mesh_status_check_command(args: &[String]) -> Result<(), String> {
             Some("--no-fail-on-drift") => {
                 fail_on_drift = false;
                 index += 1;
-            }
-            Some("--state-path") => {
-                let value = args
-                    .get(index + 1)
-                    .ok_or_else(|| "--state-path requires a value".to_owned())?;
-                state_path = Some(std::path::PathBuf::from(value));
-                index += 2;
-            }
-            Some("--expected-peer-id") => {
-                let value = args
-                    .get(index + 1)
-                    .ok_or_else(|| "--expected-peer-id requires a value".to_owned())?;
-                expected_peer_ids.push(value.clone());
-                index += 2;
-            }
-            Some("--max-age-seconds") => {
-                let value = args
-                    .get(index + 1)
-                    .ok_or_else(|| "--max-age-seconds requires a value".to_owned())?;
-                let parsed: i64 = value
-                    .parse()
-                    .map_err(|err| format!("invalid --max-age-seconds value: {err}"))?;
-                if parsed < 0 {
-                    return Err("--max-age-seconds must be non-negative".to_owned());
-                }
-                max_age_seconds = Some(parsed);
-                index += 2;
             }
             Some("--expected-node-id") => {
                 let value = args
@@ -1888,34 +1688,30 @@ fn run_macos_mesh_status_check_command(args: &[String]) -> Result<(), String> {
                 membership_snapshot_path = Some(std::path::PathBuf::from(value));
                 index += 2;
             }
-            Some(flag) => {
-                return Err(format!("unknown macos-mesh-status-check argument: {flag}"));
-            }
+            Some(flag) => match apply_mesh_status_common_flag(flag, args, index, &mut common) {
+                Some(Ok(advance)) => index += advance,
+                Some(Err(err)) => return Err(err),
+                None => {
+                    return Err(format!("unknown macos-mesh-status-check argument: {flag}"));
+                }
+            },
             None => break,
         }
     }
     let options = MacosMeshStatusOptions {
-        state_path,
-        expected_peer_ids,
-        max_age_seconds,
+        state_path: common.state_path,
+        expected_peer_ids: common.expected_peer_ids,
+        max_age_seconds: common.max_age_seconds,
         expected_node_ids,
         membership_snapshot_path,
     };
     let report = collect_macos_mesh_status_report(&options);
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&report)
-            .map_err(|err| format!("serialize macos mesh-status report failed: {err}"))?
-    );
+    print_json_document("macos mesh-status report", &report)?;
     if fail_on_drift && !report.overall_ok {
         return Err(format!(
             "macos-mesh-status-check failed for {}: {}",
             report.state_path,
-            if report.drift_reasons.is_empty() {
-                "no drift_reasons recorded".to_owned()
-            } else {
-                report.drift_reasons.join("; ")
-            }
+            join_drift_reasons(&report.drift_reasons, "no drift_reasons recorded")
         ));
     }
     Ok(())
@@ -1923,7 +1719,7 @@ fn run_macos_mesh_status_check_command(args: &[String]) -> Result<(), String> {
 
 /// Reads the persisted membership snapshot fresh and reports the
 /// Pin-then-Seniority `anchor.port_mapping_authoritative` election result
-/// (`gossip_runtime::anchor_runtime_view_from_membership`), which was
+/// (`gossip_runtime::select_port_mapping_authority_node_id`), which was
 /// previously only visible internally to `port_mapping_bring_up_skip_reason`.
 /// `--self-node-id` is required — the caller (the live-lab orchestrator)
 /// already knows the target node's id and passes it in, since this is a
@@ -1977,20 +1773,12 @@ fn run_anchor_port_mapping_status_check_command(args: &[String]) -> Result<(), S
         expect_self_capability,
     };
     let report = collect_anchor_port_mapping_status_report(&options);
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&report)
-            .map_err(|err| format!("serialize anchor-port-mapping-status report failed: {err}"))?
-    );
+    print_json_document("anchor-port-mapping-status report", &report)?;
     if fail_on_drift && !report.overall_ok {
         return Err(format!(
             "anchor-port-mapping-status-check failed for {}: {}",
             report.membership_snapshot_path,
-            if report.drift_reasons.is_empty() {
-                "no drift_reasons recorded".to_owned()
-            } else {
-                report.drift_reasons.join("; ")
-            }
+            join_drift_reasons(&report.drift_reasons, "no drift_reasons recorded")
         ));
     }
     Ok(())
@@ -2041,12 +1829,7 @@ fn run_macos_exit_nat_lifecycle_snapshot_command(args: &[String]) -> Result<(), 
     };
     let snapshot =
         rustynetd::macos_exit_nat_lifecycle::collect_macos_exit_nat_lifecycle_snapshot(&options);
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&snapshot).map_err(|err| {
-            format!("serialize macos-exit-nat-lifecycle snapshot failed: {err}")
-        })?
-    );
+    print_json_document("macos-exit-nat-lifecycle snapshot", &snapshot)?;
     Ok(())
 }
 
@@ -2095,12 +1878,7 @@ fn run_linux_exit_nat_lifecycle_snapshot_command(args: &[String]) -> Result<(), 
     };
     let snapshot =
         rustynetd::linux_exit_nat_lifecycle::collect_linux_exit_nat_lifecycle_snapshot(&options);
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&snapshot).map_err(|err| {
-            format!("serialize linux-exit-nat-lifecycle snapshot failed: {err}")
-        })?
-    );
+    print_json_document("linux-exit-nat-lifecycle snapshot", &snapshot)?;
     Ok(())
 }
 
@@ -2149,11 +1927,7 @@ fn run_linux_ipv6_leak_capture_command(args: &[String]) -> Result<(), String> {
         }),
     };
     let snapshot = rustynetd::linux_ipv6_leak::collect_linux_ipv6_leak_snapshot(&options);
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&snapshot)
-            .map_err(|err| { format!("serialize linux-ipv6-leak snapshot failed: {err}") })?
-    );
+    print_json_document("linux-ipv6-leak snapshot", &snapshot)?;
     Ok(())
 }
 
@@ -2202,11 +1976,7 @@ fn run_macos_ipv6_leak_capture_command(args: &[String]) -> Result<(), String> {
         }),
     };
     let snapshot = rustynetd::macos_ipv6_leak::collect_macos_ipv6_leak_snapshot(&options);
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&snapshot)
-            .map_err(|err| { format!("serialize macos-ipv6-leak snapshot failed: {err}") })?
-    );
+    print_json_document("macos-ipv6-leak snapshot", &snapshot)?;
     Ok(())
 }
 
@@ -2216,26 +1986,10 @@ fn run_privileged_helper_allowlist_audit_command(args: &[String]) -> Result<(), 
     // `build_linux_daemon_check_invocation` unconditionally appends it. The
     // audit already fails closed on its own (non-zero exit when !overall_ok),
     // so the flag is a no-op here. Any other argument is rejected.
-    let mut index = 0usize;
-    while index < args.len() {
-        match args.get(index).map(String::as_str) {
-            Some("--no-fail-on-drift") => index += 1,
-            Some(flag) => {
-                return Err(format!(
-                    "unknown privileged-helper-allowlist-audit argument: {flag}"
-                ));
-            }
-            None => break,
-        }
-    }
+    parse_fail_on_drift_only(args, "privileged-helper-allowlist-audit")?;
     let report =
         rustynetd::privileged_helper_allowlist_audit::run_privileged_helper_allowlist_audit();
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&report).map_err(|err| {
-            format!("serialize privileged-helper-allowlist-audit report failed: {err}")
-        })?
-    );
+    print_json_document("privileged-helper-allowlist-audit report", &report)?;
     if !report.overall_ok {
         return Err(format!(
             "privileged-helper allowlist audit failed: {} violation(s) — the argv allowlist accepted an adversarial request or rejected a reviewed one",
@@ -2248,25 +2002,9 @@ fn run_privileged_helper_allowlist_audit_command(args: &[String]) -> Result<(), 
 fn run_membership_signature_audit_command(args: &[String]) -> Result<(), String> {
     // Accept (ignore) --no-fail-on-drift for argv parity with the other check
     // subcommands; the audit fails closed on its own (non-zero exit).
-    let mut index = 0usize;
-    while index < args.len() {
-        match args.get(index).map(String::as_str) {
-            Some("--no-fail-on-drift") => index += 1,
-            Some(flag) => {
-                return Err(format!(
-                    "unknown membership-signature-audit argument: {flag}"
-                ));
-            }
-            None => break,
-        }
-    }
+    parse_fail_on_drift_only(args, "membership-signature-audit")?;
     let report = rustynetd::membership_signature_audit::run_membership_signature_audit()?;
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&report).map_err(|err| {
-            format!("serialize membership-signature-audit report failed: {err}")
-        })?
-    );
+    print_json_document("membership-signature-audit report", &report)?;
     if !report.overall_ok {
         return Err(format!(
             "membership signature audit failed: {} violation(s) — the signed-membership verify funnel accepted a forgery or rejected the valid baseline",
@@ -2279,22 +2017,9 @@ fn run_membership_signature_audit_command(args: &[String]) -> Result<(), String>
 fn run_membership_revoke_audit_command(args: &[String]) -> Result<(), String> {
     // Accept (ignore) --no-fail-on-drift for argv parity with the other check
     // subcommands; the audit fails closed on its own (non-zero exit).
-    let mut index = 0usize;
-    while index < args.len() {
-        match args.get(index).map(String::as_str) {
-            Some("--no-fail-on-drift") => index += 1,
-            Some(flag) => {
-                return Err(format!("unknown membership-revoke-audit argument: {flag}"));
-            }
-            None => break,
-        }
-    }
+    parse_fail_on_drift_only(args, "membership-revoke-audit")?;
     let report = rustynetd::membership_revoke_audit::run_membership_revoke_audit()?;
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&report)
-            .map_err(|err| format!("serialize membership-revoke-audit report failed: {err}"))?
-    );
+    print_json_document("membership-revoke-audit report", &report)?;
     if !report.overall_ok {
         return Err(format!(
             "membership revoke audit failed: {} violation(s) — RSA-0009's delayed-apply fix regressed or state-root integrity weakened",
@@ -2307,24 +2032,9 @@ fn run_membership_revoke_audit_command(args: &[String]) -> Result<(), String> {
 fn run_revoked_peer_denied_audit_command(args: &[String]) -> Result<(), String> {
     // Accept (ignore) --no-fail-on-drift for argv parity with the other check
     // subcommands; the audit fails closed on its own (non-zero exit).
-    let mut index = 0usize;
-    while index < args.len() {
-        match args.get(index).map(String::as_str) {
-            Some("--no-fail-on-drift") => index += 1,
-            Some(flag) => {
-                return Err(format!(
-                    "unknown revoked-peer-denied-audit argument: {flag}"
-                ));
-            }
-            None => break,
-        }
-    }
+    parse_fail_on_drift_only(args, "revoked-peer-denied-audit")?;
     let report = rustynetd::revoked_peer_denied_audit::run_revoked_peer_denied_audit()?;
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&report)
-            .map_err(|err| format!("serialize revoked-peer-denied-audit report failed: {err}"))?
-    );
+    print_json_document("revoked-peer-denied-audit report", &report)?;
     if !report.overall_ok {
         return Err(format!(
             "revoked-peer-denied audit failed: {} violation(s) — DD-03/RSA-0007's membership-aware ACL fix regressed or is over-broad",
@@ -2337,24 +2047,9 @@ fn run_revoked_peer_denied_audit_command(args: &[String]) -> Result<(), String> 
 fn run_blind_exit_reversal_audit_command(args: &[String]) -> Result<(), String> {
     // Accept (ignore) --no-fail-on-drift for argv parity with the other check
     // subcommands; the audit fails closed on its own (non-zero exit).
-    let mut index = 0usize;
-    while index < args.len() {
-        match args.get(index).map(String::as_str) {
-            Some("--no-fail-on-drift") => index += 1,
-            Some(flag) => {
-                return Err(format!(
-                    "unknown blind-exit-reversal-audit argument: {flag}"
-                ));
-            }
-            None => break,
-        }
-    }
+    parse_fail_on_drift_only(args, "blind-exit-reversal-audit")?;
     let report = rustynetd::blind_exit_reversal_audit::run_blind_exit_reversal_audit()?;
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&report)
-            .map_err(|err| format!("serialize blind-exit-reversal-audit report failed: {err}"))?
-    );
+    print_json_document("blind-exit-reversal-audit report", &report)?;
     if !report.overall_ok {
         return Err(format!(
             "blind-exit-reversal audit failed: {} violation(s) — RT-2/SecMinBar §6.D.2 blind_exit immutability regressed",
@@ -2367,25 +2062,9 @@ fn run_blind_exit_reversal_audit_command(args: &[String]) -> Result<(), String> 
 fn run_gossip_revoked_readmit_audit_command(args: &[String]) -> Result<(), String> {
     // Accept (ignore) --no-fail-on-drift for argv parity with the other check
     // subcommands; the audit fails closed on its own (non-zero exit).
-    let mut index = 0usize;
-    while index < args.len() {
-        match args.get(index).map(String::as_str) {
-            Some("--no-fail-on-drift") => index += 1,
-            Some(flag) => {
-                return Err(format!(
-                    "unknown gossip-revoked-readmit-audit argument: {flag}"
-                ));
-            }
-            None => break,
-        }
-    }
+    parse_fail_on_drift_only(args, "gossip-revoked-readmit-audit")?;
     let report = rustynetd::gossip_revoked_readmit_audit::run_gossip_revoked_readmit_audit()?;
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&report).map_err(|err| {
-            format!("serialize gossip-revoked-readmit-audit report failed: {err}")
-        })?
-    );
+    print_json_document("gossip-revoked-readmit-audit report", &report)?;
     if !report.overall_ok {
         return Err(format!(
             "gossip-revoked-readmit audit failed: {} violation(s) — GM-1/RSA-0034 gossip membership check regressed",
@@ -2398,22 +2077,9 @@ fn run_gossip_revoked_readmit_audit_command(args: &[String]) -> Result<(), Strin
 fn run_enrollment_replay_audit_command(args: &[String]) -> Result<(), String> {
     // Accept (ignore) --no-fail-on-drift for argv parity with the other check
     // subcommands; the audit fails closed on its own (non-zero exit).
-    let mut index = 0usize;
-    while index < args.len() {
-        match args.get(index).map(String::as_str) {
-            Some("--no-fail-on-drift") => index += 1,
-            Some(flag) => {
-                return Err(format!("unknown enrollment-replay-audit argument: {flag}"));
-            }
-            None => break,
-        }
-    }
+    parse_fail_on_drift_only(args, "enrollment-replay-audit")?;
     let report = rustynetd::enrollment_replay_audit::run_enrollment_replay_audit()?;
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&report)
-            .map_err(|err| format!("serialize enrollment-replay-audit report failed: {err}"))?
-    );
+    print_json_document("enrollment-replay-audit report", &report)?;
     if !report.overall_ok {
         return Err(format!(
             "enrollment-replay audit failed: {} violation(s) — ENR-1/TOCTOU-1/RSA-0023 single-use token guarantee regressed",
@@ -2424,25 +2090,9 @@ fn run_enrollment_replay_audit_command(args: &[String]) -> Result<(), String> {
 }
 
 fn run_policy_default_deny_audit_command(args: &[String]) -> Result<(), String> {
-    let mut index = 0usize;
-    while index < args.len() {
-        match args.get(index).map(String::as_str) {
-            Some("--no-fail-on-drift") => index += 1,
-            Some(flag) => {
-                return Err(format!(
-                    "unknown policy-default-deny-audit argument: {flag}"
-                ));
-            }
-            None => break,
-        }
-    }
+    parse_fail_on_drift_only(args, "policy-default-deny-audit")?;
     let report = rustynetd::policy_default_deny_audit::run_policy_default_deny_audit();
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&report).map_err(|err| {
-            format!("serialize policy-default-deny-audit report failed: {err}")
-        })?
-    );
+    print_json_document("policy-default-deny-audit report", &report)?;
     if !report.overall_ok {
         return Err(format!(
             "policy default-deny audit failed: {} violation(s) — the ACL evaluator's default-deny truth table regressed",
@@ -2554,11 +2204,7 @@ fn run_macos_dns_failclosed_check_command(args: &[String]) -> Result<(), String>
     }
     let snapshot = collect_macos_dns_failclosed_snapshot();
     let report = build_macos_dns_failclosed_report_for_posture(snapshot, posture);
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&report)
-            .map_err(|err| format!("serialize macos dns-failclosed report failed: {err}"))?
-    );
+    print_json_document("macos dns-failclosed report", &report)?;
     if fail_on_drift && !report.overall_ok {
         return Err(
             "macos-dns-failclosed-check reported drift in the live RustyNet DNS fail-closed posture".to_owned(),
@@ -2767,11 +2413,7 @@ fn run_windows_dns_failclosed_check_command(args: &[String]) -> Result<(), Strin
             report.overall_ok = false;
         }
     }
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&report)
-            .map_err(|err| format!("serialize dns-failclosed report failed: {err}"))?
-    );
+    print_json_document("dns-failclosed report", &report)?;
     if fail_on_drift && !report.overall_ok {
         return Err(
             "windows-dns-failclosed-check reported drift in the live RustyNet DNS fail-closed state".to_owned(),
@@ -2830,12 +2472,7 @@ fn run_windows_exit_nat_lifecycle_snapshot_command(args: &[String]) -> Result<()
         rustynetd::windows_exit_nat_lifecycle::collect_windows_exit_nat_lifecycle_snapshot(
             &options,
         )?;
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&snapshot).map_err(|err| {
-            format!("serialize windows-exit-nat-lifecycle snapshot failed: {err}")
-        })?
-    );
+    print_json_document("windows-exit-nat-lifecycle snapshot", &snapshot)?;
     Ok(())
 }
 
@@ -2867,14 +2504,14 @@ fn run_windows_killswitch_assert_command(args: &[String]) -> Result<(), String> 
             Ok(())
         }
         Err(rustynetd::phase10::SystemError::KillSwitchAssertionFailed(reason)) => {
-            println!(
-                "{}",
-                serde_json::to_string(&serde_json::json!({
-                    "overall_ok": false,
-                    "reason": reason
-                }))
-                .unwrap()
-            );
+            let report_json = serde_json::to_string(&serde_json::json!({
+                "overall_ok": false,
+                "reason": reason
+            }))
+            .map_err(|err| {
+                format!("windows-killswitch-assert report failed to serialize: {err}")
+            })?;
+            println!("{report_json}");
             if fail_on_drift {
                 return Err(format!("windows-killswitch-assert failed: {reason}"));
             }
@@ -2887,28 +2524,9 @@ fn run_windows_killswitch_assert_command(args: &[String]) -> Result<(), String> 
 }
 
 fn run_windows_backend_readiness_check_command(args: &[String]) -> Result<(), String> {
-    let mut fail_on_drift = true;
-    let mut index = 0usize;
-    while index < args.len() {
-        match args.get(index).map(String::as_str) {
-            Some("--no-fail-on-drift") => {
-                fail_on_drift = false;
-                index += 1;
-            }
-            Some(flag) => {
-                return Err(format!(
-                    "unknown windows-backend-readiness-check argument: {flag}"
-                ));
-            }
-            None => break,
-        }
-    }
+    let fail_on_drift = parse_fail_on_drift_only(args, "windows-backend-readiness-check")?;
     let report = collect_windows_backend_readiness_report();
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&report)
-            .map_err(|err| format!("serialize backend-readiness report failed: {err}"))?
-    );
+    print_json_document("backend-readiness report", &report)?;
     if fail_on_drift && !report.overall_ok {
         return Err(
             "windows-backend-readiness-check reported drift; the windows-wireguard-nt backend cannot be enabled until the missing prerequisites are installed".to_owned(),
@@ -3186,6 +2804,19 @@ fn parse_daemon_config(args: &[String]) -> Result<DaemonConfig, String> {
             }
         };
     }
+    if let Ok(value) =
+        std::env::var(rustynetd::enrollment_secret_custody::ALLOW_PLAINTEXT_ENROLLMENT_SECRET_ENV)
+    {
+        config.allow_plaintext_enrollment_secret =
+            rustynetd::enrollment_secret_custody::parse_allow_plaintext_value(&value).map_err(
+                |err| {
+                    format!(
+                        "invalid {} value: {err}",
+                        rustynetd::enrollment_secret_custody::ALLOW_PLAINTEXT_ENROLLMENT_SECRET_ENV
+                    )
+                },
+            )?;
+    }
     let mut index = 0usize;
     while index < args.len() {
         match args.get(index).map(String::as_str) {
@@ -3411,6 +3042,21 @@ fn parse_daemon_config(args: &[String]) -> Result<DaemonConfig, String> {
                 };
                 index += 2;
             }
+            Some("--allow-plaintext-enrollment-secret") => {
+                // AQ-68 — lab-only escape hatch: accept the enrollment
+                // secret from a plaintext file at rest instead of
+                // requiring OS-keystore custody. Strict vocabulary; no
+                // silent fallback.
+                let value = args.get(index + 1).ok_or_else(|| {
+                    "--allow-plaintext-enrollment-secret requires a value".to_owned()
+                })?;
+                config.allow_plaintext_enrollment_secret =
+                    rustynetd::enrollment_secret_custody::parse_allow_plaintext_value(value)
+                        .map_err(|err| {
+                            format!("invalid --allow-plaintext-enrollment-secret value: {err}")
+                        })?;
+                index += 2;
+            }
             Some("--enrollment-ledger") => {
                 // D2.7 — path to the consumed-token ledger spool.
                 let value = args
@@ -3506,7 +3152,8 @@ fn parse_daemon_config(args: &[String]) -> Result<DaemonConfig, String> {
                 let value = args
                     .get(index + 1)
                     .ok_or_else(|| "--dns-zone-name requires a value".to_owned())?;
-                config.dns_zone_name = value.clone();
+                config.dns_zone_name = canonicalize_dns_zone_name(value)
+                    .map_err(|err| format!("invalid --dns-zone-name: {err}"))?;
                 index += 2;
             }
             Some("--dns-resolver-bind-addr") => {
@@ -3537,6 +3184,13 @@ fn parse_daemon_config(args: &[String]) -> Result<DaemonConfig, String> {
                     .get(index + 1)
                     .ok_or_else(|| "--traversal-watermark requires a value".to_owned())?;
                 config.traversal_watermark_path = value.into();
+                index += 2;
+            }
+            Some("--coordination-replay-store") => {
+                let value = args
+                    .get(index + 1)
+                    .ok_or_else(|| "--coordination-replay-store requires a value".to_owned())?;
+                config.coordination_replay_store_path = value.into();
                 index += 2;
             }
             Some("--relay-fleet-bundle") => {
@@ -3796,6 +3450,22 @@ fn parse_daemon_config(args: &[String]) -> Result<DaemonConfig, String> {
                 config.remote_ops_expected_subject = value.clone();
                 index += 2;
             }
+            Some("--advertise-cgnat-host-candidates") => {
+                let value = args.get(index + 1).ok_or_else(|| {
+                    "--advertise-cgnat-host-candidates requires a value".to_owned()
+                })?;
+                config.advertise_cgnat_host_candidates = match value.as_str() {
+                    "true" | "1" | "yes" => true,
+                    "false" | "0" | "no" => false,
+                    _ => {
+                        return Err(
+                            "invalid advertise-cgnat-host-candidates value: expected true/false"
+                                .to_owned(),
+                        );
+                    }
+                };
+                index += 2;
+            }
             Some("--traversal-flap-breaker") => {
                 let value = args
                     .get(index + 1)
@@ -3997,11 +3667,13 @@ fn parse_optional_socket_addr_csv_arg(
 }
 
 fn run_membership_command(args: &[String]) -> Result<(), String> {
-    match args.first().map(String::as_str) {
-        Some("init") => run_membership_init(&args[1..]),
-        Some("add-peer") => run_membership_add_peer(&args[1..]),
-        Some(other) => Err(format!("unknown membership subcommand: {other}")),
-        None => Err("membership subcommand required (supported: init, add-peer)".to_owned()),
+    let Some((subcommand, rest)) = args.split_first() else {
+        return Err("membership subcommand required (supported: init, add-peer)".to_owned());
+    };
+    match subcommand.as_str() {
+        "init" => run_membership_init(rest),
+        "add-peer" => run_membership_add_peer(rest),
+        other => Err(format!("unknown membership subcommand: {other}")),
     }
 }
 
@@ -4714,7 +4386,7 @@ fn help_text() -> String {
     [
         "rustynetd usage:",
         windows_service_help_line(),
-        "  rustynetd daemon [--node-id <id>] [--node-role <admin|client|blind_exit>] [--socket <path>] [--state <path>] [--trust-evidence <path>] [--trust-verifier-key <path>] [--trust-watermark <path>] [--membership-snapshot <path>] [--membership-log <path>] [--membership-watermark <path>] [--gossip-watermark <path>] [--gossip-signing-secret <path>] [--gossip-signing-secret-passphrase <path>] [--enrollment-secret <path>] [--enrollment-ledger <path>] [--auto-tunnel-enforce <true|false>] [--auto-tunnel-bundle <path>] [--auto-tunnel-verifier-key <path>] [--auto-tunnel-watermark <path>] [--auto-tunnel-max-age-secs <secs>] [--dns-zone-bundle <path>] [--dns-zone-verifier-key <path>] [--dns-zone-watermark <path>] [--dns-zone-max-age-secs <secs>] [--dns-zone-name <name>] [--dns-resolver-bind-addr <addr:port>] [--traversal-bundle <path>] [--traversal-verifier-key <path>] [--traversal-watermark <path>] [--relay-fleet-bundle <path>] [--relay-fleet-watermark <path>] [--disable-relay-fleet] [--traversal-max-age-secs <secs>] [--traversal-stun-servers <ip:port[,ip:port...]>] [--traversal-stun-gather-timeout-ms <ms>] [--traversal-probe-max-candidates <n>] [--traversal-probe-max-pairs <n>] [--traversal-probe-rounds <n>] [--traversal-probe-round-spacing-ms <ms>] [--traversal-probe-relay-switch-after-failures <n>] [--traversal-probe-handshake-freshness-secs <secs>] [--traversal-probe-reprobe-interval-secs <secs>] [--traversal-prior-rerank <true|false>] [--traversal-flap-breaker <true|false>] [--backend <linux-wireguard|linux-wireguard-userspace-shared|macos-wireguard|macos-wireguard-userspace-shared|windows-unsupported|windows-wireguard-nt>] [--wg-interface <name>] [--wg-listen-port <1-65535>] [--wg-private-key <path>] [--wg-encrypted-private-key <path>] [--wg-key-passphrase <path>] [--wg-public-key <path>] [--relay-session-local-token-issuer <true|false>] [--relay-session-token-spool-dir <path>] [--egress-interface <name|auto>] [--remote-ops-token-verifier-key <path>] [--remote-ops-expected-subject <subject>] [--auto-port-forward-exit <true|false>] [--auto-port-forward-lease-secs <secs>] [--dataplane-mode <shell|hybrid-native>] [--port-mapping-mode <auto|keepalive|disabled>] [--privileged-helper-socket <path>] [--privileged-helper-timeout-ms <ms>] [--reconcile-interval-ms <ms>] [--max-reconcile-failures <n>] [--fail-closed-ssh-allow <true|false>] [--fail-closed-ssh-allow-cidrs <cidr[,cidr...]>] [--max-requests <n>]",
+        "  rustynetd daemon [--node-id <id>] [--node-role <admin|client|blind_exit>] [--socket <path>] [--state <path>] [--trust-evidence <path>] [--trust-verifier-key <path>] [--trust-watermark <path>] [--membership-snapshot <path>] [--membership-log <path>] [--membership-watermark <path>] [--gossip-watermark <path>] [--gossip-signing-secret <path>] [--gossip-signing-secret-passphrase <path>] [--enrollment-secret <path>] [--allow-plaintext-enrollment-secret <true|false>] [--enrollment-ledger <path>] [--auto-tunnel-enforce <true|false>] [--auto-tunnel-bundle <path>] [--auto-tunnel-verifier-key <path>] [--auto-tunnel-watermark <path>] [--auto-tunnel-max-age-secs <secs>] [--dns-zone-bundle <path>] [--dns-zone-verifier-key <path>] [--dns-zone-watermark <path>] [--dns-zone-max-age-secs <secs>] [--dns-zone-name <name>] [--dns-resolver-bind-addr <addr:port>] [--traversal-bundle <path>] [--traversal-verifier-key <path>] [--traversal-watermark <path>] [--coordination-replay-store <path>] [--relay-fleet-bundle <path>] [--relay-fleet-watermark <path>] [--disable-relay-fleet] [--traversal-max-age-secs <secs>] [--traversal-stun-servers <ip:port[,ip:port...]>] [--traversal-stun-gather-timeout-ms <ms>] [--traversal-probe-max-candidates <n>] [--traversal-probe-max-pairs <n>] [--traversal-probe-rounds <n>] [--traversal-probe-round-spacing-ms <ms>] [--traversal-probe-relay-switch-after-failures <n>] [--traversal-probe-handshake-freshness-secs <secs>] [--traversal-probe-reprobe-interval-secs <secs>] [--traversal-prior-rerank <true|false>] [--advertise-cgnat-host-candidates <true|false>] [--traversal-flap-breaker <true|false>] [--backend <linux-wireguard|linux-wireguard-userspace-shared|macos-wireguard|macos-wireguard-userspace-shared|windows-unsupported|windows-wireguard-nt>] [--wg-interface <name>] [--wg-listen-port <1-65535>] [--wg-private-key <path>] [--wg-encrypted-private-key <path>] [--wg-key-passphrase <path>] [--wg-public-key <path>] [--relay-session-local-token-issuer <true|false>] [--relay-session-token-spool-dir <path>] [--egress-interface <name|auto>] [--remote-ops-token-verifier-key <path>] [--remote-ops-expected-subject <subject>] [--auto-port-forward-exit <true|false>] [--auto-port-forward-lease-secs <secs>] [--dataplane-mode <shell|hybrid-native>] [--port-mapping-mode <auto|keepalive|disabled>] [--privileged-helper-socket <path>] [--privileged-helper-timeout-ms <ms>] [--reconcile-interval-ms <ms>] [--max-reconcile-failures <n>] [--fail-closed-ssh-allow <true|false>] [--fail-closed-ssh-allow-cidrs <cidr[,cidr...]>] [--max-requests <n>]",
         "  rustynetd privileged-helper [--socket <path>] [--allowed-uid <uid>] [--allowed-gid <gid>] [--timeout-ms <ms>]",
         "  rustynetd key init [--runtime-private-key <path>] [--encrypted-private-key <path>] [--public-key <path>] [--passphrase-file <path>] [--force]",
         "  rustynetd key init-gossip --gossip-signing-secret <path> [--passphrase-file <path>] [--force]",
@@ -6337,6 +6009,52 @@ mod tests {
         assert!(err.contains("invalid --anchor-enrollment-allow-lan value"));
     }
 
+    /// AQ-68: the plaintext-custody escape hatch is opt-in, strict, and
+    /// defaults to refusal.
+    #[test]
+    fn parse_daemon_config_defaults_to_refusing_plaintext_enrollment_secret() {
+        let config = parse_daemon_config(&[]).expect("empty args should parse");
+        assert!(
+            !config.allow_plaintext_enrollment_secret,
+            "plaintext custody must be refused by default"
+        );
+    }
+
+    #[test]
+    fn parse_daemon_config_parses_allow_plaintext_enrollment_secret_true() {
+        for raw in ["true", "1", "yes"] {
+            let args = vec![
+                "--allow-plaintext-enrollment-secret".to_owned(),
+                raw.to_owned(),
+            ];
+            let config = parse_daemon_config(&args).expect("flag should parse");
+            assert!(config.allow_plaintext_enrollment_secret, "{raw}");
+        }
+    }
+
+    #[test]
+    fn parse_daemon_config_parses_allow_plaintext_enrollment_secret_false() {
+        for raw in ["false", "0", "no"] {
+            let args = vec![
+                "--allow-plaintext-enrollment-secret".to_owned(),
+                raw.to_owned(),
+            ];
+            let config = parse_daemon_config(&args).expect("flag should parse");
+            assert!(!config.allow_plaintext_enrollment_secret, "{raw}");
+        }
+    }
+
+    #[test]
+    fn parse_daemon_config_rejects_invalid_allow_plaintext_enrollment_secret() {
+        let args = vec![
+            "--allow-plaintext-enrollment-secret".to_owned(),
+            "maybe".to_owned(),
+        ];
+        let err = parse_daemon_config(&args)
+            .expect_err("invalid plaintext opt-in value should fail parsing");
+        assert!(err.contains("invalid --allow-plaintext-enrollment-secret value"));
+    }
+
     #[test]
     fn parse_daemon_config_parses_port_mapping_mode_auto() {
         let args = vec!["--port-mapping-mode".to_owned(), "auto".to_owned()];
@@ -6406,6 +6124,27 @@ mod tests {
         let err = parse_daemon_config(&args)
             .expect_err("invalid local relay token issuer value should fail");
         assert!(err.contains("invalid relay-session-local-token-issuer value"));
+    }
+
+    #[test]
+    fn parse_daemon_config_parses_coordination_replay_store_path() {
+        let args = vec![
+            "--coordination-replay-store".to_owned(),
+            "/tmp/rustynet.coordination-replay".to_owned(),
+        ];
+        let config = parse_daemon_config(&args).expect("config should parse");
+        assert_eq!(
+            config.coordination_replay_store_path,
+            std::path::PathBuf::from("/tmp/rustynet.coordination-replay")
+        );
+    }
+
+    #[test]
+    fn parse_daemon_config_rejects_missing_coordination_replay_store_value() {
+        let args = vec!["--coordination-replay-store".to_owned()];
+        let err = parse_daemon_config(&args)
+            .expect_err("missing --coordination-replay-store value should fail");
+        assert!(err.contains("--coordination-replay-store requires a value"));
     }
 
     #[test]
@@ -6641,6 +6380,50 @@ mod tests {
             config.dns_resolver_bind_addr,
             DEFAULT_DNS_RESOLVER_BIND_ADDR.parse().unwrap()
         );
+    }
+
+    #[test]
+    fn parse_daemon_config_canonicalises_dns_zone_name() {
+        // b01-12/F1 — the configured zone name is canonicalised at parse
+        // time so it matches the canonical zone name the signed bundle
+        // parser always stores.
+        for typed in ["Zone.Example.", "zone.example"] {
+            let args = vec![
+                "--dns-zone-name".to_owned(),
+                typed.to_owned(),
+                "--dns-resolver-bind-addr".to_owned(),
+                "127.0.0.1:5300".to_owned(),
+            ];
+            let config = parse_daemon_config(&args).expect("config should parse");
+            assert_eq!(
+                config.dns_zone_name, "zone.example",
+                "typed {typed:?} must canonicalise to zone.example"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_daemon_config_rejects_invalid_dns_zone_name() {
+        for (typed, reason) in [
+            ("zone..example", "empty label"),
+            ("zone_example", "invalid characters"),
+            (
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.example",
+                "maximum length",
+            ),
+        ] {
+            let args = vec!["--dns-zone-name".to_owned(), typed.to_owned()];
+            let err = parse_daemon_config(&args)
+                .expect_err("an uncanonicalisable zone name must be refused at parse time");
+            assert!(
+                err.contains("--dns-zone-name"),
+                "refusal must name --dns-zone-name for {typed:?}: {err}"
+            );
+            assert!(
+                err.contains(reason),
+                "refusal for {typed:?} should mention {reason:?}: {err}"
+            );
+        }
     }
 
     #[test]
@@ -6961,5 +6744,33 @@ mod tests {
             ExitCode::GenericFailure
         );
         assert_eq!(classify_top_level_error(""), ExitCode::GenericFailure);
+    }
+
+    /// AQ-256: an invalid lab substrate transit attestation must stop the
+    /// boot check BEFORE anything execs nft (the installer and the L8
+    /// collector are the only nft execs in this command), so the boot table
+    /// is never half-built from a rejected attestation.
+    #[test]
+    fn linux_killswitch_boot_check_validates_the_transit_attestation_before_any_nft_exec() {
+        let src = include_str!("main.rs");
+        let start = src
+            .find("fn run_linux_killswitch_boot_check_command(")
+            .expect("boot-check command fn");
+        let rest = &src[start..];
+        let body = &rest[..rest.find("\nfn ").expect("next fn")];
+        let load = body
+            .find("lab_substrate_transit::load_for_boot_check()?")
+            .expect("the boot check must load the attestation");
+        for nft_exec in [
+            "install_linux_boot_killswitch(",
+            "install_linux_boot_killswitch_with_substrate_transit(",
+            "collect_linux_killswitch_boot_report(iface_name",
+        ] {
+            let at = body.find(nft_exec).expect(nft_exec);
+            assert!(
+                load < at,
+                "{nft_exec} must come after the attestation check"
+            );
+        }
     }
 }

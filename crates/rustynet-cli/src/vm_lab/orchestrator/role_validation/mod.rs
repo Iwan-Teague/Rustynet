@@ -18,12 +18,14 @@ pub mod blind_exit_dataplane;
 pub mod dns_failclosed;
 pub mod exit_demotion_residue;
 pub mod exit_dns_failclosed;
+pub mod exit_egress_leak_witness;
 pub mod exit_nat_lifecycle;
 pub mod gossip_convergence;
 pub mod identity_challenge;
 pub mod ipv6_leak;
 pub mod key_custody;
 pub mod mesh_status;
+pub mod peer_direct_not_via_exit;
 pub mod relay;
 pub mod runtime_acls;
 pub mod secrets_not_in_logs_eval;
@@ -108,6 +110,23 @@ pub(crate) fn discover_single_generated_nft_table(
             tables.join(", ")
         )),
     }
+}
+
+/// Detect the default egress interface from `ip route show default`.
+pub(super) fn detect_linux_egress_interface(shell: &dyn RemoteShellHost) -> Result<String, String> {
+    let out = shell
+        .run_argv(&["ip", "route", "show", "default"], &[], &[])
+        .map_err(|err| format!("failed to query default route for egress interface: {err}"))?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    for line in stdout.lines() {
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if let Some(pos) = parts.iter().position(|p| *p == "dev")
+            && let Some(iface) = parts.get(pos + 1)
+        {
+            return Ok(iface.to_string());
+        }
+    }
+    Err("default egress interface not found in `ip route show default` output".to_owned())
 }
 
 #[cfg(test)]

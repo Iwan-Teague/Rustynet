@@ -1,5 +1,5 @@
 #![allow(dead_code)]
-use crate::vm_lab::VmGuestPlatform;
+use super::{ResolvedParams, alias_matching_label, ssh_params_for_role};
 use crate::vm_lab::orchestrator::context::OrchestrationContext;
 use crate::vm_lab::orchestrator::error::StageOutcome;
 use crate::vm_lab::orchestrator::role::NodeRole;
@@ -265,49 +265,6 @@ impl OrchestrationStage for LiveTwoHopValidationStage {
     }
 }
 
-struct ResolvedParams {
-    alias: String,
-    host: String,
-    user: String,
-    identity_file: std::path::PathBuf,
-    known_hosts: std::path::PathBuf,
-}
-
-fn alias_matching_label(ctx: &OrchestrationContext, label: &str) -> Option<String> {
-    ctx.assignments
-        .iter()
-        .find(|a| a.role.as_str() == label)
-        .map(|a| a.alias.clone())
-}
-
-fn ssh_params_for_role(ctx: &OrchestrationContext, label: &str) -> Result<ResolvedParams, String> {
-    let alias = alias_matching_label(ctx, label)
-        .ok_or_else(|| format!("no node with role label '{label}' in assignments"))?;
-    let adapter = ctx
-        .adapters
-        .get(alias.as_str())
-        .ok_or_else(|| format!("no adapter for {alias} (label '{label}')"))?;
-    let params = adapter
-        .ssh_connection_params()
-        .ok_or_else(|| format!("{alias} ({label}): no SSH connection params available"))?;
-    let user = params.user.unwrap_or_else(|| {
-        match adapter.platform() {
-            VmGuestPlatform::Linux => "root",
-            VmGuestPlatform::Macos => "admin",
-            VmGuestPlatform::Windows => "administrator",
-            _ => "root",
-        }
-        .to_owned()
-    });
-    Ok(ResolvedParams {
-        alias,
-        host: params.host,
-        user,
-        identity_file: params.identity_file,
-        known_hosts: params.known_hosts,
-    })
-}
-
 fn ssh_params_for_second_client(ctx: &OrchestrationContext) -> Result<ResolvedParams, String> {
     for label in &["extra", "aux"] {
         if let Ok(params) = ssh_params_for_role(ctx, label) {
@@ -392,6 +349,7 @@ mod tests {
             macos_role_transition_elected: false,
             macos_reboot_recovery_elected: false,
             relay_forwarding_validation_elected: false,
+            relay_forward_candidate_endpoint: None,
         };
         assert!(
             matches!(

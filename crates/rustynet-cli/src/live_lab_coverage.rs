@@ -21,7 +21,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::live_lab_stage_registry::{PlatformStream, STAGES};
+use crate::live_lab_stage_registry::STAGES;
 
 /// One (control, OS) coverage claim resolved against the matrix.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -67,12 +67,7 @@ fn coverage_claims() -> Vec<(String, String, String, String)> {
             }
             continue;
         };
-        let os = match spec.stream {
-            PlatformStream::Linux => "linux",
-            PlatformStream::Macos => "macos",
-            PlatformStream::Windows => "windows",
-            PlatformStream::Common => "common",
-        };
+        let os = spec.stream.as_str();
         for control in spec.proves {
             claims.push((
                 (*control).to_owned(),

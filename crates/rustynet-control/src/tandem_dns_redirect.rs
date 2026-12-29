@@ -222,11 +222,6 @@ pub fn tandem_dns_redirect_decision(
             if let Some(reason) = input.readiness.contain_reason() {
                 return D::ContainNoRedirect { reason };
             }
-            if !matches!(input.readiness, ReadinessObservation::Ready) {
-                return D::ContainNoRedirect {
-                    reason: TandemReasonCode::RustydnsUnreachable,
-                };
-            }
             // A redirect with no concrete service address is refuse-to-
             // translate: DNAT to a guessed address would blackhole client
             // DNS.

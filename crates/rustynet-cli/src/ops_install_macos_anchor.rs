@@ -16,8 +16,11 @@
 //! hardened shape has drifted (verify-before-serve), so a weakened plist
 //! never reaches `/Library/LaunchDaemons`.
 
-use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::path::PathBuf;
+
+use crate::ops_install_launchd_common::{
+    domain_target, read_source_plist, run_launchctl, validate_launchd_target, write_plist_atomic,
+};
 
 use rustynetd::macos_service_hardening::{
     REVIEWED_MACOS_ANCHOR_LAUNCHD_LABEL, REVIEWED_MACOS_ANCHOR_LAUNCHD_PLIST_PATH,
@@ -98,7 +101,12 @@ impl InstallMacosAnchorReport {
 pub fn execute_install_macos_anchor(
     config: InstallMacosAnchorConfig,
 ) -> Result<InstallMacosAnchorReport, String> {
-    validate_launchd_target(&config)?;
+    validate_launchd_target(
+        &config.label,
+        &config.domain,
+        &config.dest_plist_path,
+        config.dry_run,
+    )?;
     let mut steps = Vec::new();
 
     match config.mode {
@@ -131,7 +139,11 @@ pub fn execute_install_macos_anchor(
             }
 
             if !config.dry_run {
-                write_plist_atomic(&config.dest_plist_path, &plist_body)?;
+                write_plist_atomic(
+                    &config.dest_plist_path,
+                    &plist_body,
+                    "com.rustynet.anchor.plist",
+                )?;
             }
             steps.push(format!(
                 "{} plist at {}",
@@ -144,7 +156,7 @@ pub fn execute_install_macos_anchor(
             ));
 
             run_launchctl(
-                &["bootout", &domain_target(&config)],
+                &["bootout", &domain_target(&config.domain, &config.label)],
                 config.dry_run,
                 &mut steps,
                 true,
@@ -157,7 +169,11 @@ pub fn execute_install_macos_anchor(
                 false,
             )?;
             run_launchctl(
-                &["kickstart", "-k", &domain_target(&config)],
+                &[
+                    "kickstart",
+                    "-k",
+                    &domain_target(&config.domain, &config.label),
+                ],
                 config.dry_run,
                 &mut steps,
                 false,
@@ -165,7 +181,7 @@ pub fn execute_install_macos_anchor(
         }
         LaunchdAnchorMode::DisableAndRemove => {
             run_launchctl(
-                &["bootout", &domain_target(&config)],
+                &["bootout", &domain_target(&config.domain, &config.label)],
                 config.dry_run,
                 &mut steps,
                 true,
@@ -245,116 +261,10 @@ fn validate_reviewed_anchor_plist_shape(plist_body: &str) -> Result<(), String> 
     ))
 }
 
-fn validate_launchd_target(config: &InstallMacosAnchorConfig) -> Result<(), String> {
-    validate_label(&config.label)?;
-    validate_domain(&config.domain)?;
-    if !config.dry_run && !config.dest_plist_path.is_absolute() {
-        return Err(format!(
-            "launchd destination must be absolute: {}",
-            config.dest_plist_path.display()
-        ));
-    }
-    Ok(())
-}
-
-fn validate_label(label: &str) -> Result<(), String> {
-    if label.is_empty()
-        || !label.contains('.')
-        || !label
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
-    {
-        return Err("launchd label must be a reverse-DNS ASCII identifier".to_owned());
-    }
-    Ok(())
-}
-
-fn validate_domain(domain: &str) -> Result<(), String> {
-    if domain == "system" {
-        return Ok(());
-    }
-    if let Some(uid) = domain.strip_prefix("gui/")
-        && !uid.is_empty()
-        && uid.bytes().all(|b| b.is_ascii_digit())
-    {
-        return Ok(());
-    }
-    Err("launchd domain must be `system` or `gui/<uid>`".to_owned())
-}
-
-fn domain_target(config: &InstallMacosAnchorConfig) -> String {
-    format!("{}/{}", config.domain, config.label)
-}
-
-fn read_source_plist(path: &Path, dry_run: bool) -> Result<String, String> {
-    if dry_run && !path.exists() {
-        return Ok(String::new());
-    }
-    std::fs::read_to_string(path)
-        .map_err(|err| format!("read source plist at {} failed: {err}", path.display()))
-}
-
-fn write_plist_atomic(dest: &Path, body: &str) -> Result<(), String> {
-    let parent = dest
-        .parent()
-        .ok_or_else(|| format!("destination {} has no parent directory", dest.display()))?;
-    let tmp = parent.join(format!(
-        ".{}.tmp",
-        dest.file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or("com.rustynet.anchor.plist")
-    ));
-    std::fs::write(&tmp, body.as_bytes())
-        .map_err(|err| format!("write {} failed: {err}", tmp.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o644));
-    }
-    std::fs::rename(&tmp, dest).map_err(|err| {
-        format!(
-            "rename {} -> {} failed: {err}",
-            tmp.display(),
-            dest.display()
-        )
-    })?;
-    Ok(())
-}
-
-fn run_launchctl(
-    args: &[&str],
-    dry_run: bool,
-    steps: &mut Vec<String>,
-    allow_failure: bool,
-) -> Result<(), String> {
-    if dry_run {
-        steps.push(format!("would run: launchctl {}", args.join(" ")));
-        return Ok(());
-    }
-    let output = Command::new("launchctl")
-        .args(args)
-        .output()
-        .map_err(|err| format!("launchctl exec failed: {err}"))?;
-    let summary = format!(
-        "launchctl {} (exit={})",
-        args.join(" "),
-        output.status.code().unwrap_or(-1)
-    );
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        if allow_failure {
-            steps.push(format!("{summary}; ignored: {}", stderr.trim()));
-            return Ok(());
-        }
-        return Err(format!("{summary}: {stderr}"));
-    }
-    steps.push(summary);
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
 
     /// Minimal but reviewed-shape-valid anchor plist body for the
     /// shape-validation tests. Mirrors scripts/launchd/com.rustynet.anchor.plist.
@@ -654,7 +564,7 @@ mod tests {
         let dest = dir.join("com.rustynet.anchor.plist");
         let body = "<plist version=\"1.0\"><dict/></plist>\n";
 
-        write_plist_atomic(&dest, body).expect("write_plist_atomic");
+        write_plist_atomic(&dest, body, "com.rustynet.anchor.plist").expect("write_plist_atomic");
         assert_eq!(std::fs::read_to_string(&dest).unwrap(), body);
         #[cfg(unix)]
         {

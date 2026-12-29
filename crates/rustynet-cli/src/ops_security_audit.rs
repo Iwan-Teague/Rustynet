@@ -4,15 +4,19 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{Map, Value, json};
 
+use crate::ops_common::resolve_path;
+use crate::secret_material::unix_now;
 use crate::security_audit_catalog::{
     ValidationSpec as LiveValidationSpec,
     sorted_validation_specs as catalog_sorted_validation_specs,
     validation_spec_by_key as catalog_validation_spec_by_key,
     validation_spec_by_mode as catalog_validation_spec_by_mode,
+};
+use crate::security_audit_common::{
+    collect_report_paths, ensure_parent_dir, load_json_object, load_json_value, split_csv_string,
 };
 
 const CHECK_PASS: &str = "pass";
@@ -565,57 +569,6 @@ fn render_assessment_markdown(
     )
 }
 
-fn collect_report_paths(
-    reports: &[PathBuf],
-    report_dir: Option<&Path>,
-) -> Result<Vec<PathBuf>, String> {
-    let mut paths = Vec::new();
-    for path in reports {
-        paths.push(resolve_path(path.as_path())?);
-    }
-    if let Some(report_dir) = report_dir {
-        collect_json_files(resolve_path(report_dir)?.as_path(), &mut paths)?;
-    }
-    let mut deduped = Vec::new();
-    let mut seen = HashSet::new();
-    for path in paths {
-        if seen.insert(path.clone()) {
-            deduped.push(path);
-        }
-    }
-    if deduped.is_empty() {
-        return Err("no report files supplied".to_owned());
-    }
-    Ok(deduped)
-}
-
-fn collect_json_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
-    let metadata =
-        fs::metadata(dir).map_err(|err| format!("read {} failed: {err}", dir.display()))?;
-    if !metadata.is_dir() {
-        return Err(format!("{} is not a directory", dir.display()));
-    }
-    let mut entries = fs::read_dir(dir)
-        .map_err(|err| format!("read {} failed: {err}", dir.display()))?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|err| format!("read {} failed: {err}", dir.display()))?;
-    entries.sort_by_key(std::fs::DirEntry::path);
-    for entry in entries {
-        let path = entry.path();
-        let file_type = entry
-            .file_type()
-            .map_err(|err| format!("inspect {} failed: {err}", path.display()))?;
-        if file_type.is_dir() {
-            collect_json_files(path.as_path(), out)?;
-        } else if file_type.is_file()
-            && path.extension().and_then(|value| value.to_str()) == Some("json")
-        {
-            out.push(path);
-        }
-    }
-    Ok(())
-}
-
 fn validate_report_paths(report_paths: &[PathBuf]) -> Result<Vec<String>, String> {
     let mut errors = Vec::new();
     for path in report_paths {
@@ -678,7 +631,7 @@ fn validate_report_payload(path: &Path, payload: &Map<String, Value>) -> Vec<Str
             path.display()
         )];
     };
-    let Some(spec) = validation_spec_by_mode(mode) else {
+    let Some(spec) = catalog_validation_spec_by_mode(mode) else {
         return vec![format!("{}: unknown report mode '{mode}'", path.display())];
     };
     for field in spec.required_report_fields {
@@ -768,14 +721,6 @@ fn render_validation_markdown(report_paths: &[PathBuf], errors: &[String]) -> St
     lines.join("\n")
 }
 
-fn validation_spec_by_mode(mode: &str) -> Option<&'static LiveValidationSpec> {
-    catalog_validation_spec_by_mode(mode)
-}
-
-fn validation_spec_by_key(key: &str) -> Option<&'static LiveValidationSpec> {
-    catalog_validation_spec_by_key(key)
-}
-
 fn selected_validation_specs(raw: &str) -> Result<Vec<&'static LiveValidationSpec>, String> {
     if raw.trim().eq_ignore_ascii_case("all") {
         return Ok(catalog_sorted_validation_specs());
@@ -787,7 +732,7 @@ fn selected_validation_specs(raw: &str) -> Result<Vec<&'static LiveValidationSpe
     let mut specs = Vec::new();
     let mut unknown = Vec::new();
     for key in keys {
-        if let Some(spec) = validation_spec_by_key(key.as_str()) {
+        if let Some(spec) = catalog_validation_spec_by_key(key.as_str()) {
             specs.push(spec);
         } else {
             unknown.push(key);
@@ -912,36 +857,6 @@ fn render_promotion_markdown(rows: &[PromotionRow]) -> String {
     lines.join("\n")
 }
 
-fn load_json_value(path: &Path) -> Result<Value, String> {
-    let body =
-        fs::read_to_string(path).map_err(|err| format!("read {} failed: {err}", path.display()))?;
-    serde_json::from_str(&body).map_err(|err| format!("parse {} failed: {err}", path.display()))
-}
-
-fn load_json_object(path: &Path) -> Result<serde_json::Map<String, Value>, String> {
-    let value = load_json_value(path)?;
-    value
-        .as_object()
-        .cloned()
-        .ok_or_else(|| format!("report must be a JSON object: {}", path.display()))
-}
-
-fn ensure_parent_dir(path: &Path) -> Result<(), String> {
-    let Some(parent) = path.parent() else {
-        return Ok(());
-    };
-    fs::create_dir_all(parent).map_err(|err| format!("create {} failed: {err}", parent.display()))
-}
-
-fn resolve_path(path: &Path) -> Result<PathBuf, String> {
-    if path.is_absolute() {
-        return Ok(path.to_path_buf());
-    }
-    let cwd = std::env::current_dir()
-        .map_err(|err| format!("resolve current directory failed: {err}"))?;
-    Ok(cwd.join(path))
-}
-
 fn require_non_empty_string_field(
     object: &serde_json::Map<String, Value>,
     field: &str,
@@ -954,21 +869,6 @@ fn require_non_empty_string_field(
         .filter(|value| !value.is_empty())
         .map(str::to_string)
         .ok_or_else(|| error.to_owned())
-}
-
-fn split_csv_string(raw: &str) -> Vec<String> {
-    raw.split(',')
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_string)
-        .collect()
-}
-
-fn unix_now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
 }
 
 fn utc_timestamp() -> String {

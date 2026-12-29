@@ -53,13 +53,23 @@
 //! 3. ~/Desktop/deepseek_api.md
 //! 4. ~/.deepseek_api_key
 
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::indexing_slicing
+    )
+)]
 #![forbid(unsafe_code)]
 
 use rustynet_mcp::{
     LedgerEngine, McpServer, ServerInfo, Tool, ToolCallResult, engine_schema_property,
     json_schema_array_string, json_schema_boolean, json_schema_object, json_schema_string,
-    repo_root, run_server, run_with_timeout, spawn_logged, tail_file, text_content, tool_error,
-    truncate_output,
+    kill_child_tree, now_unix, repo_root, run_server, run_with_timeout, spawn_logged,
+    split_csv_line, tail_file, text_content, tool_error, tool_success, truncate_output,
+    utmctl_path, validate_job_id,
 };
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
@@ -417,6 +427,19 @@ const SUBPROC_TIMEOUT_SECS: u64 = 30;
 /// Generous (90 min) — a 3-OS pass + diagnose can run long; the worker thread
 /// blocks on it while the MCP call already returned a job_id.
 const LAB_ORCHESTRATOR_TIMEOUT_SECS: u64 = 5400;
+/// Cargo argv prefix that runs the live-lab orchestrator — the fixed head of
+/// `cargo_args` at both spawn sites (full run and stop-after-ready recovery);
+/// each site appends its own orchestrator arguments after it.
+const ORCHESTRATOR_CARGO_PREFIX: &[&str] = &[
+    "run",
+    "--quiet",
+    "-p",
+    "rustynet-cli",
+    "--features",
+    "vm-lab",
+    "--",
+    "ops",
+];
 /// Concurrency cap for opt-in parallel lab runs (e.g. the macOS↔Windows pipeline
 /// on disjoint guests). Default is still a singleton (1) unless `allow_concurrent`.
 const MAX_CONCURRENT_LAB_RUNS: usize = 3;
@@ -1069,27 +1092,6 @@ impl AiAgentServer {
         self.jobs_dir().join(format!("{job_id}.json"))
     }
 
-    /// Job-id charset: ASCII alphanumeric, '-', '_' ONLY, non-empty, <=128
-    /// bytes. Rejects '.' and '/' (so `../x` can never traverse out of the
-    /// jobs dir when joined into `<job_id>.json`), shell metachars, and
-    /// whitespace — validated BEFORE any path is built. Mirrors the identical
-    /// gates in lab_state's job-record helpers and this bin's lab_job_log /
-    /// lab_stage_log tools; real ids look like `labrun-<millis>-<pid>-<seq>`
-    /// or `edit-<millis>-<pid>-<seq>`, well inside this charset.
-    fn validate_job_id(job_id: &str) -> Result<(), String> {
-        if job_id.is_empty()
-            || job_id.len() > 128
-            || !job_id
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-        {
-            return Err(format!(
-                "invalid job_id '{job_id}': only ASCII letters, digits, '-' and '_' allowed"
-            ));
-        }
-        Ok(())
-    }
-
     /// Persist a job record durably (so a reloaded server can still find it).
     /// Written atomically-ish — to a sibling `.tmp` then renamed — so a
     /// concurrent poll never reads a half-written record. Best-effort: a write
@@ -1099,7 +1101,7 @@ impl AiAgentServer {
         // filename — a planted id must never place a record outside
         // DEEPSEEK_JOBS_SUBDIR. All production callers pass server-generated
         // or filename-derived ids, so this only ever rejects hostile input.
-        if let Err(e) = Self::validate_job_id(job_id) {
+        if let Err(e) = validate_job_id(job_id) {
             eprintln!("rustynet-mcp-ai-agent: refusing job-record write: {e}");
             return;
         }
@@ -1130,7 +1132,7 @@ impl AiAgentServer {
         // filename — the poll/reconcile/edit tools feed the CALLER-supplied id
         // straight in here, and an unvalidated join would read (and render
         // fields from) an arbitrary JSON file. Mirrors lab_state's gate.
-        Self::validate_job_id(job_id).ok()?;
+        validate_job_id(job_id).ok()?;
         let s = std::fs::read_to_string(self.job_record_path(job_id)).ok()?;
         serde_json::from_str(&s).ok()
     }
@@ -1245,12 +1247,28 @@ impl AiAgentServer {
             {"role": "user",   "content": user},
         ]);
         let parsed = self.chat(messages, None, model)?;
-        let msg = &parsed["choices"][0]["message"];
+        // AQ-08 step 5: read-side Value indexing replaced with `get` chains.
+        // Reads through `Value`'s Index never panicked (serde_json returns
+        // &Value::Null for a missing key, an out-of-range index or a type
+        // mismatch); `get` returns None in those cases and the null fallback
+        // below keeps that total behaviour, so the new chain is
+        // input-for-input identical to the old index form.
+        let null = Value::Null;
+        let msg = parsed
+            .get("choices")
+            .and_then(|c| c.get(0))
+            .and_then(|m| m.get("message"))
+            .unwrap_or(&null);
 
         // deepseek-reasoner returns both reasoning_content and content.
-        let reasoning = msg["reasoning_content"].as_str().unwrap_or("").trim();
-        let content = msg["content"]
-            .as_str()
+        let reasoning = msg
+            .get("reasoning_content")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        let content = msg
+            .get("content")
+            .and_then(Value::as_str)
             .ok_or_else(|| format!("Unexpected {} response shape: {parsed}", self.provider.name))?
             .trim();
 
@@ -1290,10 +1308,19 @@ impl AiAgentServer {
         // Empty pro_reasoning_effort = the provider doesn't have this knob;
         // omit the field entirely rather than send a meaningless value.
         if !self.provider.pro_reasoning_effort.is_empty() && model == self.provider.pro_model {
-            body["reasoning_effort"] = json!(self.provider.pro_reasoning_effort);
+            // AQ-08 step 5: write-side Value indexing replaced with an explicit
+            // Object insert (body is always the json! object literal above).
+            if let Value::Object(map) = &mut body {
+                map.insert(
+                    "reasoning_effort".to_string(),
+                    json!(self.provider.pro_reasoning_effort),
+                );
+            }
         }
         if let Some(tools) = tools {
-            body["tools"] = tools.clone();
+            if let Value::Object(map) = &mut body {
+                map.insert("tools".to_string(), tools.clone());
+            }
         }
         // Retry transient rejections with backoff. A grounded agent run fires
         // one request per step with no pause between them, which rate-limited
@@ -1414,14 +1441,23 @@ impl AiAgentServer {
 
         for step in 1..=max_steps {
             let parsed = self.chat(messages.clone(), Some(&tools), model)?;
-            let message = &parsed["choices"][0]["message"];
+            let null = Value::Null;
+            let message = parsed
+                .get("choices")
+                .and_then(|c| c.get(0))
+                .and_then(|m| m.get("message"))
+                .unwrap_or(&null);
 
             let tool_calls = message.get("tool_calls").and_then(|v| v.as_array());
             match tool_calls {
                 Some(calls) if !calls.is_empty() => {
                     let called: Vec<&str> = calls
                         .iter()
-                        .filter_map(|c| c["function"]["name"].as_str())
+                        .filter_map(|c| {
+                            c.get("function")
+                                .and_then(|f| f.get("name"))
+                                .and_then(Value::as_str)
+                        })
                         .collect();
                     eprintln!(
                         "[live-lab] agent '{label}' step {step}/{max_steps}: {} tool call(s) -> {}",
@@ -1510,8 +1546,12 @@ impl AiAgentServer {
             }));
         }
         let parsed = self.chat(messages, None, model)?;
-        let raw = parsed["choices"][0]["message"]["content"]
-            .as_str()
+        let raw = parsed
+            .get("choices")
+            .and_then(|c| c.get(0))
+            .and_then(|m| m.get("message"))
+            .and_then(|m| m.get("content"))
+            .and_then(Value::as_str)
             .unwrap_or("");
         let content = {
             let stripped = strip_dsml_markup(raw);
@@ -2120,10 +2160,10 @@ impl AiAgentServer {
         }
         let body = rustynet_mcp::read_file_capped(&path, 16 * 1024 * 1024)?;
         let mut lines = body.lines();
-        let header = parse_csv_line(lines.next().unwrap_or(""));
+        let header = split_csv_line(lines.next().unwrap_or(""));
         let rows: Vec<Vec<String>> = lines
             .filter(|l| !l.trim().is_empty())
-            .map(parse_csv_line)
+            .map(split_csv_line)
             .collect();
         Ok(Some((header, rows)))
     }
@@ -2306,49 +2346,6 @@ impl AiAgentServer {
             }
         }
         running.len()
-    }
-
-    /// Sweep the repo root for orphaned per-job CARGO_TARGET_DIR dirs
-    /// (`target-deepseek-<jobid>`, minted only by the allow_concurrent
-    /// ai_lab_run worker) and remove_dir_all every one whose embedded job id
-    /// has NO running record — record missing or terminal (done/crashed). A
-    /// dir whose record still says `state=running` is NEVER swept: the
-    /// detached orchestrator may be alive and compiling into it (reload
-    /// survival), and reconcile reclassifies dead ones first — so callers run
-    /// this AFTER `call_reconcile_jobs` or at process start. Best-effort.
-    fn sweep_orphan_target_dirs(&self) -> Vec<String> {
-        let mut swept = Vec::new();
-        let Ok(entries) = std::fs::read_dir(&self.repo_root) else {
-            return swept;
-        };
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
-            let Some(job_id) = name.strip_prefix("target-deepseek-") else {
-                continue;
-            };
-            if !job_id.starts_with("labrun-") {
-                continue;
-            }
-            let in_memory_running = self
-                .jobs
-                .lock()
-                .map(|m| {
-                    m.get(job_id)
-                        .is_some_and(|j| matches!(j, TriageJob::Running { .. }))
-                })
-                .unwrap_or(true); // lock poisoned → assume running, skip
-            let record_running = self
-                .read_job_record(job_id)
-                .is_some_and(|r| r.get("state").and_then(|s| s.as_str()) == Some("running"));
-            if in_memory_running || record_running {
-                continue;
-            }
-            if std::fs::remove_dir_all(entry.path()).is_ok() {
-                swept.push(job_id.to_string());
-            }
-        }
-        swept
     }
 
     /// Reconcile a SINGLE persisted labrun record, mutating it on disk if its
@@ -2791,7 +2788,7 @@ impl AiAgentServer {
             match self.oc_get(port, &format!("/session/{id}/children")) {
                 Ok(Value::Array(children)) => {
                     for child in children {
-                        let Some(cid) = child["id"].as_str() else {
+                        let Some(cid) = child.get("id").and_then(Value::as_str) else {
                             continue;
                         };
                         if !seen.iter().any(|s| s == cid) {
@@ -2833,7 +2830,11 @@ impl AiAgentServer {
             return "primary agent".to_string();
         }
         match self.oc_get(port, &format!("/session/{session_id}")) {
-            Ok(s) => match s["agent"].as_str().filter(|a| !a.is_empty()) {
+            Ok(s) => match s
+                .get("agent")
+                .and_then(Value::as_str)
+                .filter(|a| !a.is_empty())
+            {
                 Some(agent) => format!("SUB-AGENT `{agent}`"),
                 None => format!("sub-agent session {session_id}"),
             },
@@ -2878,14 +2879,23 @@ impl AiAgentServer {
             let Ok(s) = self.oc_get(port, &format!("/session/{id}")) else {
                 continue;
             };
-            spend.cost += s["cost"].as_f64().unwrap_or(0.0);
-            let t = &s["tokens"];
+            spend.cost += s.get("cost").and_then(Value::as_f64).unwrap_or(0.0);
+            let null = Value::Null;
+            let t = s.get("tokens").unwrap_or(&null);
             let fresh: f64 = ["input", "output", "reasoning"]
                 .iter()
-                .map(|k| t[*k].as_f64().unwrap_or(0.0))
+                .map(|k| t.get(*k).and_then(Value::as_f64).unwrap_or(0.0))
                 .sum();
-            let cache_write = t["cache"]["write"].as_f64().unwrap_or(0.0);
-            let cache_read = t["cache"]["read"].as_f64().unwrap_or(0.0);
+            let cache_write = t
+                .get("cache")
+                .and_then(|c| c.get("write"))
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0);
+            let cache_read = t
+                .get("cache")
+                .and_then(|c| c.get("read"))
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0);
             // Money proxy: cached input is billed at roughly a tenth.
             spend.tokens += (fresh + cache_write + cache_read / CACHE_READ_DISCOUNT) as u64;
             // Rate-limit proxy: providers count every token, undiscounted.
@@ -3017,7 +3027,7 @@ impl AiAgentServer {
         let rec = self
             .read_job_record(job_id)
             .ok_or_else(|| format!("no edit job '{job_id}' found"))?;
-        if rec["kind"].as_str() != Some("edit") {
+        if rec.get("kind").and_then(Value::as_str) != Some("edit") {
             return Err(format!("job '{job_id}' is not a delegated-edit job"));
         }
         Ok(rec)
@@ -3244,8 +3254,8 @@ impl AiAgentServer {
             Ok(body) => match serde_json::from_str::<Value>(&body) {
                 Ok(v) => v
                     .get("data")
-                    .and_then(|d| d["id"].as_str())
-                    .or_else(|| v["id"].as_str())
+                    .and_then(|d| d.get("id").and_then(Value::as_str))
+                    .or_else(|| v.get("id").and_then(Value::as_str))
                     .map(str::to_string),
                 Err(_) => None,
             },
@@ -3349,21 +3359,27 @@ impl AiAgentServer {
             Ok(r) => r,
             Err(e) => return tool_error(&e),
         };
-        let state = rec["state"].as_str().unwrap_or("unknown").to_string();
+        let state = rec
+            .get("state")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown")
+            .to_string();
 
         // Terminal states: report and stop.
         match state.as_str() {
             "failed" => {
-                return self.edit_text(format!(
+                return tool_success(&format!(
                     "Edit job `{job_id}` FAILED during setup: {}",
-                    rec["error"].as_str().unwrap_or("(no detail)")
+                    rec.get("error")
+                        .and_then(Value::as_str)
+                        .unwrap_or("(no detail)")
                 ));
             }
             "done" | "timed_out" | "halted_budget" | "provider_error" | "scope_violation" => {
-                return self.edit_text(self.edit_terminal_summary(&rec));
+                return tool_success(&self.edit_terminal_summary(&rec));
             }
             "launching" => {
-                return self.edit_text(format!(
+                return tool_success(&format!(
                     "Edit job `{job_id}` is still starting (creating worktree + booting OpenCode). \
                      Poll again shortly."
                 ));
@@ -3371,20 +3387,28 @@ impl AiAgentServer {
             _ => {}
         }
 
-        let port = rec["serve_port"].as_u64().unwrap_or(0) as u16;
-        let session_id = rec["session_id"].as_str().unwrap_or("").to_string();
-        let serve_pid = rec["serve_pid"].as_u64().unwrap_or(0) as u32;
-        let worktree = PathBuf::from(rec["worktree"].as_str().unwrap_or(""));
+        let port = rec.get("serve_port").and_then(Value::as_u64).unwrap_or(0) as u16;
+        let session_id = rec
+            .get("session_id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let serve_pid = rec.get("serve_pid").and_then(Value::as_u64).unwrap_or(0) as u32;
+        let worktree = PathBuf::from(rec.get("worktree").and_then(Value::as_str).unwrap_or(""));
         // The resolved base commit — diffs anchor here, NOT the symbolic
         // "base_ref", so a committed change inside the worktree is still visible
         // (its HEAD has moved). Fall back to base_ref only for legacy records.
-        let base_ref = rec["base_sha"]
-            .as_str()
+        let base_ref = rec
+            .get("base_sha")
+            .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
-            .or_else(|| rec["base_ref"].as_str())
+            .or_else(|| rec.get("base_ref").and_then(Value::as_str))
             .unwrap_or("HEAD")
             .to_string();
-        let started = rec["started_unix"].as_u64().unwrap_or_else(now_unix);
+        let started = rec
+            .get("started_unix")
+            .and_then(Value::as_u64)
+            .unwrap_or_else(now_unix);
 
         // Overall wall-clock cap — independent of the approval watchdog.
         if now_unix().saturating_sub(started) > EDIT_JOB_TIMEOUT_SECS {
@@ -3392,7 +3416,7 @@ impl AiAgentServer {
             self.mark_edit_terminal(&mut rec, "timed_out", Some("overall job timeout"));
             self.persist_edit_diff(&mut rec, &worktree, &base_ref);
             self.write_job_record(&job_id, &rec);
-            return self.edit_text(self.edit_terminal_summary(&rec));
+            return tool_success(&self.edit_terminal_summary(&rec));
         }
 
         // Budget ceilings. Checked on every poll and recorded so the caller sees
@@ -3432,7 +3456,7 @@ impl AiAgentServer {
             self.mark_edit_terminal(&mut rec, "halted_budget", Some(&reason));
             self.persist_edit_diff(&mut rec, &worktree, &base_ref);
             self.write_job_record(&job_id, &rec);
-            return self.edit_text(self.edit_terminal_summary(&rec));
+            return tool_success(&self.edit_terminal_summary(&rec));
         }
 
         // Approval-first: a pending permission is the thing a driving agent must
@@ -3443,7 +3467,7 @@ impl AiAgentServer {
             // WE do. Stamp the deadline on first observation; enforce on each
             // subsequent poll.
             let now = now_unix();
-            let ask_expires = rec["ask_expires_unix"].as_u64();
+            let ask_expires = rec.get("ask_expires_unix").and_then(Value::as_u64);
             match ask_expires {
                 Some(exp) if now > exp => {
                     // Reject to unblock OpenCode cleanly, then end the job so a
@@ -3464,7 +3488,7 @@ impl AiAgentServer {
                     );
                     self.persist_edit_diff(&mut rec, &worktree, &base_ref);
                     self.write_job_record(&job_id, &rec);
-                    return self.edit_text(self.edit_terminal_summary(&rec));
+                    return tool_success(&self.edit_terminal_summary(&rec));
                 }
                 _ => {}
             }
@@ -3476,11 +3500,14 @@ impl AiAgentServer {
                 o.insert("pending_request_id".into(), json!(req_id));
             }
             self.write_job_record(&job_id, &rec);
-            let diff = req["metadata"]["diff"]
-                .as_str()
+            let diff = req
+                .get("metadata")
+                .and_then(|m| m.get("diff"))
+                .and_then(Value::as_str)
                 .unwrap_or("(no diff provided)");
-            let files: Vec<&str> = req["patterns"]
-                .as_array()
+            let files: Vec<&str> = req
+                .get("patterns")
+                .and_then(Value::as_array)
                 .map(|a| a.iter().filter_map(|v| v.as_str()).collect())
                 .unwrap_or_default();
             let origin = self.oc_session_origin(
@@ -3523,7 +3550,7 @@ impl AiAgentServer {
             } else {
                 String::new()
             };
-            return self.edit_text(format!(
+            return tool_success(&format!(
                 "Edit job `{job_id}` is AWAITING APPROVAL.\n\
                  - requested by: **{origin}**\n\
                  - action: {} ({})\n\
@@ -3552,14 +3579,18 @@ impl AiAgentServer {
         // means "done" once we've actually seen it busy (or the start grace has
         // elapsed).
         let busy = self.oc_session_busy(port, &session_id);
-        let observed_busy = rec["observed_busy"].as_bool().unwrap_or(false) || busy;
+        let observed_busy = rec
+            .get("observed_busy")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+            || busy;
         if let Some(o) = rec.as_object_mut() {
             o.insert("observed_busy".into(), json!(observed_busy));
         }
 
         if busy {
             self.write_job_record(&job_id, &rec);
-            return self.edit_text(format!(
+            return tool_success(&format!(
                 "Edit job `{job_id}` is RUNNING (agent working in worktree). Poll again.\n\
                  - spend so far: {} (ceilings: {token_ceiling} tokens, \
                  {subagent_ceiling} sub-agents)",
@@ -3571,7 +3602,7 @@ impl AiAgentServer {
         let elapsed = now_unix().saturating_sub(started);
         if !observed_busy && elapsed < EDIT_SESSION_START_GRACE_SECS {
             self.write_job_record(&job_id, &rec);
-            return self.edit_text(format!(
+            return tool_success(&format!(
                 "Edit job `{job_id}` is starting up (agent has not begun streaming yet). Poll again."
             ));
         }
@@ -3594,7 +3625,7 @@ impl AiAgentServer {
         }
         self.persist_edit_diff(&mut rec, &worktree, &base_ref);
         self.write_job_record(&job_id, &rec);
-        self.edit_text(self.edit_terminal_summary(&rec))
+        tool_success(&self.edit_terminal_summary(&rec))
     }
 
     /// `ai_edit_approve` — approve the pending edit in a RESTRICTED job.
@@ -3621,13 +3652,19 @@ impl AiAgentServer {
             Ok(r) => r,
             Err(e) => return tool_error(&e),
         };
-        let port = rec["serve_port"].as_u64().unwrap_or(0) as u16;
-        let session_id = rec["session_id"].as_str().unwrap_or("").to_string();
+        let port = rec.get("serve_port").and_then(Value::as_u64).unwrap_or(0) as u16;
+        let session_id = rec
+            .get("session_id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
         let pending = self.oc_pending_permissions(port, &session_id);
         if pending.is_empty() {
             return tool_error(&format!(
                 "edit job `{job_id}` has no pending approval right now (state: {})",
-                rec["state"].as_str().unwrap_or("unknown")
+                rec.get("state")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown")
             ));
         }
         // Select the request. With sub-agent delegation several can be pending at
@@ -3648,7 +3685,11 @@ impl AiAgentServer {
                     ));
                 }
             },
-            None if pending.len() == 1 => &pending[0],
+            None if pending.len() == 1 => match pending.split_first() {
+                // Unreachable None: the guard guarantees exactly one entry.
+                Some((first, _)) => first,
+                None => return tool_error("no pending approval"),
+            },
             None => {
                 let list: Vec<String> = pending
                     .iter()
@@ -3692,7 +3733,7 @@ impl AiAgentServer {
             o.remove("pending_request_id");
         }
         self.write_job_record(&job_id, &rec);
-        self.edit_text(format!(
+        tool_success(&format!(
             "{} the pending edit in job `{job_id}`. The agent will {}. Poll `ai_edit_result` to \
              continue.",
             if approve { "APPROVED" } else { "DENIED" },
@@ -4009,14 +4050,6 @@ impl AiAgentServer {
         )
     }
 
-    /// Wrap a plain string as a non-error tool result.
-    fn edit_text(&self, s: String) -> ToolCallResult {
-        ToolCallResult {
-            content: text_content(s),
-            is_error: None,
-        }
-    }
-
     /// The server instance to use for THIS read-only call: if the caller passed
     /// a `provider` argument, a clone with that provider swapped in (its key
     /// resolved from env/Keychain exactly like startup); otherwise `self` with
@@ -4046,11 +4079,8 @@ impl AiAgentServer {
     /// `state=running` labrun records so a crashed/killed run can no longer block
     /// the singleton gate forever. With `job_id` it reconciles that one record;
     /// otherwise it scans EVERY record under DEEPSEEK_JOBS_SUBDIR. Read-only with
-    /// respect to the lab/guests/repo — beyond rewriting this server's own job
-    /// records (atomic tmp+rename, as every job-record write does), the
-    /// scan-all path ALSO sweeps orphaned `target-deepseek-*` build dirs at the
-    /// repo root (see [`Self::sweep_orphan_target_dirs`]) — never one whose record
-    /// still says running.
+    /// respect to the lab/guests/repo — it only rewrites this server's own job
+    /// records (atomic tmp+rename, as every job-record write does).
     fn call_reconcile_jobs(&self, args: &Value) -> ToolCallResult {
         let single = get_str(args, "job_id")
             .map(str::trim)
@@ -4120,19 +4150,6 @@ impl AiAgentServer {
                     c.job_id, c.kind, c.old_state, c.new_state, c.reason
                 ));
             }
-        }
-        // AFTER reclassification: records the loop above flipped
-        // running→done/crashed release their orphaned per-job build dirs to
-        // this sweep in the same call (a still-running record protects its
-        // dir).
-        let swept = self.sweep_orphan_target_dirs();
-        if !swept.is_empty() {
-            out.push_str(&format!(
-                "\nSwept {} orphaned per-job build dir(s) `target-deepseek-*` at the repo root: \
-                 {}\n",
-                swept.len(),
-                swept.join(", ")
-            ));
         }
         ToolCallResult {
             content: text_content(out),
@@ -4255,19 +4272,10 @@ impl AiAgentServer {
             let stale_count = stale_kills.len();
             let ssh = home_path(LAB_SSH_IDENTITY_REL);
             let kh = home_path(LAB_KNOWN_HOSTS_REL);
-            let mut cargo_args: Vec<String> = [
-                "run",
-                "--quiet",
-                "-p",
-                "rustynet-cli",
-                "--features",
-                "vm-lab",
-                "--",
-                "ops",
-            ]
-            .iter()
-            .map(|s| s.to_string())
-            .collect();
+            let mut cargo_args: Vec<String> = ORCHESTRATOR_CARGO_PREFIX
+                .iter()
+                .map(|s| s.to_string())
+                .collect();
             cargo_args.extend(recovery_orchestrator_args(
                 LAB_INVENTORY_PATH,
                 &ssh,
@@ -4303,7 +4311,7 @@ impl AiAgentServer {
                     Ok(Some(status)) => break (status.success(), false),
                     Ok(None) => {
                         if start.elapsed() >= timeout {
-                            kill_child_group(&mut child);
+                            kill_child_tree(&mut child);
                             let _ = child.wait();
                             break (false, true);
                         }
@@ -4620,31 +4628,10 @@ impl AiAgentServer {
             } else {
                 Vec::new()
             };
-            // Best-effort removal of the per-job CARGO_TARGET_DIR on every
-            // terminal path of this worker: once the orchestrator has exited,
-            // its build cache is dead weight, and without this a finished (or
-            // reload-orphaned) run leaks a multi-GB `target-deepseek-<jobid>`
-            // dir at the repo root forever. The startup/reconcile sweep only
-            // catches what outlives this worker.
-            let target_dir_path = worker.repo_root.join(&target_dir);
-            let cleanup_target_dir = || {
-                if allow_concurrent {
-                    let _ = std::fs::remove_dir_all(&target_dir_path);
-                }
-            };
-            let mut cargo_args: Vec<String> = [
-                "run",
-                "--quiet",
-                "-p",
-                "rustynet-cli",
-                "--features",
-                "vm-lab",
-                "--",
-                "ops",
-            ]
-            .iter()
-            .map(|s| s.to_string())
-            .collect();
+            let mut cargo_args: Vec<String> = ORCHESTRATOR_CARGO_PREFIX
+                .iter()
+                .map(|s| s.to_string())
+                .collect();
             cargo_args.extend(build_orchestrator_args(
                 LAB_INVENTORY_PATH,
                 &ssh,
@@ -4732,7 +4719,7 @@ impl AiAgentServer {
                     Ok(Some(status)) => break (status.success(), false),
                     Ok(None) => {
                         if start.elapsed() >= timeout {
-                            kill_child_group(&mut child);
+                            kill_child_tree(&mut child);
                             let _ = child.wait();
                             break (false, true);
                         }
@@ -4747,7 +4734,6 @@ impl AiAgentServer {
                                 log_path.display()
                             ),
                         );
-                        cleanup_target_dir();
                         return;
                     }
                 }
@@ -4804,7 +4790,6 @@ impl AiAgentServer {
                 )
             };
             worker.finish_job(&jid, body);
-            cleanup_target_dir();
         });
 
         ToolCallResult {
@@ -4885,7 +4870,7 @@ impl AiAgentServer {
     }
 
     fn tool_read_file(&self, args: &Value) -> Result<String, String> {
-        let path = arg_str(args, "path").ok_or("missing 'path'")?;
+        let path = get_str(args, "path").ok_or("missing 'path'")?;
         let max_bytes = args
             .get("max_bytes")
             .and_then(|v| v.as_u64())
@@ -4900,7 +4885,7 @@ impl AiAgentServer {
     }
 
     fn tool_list_dir(&self, args: &Value) -> Result<String, String> {
-        let path = arg_str(args, "path").unwrap_or(".");
+        let path = get_str(args, "path").unwrap_or(".");
         let canon = self.confine(path)?;
         if !canon.is_dir() {
             return Err(format!("'{path}' is not a directory"));
@@ -4932,7 +4917,7 @@ impl AiAgentServer {
     }
 
     fn tool_grep(&self, args: &Value) -> Result<String, String> {
-        let pattern = arg_str(args, "pattern").ok_or("missing 'pattern'")?;
+        let pattern = get_str(args, "pattern").ok_or("missing 'pattern'")?;
         if pattern.is_empty() {
             return Err("'pattern' must not be empty".into());
         }
@@ -4942,7 +4927,7 @@ impl AiAgentServer {
             .map(|n| n.clamp(1, 500) as usize)
             .unwrap_or(80);
         // Confine the optional search path; default to the whole repo (".").
-        let search_rel = arg_str(args, "path").unwrap_or(".");
+        let search_rel = get_str(args, "path").unwrap_or(".");
         let canon = self.confine(search_rel)?;
         // Pass the confined path as an absolute argv element so the search never
         // escapes the repo even though cwd=repo_root.
@@ -5172,7 +5157,7 @@ impl AiAgentServer {
     }
 
     fn tool_lab_node_reachable(&self, args: &Value) -> Result<String, String> {
-        let host = arg_str(args, "host").ok_or("missing 'host'")?.trim();
+        let host = get_str(args, "host").ok_or("missing 'host'")?.trim();
         if !is_valid_host(host) {
             return Err(format!(
                 "invalid host '{host}': must be an IP or simple hostname (letters, digits, '.', '-')"
@@ -5255,7 +5240,7 @@ impl AiAgentServer {
         }
         let body = rustynet_mcp::read_file_capped(&path, 8_000_000)?;
         let mut lines = body.lines();
-        let header = parse_csv_line(lines.next().unwrap_or(""));
+        let header = split_csv_line(lines.next().unwrap_or(""));
         let col = |name: &str| header.iter().position(|c| c.as_str() == name);
         let (i_started, i_commit, i_overall, i_failed, i_two_hop, i_relay, i_report_dir) = (
             col("run_started_utc"),
@@ -5280,8 +5265,8 @@ impl AiAgentServer {
             "| started | commit | overall | first_failed | two_hop | relay_svc | report_dir |\n",
         );
         out.push_str("|---|---|---|---|---|---|---|\n");
-        for row in &rows[start..] {
-            let f = parse_csv_line(row);
+        for row in rows.split_at(start).1 {
+            let f = split_csv_line(row);
             let g = |oi: Option<usize>| -> String {
                 oi.and_then(|i| f.get(i)).cloned().unwrap_or_default()
             };
@@ -5320,7 +5305,7 @@ impl AiAgentServer {
             lines.len().min(limit),
             lines.len()
         );
-        for line in &lines[start..] {
+        for line in lines.split_at(start).1 {
             match serde_json::from_str::<Value>(line) {
                 Ok(v) => {
                     let note = v.get("note").and_then(|n| n.as_str()).unwrap_or(line);
@@ -5531,8 +5516,8 @@ impl AiAgentServer {
         let s =
             std::fs::read_to_string(report_dir.join("state/live_lab_run_matrix_row.csv")).ok()?;
         let mut lines = s.lines();
-        let header = parse_csv_line(lines.next()?);
-        let row = parse_csv_line(lines.next()?);
+        let header = split_csv_line(lines.next()?);
+        let row = split_csv_line(lines.next()?);
         let idx = header.iter().position(|c| c == field)?;
         row.get(idx).map(|v| v.trim().to_string())
     }
@@ -5542,7 +5527,7 @@ impl AiAgentServer {
     /// and the matrix-row overall_result / first_failed_stage. Pure file read;
     /// the report_dir is confined under the repo root.
     fn tool_lab_run_detail(&self, args: &Value) -> Result<String, String> {
-        let report_dir = arg_str(args, "report_dir").ok_or("missing 'report_dir'")?;
+        let report_dir = get_str(args, "report_dir").ok_or("missing 'report_dir'")?;
         let canon = self.confine(report_dir)?;
         if !canon.is_dir() {
             return Err(format!("'{report_dir}' is not a directory"));
@@ -5617,7 +5602,7 @@ impl AiAgentServer {
     /// into a shell string); falls back to `git ls-files` filtered by substring.
     /// Results are repo-relative and bounded.
     fn tool_find_files(&self, args: &Value) -> Result<String, String> {
-        let pattern = arg_str(args, "pattern").ok_or("missing 'pattern'")?;
+        let pattern = get_str(args, "pattern").ok_or("missing 'pattern'")?;
         if pattern.is_empty() {
             return Err("'pattern' must not be empty".into());
         }
@@ -5738,7 +5723,7 @@ impl AiAgentServer {
     /// Fails closed if the alias is invalid, unknown, not running, not Linux, or
     /// utmctl is unavailable.
     fn tool_lab_guest_exec(&self, args: &Value) -> Result<String, String> {
-        let vm_alias = arg_str(args, "vm_alias")
+        let vm_alias = get_str(args, "vm_alias")
             .ok_or("missing 'vm_alias'")?
             .trim();
         // Strict allowlist: ASCII alphanumeric, '-', '_' only. Rejects path
@@ -5754,7 +5739,7 @@ impl AiAgentServer {
                 "invalid vm_alias '{vm_alias}': only ASCII letters, digits, '-' and '_' allowed"
             ));
         }
-        let check = arg_str(args, "check").ok_or("missing 'check'")?.trim();
+        let check = get_str(args, "check").ok_or("missing 'check'")?.trim();
         let conn = self
             .lab_guest_conn(vm_alias)?
             .ok_or_else(|| format!("unknown vm_alias '{vm_alias}' (not in inventory)"))?;
@@ -5959,21 +5944,12 @@ impl AiAgentServer {
     /// path convention (JOBS_SUBDIR + `<job_id>.log`). Read-only; an absent log
     /// is reported, not an error.
     fn tool_lab_job_log(&self, args: &Value) -> Result<String, String> {
-        let job_id = arg_str(args, "job_id").ok_or("missing 'job_id'")?.trim();
-        // Job-id charset: ASCII alphanumeric, '-', '_' ONLY. Rejects '.' and '/'
+        let job_id = get_str(args, "job_id").ok_or("missing 'job_id'")?.trim();
+        // Job-id charset gate (shared `validate_job_id`): rejects '.' and '/'
         // (so '../etc/passwd' / 'a/b' can never form a path), shell metachars,
         // whitespace — validated BEFORE the path is built. Job ids look like
         // `ll-<millis>-<pid>-<seq>`, well inside this charset.
-        if job_id.is_empty()
-            || job_id.len() > 128
-            || !job_id
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-        {
-            return Err(format!(
-                "invalid job_id '{job_id}': only ASCII letters, digits, '-' and '_' allowed"
-            ));
-        }
+        validate_job_id(job_id)?;
         let tail = args
             .get("tail")
             .and_then(|v| v.as_u64())
@@ -5995,7 +5971,7 @@ impl AiAgentServer {
             return Ok(format!("# job log {job_id}\n\n(no log at {rel})\n"));
         }
         // Optional grep filter: substring, IN-PROCESS — never a shell/regex.
-        if let Some(pattern) = arg_str(args, "grep") {
+        if let Some(pattern) = get_str(args, "grep") {
             if pattern.contains('\0') {
                 return Err("grep pattern contains a NUL byte".into());
             }
@@ -6033,8 +6009,8 @@ impl AiAgentServer {
     /// `./`-prefixed; if the TSV yields nothing, fall back to a `.log`/`.txt`
     /// filename containing the stage name. Read-only.
     fn tool_lab_stage_log(&self, args: &Value) -> Result<String, String> {
-        let report_dir = arg_str(args, "report_dir").ok_or("missing 'report_dir'")?;
-        let stage = arg_str(args, "stage").ok_or("missing 'stage'")?.trim();
+        let report_dir = get_str(args, "report_dir").ok_or("missing 'report_dir'")?;
+        let stage = get_str(args, "stage").ok_or("missing 'stage'")?.trim();
         // Stage charset: ASCII alphanumeric, '-', '_' only — rejects traversal
         // ('.', '/'), whitespace, shell metachars. The stage only ever drives an
         // in-process substring match, but validate hard anyway.
@@ -6073,13 +6049,16 @@ impl AiAgentServer {
                 if cols.len() < 6 {
                     continue;
                 }
-                let name_l = cols[0].to_lowercase();
+                let [name, _, status_col, rc_col, log_col, ..] = cols.as_slice() else {
+                    continue;
+                };
+                let raw = *log_col;
+                let name_l = name.to_lowercase();
                 if !name_l.contains(norm) && !norm.contains(name_l.as_str()) {
                     continue;
                 }
-                out.push_str(&format!("- {} → {} (rc {})\n", cols[0], cols[2], cols[3]));
+                out.push_str(&format!("- {name} → {status_col} (rc {rc_col})\n"));
                 // Resolve the log path (col 4): absolute, report-relative, or ./-prefixed.
-                let raw = cols[4];
                 for cand in [
                     PathBuf::from(raw),
                     canon.join(raw),
@@ -6134,8 +6113,8 @@ impl AiAgentServer {
     /// NEVER interpolated into a shell string. Mirrors lab_state's grep_report
     /// scope. Read-only; bounded match count + truncate.
     fn tool_lab_report_grep(&self, args: &Value) -> Result<String, String> {
-        let report_dir = arg_str(args, "report_dir").ok_or("missing 'report_dir'")?;
-        let pattern = arg_str(args, "pattern").ok_or("missing 'pattern'")?;
+        let report_dir = get_str(args, "report_dir").ok_or("missing 'report_dir'")?;
+        let pattern = get_str(args, "pattern").ok_or("missing 'pattern'")?;
         if pattern.is_empty() {
             return Err("'pattern' must not be empty".into());
         }
@@ -6206,7 +6185,7 @@ impl AiAgentServer {
     /// List a confined run report dir's artifact files (repo-relative name +
     /// size), bounded. Mirrors lab_state's list_report_artifacts. Read-only.
     fn tool_lab_report_artifacts(&self, args: &Value) -> Result<String, String> {
-        let report_dir = arg_str(args, "report_dir").ok_or("missing 'report_dir'")?;
+        let report_dir = get_str(args, "report_dir").ok_or("missing 'report_dir'")?;
         let canon = self.confine(report_dir)?;
         if !canon.is_dir() {
             return Err(format!("'{report_dir}' is not a directory"));
@@ -6234,7 +6213,7 @@ impl AiAgentServer {
     /// search is argv-only (`rg -e <fixed-template> ...`, never a shell string)
     /// with cwd = repo_root; results are repo-relative. Read-only.
     fn tool_find_definition(&self, args: &Value) -> Result<String, String> {
-        let symbol = arg_str(args, "symbol").ok_or("missing 'symbol'")?.trim();
+        let symbol = get_str(args, "symbol").ok_or("missing 'symbol'")?.trim();
         // Rust identifier charset ONLY: ASCII alphanumeric + '_'. Rejects regex
         // metacharacters ('.', '*', ';', '(', etc.), whitespace, everything else
         // — this is what makes the fixed-template splice injection-safe.
@@ -6315,7 +6294,7 @@ impl AiAgentServer {
     /// Read-only; the symbol is validated to the Rust-identifier charset so the
     /// fixed regex template is injection-safe.
     fn tool_find_references(&self, args: &Value) -> Result<String, String> {
-        let symbol = arg_str(args, "symbol").ok_or("missing 'symbol'")?.trim();
+        let symbol = get_str(args, "symbol").ok_or("missing 'symbol'")?.trim();
         if symbol.is_empty()
             || symbol.len() > 128
             || !symbol
@@ -6375,7 +6354,7 @@ impl AiAgentServer {
                 "# find_references \"{symbol}\"\n\n(no references found)\n"
             ));
         }
-        let shown = &mapped[..total.min(limit)];
+        let shown = mapped.split_at(total.min(limit)).0;
         let note = if total > shown.len() {
             format!(
                 " — {total} total, showing {}; raise `limit` or narrow with grep",
@@ -6397,8 +6376,8 @@ impl AiAgentServer {
     /// validated scope, bounded; writes only to `target/`. Output is UNTRUSTED like
     /// any tool result — the authoritative pre-commit gate stays with the main agent.
     fn tool_cargo_check(&self, args: &Value) -> Result<String, String> {
-        let crate_name = arg_str(args, "crate").and_then(validate_crate_name);
-        let target = resolve_cargo_target(arg_str(args, "target"))?;
+        let crate_name = get_str(args, "crate").and_then(validate_crate_name);
+        let target = resolve_cargo_target(get_str(args, "target"))?;
         let mut argv: Vec<&str> = vec!["check", "--quiet"];
         match crate_name {
             Some(c) => {
@@ -6446,10 +6425,10 @@ impl AiAgentServer {
     /// REQUIRED (full-workspace test is too heavy); an optional `test_filter`
     /// narrows it. argv-only, validated, bounded. UNTRUSTED output.
     fn tool_cargo_test(&self, args: &Value) -> Result<String, String> {
-        let crate_name = arg_str(args, "crate").and_then(validate_crate_name).ok_or(
+        let crate_name = get_str(args, "crate").and_then(validate_crate_name).ok_or(
             "'crate' is required and must be a workspace crate name (alphanumeric/-/_); a full-workspace test run is too heavy",
         )?;
-        let filter = arg_str(args, "test_filter")
+        let filter = get_str(args, "test_filter")
             .map(str::trim)
             .filter(|s| !s.is_empty());
         if let Some(f) = filter
@@ -6462,7 +6441,7 @@ impl AiAgentServer {
                 "invalid test_filter '{f}': only letters, digits, '_' and ':' allowed"
             ));
         }
-        let target = resolve_cargo_target(arg_str(args, "target"))?;
+        let target = resolve_cargo_target(get_str(args, "target"))?;
         let mut argv: Vec<&str> = vec!["test", "--quiet", "-p", crate_name];
         if let Some(t) = target {
             argv.push("--target");
@@ -6534,38 +6513,6 @@ fn collect_repo_files(dir: &Path, base: &Path, out: &mut Vec<(String, u64)>, dep
             out.push((rel.to_string_lossy().to_string(), size));
         }
     }
-}
-
-/// Minimal quote-aware CSV line splitter (handles "quoted, fields" and ""
-/// escapes) so the run-matrix summary reads the right columns even when later
-/// columns (notes, specs) contain commas.
-fn parse_csv_line(line: &str) -> Vec<String> {
-    let mut fields = Vec::new();
-    let mut cur = String::new();
-    let mut in_quotes = false;
-    let mut chars = line.chars().peekable();
-    while let Some(c) = chars.next() {
-        if in_quotes {
-            if c == '"' {
-                if chars.peek() == Some(&'"') {
-                    cur.push('"');
-                    chars.next();
-                } else {
-                    in_quotes = false;
-                }
-            } else {
-                cur.push(c);
-            }
-        } else if c == '"' {
-            in_quotes = true;
-        } else if c == ',' {
-            fields.push(std::mem::take(&mut cur));
-        } else {
-            cur.push(c);
-        }
-    }
-    fields.push(cur);
-    fields
 }
 
 /// Reads `service`'s password from the current user's macOS login Keychain via
@@ -6707,15 +6654,6 @@ fn home_path(rel: &str) -> String {
     format!("{home}/{rel}")
 }
 
-/// Current wall-clock time as unix seconds (0 on a clock-before-epoch error).
-/// Used to stamp persisted job records (started/finished).
-fn now_unix() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
-}
-
 fn overlay_loop_options(target_args: &mut Value, user_args: &Value) {
     let Some(obj) = target_args.as_object_mut() else {
         return;
@@ -6853,30 +6791,6 @@ fn kill_pid_group(pid: u32) {
     terminate_process_group(pid as i32);
 }
 
-/// TERM-then-KILL the child's whole process group (the orchestrator spawns bash
-/// workers + utmctl pushes; killing only the leader orphans them). Only invoked
-/// on a genuine wall-clock timeout — a normal exit never reaches here.
-/// `spawn_logged` makes the child a process-group leader, so `-pid` targets the
-/// tree. Mirrors the lib's private `kill_child_tree`.
-#[cfg(unix)]
-fn kill_child_group(child: &mut std::process::Child) {
-    let group = format!("-{}", child.id());
-    let _ = std::process::Command::new("kill")
-        .args(["-TERM", "--", &group])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status();
-    std::thread::sleep(Duration::from_millis(50));
-    let _ = std::process::Command::new("kill")
-        .args(["-KILL", "--", &group])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status();
-    let _ = child.kill();
-}
-
 #[cfg(unix)]
 fn terminate_process_group(pgid: i32) {
     if pgid <= 1 || pgid == std::process::id() as i32 {
@@ -6901,11 +6815,6 @@ fn terminate_process_group(pgid: i32) {
 #[cfg(not(unix))]
 fn terminate_process_group(_pgid: i32) {}
 
-#[cfg(not(unix))]
-fn kill_child_group(child: &mut std::process::Child) {
-    let _ = child.kill();
-}
-
 /// Whether a process with `pid` is currently alive. Used to decide whether a
 /// `state=running` job record whose orchestrator was recorded at spawn is
 /// genuinely in flight or a stale record left by a crashed/killed orchestrator.
@@ -6915,7 +6824,7 @@ fn kill_child_group(child: &mut std::process::Child) {
 /// so the signal was refused) ALSO means alive, while ESRCH means no such
 /// process (dead). We don't link `libc` directly here (it's only a transitive
 /// dep), so we shell out to `kill -0` — the same `kill`-subprocess pattern this
-/// file already uses for `kill_child_group` — and read its exit status:
+/// file already uses for `terminate_process_group` — and read its exit status:
 ///   - exit 0 → alive
 ///   - exit != 0 → the shell `kill` could not signal it. macOS/Linux `kill`
 ///     return non-zero both for ESRCH (dead) and EPERM (alive-but-not-ours). To
@@ -7377,11 +7286,12 @@ impl AiAgentServer {
             .into_json()
             .map_err(|e| format!("{} models response parse failed: {e}", self.provider.name))?;
 
-        let ids: Vec<String> = parsed["data"]
-            .as_array()
+        let ids: Vec<String> = parsed
+            .get("data")
+            .and_then(Value::as_array)
             .map(|arr| {
                 arr.iter()
-                    .filter_map(|m| m["id"].as_str().map(str::to_string))
+                    .filter_map(|m| m.get("id").and_then(Value::as_str).map(str::to_string))
                     .collect()
             })
             .unwrap_or_default();
@@ -7474,25 +7384,34 @@ impl AiAgentServer {
         // Best-effort summary across a few known/plausible shapes. Falls
         // through to "see raw JSON" rather than asserting a number that might
         // be wrong for a shape this hasn't seen.
-        let summary = parsed["balance_infos"]
-            .as_array()
+        let summary = parsed
+            .get("balance_infos")
+            .and_then(Value::as_array)
             .and_then(|infos| infos.first())
             .and_then(|info| {
-                let currency = info["currency"].as_str().unwrap_or("?");
-                let total = info["total_balance"].as_str()?;
+                let currency = info.get("currency").and_then(Value::as_str).unwrap_or("?");
+                let total = info.get("total_balance").and_then(Value::as_str)?;
                 Some(format!("{total} {currency}"))
             })
             .or_else(|| {
-                parsed["total_balance"]
-                    .as_str()
+                parsed
+                    .get("total_balance")
+                    .and_then(Value::as_str)
                     .map(|b| format!("{b} (currency unspecified)"))
             })
-            .or_else(|| parsed["balance"].as_f64().map(|b| format!("{b}")))
+            .or_else(|| {
+                parsed
+                    .get("balance")
+                    .and_then(Value::as_f64)
+                    .map(|b| format!("{b}"))
+            })
             // Moonshot/Kimi shape: {"data":{"available_balance":N,
             // "cash_balance":N,"voucher_balance":N}} (numeric, account currency).
             .or_else(|| {
-                parsed["data"]["available_balance"]
-                    .as_f64()
+                parsed
+                    .get("data")
+                    .and_then(|d| d.get("available_balance"))
+                    .and_then(Value::as_f64)
                     .map(|b| format!("{b} available (currency per account)"))
             });
 
@@ -7583,15 +7502,6 @@ fn hardened_git_config_global() -> &'static str {
         }
         path.to_string_lossy().into_owned()
     })
-}
-
-fn arg_str<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
-    args.get(key)?.as_str()
-}
-
-fn utmctl_path() -> String {
-    std::env::var("RUSTYNET_UTMCTL_PATH")
-        .unwrap_or_else(|_| "/Applications/UTM.app/Contents/MacOS/utmctl".to_string())
 }
 
 /// True if `program` resolves on PATH (used to prefer ripgrep over grep).
@@ -8043,8 +7953,9 @@ fn doc_sync_tool_definitions() -> Value {
         .map(|defs| {
             defs.iter()
                 .filter(|d| {
-                    d["function"]["name"]
-                        .as_str()
+                    d.get("function")
+                        .and_then(|f| f.get("name"))
+                        .and_then(Value::as_str)
                         .is_some_and(|n| DOC_SYNC_TOOL_NAMES.contains(&n))
                 })
                 .cloned()
@@ -8720,18 +8631,6 @@ impl McpServer for AiAgentServer {
 
 fn main() {
     let server = AiAgentServer::new();
-    // Startup sweep: per-job CARGO_TARGET_DIR dirs minted by concurrent
-    // ai_lab_run workers whose server died before the worker could clean up
-    // are multi-GB orphans. A record still state=running protects its dir
-    // (reload-survival — the detached orchestrator may still be compiling).
-    let swept = server.sweep_orphan_target_dirs();
-    if !swept.is_empty() {
-        eprintln!(
-            "rustynet-mcp-ai-agent: swept {} orphaned target-deepseek-* dir(s): {}",
-            swept.len(),
-            swept.join(", ")
-        );
-    }
     run_server(server);
 }
 
@@ -10894,7 +10793,7 @@ mod tests {
 
     #[test]
     fn parse_csv_line_handles_quoted_fields() {
-        let f = parse_csv_line(r#"a,"b,c","d""e",f"#);
+        let f = split_csv_line(r#"a,"b,c","d""e",f"#);
         assert_eq!(
             f,
             vec![
@@ -12325,5 +12224,257 @@ mod tests {
             "in-repo artifact must still reconcile: {}",
             ok.content[0].text
         );
+    }
+
+    // ===== AQ-08 step 5 (AQ-08 panic-family lock): differential harness =====
+    // Old (Value Index) vs new (get-chain / split_at / slice-pattern) forms run
+    // side by side over seeded pseudo-random inputs and must agree exactly.
+
+    /// xorshift64* PRNG (seeded, deterministic).
+    struct Aq08AgentXs(u64);
+    impl Aq08AgentXs {
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x >> 12;
+            x ^= x << 25;
+            x ^= x >> 27;
+            self.0 = x;
+            x.wrapping_mul(0x2545F4914F6CDD1D)
+        }
+    }
+
+    #[test]
+    fn aq08_step5_value_index_read_differential_matches_get_chain() {
+        let mut rng = Aq08AgentXs(0xA0805EED5EED0005);
+        let keys = [
+            "cost", "state", "tokens", "content", "id", "cache", "data", "absent",
+        ];
+        let leaf = |rng: &mut Aq08AgentXs| -> Value {
+            match rng.next() % 5 {
+                0 => json!(format!("s{}", rng.next())),
+                1 => json!(rng.next() as f64),
+                2 => json!(rng.next()),
+                3 => Value::Null,
+                _ => json!((rng.next() % 2) == 1),
+            }
+        };
+        for _ in 0..20_000u32 {
+            let mut obj = serde_json::Map::new();
+            for k in keys {
+                if rng.next() % 3 != 0 {
+                    obj.insert(k.to_string(), leaf(&mut rng));
+                }
+            }
+            let v = Value::Object(obj);
+            for k in keys {
+                // Flat reads: the Index read and the get-chain agree on every
+                // input (Index reads are total and return &Value::Null).
+                assert_eq!(
+                    v[k].as_str(),
+                    v.get(k).and_then(Value::as_str),
+                    "as_str mismatch key={k} v={v}"
+                );
+                assert_eq!(
+                    v[k].as_f64(),
+                    v.get(k).and_then(Value::as_f64),
+                    "as_f64 mismatch key={k} v={v}"
+                );
+                assert_eq!(
+                    v[k].as_u64(),
+                    v.get(k).and_then(Value::as_u64),
+                    "as_u64 mismatch key={k} v={v}"
+                );
+                assert_eq!(
+                    v[k].as_bool(),
+                    v.get(k).and_then(Value::as_bool),
+                    "as_bool mismatch key={k} v={v}"
+                );
+                // Chained object reads (t["cache"]["write"] shape) — only where
+                // the old form cannot panic (object or null at the first hop).
+                if matches!(v.get(k), None | Some(Value::Null) | Some(Value::Object(_))) {
+                    assert_eq!(
+                        v[k]["cache"]["read"].as_f64(),
+                        v.get(k)
+                            .and_then(|t| t.get("cache"))
+                            .and_then(|c| c.get("read"))
+                            .and_then(Value::as_f64),
+                        "chain mismatch key={k} v={v}"
+                    );
+                }
+                // Array-element read (parsed["choices"][0]["message"]["content"]).
+                let choices = json!([
+                    {"message": {"content": format!("m{}", rng.next())}},
+                    leaf(&mut rng),
+                ]);
+                assert_eq!(
+                    choices[0]["message"]["content"].as_str(),
+                    choices
+                        .get(0)
+                        .and_then(|c| c.get("message"))
+                        .and_then(|m| m.get("content"))
+                        .and_then(Value::as_str),
+                    "choices chain mismatch choices={choices}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn aq08_step5_spend_accumulation_differential_matches_old() {
+        let mut rng = Aq08AgentXs(0xA0805EED5EED0006);
+        const CACHE_READ_DISCOUNT: f64 = 10.0;
+        for _ in 0..20_000u32 {
+            let mut s = serde_json::Map::new();
+            if rng.next() % 4 != 0 {
+                s.insert("cost".to_string(), json!(rng.next() as f64));
+            }
+            if rng.next() % 4 != 0 {
+                let mut t = serde_json::Map::new();
+                for k in ["input", "output", "reasoning"] {
+                    if rng.next() % 3 != 0 {
+                        t.insert(k.to_string(), json!(rng.next() as f64));
+                    }
+                }
+                if rng.next() % 3 != 0 {
+                    let mut c = serde_json::Map::new();
+                    if rng.next() % 3 != 0 {
+                        c.insert("write".to_string(), json!(rng.next() as f64));
+                    }
+                    if rng.next() % 3 != 0 {
+                        c.insert("read".to_string(), json!(rng.next() as f64));
+                    }
+                    t.insert("cache".to_string(), Value::Object(c));
+                }
+                s.insert("tokens".to_string(), Value::Object(t));
+            }
+            let s = Value::Object(s);
+
+            // Old form: verbatim Index reads (total; s is always an object
+            // and tokens an object or null in the generated shape space).
+            let old = {
+                let cost = s["cost"].as_f64().unwrap_or(0.0);
+                let t = &s["tokens"];
+                let fresh: f64 = ["input", "output", "reasoning"]
+                    .iter()
+                    .map(|k| t[*k].as_f64().unwrap_or(0.0))
+                    .sum();
+                let cache_write = t["cache"]["write"].as_f64().unwrap_or(0.0);
+                let cache_read = t["cache"]["read"].as_f64().unwrap_or(0.0);
+                (
+                    cost,
+                    (fresh + cache_write + cache_read / CACHE_READ_DISCOUNT) as u64,
+                    (fresh + cache_write + cache_read) as u64,
+                )
+            };
+            // New form: get chains exactly as rewritten in oc_job_spend.
+            let new = {
+                let cost = s.get("cost").and_then(Value::as_f64).unwrap_or(0.0);
+                let null = Value::Null;
+                let t = s.get("tokens").unwrap_or(&null);
+                let fresh: f64 = ["input", "output", "reasoning"]
+                    .iter()
+                    .map(|k| t.get(*k).and_then(Value::as_f64).unwrap_or(0.0))
+                    .sum();
+                let cache_write = t
+                    .get("cache")
+                    .and_then(|c| c.get("write"))
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.0);
+                let cache_read = t
+                    .get("cache")
+                    .and_then(|c| c.get("read"))
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.0);
+                (
+                    cost,
+                    (fresh + cache_write + cache_read / CACHE_READ_DISCOUNT) as u64,
+                    (fresh + cache_write + cache_read) as u64,
+                )
+            };
+            assert_eq!(old.0.to_bits(), new.0.to_bits(), "cost mismatch s={s}");
+            assert_eq!(old.1, new.1, "tokens mismatch s={s}");
+            assert_eq!(old.2, new.2, "raw mismatch s={s}");
+        }
+    }
+
+    #[test]
+    fn aq08_step5_tail_slice_differential_matches_old() {
+        let mut rng = Aq08AgentXs(0xA0805EED5EED0007);
+        for _ in 0..20_000u32 {
+            let n = (rng.next() % 40) as usize;
+            let rows: Vec<String> = (0..n).map(|i| format!("r{i}")).collect();
+            let limit = (rng.next() % 50) as usize;
+            let start = rows.len().saturating_sub(limit);
+            // Old: &rows[start..]; new: rows.split_at(start).1 (start <= len
+            // by construction, so both are in-bounds and must agree).
+            let old: Vec<&str> = rows[start..].iter().map(|s| s.as_str()).collect();
+            let new: Vec<&str> = rows.split_at(start).1.iter().map(|s| s.as_str()).collect();
+            assert_eq!(old, new, "tail mismatch n={n} limit={limit}");
+            // find_references head-slice: old &mapped[..total.min(limit)] vs
+            // new split_at(total.min(limit)).0 (bound <= len by construction).
+            let take = n.min(limit);
+            let old_head: Vec<String> = rows[..take].to_vec();
+            let new_head: Vec<String> = rows.split_at(take).0.to_vec();
+            assert_eq!(old_head, new_head, "head mismatch n={n} limit={limit}");
+        }
+    }
+
+    #[test]
+    fn aq08_step5_stage_tsv_row_differential_matches_old() {
+        let mut rng = Aq08AgentXs(0xA0805EED5EED0008);
+        let words = [
+            "anchor",
+            "relay_svc",
+            "two_hop",
+            "x",
+            "",
+            "linux_stage_anchor",
+        ];
+        for _ in 0..20_000u32 {
+            let n = 3 + (rng.next() % 6) as usize; // 3..=8 columns
+            let cols: Vec<String> = (0..n)
+                .map(|_| words[(rng.next() % words.len() as u64) as usize].to_string())
+                .collect();
+            // Old: len<6 skip, then index cols[0]/cols[2]/cols[3]/cols[4].
+            let old = if cols.len() < 6 {
+                None
+            } else {
+                let name_l = cols[0].to_lowercase();
+                if !name_l.contains("anchor") && !"anchor".contains(name_l.as_str()) {
+                    None
+                } else {
+                    let raw = &cols[4];
+                    Some((
+                        cols[0].to_string(),
+                        cols[2].to_string(),
+                        cols[3].to_string(),
+                        raw.clone(),
+                    ))
+                }
+            };
+            // New: same guard, then the slice-pattern destructure exactly as
+            // rewritten in tool_lab_stage_log (its let-else is unreachable
+            // behind the guard; `continue` mirrors the production skip).
+            let new = if cols.len() < 6 {
+                None
+            } else {
+                let [name, _, status_col, rc_col, log_col, ..] = cols.as_slice() else {
+                    continue;
+                };
+                let raw = log_col.as_str();
+                let name_l = name.to_lowercase();
+                if !name_l.contains("anchor") && !"anchor".contains(name_l.as_str()) {
+                    None
+                } else {
+                    Some((
+                        name.to_string(),
+                        status_col.to_string(),
+                        rc_col.to_string(),
+                        raw.to_string(),
+                    ))
+                }
+            };
+            assert_eq!(old, new, "tsv row mismatch cols={cols:?}");
+        }
     }
 }

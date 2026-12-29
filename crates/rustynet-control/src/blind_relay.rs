@@ -23,13 +23,13 @@
 //! **Changing any canonical layout below is a breaking change** (bump the
 //! version / domain string instead).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fmt;
 
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use subtle::ConstantTimeEq;
 
-use crate::ControlPlaneError;
+use crate::{ControlPlaneError, parse_house_grammar_lines, required_field};
 
 /// Bounded wire size for a whole blind-relay leg token v2 (§1.3 table).
 pub const MAX_BLIND_RELAY_TOKEN_WIRE_BYTES: usize = 4096;
@@ -225,28 +225,41 @@ fn reject_all_zero<const N: usize>(value: &[u8; N], field: &str) -> Result<(), C
     Ok(())
 }
 
+/// The typed semantic ladder for one protocol-version list entry, shared by
+/// the wire parser and the typed `validate_version_list` front-end: the
+/// closed set {1, 2}, then the duplicate refusal, then the entry bound, in
+/// the wire parser's per-entry order.
+fn push_protocol_version(
+    versions: &mut Vec<u64>,
+    version: u64,
+    field: &str,
+) -> Result<(), ControlPlaneError> {
+    if version != 1 && version != 2 {
+        return Err(ControlPlaneError::Traversal(format!(
+            "blind relay v2 field {field} carries an unsupported version: {version}"
+        )));
+    }
+    if versions.contains(&version) {
+        return Err(ControlPlaneError::Traversal(format!(
+            "blind relay v2 field {field} carries a duplicate version: {version}"
+        )));
+    }
+    versions.push(version);
+    if versions.len() > MAX_BLIND_RELAY_PROTOCOL_VERSION_ENTRIES {
+        return Err(ControlPlaneError::Traversal(format!(
+            "blind relay v2 field {field} exceeds the entry bound"
+        )));
+    }
+    Ok(())
+}
+
 /// A comma-separated list of protocol versions, each 1 or 2, deduplicated,
 /// sorted ascending (canonical order), and non-empty.
 fn parse_protocol_version_list(value: &str, field: &str) -> Result<Vec<u64>, ControlPlaneError> {
     let mut versions = Vec::new();
     for entry in value.split(',') {
         let version = parse_canonical_u64(entry, field)?;
-        if version != 1 && version != 2 {
-            return Err(ControlPlaneError::Traversal(format!(
-                "blind relay v2 field {field} carries an unsupported version: {version}"
-            )));
-        }
-        if versions.contains(&version) {
-            return Err(ControlPlaneError::Traversal(format!(
-                "blind relay v2 field {field} carries a duplicate version: {version}"
-            )));
-        }
-        versions.push(version);
-        if versions.len() > MAX_BLIND_RELAY_PROTOCOL_VERSION_ENTRIES {
-            return Err(ControlPlaneError::Traversal(format!(
-                "blind relay v2 field {field} exceeds the entry bound"
-            )));
-        }
+        push_protocol_version(&mut versions, version, field)?;
     }
     if versions.is_empty() {
         return Err(ControlPlaneError::Traversal(format!(
@@ -599,16 +612,18 @@ fn validate_audience_relay_id(audience: &[u8; 16]) -> Result<(), ControlPlaneErr
         .iter()
         .position(|&byte| byte == 0)
         .unwrap_or(audience.len());
-    // `label_end` is a position in `audience` (or its length), so both
-    // `get` calls below are always `Some`; the defaults keep the lookups
-    // total instead of indexing.
-    let tail = audience.get(label_end..).unwrap_or(&[0u8; 0][..]);
-    if tail.iter().any(|&byte| byte != 0) {
+    // label_end is a position within `audience` or its length, so the split
+    // below is always in bounds and the error arm is unreachable.
+    let Some((label, padding)) = audience.split_at_checked(label_end) else {
+        return Err(ControlPlaneError::Traversal(
+            "blind relay token v2 audience_relay_id is not a zero-padded relay id".to_owned(),
+        ));
+    };
+    if padding.iter().any(|&byte| byte != 0) {
         return Err(ControlPlaneError::Traversal(
             "blind relay token v2 audience_relay_id is not a zero-padded relay id".to_owned(),
         ));
     }
-    let label = audience.get(..label_end).unwrap_or(&[0u8; 0][..]);
     if label.is_empty() || label.len() > 16 {
         return Err(ControlPlaneError::Traversal(
             "blind relay token v2 audience_relay_id label length is invalid".to_owned(),
@@ -681,74 +696,36 @@ pub fn parse_blind_relay_leg_token_v2_wire(
         ));
     }
 
-    let mut payload = String::new();
-    let mut fields = BTreeMap::new();
-    let mut seen_keys = BTreeSet::new();
-    let mut signature_hex: Option<String> = None;
-
-    for line in wire.lines() {
-        if signature_hex.is_some() {
-            return Err(ControlPlaneError::Traversal(
-                "blind relay token v2 signature must be the final line".to_owned(),
-            ));
-        }
-        let Some((key, value)) = line.split_once('=') else {
-            return Err(ControlPlaneError::Traversal(
-                "blind relay token v2 line missing key/value separator".to_owned(),
-            ));
-        };
-        if !is_allowed_blind_relay_token_v2_key(key) {
-            return Err(ControlPlaneError::Traversal(format!(
-                "blind relay token v2 key is not allowed: {key}"
-            )));
-        }
-        if key == "signature" {
-            let value = value.trim();
-            if value.is_empty() {
-                return Err(ControlPlaneError::Traversal(
-                    "blind relay token v2 signature must not be empty".to_owned(),
-                ));
-            }
-            signature_hex = Some(value.to_owned());
-            continue;
-        }
-        if !seen_keys.insert(key.to_owned()) {
-            return Err(ControlPlaneError::Traversal(format!(
-                "blind relay token v2 duplicate key: {key}"
-            )));
-        }
-        fields.insert(key.to_owned(), value.to_owned());
-        payload.push_str(line);
-        payload.push('\n');
-    }
-
-    let signature_hex = signature_hex.ok_or_else(|| {
-        ControlPlaneError::Traversal("blind relay token v2 missing signature".to_owned())
-    })?;
+    let (fields, payload, signature_hex) = parse_house_grammar_lines(
+        wire,
+        "blind relay token v2",
+        is_allowed_blind_relay_token_v2_key,
+    )?;
 
     // Version/kind/scope/slot are pinned before any signature use.
-    let version = required_blind_relay_field(&fields, "version")?;
+    let version = required_field(&fields, "blind relay v2", "version")?;
     if version != "2" {
         return Err(ControlPlaneError::Traversal(
             "blind relay token v2 version must be 2".to_owned(),
         ));
     }
     let token_kind =
-        BlindRelayTokenKindV2::from_wire(required_blind_relay_field(&fields, "token_kind")?)?;
-    let scope = required_blind_relay_field(&fields, "scope")?;
+        BlindRelayTokenKindV2::from_wire(required_field(&fields, "blind relay v2", "token_kind")?)?;
+    let scope = required_field(&fields, "blind relay v2", "scope")?;
     if scope != BLIND_RELAY_TOKEN_SCOPE_V2 {
         return Err(ControlPlaneError::Traversal(
             "blind relay token v2 scope is invalid".to_owned(),
         ));
     }
-    let leg_slot = BlindRelayLegSlot::from_wire(required_blind_relay_field(&fields, "leg_slot")?)?;
+    let leg_slot =
+        BlindRelayLegSlot::from_wire(required_field(&fields, "blind relay v2", "leg_slot")?)?;
 
-    let audience_hex = required_blind_relay_field(&fields, "audience_relay_id")?;
+    let audience_hex = required_field(&fields, "blind relay v2", "audience_relay_id")?;
     let audience_relay_id = decode_fixed_hex::<16>(audience_hex, "audience_relay_id")?;
     validate_audience_relay_id(&audience_relay_id)?;
 
     let privacy_epoch = parse_canonical_u64(
-        required_blind_relay_field(&fields, "privacy_epoch")?,
+        required_field(&fields, "blind relay v2", "privacy_epoch")?,
         "privacy_epoch",
     )?;
     if privacy_epoch == 0 {
@@ -758,29 +735,30 @@ pub fn parse_blind_relay_leg_token_v2_wire(
     }
 
     let circuit_handle = decode_fixed_hex::<32>(
-        required_blind_relay_field(&fields, "circuit_handle")?,
+        required_field(&fields, "blind relay v2", "circuit_handle")?,
         "circuit_handle",
     )?;
     reject_all_zero(&circuit_handle, "circuit_handle")?;
     let leg_handle = decode_fixed_hex::<32>(
-        required_blind_relay_field(&fields, "leg_handle")?,
+        required_field(&fields, "blind relay v2", "leg_handle")?,
         "leg_handle",
     )?;
     reject_all_zero(&leg_handle, "leg_handle")?;
     let presenter_public_key = decode_fixed_hex::<32>(
-        required_blind_relay_field(&fields, "presenter_public_key")?,
+        required_field(&fields, "blind relay v2", "presenter_public_key")?,
         "presenter_public_key",
     )?;
     reject_all_zero(&presenter_public_key, "presenter_public_key")?;
-    let nonce = decode_fixed_hex::<16>(required_blind_relay_field(&fields, "nonce")?, "nonce")?;
+    let nonce =
+        decode_fixed_hex::<16>(required_field(&fields, "blind relay v2", "nonce")?, "nonce")?;
     reject_all_zero(&nonce, "nonce")?;
 
     let issued_at_unix = parse_canonical_u64(
-        required_blind_relay_field(&fields, "issued_at_unix")?,
+        required_field(&fields, "blind relay v2", "issued_at_unix")?,
         "issued_at_unix",
     )?;
     let expires_at_unix = parse_canonical_u64(
-        required_blind_relay_field(&fields, "expires_at_unix")?,
+        required_field(&fields, "blind relay v2", "expires_at_unix")?,
         "expires_at_unix",
     )?;
     if issued_at_unix == 0 || expires_at_unix <= issued_at_unix {
@@ -789,13 +767,13 @@ pub fn parse_blind_relay_leg_token_v2_wire(
         ));
     }
 
-    let profile_id = required_blind_relay_field(&fields, "profile_id")?.to_owned();
+    let profile_id = required_field(&fields, "blind relay v2", "profile_id")?.to_owned();
     if !is_bounded_ascii_text(&profile_id, MAX_BLIND_RELAY_TEXT_FIELD_BYTES) {
         return Err(ControlPlaneError::Traversal(
             "blind relay token v2 profile_id is not a bounded single-line ASCII value".to_owned(),
         ));
     }
-    let issuer_key_id = required_blind_relay_field(&fields, "issuer_key_id")?.to_owned();
+    let issuer_key_id = required_field(&fields, "blind relay v2", "issuer_key_id")?.to_owned();
     if !is_bounded_ascii_text(&issuer_key_id, MAX_BLIND_RELAY_TEXT_FIELD_BYTES) {
         return Err(ControlPlaneError::Traversal(
             "blind relay token v2 issuer_key_id is not a bounded single-line ASCII value"
@@ -835,16 +813,6 @@ pub fn parse_blind_relay_leg_token_v2_wire(
         ));
     }
     Ok(token)
-}
-
-fn required_blind_relay_field<'a>(
-    fields: &'a BTreeMap<String, String>,
-    key: &str,
-) -> Result<&'a str, ControlPlaneError> {
-    fields
-        .get(key)
-        .map(String::as_str)
-        .ok_or_else(|| ControlPlaneError::Traversal(format!("blind relay v2 missing {key}")))
 }
 
 // ── Proof-of-possession transcript (selection §2.2b) ────────────────────────
@@ -1136,19 +1104,20 @@ pub fn parse_blind_relay_hello_v2_wire(wire: &str) -> Result<BlindRelayHelloV2, 
             "blind relay hello v2 datagram has an invalid line count".to_owned(),
         ));
     }
+    // The line-count check above pins `lines` to BLIND_RELAY_HELLO_V2_WIRE_LINES
+    // (= BLIND_RELAY_LEG_TOKEN_V2_WIRE_LINES + 3), so this split is always in
+    // bounds and the error arm is unreachable.
+    let Some((token_lines, envelope_lines)) =
+        lines.split_at_checked(BLIND_RELAY_LEG_TOKEN_V2_WIRE_LINES)
+    else {
+        return Err(ControlPlaneError::Traversal(
+            "blind relay hello v2 datagram has an invalid line count".to_owned(),
+        ));
+    };
     // Deterministic split: token document first, then the three envelope
     // lines. Each envelope line must be `key=value` with the exact expected
     // key at its fixed position — anything else (unknown key, duplicate,
     // reorder, extra line) breaks the canonical re-encode check below.
-    // The line-count guard above makes the split exact; the `ok_or` keeps
-    // it total without slicing.
-    let (token_lines, envelope_lines) = lines
-        .split_at_checked(BLIND_RELAY_LEG_TOKEN_V2_WIRE_LINES)
-        .ok_or_else(|| {
-            ControlPlaneError::Traversal(
-                "blind relay hello v2 datagram has an invalid line count".to_owned(),
-            )
-        })?;
     let token_wire: String = token_lines.iter().map(|line| format!("{line}\n")).collect();
     let token = parse_blind_relay_leg_token_v2_wire(&token_wire)?;
 
@@ -1326,7 +1295,22 @@ impl BlindRelayFleetDescriptorV2 {
         versions: &[u64],
         field: &str,
     ) -> Result<(), ControlPlaneError> {
-        let parsed = parse_protocol_version_list(&protocol_version_list_wire(versions), field)?;
+        // The wire form is sorted before it is parsed, so the typed path
+        // sorts first too and the report order matches the wire parser's.
+        // An empty slice renders to an empty wire list, which the parser
+        // refuses with `parse_canonical_u64("")`'s bounded-decimal error;
+        // reproduce that exact refusal here.
+        let mut sorted = versions.to_vec();
+        sorted.sort_unstable();
+        let mut parsed = Vec::new();
+        if sorted.is_empty() {
+            return Err(ControlPlaneError::Traversal(format!(
+                "blind relay v2 field {field} is not a bounded decimal integer"
+            )));
+        }
+        for version in sorted {
+            push_protocol_version(&mut parsed, version, field)?;
+        }
         if parsed.is_empty() || !parsed.contains(&2) {
             return Err(ControlPlaneError::Traversal(format!(
                 "blind relay fleet descriptor v2 {field} must contain version 2"
@@ -1445,61 +1429,22 @@ pub fn parse_blind_relay_fleet_descriptor_v2_wire(
         ));
     }
 
-    let mut payload = String::new();
-    let mut fields = BTreeMap::new();
-    let mut seen_keys = BTreeSet::new();
-    let mut signature_hex: Option<String> = None;
+    let (fields, payload, signature_hex) = parse_house_grammar_lines(
+        wire,
+        "blind relay fleet descriptor v2",
+        is_allowed_blind_relay_fleet_v2_key,
+    )?;
 
-    for line in wire.lines() {
-        if signature_hex.is_some() {
-            return Err(ControlPlaneError::Traversal(
-                "blind relay fleet descriptor v2 signature must be the final line".to_owned(),
-            ));
-        }
-        let Some((key, value)) = line.split_once('=') else {
-            return Err(ControlPlaneError::Traversal(
-                "blind relay fleet descriptor v2 line missing key/value separator".to_owned(),
-            ));
-        };
-        if !is_allowed_blind_relay_fleet_v2_key(key) {
-            return Err(ControlPlaneError::Traversal(format!(
-                "blind relay fleet descriptor v2 key is not allowed: {key}"
-            )));
-        }
-        if key == "signature" {
-            let value = value.trim();
-            if value.is_empty() {
-                return Err(ControlPlaneError::Traversal(
-                    "blind relay fleet descriptor v2 signature must not be empty".to_owned(),
-                ));
-            }
-            signature_hex = Some(value.to_owned());
-            continue;
-        }
-        if !seen_keys.insert(key.to_owned()) {
-            return Err(ControlPlaneError::Traversal(format!(
-                "blind relay fleet descriptor v2 duplicate key: {key}"
-            )));
-        }
-        fields.insert(key.to_owned(), value.to_owned());
-        payload.push_str(line);
-        payload.push('\n');
-    }
-
-    let signature_hex = signature_hex.ok_or_else(|| {
-        ControlPlaneError::Traversal("blind relay fleet descriptor v2 missing signature".to_owned())
-    })?;
-
-    let version = required_blind_relay_field(&fields, "version")?;
+    let version = required_field(&fields, "blind relay v2", "version")?;
     if version != "2" {
         return Err(ControlPlaneError::Traversal(
             "blind relay fleet descriptor v2 version must be 2".to_owned(),
         ));
     }
     let relay_mode =
-        BlindRelayModeV2::from_wire(required_blind_relay_field(&fields, "relay_mode")?)?;
+        BlindRelayModeV2::from_wire(required_field(&fields, "blind relay v2", "relay_mode")?)?;
     let generation = parse_canonical_u64(
-        required_blind_relay_field(&fields, "generation")?,
+        required_field(&fields, "blind relay v2", "generation")?,
         "generation",
     )?;
     if generation == 0 {
@@ -1508,11 +1453,11 @@ pub fn parse_blind_relay_fleet_descriptor_v2_wire(
         ));
     }
     let hello_versions = parse_protocol_version_list(
-        required_blind_relay_field(&fields, "hello_versions")?,
+        required_field(&fields, "blind relay v2", "hello_versions")?,
         "hello_versions",
     )?;
     let token_versions = parse_protocol_version_list(
-        required_blind_relay_field(&fields, "token_versions")?,
+        required_field(&fields, "blind relay v2", "token_versions")?,
         "token_versions",
     )?;
     BlindRelayFleetDescriptorV2::validate_version_list(
@@ -1526,7 +1471,7 @@ pub fn parse_blind_relay_fleet_descriptor_v2_wire(
         "token_versions",
     )?;
     let minimum_privacy_epoch = parse_canonical_u64(
-        required_blind_relay_field(&fields, "minimum_privacy_epoch")?,
+        required_field(&fields, "blind relay v2", "minimum_privacy_epoch")?,
         "minimum_privacy_epoch",
     )?;
     if minimum_privacy_epoch == 0 {
@@ -1534,13 +1479,14 @@ pub fn parse_blind_relay_fleet_descriptor_v2_wire(
             "blind relay fleet descriptor v2 minimum_privacy_epoch must be at least 1".to_owned(),
         ));
     }
-    let profile_ids = parse_profile_id_list(required_blind_relay_field(&fields, "profile_ids")?)?;
+    let profile_ids =
+        parse_profile_id_list(required_field(&fields, "blind relay v2", "profile_ids")?)?;
     let generated_at_unix = parse_canonical_u64(
-        required_blind_relay_field(&fields, "generated_at_unix")?,
+        required_field(&fields, "blind relay v2", "generated_at_unix")?,
         "generated_at_unix",
     )?;
     let expires_at_unix = parse_canonical_u64(
-        required_blind_relay_field(&fields, "expires_at_unix")?,
+        required_field(&fields, "blind relay v2", "expires_at_unix")?,
         "expires_at_unix",
     )?;
     if generated_at_unix == 0 || generated_at_unix >= expires_at_unix {
@@ -1553,7 +1499,7 @@ pub fn parse_blind_relay_fleet_descriptor_v2_wire(
             "blind relay fleet descriptor v2 ttl exceeds max supported value".to_owned(),
         ));
     }
-    let nonce = parse_canonical_u64(required_blind_relay_field(&fields, "nonce")?, "nonce")?;
+    let nonce = parse_canonical_u64(required_field(&fields, "blind relay v2", "nonce")?, "nonce")?;
     if nonce == 0 {
         return Err(ControlPlaneError::Traversal(
             "blind relay fleet descriptor v2 nonce must be greater than zero".to_owned(),
@@ -1635,6 +1581,82 @@ pub fn check_blind_relay_fleet_descriptor_v2_acceptance(
 mod tests {
     use super::*;
     use ed25519_dalek::Signer;
+
+    /// AQ-126: fixed-marker fixture for the Debug-redaction witnesses below.
+    /// Never a production value; every secret byte slot is 0xAB so a leaked
+    /// field is detectable as `171` / `ab` in the rendered form.
+    fn witness_leg_token_v2() -> BlindRelayLegTokenV2 {
+        BlindRelayLegTokenV2 {
+            token_kind: BlindRelayTokenKindV2::BlindRelayLeg,
+            audience_relay_id: [0xAB; 16],
+            scope: "v2".to_owned(),
+            privacy_epoch: 1,
+            circuit_handle: [0xAB; 32],
+            leg_handle: [0xAB; 32],
+            leg_slot: BlindRelayLegSlot::Slot0,
+            presenter_public_key: [0xAB; 32],
+            issued_at_unix: 0,
+            expires_at_unix: 0,
+            nonce: [0xAB; 16],
+            profile_id: "default".to_owned(),
+            issuer_key_id: "witness-key-id".to_owned(),
+            signature: [0xAB; 64],
+        }
+    }
+
+    #[test]
+    fn blind_relay_leg_token_v2_debug_redacts_secret_fields() {
+        // AQ-126: liveness witness for the `BlindRelayLegTokenV2` entry in
+        // secret_log_audit::REVIEWED_REDACTING_DEBUG_IMPLS.
+        let rendered = format!("{:?}", witness_leg_token_v2());
+        assert!(
+            rendered.contains("BlindRelayLegTokenV2"),
+            "expected the type name in the rendered form: {rendered}"
+        );
+        assert!(
+            !rendered.contains("171") && !rendered.to_lowercase().contains("ab"),
+            "BlindRelayLegTokenV2 Debug must not surface handle/nonce/signature bytes: {rendered}"
+        );
+    }
+
+    #[test]
+    fn blind_relay_pop_transcript_debug_redacts_secret_fields() {
+        // AQ-126: liveness witness for the `BlindRelayPopTranscript` entry
+        // in secret_log_audit::REVIEWED_REDACTING_DEBUG_IMPLS.
+        let transcript = BlindRelayPopTranscript {
+            token_digest_hex: "deadbeefcafe".to_owned(),
+            relay_challenge: [0xAB; 32],
+            circuit_handle: [0xAB; 32],
+            leg_handle: [0xAB; 32],
+            leg_slot: BlindRelayLegSlot::Slot1,
+            privacy_epoch: 1,
+            client_nonce: [0xAB; 32],
+        };
+        let rendered = format!("{transcript:?}");
+        assert!(
+            !rendered.contains("deadbeefcafe")
+                && !rendered.contains("171")
+                && !rendered.to_lowercase().contains("ab"),
+            "BlindRelayPopTranscript Debug must not surface digest/challenge/handles/nonces: {rendered}"
+        );
+    }
+
+    #[test]
+    fn blind_relay_hello_v2_debug_redacts_secret_fields() {
+        // AQ-126: liveness witness for the `BlindRelayHelloV2` entry in
+        // secret_log_audit::REVIEWED_REDACTING_DEBUG_IMPLS.
+        let hello = BlindRelayHelloV2 {
+            token: witness_leg_token_v2(),
+            client_nonce: [0xAB; 32],
+            relay_challenge: [0xAB; 32],
+            pop_signature: [0xAB; 64],
+        };
+        let rendered = format!("{hello:?}");
+        assert!(
+            !rendered.contains("171") && !rendered.to_lowercase().contains("ab"),
+            "BlindRelayHelloV2 Debug must not surface token/nonce/challenge/signature bytes: {rendered}"
+        );
+    }
 
     /// Fixed test seed for the signed-preimage fixtures (vector 2). Never a
     /// production key: the seed is a constant in test code only.
@@ -2326,6 +2348,46 @@ mod tests {
         )
         .expect("fixture descriptor fields are valid")
         .sign(&test_signing_key())
+    }
+
+    // PIN: the semantic ladder runs over the SORTED list — the wire form of
+    // `[4, 3]` is `3,4`, so the report must name the first sorted offender,
+    // `3`, exactly as the wire parser reports it today.
+    #[test]
+    fn validate_version_list_reports_unsupported_version_in_sorted_order() {
+        let err = BlindRelayFleetDescriptorV2::validate_version_list(
+            &BlindRelayModeV2::Normal,
+            &[4, 3],
+            "hello_versions",
+        )
+        .expect_err("an out-of-set version must reject");
+        assert_eq!(
+            err.to_string(),
+            "traversal error: blind relay v2 field hello_versions carries an unsupported version: 3"
+        );
+    }
+
+    // PIN: an empty slice renders to an empty wire list, which the parser
+    // refuses with `parse_canonical_u64("")`'s bounded-decimal error; the
+    // typed path must reproduce that exact text (an empty list is a
+    // malformed field, never "no versions").
+    #[test]
+    fn validate_version_list_empty_slice_pins_bounded_decimal_error_text() {
+        let err = BlindRelayFleetDescriptorV2::validate_version_list(
+            &BlindRelayModeV2::Normal,
+            &[],
+            "token_versions",
+        )
+        .expect_err("an empty version list must reject");
+        assert_eq!(
+            err.to_string(),
+            "traversal error: blind relay v2 field token_versions is not a bounded decimal integer"
+        );
+        // …and it is the wire parser's own refusal for the same list, not a
+        // second copy of its text that could drift.
+        let wire_err = parse_protocol_version_list("", "token_versions")
+            .expect_err("an empty wire list must reject");
+        assert_eq!(wire_err.to_string(), err.to_string());
     }
 
     #[test]

@@ -156,31 +156,20 @@ fn write_relay_validation_witness(
     )
 }
 
-/// Decide the stage outcome from the per-node tally — a pure function so the
-/// skip-vs-pass-vs-fail decision is unit-testable without constructing a
-/// per-OS adapter (whose `platform()` would otherwise have to be Windows for
-/// the reported-skip case). Mirrors `deploy_relay::outcome_for`.
-///
-/// Honest cross-OS posture (Wave 1):
-///   * any hard failure ⇒ `Failed` (a probe/adapter error trumps a skip);
-///   * else any reported-skip — a relay node on a platform with no relay-deploy
-///     adapter (Windows today) — ⇒ `Skipped`, so the run goes
-///     `RunStatus::Partial` instead of falsely green; the skipped
-///     `(alias, platform)` pairs are named in the side-car note;
-///   * else (no failures, no reported-skips — a genuine all-Linux/macOS
-///     validation; the empty-relay-lab no-op is handled before this) ⇒ `Passed`.
-fn outcome_for(failures: &[String], reported_skips: &[(String, String)]) -> StageOutcome {
-    if !failures.is_empty() {
-        StageOutcome::Failed(failures.join("; "))
-    } else if !reported_skips.is_empty() {
-        StageOutcome::Skipped(format!(
-            "no node executed this validation; {} node(s) reported a runtime skip",
-            reported_skips.len()
-        ))
-    } else {
-        StageOutcome::Passed
-    }
-}
+// Decide the stage outcome from the per-node tally — a pure function so the
+// skip-vs-pass-vs-fail decision is unit-testable without constructing a
+// per-OS adapter (whose `platform()` would otherwise have to be Windows for
+// the reported-skip case). Same shared aggregate as `deploy_relay`'s `outcome_for`.
+//
+// Honest cross-OS posture (Wave 1):
+//   * any hard failure ⇒ `Failed` (a probe/adapter error trumps a skip);
+//   * else any reported-skip — a relay node on a platform with no relay-deploy
+//     adapter (Windows today) — ⇒ `Skipped`, so the run goes
+//     `RunStatus::Partial` instead of falsely green; the skipped
+//     `(alias, platform)` pairs are named in the side-car note;
+//   * else (no failures, no reported-skips — a genuine all-Linux/macOS
+//     validation; the empty-relay-lab no-op is handled before this) ⇒ `Passed`.
+use super::role_transition_ordering_eval::aggregate_outcome as outcome_for;
 
 /// File name (under `ctx.report_dir`) the reported-skip note is written to
 /// when a Relay node's platform is not yet live-supported for relay
@@ -244,6 +233,7 @@ mod tests {
             macos_role_transition_elected: false,
             macos_reboot_recovery_elected: false,
             relay_forwarding_validation_elected: false,
+            relay_forward_candidate_endpoint: None,
         }
     }
 

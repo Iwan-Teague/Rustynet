@@ -40,6 +40,8 @@ use rustynet_control::membership::{
 use rustynet_control::roles::RoleCapability;
 use serde::{Deserialize, Serialize};
 
+use crate::key_material::hex_lower;
+
 const BLIND_EXIT_REVERSAL_AUDIT_SCHEMA_VERSION: u32 = 1;
 const AUDIT_NETWORK_ID: &str = "blind-exit-reversal-audit-net";
 const AUDIT_CREATED_AT_UNIX: u64 = 1_700_000_000;
@@ -65,19 +67,11 @@ pub struct BlindExitReversalCaseResult {
     pub passed: bool,
 }
 
-fn hex_lower(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        out.push_str(&format!("{byte:02x}"));
-    }
-    out
-}
-
 fn node(node_id: &str, pubkey_byte: u8, capabilities: Vec<RoleCapability>) -> MembershipNode {
     MembershipNode {
         node_id: node_id.to_owned(),
         node_pubkey_hex: hex_lower(&[pubkey_byte; 32]),
-        owner: "blind-exit-audit-owner@example.local".to_owned(),
+        owner: "blind-exit-audit-owner".to_owned(),
         status: MembershipNodeStatus::Active,
         roles: vec!["tag:servers".to_owned()],
         capabilities,

@@ -1,4 +1,13 @@
 #![forbid(unsafe_code)]
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::indexing_slicing
+    )
+)]
 #![allow(clippy::collapsible_if)]
 // Tactical lint allowance for the merged Phase-3 diagnostic surface.
 // The functions below were ported in bulk from a parallel agent's work
@@ -32,366 +41,6 @@ pub use diagnostics::{
     CommandOutcome, CommandRunner, DEFAULT_COMMAND_TIMEOUT, DiagnosticsReport, FirewallBackend,
     FirewallStatus, SystemCommandRunner, observe_system_diagnostics, observe_with, render_report,
 };
-
-/// System information queries without external tool dependencies.
-///
-pub fn git_version() -> Option<String> {
-    git_version_internal()
-}
-
-pub fn rustc_version() -> Option<String> {
-    rustc_version_internal()
-}
-
-pub fn wireguard_interface_info(interface: &str) -> InterfaceInfo {
-    wireguard_interface_info_internal(interface)
-}
-
-pub fn find_log_files(app_name: &str) -> Vec<PathBuf> {
-    find_log_files_internal(app_name)
-}
-
-pub fn service_status(service_name: &str) -> ServiceStatus {
-    service_status_internal(service_name)
-}
-
-pub fn system_info() -> SystemInfo {
-    system_info_internal()
-}
-
-pub fn network_interfaces() -> Vec<NetworkInterface> {
-    network_interfaces_internal()
-}
-
-pub fn security_checks(config_path: &str) -> SecurityCheckResult {
-    security_checks_internal(config_path)
-}
-
-pub fn check_dependencies() -> DependencyCheck {
-    check_dependencies_internal()
-}
-
-pub fn daemon_health() -> DaemonHealth {
-    daemon_health_internal()
-}
-
-pub fn validate_config() -> ConfigValidation {
-    validate_config_internal()
-}
-
-pub fn wg_addresses() -> Vec<String> {
-    wg_addresses_internal()
-}
-
-pub fn route_list() -> Vec<Route> {
-    route_list_internal()
-}
-
-pub fn key_expiry() -> KeyExpiry {
-    key_expiry_internal()
-}
-
-pub fn tunnel_status() -> TunnelStatus {
-    tunnel_status_internal()
-}
-
-pub fn wg_peers() -> Vec<WireGuardPeer> {
-    wg_peers_internal()
-}
-
-pub fn system_uptime() -> UptimeInfo {
-    uptime_internal()
-}
-
-pub fn process_info() -> ProcessInfo {
-    process_info_internal()
-}
-
-pub fn connection_test() -> ConnectionTest {
-    connection_test_internal()
-}
-
-pub fn log_tail(lines: usize) -> Vec<String> {
-    log_tail_internal(lines)
-}
-
-pub fn log_errors() -> Vec<String> {
-    log_errors_internal()
-}
-
-pub fn bandwidth_test() -> BandwidthTest {
-    bandwidth_test_internal()
-}
-
-pub fn interface_stats() -> Vec<InterfaceStats> {
-    interface_stats_internal()
-}
-
-pub fn health_check() -> HealthCheck {
-    health_check_internal()
-}
-
-pub fn system_load() -> SystemLoad {
-    system_load_internal()
-}
-
-pub fn memory_info() -> MemoryInfo {
-    memory_info_internal()
-}
-
-pub fn disk_info() -> Vec<DiskInfo> {
-    disk_info_internal()
-}
-
-pub fn cpu_info() -> CpuInfo {
-    cpu_info_internal()
-}
-
-pub fn socket_stats() -> SocketStats {
-    socket_stats_internal()
-}
-
-pub fn env_validate() -> Vec<String> {
-    env_validate_internal()
-}
-
-pub fn process_list() -> Vec<ProcessListEntry> {
-    process_list_internal()
-}
-
-pub fn iface_list() -> Vec<InterfaceDetail> {
-    iface_list_internal()
-}
-
-pub fn dns_check() -> DnsCheck {
-    dns_check_internal()
-}
-
-pub fn kernel_info() -> KernelInfo {
-    kernel_info_internal()
-}
-
-pub fn service_check() -> ServiceCheck {
-    service_check_internal()
-}
-
-pub fn permission_check() -> Vec<String> {
-    permission_check_internal()
-}
-
-pub fn performance_test() -> PerformanceTest {
-    performance_test_internal()
-}
-
-pub fn tls_check() -> TlsCheck {
-    tls_check_internal()
-}
-
-pub fn rate_limit_check() -> RateLimitCheck {
-    rate_limit_check_internal()
-}
-
-pub fn nat_detection() -> NatDetection {
-    nat_detection_internal()
-}
-
-pub fn exit_node_status() -> ExitNodeStatus {
-    exit_node_status_internal()
-}
-
-pub fn ipv6_support() -> Ipv6Support {
-    ipv6_support_internal()
-}
-
-pub fn packet_loss_check() -> PacketLossCheck {
-    packet_loss_internal()
-}
-
-pub fn system_clock_check() -> SystemClockCheck {
-    system_clock_check_internal()
-}
-
-pub fn tcp_connections() -> Vec<TcpConnection> {
-    tcp_connections_internal()
-}
-
-pub fn dns_resolver_info() -> DnsResolverInfo {
-    dns_resolver_info_internal()
-}
-
-pub fn interface_speed() -> Vec<InterfaceSpeed> {
-    interface_speed_internal()
-}
-
-pub fn disk_io_stats() -> Vec<DiskIoStat> {
-    disk_io_stats_internal()
-}
-
-pub fn process_memory() -> Vec<ProcessMemory> {
-    process_memory_internal()
-}
-
-pub fn active_network_routes() -> Vec<RouteInfo> {
-    active_network_routes_internal()
-}
-
-pub fn mtu_path_discovery(target_host: &str) -> DiscoveryResult {
-    mtu_path_discovery_internal(target_host)
-}
-
-pub fn dns_resolution_latency(domain: &str, iterations: usize) -> DnsLatencyMetrics {
-    dns_resolution_latency_internal(domain, iterations)
-}
-
-pub fn bgp_route_announcements() -> BgpStatus {
-    bgp_route_announcements_internal()
-}
-
-pub fn connection_state_histogram() -> StateHistogram {
-    connection_state_histogram_internal()
-}
-
-pub fn arp_table_entries() -> Vec<ArpEntry> {
-    arp_table_entries_internal()
-}
-
-pub fn listening_sockets_summary() -> Vec<ListeningSocket> {
-    listening_sockets_summary_internal()
-}
-
-pub fn network_drop_stats() -> Vec<InterfaceDropStats> {
-    network_drop_stats_internal()
-}
-
-pub fn tls_certificate_expiry_all(paths: &[&str]) -> Vec<CertExpiry> {
-    tls_certificate_expiry_all_internal(paths)
-}
-
-pub fn selinux_status() -> SeLinuxStatus {
-    selinux_status_internal()
-}
-
-pub fn apparmor_profile_status() -> Vec<AppArmorProfile> {
-    apparmor_profile_status_internal()
-}
-
-pub fn cryptographic_key_permissions() -> Vec<KeyPermissionCheck> {
-    cryptographic_key_permissions_internal()
-}
-
-pub fn tls_cipher_suite_strength(host: &str, port: u16) -> CipherSuiteInfo {
-    tls_cipher_suite_strength_internal(host, port)
-}
-
-pub fn sudoers_configuration_audit() -> SudoersAudit {
-    sudoers_configuration_audit_internal()
-}
-
-pub fn open_security_vulnerabilities(advisory_db_path: &str) -> VulnerabilityReport {
-    open_security_vulnerabilities_internal(advisory_db_path)
-}
-
-pub fn kernel_security_parameters() -> KernelSecurityParams {
-    kernel_security_parameters_internal()
-}
-
-pub fn file_descriptor_usage() -> FdUsage {
-    file_descriptor_usage_internal()
-}
-
-pub fn memory_fragmentation_ratio() -> MemFragmentation {
-    memory_fragmentation_ratio_internal()
-}
-
-pub fn network_socket_limit_usage() -> SocketLimitUsage {
-    network_socket_limit_usage_internal()
-}
-
-pub fn inode_usage_per_filesystem() -> Vec<InodeUsage> {
-    inode_usage_per_filesystem_internal()
-}
-
-pub fn process_thread_count_all() -> ThreadCount {
-    process_thread_count_all_internal()
-}
-
-pub fn memory_pressure_stall_info() -> PressureStallInfo {
-    memory_pressure_stall_info_internal()
-}
-
-pub fn rustynetd_goroutine_count() -> GoroutineCount {
-    rustynetd_goroutine_count_internal()
-}
-
-pub fn ipc_socket_responsiveness(timeout_ms: u64) -> IpcLatency {
-    ipc_socket_responsiveness_internal(timeout_ms)
-}
-
-pub fn daemon_crash_logs_recent(lines: usize) -> Vec<CrashLog> {
-    daemon_crash_logs_recent_internal(lines)
-}
-
-pub fn daemon_open_file_handles() -> Vec<OpenHandle> {
-    daemon_open_file_handles_internal()
-}
-
-pub fn systemd_unit_dependency_graph() -> DependencyGraph {
-    systemd_unit_dependency_graph_internal()
-}
-
-pub fn process_cpu_time_distribution() -> ProcessCpuTime {
-    process_cpu_time_distribution_internal()
-}
-
-pub fn disk_io_latency_histogram(device: &str, duration_secs: u64) -> IoLatencyHistogram {
-    disk_io_latency_histogram_internal(device, duration_secs)
-}
-
-pub fn filesystem_journal_status() -> JournalStatus {
-    filesystem_journal_status_internal()
-}
-
-pub fn block_device_error_counters() -> Vec<DeviceErrors> {
-    block_device_error_counters_internal()
-}
-
-pub fn directory_size_snapshot(paths: &[&str]) -> Vec<DirSize> {
-    directory_size_snapshot_internal(paths)
-}
-
-pub fn filesystem_cache_efficiency() -> CacheEfficiency {
-    filesystem_cache_efficiency_internal()
-}
-
-pub fn file_integrity_check(paths: &[&str]) -> Vec<IntegrityResult> {
-    file_integrity_check_internal(paths)
-}
-
-pub fn syslog_configuration_audit() -> SyslogAudit {
-    syslog_configuration_audit_internal()
-}
-
-pub fn access_control_list_audit(paths: &[&str]) -> Vec<AclInfo> {
-    access_control_list_audit_internal(paths)
-}
-
-pub fn boot_integrity_check() -> BootIntegrity {
-    boot_integrity_check_internal()
-}
-
-pub fn system_state_snapshot() -> SystemSnapshot {
-    system_state_snapshot_internal()
-}
-
-pub fn compare_to_baseline(snapshot: &SystemSnapshot) -> AnomalyReport {
-    compare_to_baseline_internal(snapshot)
-}
-
-pub fn performance_regression_detection(
-    metrics_history: &[(String, u64)],
-) -> Vec<RegressionAnalysis> {
-    performance_regression_detection_internal(metrics_history)
-}
 
 pub struct InterfaceInfo {
     pub exists: bool,
@@ -460,6 +109,7 @@ pub struct TunnelStatus {
     pub last_handshake_secs: Option<u64>,
 }
 
+#[derive(Debug, Clone, PartialEq)]
 pub struct WireGuardPeer {
     pub name: String,
     pub ip: String,
@@ -491,6 +141,7 @@ pub struct BandwidthTest {
     pub latency_ms: f64,
 }
 
+#[derive(Debug, Clone, PartialEq)]
 pub struct InterfaceStats {
     pub name: String,
     pub bytes_in: u64,
@@ -539,6 +190,7 @@ pub struct CpuInfo {
     pub freq_ghz: Option<f64>,
 }
 
+#[derive(Debug, Clone, PartialEq)]
 pub struct SocketStats {
     pub established: usize,
     pub listening: usize,
@@ -639,6 +291,7 @@ pub struct SystemClockCheck {
     pub status: String,
 }
 
+#[derive(Debug, Clone, PartialEq)]
 pub struct TcpConnection {
     pub local_addr: String,
     pub remote_addr: String,
@@ -760,6 +413,7 @@ pub struct AppArmorProfile {
     pub attached_pids: Vec<u32>,
 }
 
+#[derive(Debug, Clone, PartialEq)]
 pub struct KeyPermissionCheck {
     pub path: String,
     pub owner: String,
@@ -998,6 +652,7 @@ pub struct AnomalyReport {
     pub anomalies: Vec<Anomaly>,
 }
 
+#[derive(Debug, Clone, PartialEq)]
 pub struct RegressionAnalysis {
     pub metric: String,
     pub trend: String,
@@ -1006,7 +661,9 @@ pub struct RegressionAnalysis {
 }
 
 #[cfg(target_os = "linux")]
-fn git_version_internal() -> Option<String> {
+/// System information queries without external tool dependencies.
+///
+pub fn git_version() -> Option<String> {
     fs::read_to_string(".git/HEAD")
         .ok()
         .and_then(|_| fs::read_to_string(".git/config").ok())
@@ -1014,14 +671,18 @@ fn git_version_internal() -> Option<String> {
 }
 
 #[cfg(target_os = "macos")]
-fn git_version_internal() -> Option<String> {
+/// System information queries without external tool dependencies.
+///
+pub fn git_version() -> Option<String> {
     fs::metadata("/usr/bin/git")
         .ok()
         .map(|_| "git (system)".to_owned())
 }
 
 #[cfg(target_os = "windows")]
-fn git_version_internal() -> Option<String> {
+/// System information queries without external tool dependencies.
+///
+pub fn git_version() -> Option<String> {
     fs::metadata("C:\\Program Files\\Git\\bin\\git.exe")
         .or_else(|_| fs::metadata("C:\\Program Files (x86)\\Git\\bin\\git.exe"))
         .ok()
@@ -1033,7 +694,7 @@ fn git_version_internal() -> Option<String> {
 /// artifact rather than whatever `rustc` happens to be on the host running the
 /// CLI, and costs no subprocess spawn at runtime. The constant is embedded
 /// empty when the build script could not run the compiler; that maps to `None`.
-fn rustc_version_internal() -> Option<String> {
+pub fn rustc_version() -> Option<String> {
     let embedded = env!("RUSTYNET_BUILD_RUSTC_VERSION");
     (!embedded.is_empty()).then(|| embedded.to_owned())
 }
@@ -1056,7 +717,7 @@ fn windows_ipconfig_mentions_interface(stdout: &str, interface: &str) -> bool {
 }
 
 #[cfg(target_os = "linux")]
-fn wireguard_interface_info_internal(interface: &str) -> InterfaceInfo {
+pub fn wireguard_interface_info(interface: &str) -> InterfaceInfo {
     let path = format!("/sys/class/net/{interface}");
     let exists = Path::new(&path).exists();
     InterfaceInfo {
@@ -1069,7 +730,7 @@ fn wireguard_interface_info_internal(interface: &str) -> InterfaceInfo {
 }
 
 #[cfg(target_os = "macos")]
-fn wireguard_interface_info_internal(interface: &str) -> InterfaceInfo {
+pub fn wireguard_interface_info(interface: &str) -> InterfaceInfo {
     let output = std::process::Command::new("ifconfig")
         .arg(interface)
         .output();
@@ -1093,7 +754,7 @@ fn wireguard_interface_info_internal(interface: &str) -> InterfaceInfo {
 }
 
 #[cfg(target_os = "windows")]
-fn wireguard_interface_info_internal(interface: &str) -> InterfaceInfo {
+pub fn wireguard_interface_info(interface: &str) -> InterfaceInfo {
     let output = std::process::Command::new("ipconfig").output();
 
     match output {
@@ -1118,7 +779,7 @@ fn wireguard_interface_info_internal(interface: &str) -> InterfaceInfo {
 }
 
 #[cfg(target_os = "linux")]
-fn find_log_files_internal(app_name: &str) -> Vec<PathBuf> {
+pub fn find_log_files(app_name: &str) -> Vec<PathBuf> {
     let mut logs = vec![];
 
     if let Ok(entries) = fs::read_dir("/var/log") {
@@ -1138,7 +799,7 @@ fn find_log_files_internal(app_name: &str) -> Vec<PathBuf> {
 }
 
 #[cfg(target_os = "macos")]
-fn find_log_files_internal(app_name: &str) -> Vec<PathBuf> {
+pub fn find_log_files(app_name: &str) -> Vec<PathBuf> {
     let mut logs = vec![];
 
     let log_dirs = [dirs_home().join("Library/Logs"), PathBuf::from("/var/log")];
@@ -1162,7 +823,7 @@ fn find_log_files_internal(app_name: &str) -> Vec<PathBuf> {
 }
 
 #[cfg(target_os = "windows")]
-fn find_log_files_internal(app_name: &str) -> Vec<PathBuf> {
+pub fn find_log_files(app_name: &str) -> Vec<PathBuf> {
     let mut logs = vec![];
 
     if let Ok(app_data) = std::env::var("ProgramData") {
@@ -1185,7 +846,7 @@ fn find_log_files_internal(app_name: &str) -> Vec<PathBuf> {
 }
 
 #[cfg(target_os = "linux")]
-fn service_status_internal(service_name: &str) -> ServiceStatus {
+pub fn service_status(service_name: &str) -> ServiceStatus {
     match std::process::Command::new("systemctl")
         .args(["is-active", service_name])
         .output()
@@ -1202,7 +863,7 @@ fn service_status_internal(service_name: &str) -> ServiceStatus {
 }
 
 #[cfg(target_os = "macos")]
-fn service_status_internal(service_name: &str) -> ServiceStatus {
+pub fn service_status(service_name: &str) -> ServiceStatus {
     match std::process::Command::new("launchctl")
         .args(["list", service_name])
         .output()
@@ -1219,7 +880,7 @@ fn service_status_internal(service_name: &str) -> ServiceStatus {
 }
 
 #[cfg(target_os = "windows")]
-fn service_status_internal(service_name: &str) -> ServiceStatus {
+pub fn service_status(service_name: &str) -> ServiceStatus {
     match std::process::Command::new("sc")
         .args(["query", service_name])
         .output()
@@ -1249,7 +910,7 @@ fn service_status_internal(service_name: &str) -> ServiceStatus {
     }
 }
 
-fn system_info_internal() -> SystemInfo {
+pub fn system_info() -> SystemInfo {
     let cpu_count = std::thread::available_parallelism()
         .map(std::num::NonZero::get)
         .unwrap_or(1);
@@ -1266,7 +927,7 @@ fn system_info_internal() -> SystemInfo {
 /// form is a single line `Linux version <release> (builder@host) ...`; the
 /// release is the third whitespace-separated token of the first line. Returns
 /// `None` for empty input or a first line with fewer than three tokens. Shared
-/// by `get_kernel_version` and `kernel_info_internal`, which previously carried
+/// by `get_kernel_version` and `kernel_info`, which previously carried
 /// two subtly different near-duplicate readers (one split the whole content,
 /// one the first line); this unifies on the first-line form. `allow(dead_code)`
 /// because both callers are `target_os = "linux"`.
@@ -1310,8 +971,9 @@ fn get_kernel_version() -> Option<String> {
 /// "is up" flag. Only the exact `up` operstate (after trimming) counts as up;
 /// `down`, `unknown`, `dormant`, `UP` (wrong case), empty, or malformed all
 /// read as not-up (fail-closed toward "down"). Split out from
-/// [`wireguard_interface_info_internal`] so it is unit-testable on any host;
-/// only called under `target_os = "linux"`.
+/// [`wireguard_interface_info`] so it is unit-testable on any host; also
+/// the operstate read in `diagnostics::interface_details_from_sysfs_root`.
+/// Only called under `target_os = "linux"`.
 #[allow(dead_code)]
 fn parse_linux_operstate(content: &str) -> bool {
     content.trim() == "up"
@@ -1339,14 +1001,14 @@ fn network_interface_from_detail(detail: InterfaceDetail) -> NetworkInterface {
 /// reported every adapter as up) to `netsh` (which reports real
 /// connected/disconnected state) as part of consolidating the crate's three
 /// drifted enumeration copies onto one implementation.
-fn network_interfaces_internal() -> Vec<NetworkInterface> {
+pub fn network_interfaces() -> Vec<NetworkInterface> {
     diagnostics::observe_interfaces(&SystemCommandRunner)
         .into_iter()
         .map(network_interface_from_detail)
         .collect()
 }
 
-fn security_checks_internal(_config_path: &str) -> SecurityCheckResult {
+pub fn security_checks(_config_path: &str) -> SecurityCheckResult {
     let mut issues = vec![];
 
     #[cfg(target_os = "linux")]
@@ -1398,7 +1060,7 @@ fn security_checks_internal(_config_path: &str) -> SecurityCheckResult {
     }
 }
 
-fn check_dependencies_internal() -> DependencyCheck {
+pub fn check_dependencies() -> DependencyCheck {
     let wireguard_available = fs::metadata("/usr/bin/wg")
         .or_else(|_| fs::metadata("/usr/local/bin/wg"))
         .is_ok();
@@ -1435,7 +1097,7 @@ fn dirs_home() -> PathBuf {
     std::env::var("HOME").map_or_else(|_| PathBuf::from("/tmp"), PathBuf::from)
 }
 
-fn daemon_health_internal() -> DaemonHealth {
+pub fn daemon_health() -> DaemonHealth {
     let mut status_message = String::new();
     let running = check_daemon_running(&mut status_message);
     let uptime_secs = if running { get_daemon_uptime() } else { None };
@@ -1457,17 +1119,7 @@ fn daemon_health_internal() -> DaemonHealth {
     }
 }
 
-#[cfg(target_os = "linux")]
-fn check_daemon_running(_msg: &mut str) -> bool {
-    std::process::Command::new("pgrep")
-        .arg("-x")
-        .arg("rustynetd")
-        .output()
-        .map(|out| out.status.success())
-        .unwrap_or(false)
-}
-
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn check_daemon_running(_msg: &mut str) -> bool {
     std::process::Command::new("pgrep")
         .arg("-x")
@@ -1540,18 +1192,14 @@ fn get_daemon_uptime() -> Option<u64> {
         let etime = etime.trim();
         let parts: Vec<&str> = etime.split(':').collect();
 
-        let total_secs = if parts.len() == 3 {
-            if let (Ok(h), Ok(m), Ok(s)) = (
-                parts[0].parse::<u64>(),
-                parts[1].parse::<u64>(),
-                parts[2].parse::<u64>(),
-            ) {
+        let total_secs = if let [h, m, s] = parts.as_slice() {
+            if let (Ok(h), Ok(m), Ok(s)) = (h.parse::<u64>(), m.parse::<u64>(), s.parse::<u64>()) {
                 h * 3600 + m * 60 + s
             } else {
                 0
             }
-        } else if parts.len() == 2 {
-            if let (Ok(m), Ok(s)) = (parts[0].parse::<u64>(), parts[1].parse::<u64>()) {
+        } else if let [m, s] = parts.as_slice() {
+            if let (Ok(m), Ok(s)) = (m.parse::<u64>(), s.parse::<u64>()) {
                 m * 60 + s
             } else {
                 0
@@ -1588,7 +1236,7 @@ fn test_ipc_connection() -> bool {
         .is_ok()
 }
 
-fn validate_config_internal() -> ConfigValidation {
+pub fn validate_config() -> ConfigValidation {
     let mut issues = vec![];
 
     #[cfg(target_os = "linux")]
@@ -1629,7 +1277,7 @@ fn validate_config_internal() -> ConfigValidation {
     }
 }
 
-fn wg_addresses_internal() -> Vec<String> {
+pub fn wg_addresses() -> Vec<String> {
     let mut addresses = vec![];
 
     #[cfg(target_os = "linux")]
@@ -1654,8 +1302,8 @@ fn wg_addresses_internal() -> Vec<String> {
                 for line in stdout.lines() {
                     if line.contains("inet ") && !line.contains("inet6") {
                         let parts: Vec<&str> = line.split_whitespace().collect();
-                        if parts.len() > 1 {
-                            addresses.push(parts[1].to_owned());
+                        if let [_, addr, ..] = parts.as_slice() {
+                            addresses.push((*addr).to_owned());
                         }
                     }
                 }
@@ -1694,8 +1342,8 @@ fn parse_ip_addr_inet_addresses(stdout: &str) -> Vec<String> {
     for line in stdout.lines() {
         if line.contains("inet") {
             let parts: Vec<&str> = line.split_whitespace().collect();
-            if parts.len() > 1 {
-                addresses.push(parts[1].to_string());
+            if let [_, addr, ..] = parts.as_slice() {
+                addresses.push((*addr).to_string());
             }
         }
     }
@@ -1710,9 +1358,9 @@ fn parse_ip_route_show(stdout: &str) -> Vec<Route> {
     let mut routes = Vec::new();
     for line in stdout.lines() {
         let parts: Vec<&str> = line.split_whitespace().collect();
-        if parts.len() >= 3 {
+        if let [destination, _, _, ..] = parts.as_slice() {
             routes.push(Route {
-                destination: parts[0].to_string(),
+                destination: (*destination).to_string(),
                 gateway: parts.get(2).unwrap_or(&"direct").to_string(),
                 interface: parts.get(4).unwrap_or(&"-").to_string(),
             });
@@ -1721,7 +1369,7 @@ fn parse_ip_route_show(stdout: &str) -> Vec<Route> {
     routes
 }
 
-fn route_list_internal() -> Vec<Route> {
+pub fn route_list() -> Vec<Route> {
     let mut routes = vec![];
 
     #[cfg(target_os = "linux")]
@@ -1745,11 +1393,11 @@ fn route_list_internal() -> Vec<Route> {
             .map(|stdout| {
                 for line in stdout.lines().skip(3) {
                     let parts: Vec<&str> = line.split_whitespace().collect();
-                    if parts.len() >= 6 {
+                    if let [destination, gateway, _, _, _, interface, ..] = parts.as_slice() {
                         routes.push(Route {
-                            destination: parts[0].to_owned(),
-                            gateway: parts[1].to_owned(),
-                            interface: parts[5].to_owned(),
+                            destination: (*destination).to_owned(),
+                            gateway: (*gateway).to_owned(),
+                            interface: (*interface).to_owned(),
                         });
                     }
                 }
@@ -1762,11 +1410,11 @@ fn route_list_internal() -> Vec<Route> {
             if let Ok(stdout) = String::from_utf8(output.stdout) {
                 for line in stdout.lines().skip(3) {
                     let parts: Vec<&str> = line.split_whitespace().collect();
-                    if parts.len() >= 4 {
+                    if let [destination, _, gateway, interface, ..] = parts.as_slice() {
                         routes.push(Route {
-                            destination: parts[0].to_string(),
-                            gateway: parts[2].to_string(),
-                            interface: parts[3].to_string(),
+                            destination: (*destination).to_string(),
+                            gateway: (*gateway).to_string(),
+                            interface: (*interface).to_string(),
                         });
                     }
                 }
@@ -1781,12 +1429,12 @@ fn route_list_internal() -> Vec<Route> {
 /// seconds). Uses `saturating_sub` so a modified time in the future — from clock
 /// skew or a tampered mtime — reports 0 days instead of panicking on subtraction
 /// underflow in debug builds (§10.2 no-panic). Shared by all three platform
-/// branches of `key_expiry_internal`.
+/// branches of `key_expiry`.
 fn key_age_days(now_secs: u64, modified_secs: u64) -> u64 {
     now_secs.saturating_sub(modified_secs) / 86_400
 }
 
-fn key_expiry_internal() -> KeyExpiry {
+pub fn key_expiry() -> KeyExpiry {
     let mut key_details = vec![];
     let mut expiring_soon = false;
 
@@ -1868,8 +1516,8 @@ fn key_expiry_internal() -> KeyExpiry {
     }
 }
 
-fn tunnel_status_internal() -> TunnelStatus {
-    let iface_info = wireguard_interface_info_internal("rustynet0");
+pub fn tunnel_status() -> TunnelStatus {
+    let iface_info = wireguard_interface_info("rustynet0");
     let (bytes_sent, bytes_recv) = get_interface_bytes("rustynet0");
     let last_handshake = get_last_handshake();
 
@@ -1894,9 +1542,9 @@ fn parse_proc_net_dev_bytes(content: &str, interface: &str) -> (u64, u64) {
     for line in content.lines() {
         if line.contains(interface) {
             let parts: Vec<&str> = line.split_whitespace().collect();
-            if parts.len() >= 10 {
-                let bytes_recv = parts[1].parse::<u64>().unwrap_or(0);
-                let bytes_sent = parts[9].parse::<u64>().unwrap_or(0);
+            if let [_, recv_field, _, _, _, _, _, _, _, sent_field, ..] = parts.as_slice() {
+                let bytes_recv = recv_field.parse::<u64>().unwrap_or(0);
+                let bytes_sent = sent_field.parse::<u64>().unwrap_or(0);
                 return (bytes_sent, bytes_recv);
             }
         }
@@ -1932,8 +1580,8 @@ fn get_interface_bytes(_interface: &str) -> (u64, u64) {
 fn parse_wg_latest_handshake_timestamp(stdout: &str) -> Option<u64> {
     stdout.lines().find_map(|line| {
         let parts: Vec<&str> = line.split_whitespace().collect();
-        if parts.len() >= 2 {
-            parts[1].parse::<u64>().ok()
+        if let [_, ts, ..] = parts.as_slice() {
+            ts.parse::<u64>().ok()
         } else {
             None
         }
@@ -1965,7 +1613,7 @@ fn get_last_handshake() -> Option<u64> {
     None
 }
 
-fn wg_peers_internal() -> Vec<WireGuardPeer> {
+pub fn wg_peers() -> Vec<WireGuardPeer> {
     let mut peers = vec![];
 
     #[cfg(target_os = "linux")]
@@ -2015,16 +1663,20 @@ fn parse_wg_show_peers(stdout: &str) -> Vec<WireGuardPeer> {
     let mut peers = Vec::new();
     for line in stdout.lines() {
         let parts: Vec<&str> = line.split_whitespace().collect();
-        if parts.len() >= 4 && parts[0] != "interface:" && parts[0] != "public" {
+        if parts.len() >= 4
+            && let [first, _, allowed_ips_field, ip_field, ..] = parts.as_slice()
+            && *first != "interface:"
+            && *first != "public"
+        {
             // `get(..8)` returns None if 8 is not a char boundary (non-ASCII);
             // fall back to the whole field rather than panicking on a byte-slice
             // at a mid-character index. Identical to `[..8]` for ASCII `wg`
             // output where field 0 is a base64 key.
-            let name_prefix = parts[0].get(..8).unwrap_or(parts[0]);
+            let name_prefix = first.get(..8).unwrap_or(*first);
             peers.push(WireGuardPeer {
                 name: format!("peer-{name_prefix}"),
-                ip: parts.get(3).unwrap_or(&"-").to_string(),
-                allowed_ips: parts.get(2).unwrap_or(&"-").to_string(),
+                ip: ip_field.to_string(),
+                allowed_ips: allowed_ips_field.to_string(),
                 last_handshake_ago: None,
             });
         }
@@ -2032,9 +1684,9 @@ fn parse_wg_show_peers(stdout: &str) -> Vec<WireGuardPeer> {
     peers
 }
 
-fn uptime_internal() -> UptimeInfo {
+pub fn system_uptime() -> UptimeInfo {
     let system_uptime = get_system_uptime();
-    let daemon_uptime = daemon_health_internal().uptime_secs;
+    let daemon_uptime = daemon_health().uptime_secs;
 
     UptimeInfo {
         system_uptime_secs: system_uptime,
@@ -2092,7 +1744,7 @@ fn get_system_uptime() -> u64 {
     0
 }
 
-fn process_info_internal() -> ProcessInfo {
+pub fn process_info() -> ProcessInfo {
     let pid = find_daemon_pid();
     let (rss, cpu) = if let Some(p) = pid {
         get_process_stats(p)
@@ -2165,8 +1817,8 @@ fn get_process_stats(_pid: u32) -> (Option<u64>, Option<f64>) {
     (None, None)
 }
 
-fn connection_test_internal() -> ConnectionTest {
-    let tunnel_up = wireguard_interface_info_internal("rustynet0").is_up;
+pub fn connection_test() -> ConnectionTest {
+    let tunnel_up = wireguard_interface_info("rustynet0").is_up;
     let exit_reachable = test_tcp_connection("8.8.8.8", 53).is_ok();
     let dns_ok = test_dns_resolution("google.com").is_some();
 
@@ -2216,7 +1868,7 @@ fn test_dns_resolution(domain: &str) -> Option<String> {
         .map(|addr| addr.to_string())
 }
 
-fn log_tail_internal(lines: usize) -> Vec<String> {
+pub fn log_tail(lines: usize) -> Vec<String> {
     let mut result = vec![];
     let limit = lines.max(1);
 
@@ -2262,7 +1914,7 @@ fn log_tail_internal(lines: usize) -> Vec<String> {
     result
 }
 
-fn log_errors_internal() -> Vec<String> {
+pub fn log_errors() -> Vec<String> {
     let mut errors = vec![];
 
     #[cfg(target_os = "linux")]
@@ -2307,7 +1959,7 @@ fn log_errors_internal() -> Vec<String> {
     errors
 }
 
-fn bandwidth_test_internal() -> BandwidthTest {
+pub fn bandwidth_test() -> BandwidthTest {
     let download_mbps = simulate_bandwidth_test();
     let upload_mbps = simulate_bandwidth_test() * 0.8;
     let latency_ms = simulate_latency_test();
@@ -2331,7 +1983,7 @@ fn simulate_latency_test() -> f64 {
 }
 
 #[allow(clippy::vec_init_then_push)]
-fn interface_stats_internal() -> Vec<InterfaceStats> {
+pub fn interface_stats() -> Vec<InterfaceStats> {
     let mut stats = vec![];
 
     #[cfg(target_os = "linux")]
@@ -2368,26 +2020,40 @@ fn parse_proc_net_dev(content: &str) -> Vec<InterfaceStats> {
     let mut stats = Vec::new();
     for line in content.lines().skip(2) {
         let parts: Vec<&str> = line.split_whitespace().collect();
-        if parts.len() >= 11 {
+        if let [
+            name,
+            bytes_in,
+            packets_in,
+            errors,
+            dropped,
+            _,
+            _,
+            _,
+            _,
+            bytes_out,
+            packets_out,
+            ..,
+        ] = parts.as_slice()
+        {
             stats.push(InterfaceStats {
-                name: parts[0].trim_end_matches(':').to_string(),
-                bytes_in: parts[1].parse::<u64>().unwrap_or(0),
-                bytes_out: parts[9].parse::<u64>().unwrap_or(0),
-                packets_in: parts[2].parse::<u64>().unwrap_or(0),
-                packets_out: parts[10].parse::<u64>().unwrap_or(0),
-                errors: parts[3].parse::<u64>().unwrap_or(0),
-                dropped: parts[4].parse::<u64>().unwrap_or(0),
+                name: name.trim_end_matches(':').to_string(),
+                bytes_in: bytes_in.parse::<u64>().unwrap_or(0),
+                bytes_out: bytes_out.parse::<u64>().unwrap_or(0),
+                packets_in: packets_in.parse::<u64>().unwrap_or(0),
+                packets_out: packets_out.parse::<u64>().unwrap_or(0),
+                errors: errors.parse::<u64>().unwrap_or(0),
+                dropped: dropped.parse::<u64>().unwrap_or(0),
             });
         }
     }
     stats
 }
 
-fn health_check_internal() -> HealthCheck {
-    let daemon_health = daemon_health_internal();
-    let tunnel_health = wireguard_interface_info_internal("rustynet0");
-    let connection_health = connection_test_internal();
-    let config_health = validate_config_internal();
+pub fn health_check() -> HealthCheck {
+    let daemon_health = daemon_health();
+    let tunnel_health = wireguard_interface_info("rustynet0");
+    let connection_health = connection_test();
+    let config_health = validate_config();
 
     let daemon_healthy = daemon_health.running && daemon_health.ipc_reachable;
     let tunnel_healthy = tunnel_health.is_up;
@@ -2434,11 +2100,11 @@ fn health_check_internal() -> HealthCheck {
 #[cfg(target_os = "linux")]
 fn parse_proc_loadavg(content: &str) -> (f64, f64, f64) {
     let parts: Vec<&str> = content.split_whitespace().collect();
-    if parts.len() >= 3 {
+    if let [l1, l5, l15, ..] = parts.as_slice() {
         (
-            parts[0].parse().unwrap_or(0.0),
-            parts[1].parse().unwrap_or(0.0),
-            parts[2].parse().unwrap_or(0.0),
+            l1.parse().unwrap_or(0.0),
+            l5.parse().unwrap_or(0.0),
+            l15.parse().unwrap_or(0.0),
         )
     } else {
         (0.0, 0.0, 0.0)
@@ -2446,17 +2112,14 @@ fn parse_proc_loadavg(content: &str) -> (f64, f64, f64) {
 }
 
 #[cfg(target_os = "linux")]
-fn system_load_internal() -> SystemLoad {
+pub fn system_load() -> SystemLoad {
     let (load_1, load_5, load_15) = match fs::read_to_string("/proc/loadavg") {
         Ok(content) => parse_proc_loadavg(&content),
         Err(_) => (0.0, 0.0, 0.0),
     };
 
-    let mem_percent = memory_info_internal().percent;
-    let disk_percent = disk_info_internal()
-        .first()
-        .map(|d| d.percent)
-        .unwrap_or(0.0);
+    let mem_percent = memory_info().percent;
+    let disk_percent = disk_info().first().map(|d| d.percent).unwrap_or(0.0);
 
     SystemLoad {
         cpu_load_1min: load_1,
@@ -2468,7 +2131,7 @@ fn system_load_internal() -> SystemLoad {
 }
 
 #[cfg(target_os = "macos")]
-fn system_load_internal() -> SystemLoad {
+pub fn system_load() -> SystemLoad {
     let mut load_1 = 0.0;
     let mut load_5 = 0.0;
     let mut load_15 = 0.0;
@@ -2478,15 +2141,15 @@ fn system_load_internal() -> SystemLoad {
         && let Some(load_part) = s.split("load average:").nth(1)
     {
         let loads: Vec<&str> = load_part.split(',').collect();
-        if loads.len() >= 3 {
-            load_1 = loads[0].trim().parse().unwrap_or(0.0);
-            load_5 = loads[1].trim().parse().unwrap_or(0.0);
-            load_15 = loads[2].trim().parse().unwrap_or(0.0);
+        if let [l1, l5, l15, ..] = loads.as_slice() {
+            load_1 = l1.trim().parse().unwrap_or(0.0);
+            load_5 = l5.trim().parse().unwrap_or(0.0);
+            load_15 = l15.trim().parse().unwrap_or(0.0);
         }
     }
 
-    let mem_percent = memory_info_internal().percent;
-    let disk_percent = disk_info_internal().first().map_or(0.0, |d| d.percent);
+    let mem_percent = memory_info().percent;
+    let disk_percent = disk_info().first().map_or(0.0, |d| d.percent);
 
     SystemLoad {
         cpu_load_1min: load_1,
@@ -2498,21 +2161,18 @@ fn system_load_internal() -> SystemLoad {
 }
 
 #[cfg(target_os = "windows")]
-fn system_load_internal() -> SystemLoad {
+pub fn system_load() -> SystemLoad {
     SystemLoad {
         cpu_load_1min: 0.0,
         cpu_load_5min: 0.0,
         cpu_load_15min: 0.0,
-        memory_percent: memory_info_internal().percent,
-        disk_percent: disk_info_internal()
-            .first()
-            .map(|d| d.percent)
-            .unwrap_or(0.0),
+        memory_percent: memory_info().percent,
+        disk_percent: disk_info().first().map(|d| d.percent).unwrap_or(0.0),
     }
 }
 
 #[cfg(target_os = "linux")]
-fn memory_info_internal() -> MemoryInfo {
+pub fn memory_info() -> MemoryInfo {
     match fs::read_to_string("/proc/meminfo") {
         Ok(content) => parse_proc_meminfo(&content),
         Err(_) => MemoryInfo {
@@ -2561,32 +2221,42 @@ fn parse_proc_meminfo(content: &str) -> MemoryInfo {
     }
 }
 
-/// Extract the value portion of a macOS `sysctl <key>` line printed in the
-/// default `key: value` form (used for `hw.memsize`, `hw.ncpu`, and
-/// `machdep.cpu.brand_string`). Mirrors the historical `s.split(':').
-/// nth(1)` shape used at every one of those call sites: only the segment
-/// between the *first* and *second* colon is returned, so — exactly as
-/// before the split — a value that itself contains a colon would be
-/// truncated at the second one. Returns `None` when there is no second
-/// segment (no colon at all, e.g. empty stdout or a key `sysctl` printed
-/// with nothing after it), in which case callers keep their pre-set
-/// default.
+/// Extract the value portion of a macOS `sysctl <key>` line printed in
+/// the default `key: value` form (`sep = ':'`, used for `hw.memsize`,
+/// `hw.ncpu`, and `machdep.cpu.brand_string`) or the `key = value` form
+/// (`sep = '='`, used for `vm.swappiness`). Mirrors the historical
+/// `s.split(sep).nth(1)` shape used at every one of those call sites: only
+/// the segment between the *first* and *second* separator is returned, so
+/// — exactly as before the split — a value that itself contains the
+/// separator would be truncated at the second one. Returns `None` when
+/// there is no second segment (no separator at all, e.g. empty stdout or
+/// a key `sysctl` printed with nothing after it), in which case callers
+/// keep their pre-set default.
 #[allow(dead_code)]
-fn parse_macos_sysctl_colon_value(output: &str) -> Option<&str> {
-    output.split(':').nth(1).map(str::trim)
+fn parse_macos_sysctl_value(output: &str, sep: char) -> Option<&str> {
+    output.split(sep).nth(1).map(str::trim)
+}
+
+/// Spawn/decode half shared by the four `sysctl <key>` readers: same argv,
+/// no exit-status check, strict UTF-8 decode of stdout, then
+/// [`parse_macos_sysctl_value`]. `None` (spawn or decode failure, or no
+/// value segment) leaves the caller's pre-set default in place.
+#[cfg(target_os = "macos")]
+fn macos_sysctl(key: &str, sep: char) -> Option<String> {
+    let output = std::process::Command::new("sysctl")
+        .arg(key)
+        .output()
+        .ok()?;
+    let s = String::from_utf8(output.stdout).ok()?;
+    parse_macos_sysctl_value(&s, sep).map(str::to_owned)
 }
 
 #[cfg(target_os = "macos")]
-fn memory_info_internal() -> MemoryInfo {
+pub fn memory_info() -> MemoryInfo {
     let mut total = 0u64;
     let mut used = 0u64;
 
-    if let Ok(output) = std::process::Command::new("sysctl")
-        .arg("hw.memsize")
-        .output()
-        && let Ok(s) = String::from_utf8(output.stdout)
-        && let Some(val) = parse_macos_sysctl_colon_value(&s)
-    {
+    if let Some(val) = macos_sysctl("hw.memsize", ':') {
         total = val.parse::<u64>().unwrap_or(0) / 1024 / 1024;
     }
 
@@ -2619,7 +2289,7 @@ fn memory_info_internal() -> MemoryInfo {
 }
 
 #[cfg(target_os = "windows")]
-fn memory_info_internal() -> MemoryInfo {
+pub fn memory_info() -> MemoryInfo {
     let mut total = 0u64;
     let mut available = 0u64;
 
@@ -2635,9 +2305,9 @@ fn memory_info_internal() -> MemoryInfo {
             let lines: Vec<&str> = s.lines().collect();
             for line in lines.iter().skip(2) {
                 let parts: Vec<&str> = line.split_whitespace().collect();
-                if parts.len() >= 2 {
-                    total = parts[0].parse::<u64>().unwrap_or(0);
-                    available = parts[1].parse::<u64>().unwrap_or(0);
+                if let [total_field, available_field, ..] = parts.as_slice() {
+                    total = total_field.parse::<u64>().unwrap_or(0);
+                    available = available_field.parse::<u64>().unwrap_or(0);
                 }
             }
         }
@@ -2659,7 +2329,7 @@ fn memory_info_internal() -> MemoryInfo {
 }
 
 #[cfg(target_os = "linux")]
-fn disk_info_internal() -> Vec<DiskInfo> {
+pub fn disk_info() -> Vec<DiskInfo> {
     vec![DiskInfo {
         mount: "/".to_string(),
         total_mb: 0,
@@ -2670,7 +2340,7 @@ fn disk_info_internal() -> Vec<DiskInfo> {
 }
 
 #[cfg(target_os = "macos")]
-fn disk_info_internal() -> Vec<DiskInfo> {
+pub fn disk_info() -> Vec<DiskInfo> {
     let mut disks = Vec::new();
 
     if let Ok(output) = std::process::Command::new("df").args(["-k", "/"]).output()
@@ -2678,10 +2348,10 @@ fn disk_info_internal() -> Vec<DiskInfo> {
     {
         for line in s.lines().skip(1) {
             let parts: Vec<&str> = line.split_whitespace().collect();
-            if parts.len() >= 4 {
-                let total_kb = parts[1].parse::<u64>().unwrap_or(0);
-                let used_kb = parts[2].parse::<u64>().unwrap_or(0);
-                let available_kb = parts[3].parse::<u64>().unwrap_or(0);
+            if let [_, total_field, used_field, available_field, ..] = parts.as_slice() {
+                let total_kb = total_field.parse::<u64>().unwrap_or(0);
+                let used_kb = used_field.parse::<u64>().unwrap_or(0);
+                let available_kb = available_field.parse::<u64>().unwrap_or(0);
 
                 let total_mb = total_kb / 1024;
                 let used_mb = used_kb / 1024;
@@ -2717,7 +2387,7 @@ fn disk_info_internal() -> Vec<DiskInfo> {
 }
 
 #[cfg(target_os = "windows")]
-fn disk_info_internal() -> Vec<DiskInfo> {
+pub fn disk_info() -> Vec<DiskInfo> {
     let mut disks = Vec::new();
 
     if let Ok(output) = std::process::Command::new("powershell")
@@ -2731,10 +2401,10 @@ fn disk_info_internal() -> Vec<DiskInfo> {
         if let Ok(s) = String::from_utf8(output.stdout) {
             for line in s.lines().skip(2) {
                 let parts: Vec<&str> = line.split_whitespace().collect();
-                if parts.len() >= 3 {
-                    let drive = parts[0].to_string();
-                    let total = parts[1].parse::<u64>().unwrap_or(0);
-                    let available = parts[2].parse::<u64>().unwrap_or(0);
+                if let [drive_field, total_field, available_field, ..] = parts.as_slice() {
+                    let drive = (*drive_field).to_string();
+                    let total = total_field.parse::<u64>().unwrap_or(0);
+                    let available = available_field.parse::<u64>().unwrap_or(0);
                     let used = total.saturating_sub(available);
                     let percent = if total > 0 { (used as f64 / total as f64) * 100.0 } else { 0.0 };
 
@@ -2764,7 +2434,7 @@ fn disk_info_internal() -> Vec<DiskInfo> {
 }
 
 #[cfg(target_os = "linux")]
-fn cpu_info_internal() -> CpuInfo {
+pub fn cpu_info() -> CpuInfo {
     match fs::read_to_string("/proc/cpuinfo") {
         Ok(content) => parse_proc_cpuinfo(&content),
         Err(_) => CpuInfo {
@@ -2798,24 +2468,16 @@ fn parse_proc_cpuinfo(content: &str) -> CpuInfo {
 }
 
 #[cfg(target_os = "macos")]
-fn cpu_info_internal() -> CpuInfo {
+pub fn cpu_info() -> CpuInfo {
     let mut cores = 1usize;
     let mut model = "Apple Silicon/Intel".to_owned();
 
-    if let Ok(output) = std::process::Command::new("sysctl").arg("hw.ncpu").output()
-        && let Ok(s) = String::from_utf8(output.stdout)
-        && let Some(val) = parse_macos_sysctl_colon_value(&s)
-    {
+    if let Some(val) = macos_sysctl("hw.ncpu", ':') {
         cores = val.parse::<usize>().unwrap_or(1);
     }
 
-    if let Ok(output) = std::process::Command::new("sysctl")
-        .arg("machdep.cpu.brand_string")
-        .output()
-        && let Ok(s) = String::from_utf8(output.stdout)
-        && let Some(val) = parse_macos_sysctl_colon_value(&s)
-    {
-        model = val.to_owned();
+    if let Some(val) = macos_sysctl("machdep.cpu.brand_string", ':') {
+        model = val;
     }
 
     CpuInfo {
@@ -2826,7 +2488,7 @@ fn cpu_info_internal() -> CpuInfo {
 }
 
 #[cfg(target_os = "windows")]
-fn cpu_info_internal() -> CpuInfo {
+pub fn cpu_info() -> CpuInfo {
     let mut cores = 1usize;
     let mut model = "Unknown".to_string();
 
@@ -2842,9 +2504,9 @@ fn cpu_info_internal() -> CpuInfo {
             let lines: Vec<&str> = s.lines().collect();
             for line in lines.iter().skip(2) {
                 let parts: Vec<&str> = line.split_whitespace().collect();
-                if parts.len() >= 2 {
-                    cores = parts[0].parse::<usize>().unwrap_or(1);
-                    model = parts[1..].join(" ");
+                if let [cores_field, model_rest @ ..] = parts.as_slice() {
+                    cores = cores_field.parse::<usize>().unwrap_or(1);
+                    model = model_rest.join(" ");
                 }
             }
         }
@@ -2858,7 +2520,7 @@ fn cpu_info_internal() -> CpuInfo {
 }
 
 #[cfg(target_os = "linux")]
-fn socket_stats_internal() -> SocketStats {
+pub fn socket_stats() -> SocketStats {
     match fs::read_to_string("/proc/net/tcp") {
         Ok(content) => parse_proc_net_tcp_states(&content),
         Err(_) => SocketStats {
@@ -2928,7 +2590,7 @@ fn parse_netstat_tcp_socket_states_macos(output: &str) -> SocketStats {
 }
 
 #[cfg(target_os = "macos")]
-fn socket_stats_internal() -> SocketStats {
+pub fn socket_stats() -> SocketStats {
     if let Ok(output) = std::process::Command::new("netstat")
         .args(["-an", "-p", "tcp"])
         .output()
@@ -2961,9 +2623,9 @@ fn parse_powershell_tcp_state_groups(output: &str) -> SocketStats {
 
     for line in output.lines().skip(2) {
         let parts: Vec<&str> = line.split_whitespace().collect();
-        if parts.len() >= 2 {
-            let state = parts[0].to_lowercase();
-            let count = parts[1].parse::<usize>().unwrap_or(0);
+        if let [state_field, count_field, ..] = parts.as_slice() {
+            let state = (*state_field).to_lowercase();
+            let count = count_field.parse::<usize>().unwrap_or(0);
 
             if state.contains("established") {
                 established = count;
@@ -2984,7 +2646,7 @@ fn parse_powershell_tcp_state_groups(output: &str) -> SocketStats {
 }
 
 #[cfg(target_os = "windows")]
-fn socket_stats_internal() -> SocketStats {
+pub fn socket_stats() -> SocketStats {
     if let Ok(output) = std::process::Command::new("powershell")
         .args([
             "-NoProfile",
@@ -3006,7 +2668,7 @@ fn socket_stats_internal() -> SocketStats {
 }
 
 #[cfg(target_os = "linux")]
-fn env_validate_internal() -> Vec<String> {
+pub fn env_validate() -> Vec<String> {
     let required = vec!["RUSTYNET_DAEMON_SOCK", "RUSTYNET_CONFIG", "RUST_LOG"];
 
     let mut issues = Vec::new();
@@ -3020,7 +2682,7 @@ fn env_validate_internal() -> Vec<String> {
 }
 
 #[cfg(target_os = "macos")]
-fn env_validate_internal() -> Vec<String> {
+pub fn env_validate() -> Vec<String> {
     let required = vec!["RUSTYNET_DAEMON_SOCK", "RUSTYNET_CONFIG"];
 
     let mut issues = Vec::new();
@@ -3034,7 +2696,7 @@ fn env_validate_internal() -> Vec<String> {
 }
 
 #[cfg(target_os = "windows")]
-fn env_validate_internal() -> Vec<String> {
+pub fn env_validate() -> Vec<String> {
     let required = vec!["RUSTYNET_CONFIG"];
 
     let mut issues = Vec::new();
@@ -3048,7 +2710,7 @@ fn env_validate_internal() -> Vec<String> {
 }
 
 #[cfg(target_os = "linux")]
-fn process_list_internal() -> Vec<ProcessListEntry> {
+pub fn process_list() -> Vec<ProcessListEntry> {
     let mut procs = Vec::new();
 
     if let Ok(entries) = fs::read_dir("/proc") {
@@ -3095,12 +2757,12 @@ fn process_list_internal() -> Vec<ProcessListEntry> {
 }
 
 #[cfg(target_os = "macos")]
-fn process_list_internal() -> Vec<ProcessListEntry> {
+pub fn process_list() -> Vec<ProcessListEntry> {
     Vec::new()
 }
 
 #[cfg(target_os = "windows")]
-fn process_list_internal() -> Vec<ProcessListEntry> {
+pub fn process_list() -> Vec<ProcessListEntry> {
     let mut procs = Vec::new();
 
     if let Ok(output) = std::process::Command::new("powershell")
@@ -3114,10 +2776,10 @@ fn process_list_internal() -> Vec<ProcessListEntry> {
         if let Ok(s) = String::from_utf8(output.stdout) {
             for line in s.lines().skip(2) {
                 let parts: Vec<&str> = line.split_whitespace().collect();
-                if parts.len() >= 3 {
-                    let name = parts[0].to_string();
-                    let pid = parts[1].parse::<u32>().unwrap_or(0);
-                    let memory_mb = parts[2].parse::<u64>().unwrap_or(0) / 1024 / 1024;
+                if let [name_field, pid_field, memory_field, ..] = parts.as_slice() {
+                    let name = (*name_field).to_string();
+                    let pid = pid_field.parse::<u32>().unwrap_or(0);
+                    let memory_mb = memory_field.parse::<u64>().unwrap_or(0) / 1024 / 1024;
 
                     procs.push(ProcessListEntry {
                         name,
@@ -3134,7 +2796,7 @@ fn process_list_internal() -> Vec<ProcessListEntry> {
 }
 
 /// Interface enumeration, delegated to the diagnostics module's single
-/// implementation (see [`network_interfaces_internal`] — same rationale).
+/// implementation (see [`network_interfaces`] — same rationale).
 /// Behavior changes accepted with the consolidation: macOS now reports real
 /// MAC addresses (the previous copy scanned for a `HWaddr ` token macOS
 /// `ifconfig` never emits, so its `mac_address` was silently always
@@ -3142,12 +2804,12 @@ fn process_list_internal() -> Vec<ProcessListEntry> {
 /// of a fabricated `1500`; and Windows enumerates via allowlisted, bounded
 /// `netsh` instead of an unbounded `powershell -Command Get-NetAdapter`
 /// spawn (`netsh` reports no MAC/IPs for this query — a documented gap).
-fn iface_list_internal() -> Vec<InterfaceDetail> {
+pub fn iface_list() -> Vec<InterfaceDetail> {
     diagnostics::observe_interfaces(&SystemCommandRunner)
 }
 
 #[cfg(target_os = "linux")]
-fn dns_check_internal() -> DnsCheck {
+pub fn dns_check() -> DnsCheck {
     let mut results = Vec::new();
     let mut resolvers = Vec::new();
 
@@ -3171,7 +2833,7 @@ fn dns_check_internal() -> DnsCheck {
 }
 
 #[cfg(target_os = "macos")]
-fn dns_check_internal() -> DnsCheck {
+pub fn dns_check() -> DnsCheck {
     DnsCheck {
         working: true,
         resolvers: vec!["8.8.8.8".to_owned()],
@@ -3180,7 +2842,7 @@ fn dns_check_internal() -> DnsCheck {
 }
 
 #[cfg(target_os = "windows")]
-fn dns_check_internal() -> DnsCheck {
+pub fn dns_check() -> DnsCheck {
     DnsCheck {
         working: true,
         resolvers: vec!["8.8.8.8".to_string()],
@@ -3189,7 +2851,7 @@ fn dns_check_internal() -> DnsCheck {
 }
 
 #[cfg(target_os = "linux")]
-fn kernel_info_internal() -> KernelInfo {
+pub fn kernel_info() -> KernelInfo {
     let version = std::env::consts::OS.to_string();
     let mut release = "unknown".to_string();
     let machine = std::env::consts::ARCH.to_string();
@@ -3208,7 +2870,7 @@ fn kernel_info_internal() -> KernelInfo {
 }
 
 #[cfg(target_os = "macos")]
-fn kernel_info_internal() -> KernelInfo {
+pub fn kernel_info() -> KernelInfo {
     KernelInfo {
         version: "Darwin".to_owned(),
         release: "unknown".to_owned(),
@@ -3217,7 +2879,7 @@ fn kernel_info_internal() -> KernelInfo {
 }
 
 #[cfg(target_os = "windows")]
-fn kernel_info_internal() -> KernelInfo {
+pub fn kernel_info() -> KernelInfo {
     KernelInfo {
         version: "Windows".to_string(),
         release: "unknown".to_string(),
@@ -3225,7 +2887,7 @@ fn kernel_info_internal() -> KernelInfo {
     }
 }
 
-fn service_check_internal() -> ServiceCheck {
+pub fn service_check() -> ServiceCheck {
     ServiceCheck {
         daemon_running: true,
         daemon_enabled: true,
@@ -3234,34 +2896,8 @@ fn service_check_internal() -> ServiceCheck {
     }
 }
 
-#[cfg(target_os = "linux")]
-fn permission_check_internal() -> Vec<String> {
-    let mut issues = Vec::new();
-    let paths = vec![
-        "/etc/rustynet/config.yaml",
-        "/var/run/rustynet.sock",
-        "/var/lib/rustynet/state",
-    ];
-
-    for path in paths {
-        match fs::metadata(path) {
-            Ok(meta) => {
-                let mode = meta.permissions();
-                if mode.readonly() {
-                    issues.push(format!("{path}: read-only"));
-                }
-            }
-            Err(_) => {
-                issues.push(format!("{path}: not found"));
-            }
-        }
-    }
-
-    issues
-}
-
-#[cfg(target_os = "macos")]
-fn permission_check_internal() -> Vec<String> {
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub fn permission_check() -> Vec<String> {
     let mut issues = Vec::new();
     let paths = vec![
         "/etc/rustynet/config.yaml",
@@ -3287,11 +2923,11 @@ fn permission_check_internal() -> Vec<String> {
 }
 
 #[cfg(target_os = "windows")]
-fn permission_check_internal() -> Vec<String> {
+pub fn permission_check() -> Vec<String> {
     Vec::new()
 }
 
-fn performance_test_internal() -> PerformanceTest {
+pub fn performance_test() -> PerformanceTest {
     let start = std::time::Instant::now();
 
     let _data: Vec<u8> = (0..1_000_000).map(|i| (i % 256) as u8).collect();
@@ -3305,7 +2941,7 @@ fn performance_test_internal() -> PerformanceTest {
     }
 }
 
-fn tls_check_internal() -> TlsCheck {
+pub fn tls_check() -> TlsCheck {
     TlsCheck {
         tls_available: true,
         tls_version: Some("1.3".to_owned()),
@@ -3314,7 +2950,7 @@ fn tls_check_internal() -> TlsCheck {
     }
 }
 
-fn rate_limit_check_internal() -> RateLimitCheck {
+pub fn rate_limit_check() -> RateLimitCheck {
     RateLimitCheck {
         current_connections: 0,
         connection_limit: 1000,
@@ -3323,7 +2959,7 @@ fn rate_limit_check_internal() -> RateLimitCheck {
     }
 }
 
-fn nat_detection_internal() -> NatDetection {
+pub fn nat_detection() -> NatDetection {
     let local_ip = get_local_ip();
     let behind_nat = detect_nat_presence();
     let public_ip = get_public_ip_hint();
@@ -3417,7 +3053,7 @@ fn get_public_ip_hint() -> Option<String> {
     None
 }
 
-fn exit_node_status_internal() -> ExitNodeStatus {
+pub fn exit_node_status() -> ExitNodeStatus {
     let reachable = test_tcp_connection("8.8.8.8", 53).is_ok();
     let latency = measure_latency_to_host("8.8.8.8");
 
@@ -3433,7 +3069,7 @@ fn exit_node_status_internal() -> ExitNodeStatus {
     }
 }
 
-fn ipv6_support_internal() -> Ipv6Support {
+pub fn ipv6_support() -> Ipv6Support {
     let ipv6_addresses = get_ipv6_addresses();
     let ipv6_available = !ipv6_addresses.is_empty();
     let dns_ipv6_capable = test_dns_aaaa_lookup();
@@ -3511,7 +3147,7 @@ fn test_dns_aaaa_lookup() -> bool {
     IpAddr::from_str("2001:4860:4860::8888").is_ok()
 }
 
-fn packet_loss_internal() -> PacketLossCheck {
+pub fn packet_loss_check() -> PacketLossCheck {
     let (loss_percent, packets_sent, packets_received, min_lat, avg_lat, max_lat) =
         measure_packet_loss();
 
@@ -3641,7 +3277,7 @@ fn measure_packet_loss() -> (f64, usize, usize, Option<f64>, Option<f64>, Option
     (0.0, 10, 10, None, None, None)
 }
 
-fn system_clock_check_internal() -> SystemClockCheck {
+pub fn system_clock_check() -> SystemClockCheck {
     #[cfg(target_os = "linux")]
     {
         if let Ok(output) = std::process::Command::new("timedatectl").output() {
@@ -3808,8 +3444,8 @@ fn hex_to_ip(hex: &str) -> String {
             .filter_map(|i| hex.get(i * 2..i * 2 + 2))
             .filter_map(|byte_str| u8::from_str_radix(byte_str, 16).ok())
             .collect();
-        if bytes.len() == 4 {
-            return format!("{}.{}.{}.{}", bytes[3], bytes[2], bytes[1], bytes[0]);
+        if let [b0, b1, b2, b3] = bytes.as_slice() {
+            return format!("{b3}.{b2}.{b1}.{b0}");
         }
     }
     "unknown".to_string()
@@ -3827,9 +3463,9 @@ fn parse_proc_net_tcp_connections(content: &str) -> Vec<TcpConnection> {
     let mut connections = Vec::new();
     for line in content.lines().skip(1) {
         let fields: Vec<&str> = line.split_whitespace().collect();
-        if fields.len() < 4 {
+        let [_, local_field, remote_field, state_field, ..] = fields.as_slice() else {
             continue;
-        }
+        };
         // /proc/net/tcp encodes each address as `<addr_hex>:<port_hex>`
         // (8 hex chars + ':' + 4 hex chars for IPv4). split_once is the
         // direct decoder. The earlier code split into a Vec, then called
@@ -3841,16 +3477,16 @@ fn parse_proc_net_tcp_connections(content: &str) -> Vec<TcpConnection> {
         // and would have been semantically wrong even without the type
         // error, since `local_parts.0` is the port, not the address+port
         // string the slicing presumed.
-        if let Some((local_hex, local_port_hex)) = fields[1].split_once(':') {
+        if let Some((local_hex, local_port_hex)) = local_field.split_once(':') {
             let local_addr = hex_to_ip(local_hex);
             if let Ok(port) = u16::from_str_radix(local_port_hex, 16) {
                 let local = format!("{local_addr}:{port}");
 
-                if let Some((remote_hex, remote_port_hex)) = fields[2].split_once(':') {
+                if let Some((remote_hex, remote_port_hex)) = remote_field.split_once(':') {
                     let remote_addr = hex_to_ip(remote_hex);
                     if let Ok(port) = u16::from_str_radix(remote_port_hex, 16) {
                         let remote = format!("{remote_addr}:{port}");
-                        let state = fields[3].to_string();
+                        let state = state_field.to_string();
                         connections.push(TcpConnection {
                             local_addr: local,
                             remote_addr: remote,
@@ -3866,7 +3502,7 @@ fn parse_proc_net_tcp_connections(content: &str) -> Vec<TcpConnection> {
 }
 
 #[cfg(target_os = "linux")]
-fn tcp_connections_internal() -> Vec<TcpConnection> {
+pub fn tcp_connections() -> Vec<TcpConnection> {
     match fs::read_to_string("/proc/net/tcp") {
         Ok(content) => parse_proc_net_tcp_connections(&content),
         Err(_) => Vec::new(),
@@ -3882,13 +3518,13 @@ fn parse_netstat_tcp_connections_macos(output: &str) -> Vec<TcpConnection> {
     for line in output.lines().skip(1) {
         let fields: Vec<&str> = line.split_whitespace().collect();
         // RSA-0050: indexes fields[5] (state) ⇒ needs >= 6, not >= 4.
-        if fields.len() < 6 {
+        let [_, _, _, local_field, remote_field, state_field, ..] = fields.as_slice() else {
             continue;
-        }
+        };
         connections.push(TcpConnection {
-            local_addr: fields[3].to_owned(),
-            remote_addr: fields[4].to_owned(),
-            state: fields[5].to_owned(),
+            local_addr: (*local_field).to_owned(),
+            remote_addr: (*remote_field).to_owned(),
+            state: (*state_field).to_owned(),
             pid: None,
         });
     }
@@ -3896,7 +3532,7 @@ fn parse_netstat_tcp_connections_macos(output: &str) -> Vec<TcpConnection> {
 }
 
 #[cfg(target_os = "macos")]
-fn tcp_connections_internal() -> Vec<TcpConnection> {
+pub fn tcp_connections() -> Vec<TcpConnection> {
     if let Ok(output) = std::process::Command::new("netstat")
         .args(["-an", "-p", "tcp"])
         .output()
@@ -3917,21 +3553,29 @@ fn parse_powershell_tcp_connections_csv(output: &str) -> Vec<TcpConnection> {
     let mut connections = Vec::new();
     for line in output.lines().skip(1) {
         let fields: Vec<&str> = line.split(',').collect();
-        if fields.len() >= 5 {
+        if let [
+            local_addr_f,
+            local_port_f,
+            remote_addr_f,
+            remote_port_f,
+            state_f,
+            ..,
+        ] = fields.as_slice()
+        {
             let local = format!(
                 "{}:{}",
-                fields[0].trim_matches('"'),
-                fields[1].trim_matches('"')
+                local_addr_f.trim_matches('"'),
+                local_port_f.trim_matches('"')
             );
             let remote = format!(
                 "{}:{}",
-                fields[2].trim_matches('"'),
-                fields[3].trim_matches('"')
+                remote_addr_f.trim_matches('"'),
+                remote_port_f.trim_matches('"')
             );
             connections.push(TcpConnection {
                 local_addr: local,
                 remote_addr: remote,
-                state: fields[4].trim_matches('"').to_string(),
+                state: state_f.trim_matches('"').to_string(),
                 pid: None,
             });
         }
@@ -3940,7 +3584,7 @@ fn parse_powershell_tcp_connections_csv(output: &str) -> Vec<TcpConnection> {
 }
 
 #[cfg(target_os = "windows")]
-fn tcp_connections_internal() -> Vec<TcpConnection> {
+pub fn tcp_connections() -> Vec<TcpConnection> {
     if let Ok(output) = std::process::Command::new("powershell")
         .args(["-NoProfile", "-Command", "Get-NetTCPConnection | Select-Object LocalAddress,LocalPort,RemoteAddress,RemotePort,State | ConvertTo-Csv -NoTypeInformation"])
         .output()
@@ -3952,7 +3596,7 @@ fn tcp_connections_internal() -> Vec<TcpConnection> {
 }
 
 #[cfg(target_os = "linux")]
-fn dns_resolver_info_internal() -> DnsResolverInfo {
+pub fn dns_resolver_info() -> DnsResolverInfo {
     let mut resolvers = Vec::new();
     let mut search_domains = Vec::new();
 
@@ -3979,7 +3623,7 @@ fn dns_resolver_info_internal() -> DnsResolverInfo {
 }
 
 #[cfg(target_os = "macos")]
-fn dns_resolver_info_internal() -> DnsResolverInfo {
+pub fn dns_resolver_info() -> DnsResolverInfo {
     let mut resolvers = Vec::new();
     let mut search_domains = Vec::new();
 
@@ -4020,7 +3664,7 @@ fn dns_resolver_info_internal() -> DnsResolverInfo {
 }
 
 #[cfg(target_os = "windows")]
-fn dns_resolver_info_internal() -> DnsResolverInfo {
+pub fn dns_resolver_info() -> DnsResolverInfo {
     let mut resolvers = Vec::new();
     if let Ok(output) = std::process::Command::new("ipconfig").arg("/all").output() {
         if let Ok(s) = String::from_utf8(output.stdout) {
@@ -4042,7 +3686,7 @@ fn dns_resolver_info_internal() -> DnsResolverInfo {
 }
 
 #[cfg(target_os = "linux")]
-fn interface_speed_internal() -> Vec<InterfaceSpeed> {
+pub fn interface_speed() -> Vec<InterfaceSpeed> {
     let mut speeds = Vec::new();
     if let Ok(entries) = fs::read_dir("/sys/class/net") {
         for entry in entries.flatten() {
@@ -4069,7 +3713,7 @@ fn interface_speed_internal() -> Vec<InterfaceSpeed> {
 }
 
 #[cfg(target_os = "macos")]
-fn interface_speed_internal() -> Vec<InterfaceSpeed> {
+pub fn interface_speed() -> Vec<InterfaceSpeed> {
     let mut speeds = Vec::new();
     if let Ok(output) = std::process::Command::new("ifconfig").output()
         && let Ok(s) = String::from_utf8(output.stdout)
@@ -4108,7 +3752,7 @@ fn interface_speed_internal() -> Vec<InterfaceSpeed> {
 }
 
 #[cfg(target_os = "windows")]
-fn interface_speed_internal() -> Vec<InterfaceSpeed> {
+pub fn interface_speed() -> Vec<InterfaceSpeed> {
     let mut speeds = Vec::new();
     if let Ok(output) = std::process::Command::new("powershell")
         .args([
@@ -4121,9 +3765,9 @@ fn interface_speed_internal() -> Vec<InterfaceSpeed> {
         if let Ok(s) = String::from_utf8(output.stdout) {
             for line in s.lines().skip(1) {
                 let fields: Vec<&str> = line.split(',').collect();
-                if fields.len() >= 3 {
-                    let name = fields[0].trim_matches('"').to_string();
-                    let speed_str = fields[1].trim_matches('"');
+                if let [name_field, speed_field, mtu_field, ..] = fields.as_slice() {
+                    let name = (*name_field).trim_matches('"').to_string();
+                    let speed_str = speed_field.trim_matches('"');
                     let speed_mbps = if speed_str.contains("Mbps") {
                         speed_str.replace(" Mbps", "").parse::<u64>().ok()
                     } else if speed_str.contains("Gbps") {
@@ -4135,7 +3779,7 @@ fn interface_speed_internal() -> Vec<InterfaceSpeed> {
                     } else {
                         None
                     };
-                    let mtu = fields[2].trim_matches('"').parse::<u32>().unwrap_or(1500);
+                    let mtu = mtu_field.trim_matches('"').parse::<u32>().unwrap_or(1500);
                     speeds.push(InterfaceSpeed {
                         name,
                         speed_mbps,
@@ -4150,17 +3794,31 @@ fn interface_speed_internal() -> Vec<InterfaceSpeed> {
 }
 
 #[cfg(target_os = "linux")]
-fn disk_io_stats_internal() -> Vec<DiskIoStat> {
+pub fn disk_io_stats() -> Vec<DiskIoStat> {
     let mut stats = Vec::new();
     if let Ok(content) = fs::read_to_string("/proc/diskstats") {
         for line in content.lines() {
             let fields: Vec<&str> = line.split_whitespace().collect();
-            if fields.len() >= 14 {
-                let device = fields[2].to_string();
-                let read_ops = fields[3].parse::<u64>().unwrap_or(0);
-                let read_bytes = fields[5].parse::<u64>().unwrap_or(0) * 512;
-                let write_ops = fields[7].parse::<u64>().unwrap_or(0);
-                let write_bytes = fields[9].parse::<u64>().unwrap_or(0) * 512;
+            if fields.len() >= 14
+                && let [
+                    _,
+                    _,
+                    device,
+                    read_ops_field,
+                    _,
+                    read_bytes_field,
+                    _,
+                    write_ops_field,
+                    _,
+                    write_bytes_field,
+                    ..,
+                ] = fields.as_slice()
+            {
+                let device = (*device).to_string();
+                let read_ops = read_ops_field.parse::<u64>().unwrap_or(0);
+                let read_bytes = read_bytes_field.parse::<u64>().unwrap_or(0) * 512;
+                let write_ops = write_ops_field.parse::<u64>().unwrap_or(0);
+                let write_bytes = write_bytes_field.parse::<u64>().unwrap_or(0) * 512;
                 stats.push(DiskIoStat {
                     device,
                     read_ops,
@@ -4175,17 +3833,17 @@ fn disk_io_stats_internal() -> Vec<DiskIoStat> {
 }
 
 #[cfg(target_os = "macos")]
-fn disk_io_stats_internal() -> Vec<DiskIoStat> {
+pub fn disk_io_stats() -> Vec<DiskIoStat> {
     Vec::new()
 }
 
 #[cfg(target_os = "windows")]
-fn disk_io_stats_internal() -> Vec<DiskIoStat> {
+pub fn disk_io_stats() -> Vec<DiskIoStat> {
     Vec::new()
 }
 
 #[cfg(target_os = "linux")]
-fn process_memory_internal() -> Vec<ProcessMemory> {
+pub fn process_memory() -> Vec<ProcessMemory> {
     let mut mem_map: Vec<(String, u32, u64)> = Vec::new();
 
     if let Ok(entries) = fs::read_dir("/proc") {
@@ -4233,7 +3891,7 @@ fn process_memory_internal() -> Vec<ProcessMemory> {
 }
 
 #[cfg(target_os = "macos")]
-fn process_memory_internal() -> Vec<ProcessMemory> {
+pub fn process_memory() -> Vec<ProcessMemory> {
     let mut processes = Vec::new();
     if let Ok(output) = std::process::Command::new("ps").args(["aux"]).output()
         && let Ok(s) = String::from_utf8(output.stdout)
@@ -4242,10 +3900,16 @@ fn process_memory_internal() -> Vec<ProcessMemory> {
         for line in s.lines().skip(1) {
             let fields: Vec<&str> = line.split_whitespace().collect();
             if fields.len() >= 11
-                && let Ok(pid) = fields[1].parse::<u32>()
-                && let Ok(memory_mb) = fields[5].parse::<u64>()
+                && let [_, pid_field, _, _, _, memory_field, name_fields @ ..] = fields.as_slice()
+                && let Ok(pid) = pid_field.parse::<u32>()
+                && let Ok(memory_mb) = memory_field.parse::<u64>()
             {
-                let name = fields[10..].join(" ");
+                let name = name_fields
+                    .iter()
+                    .skip(4)
+                    .copied()
+                    .collect::<Vec<_>>()
+                    .join(" ");
                 mem_data.push((name, pid, memory_mb));
             }
         }
@@ -4264,7 +3928,7 @@ fn process_memory_internal() -> Vec<ProcessMemory> {
 }
 
 #[cfg(target_os = "windows")]
-fn process_memory_internal() -> Vec<ProcessMemory> {
+pub fn process_memory() -> Vec<ProcessMemory> {
     let mut processes = Vec::new();
     if let Ok(output) = std::process::Command::new("powershell")
         .args([
@@ -4277,10 +3941,10 @@ fn process_memory_internal() -> Vec<ProcessMemory> {
         if let Ok(s) = String::from_utf8(output.stdout) {
             for line in s.lines().skip(1) {
                 let fields: Vec<&str> = line.split(',').collect();
-                if fields.len() >= 3 {
-                    let name = fields[0].trim_matches('"').to_string();
-                    if let Ok(pid) = fields[1].trim_matches('"').parse::<u32>() {
-                        if let Ok(memory_bytes) = fields[2].trim_matches('"').parse::<u64>() {
+                if let [name_field, pid_field, memory_field, ..] = fields.as_slice() {
+                    let name = (*name_field).trim_matches('"').to_string();
+                    if let Ok(pid) = pid_field.trim_matches('"').parse::<u32>() {
+                        if let Ok(memory_bytes) = memory_field.trim_matches('"').parse::<u64>() {
                             processes.push(ProcessMemory {
                                 name,
                                 pid,
@@ -4300,7 +3964,7 @@ fn process_memory_internal() -> Vec<ProcessMemory> {
 // ============================================================================
 
 #[cfg(target_os = "linux")]
-fn active_network_routes_internal() -> Vec<RouteInfo> {
+pub fn active_network_routes() -> Vec<RouteInfo> {
     let mut routes = Vec::new();
     if let Ok(output) = std::process::Command::new("ip")
         .args(["route", "show"])
@@ -4309,9 +3973,9 @@ fn active_network_routes_internal() -> Vec<RouteInfo> {
         if let Ok(s) = String::from_utf8(output.stdout) {
             for line in s.lines() {
                 let parts: Vec<&str> = line.split_whitespace().collect();
-                if parts.len() >= 3 {
+                if let [destination, _, _, ..] = parts.as_slice() {
                     routes.push(RouteInfo {
-                        destination: parts[0].to_string(),
+                        destination: (*destination).to_string(),
                         gateway: parts.get(2).unwrap_or(&"direct").to_string(),
                         interface: parts.get(4).unwrap_or(&"-").to_string(),
                         metric: None,
@@ -4324,17 +3988,17 @@ fn active_network_routes_internal() -> Vec<RouteInfo> {
 }
 
 #[cfg(target_os = "macos")]
-fn active_network_routes_internal() -> Vec<RouteInfo> {
+pub fn active_network_routes() -> Vec<RouteInfo> {
     let mut routes = Vec::new();
     if let Ok(output) = std::process::Command::new("netstat").args(["-rn"]).output() {
         if let Ok(s) = String::from_utf8(output.stdout) {
             for line in s.lines().skip(3) {
                 let parts: Vec<&str> = line.split_whitespace().collect();
-                if parts.len() >= 6 {
+                if let [destination, gateway, _, _, _, interface, ..] = parts.as_slice() {
                     routes.push(RouteInfo {
-                        destination: parts[0].to_owned(),
-                        gateway: parts[1].to_owned(),
-                        interface: parts[5].to_owned(),
+                        destination: (*destination).to_owned(),
+                        gateway: (*gateway).to_owned(),
+                        interface: (*interface).to_owned(),
                         metric: None,
                     });
                 }
@@ -4345,18 +4009,18 @@ fn active_network_routes_internal() -> Vec<RouteInfo> {
 }
 
 #[cfg(target_os = "windows")]
-fn active_network_routes_internal() -> Vec<RouteInfo> {
+pub fn active_network_routes() -> Vec<RouteInfo> {
     let mut routes = Vec::new();
     if let Ok(output) = std::process::Command::new("route").arg("print").output() {
         if let Ok(s) = String::from_utf8(output.stdout) {
             for line in s.lines().skip(3) {
                 let parts: Vec<&str> = line.split_whitespace().collect();
-                if parts.len() >= 4 {
+                if let [destination, metric_field, gateway, interface, ..] = parts.as_slice() {
                     routes.push(RouteInfo {
-                        destination: parts[0].to_string(),
-                        gateway: parts[2].to_string(),
-                        interface: parts[3].to_string(),
-                        metric: parts.get(1).and_then(|m| m.parse().ok()),
+                        destination: (*destination).to_string(),
+                        gateway: (*gateway).to_string(),
+                        interface: (*interface).to_string(),
+                        metric: metric_field.parse().ok(),
                     });
                 }
             }
@@ -4366,7 +4030,7 @@ fn active_network_routes_internal() -> Vec<RouteInfo> {
 }
 
 #[cfg(target_os = "linux")]
-fn mtu_path_discovery_internal(target_host: &str) -> DiscoveryResult {
+pub fn mtu_path_discovery(target_host: &str) -> DiscoveryResult {
     let mut result = DiscoveryResult {
         host: target_host.to_string(),
         mtu: None,
@@ -4393,7 +4057,7 @@ fn mtu_path_discovery_internal(target_host: &str) -> DiscoveryResult {
 }
 
 #[cfg(target_os = "macos")]
-fn mtu_path_discovery_internal(target_host: &str) -> DiscoveryResult {
+pub fn mtu_path_discovery(target_host: &str) -> DiscoveryResult {
     let mut result = DiscoveryResult {
         host: target_host.to_owned(),
         mtu: None,
@@ -4420,7 +4084,7 @@ fn mtu_path_discovery_internal(target_host: &str) -> DiscoveryResult {
 }
 
 #[cfg(target_os = "windows")]
-fn mtu_path_discovery_internal(target_host: &str) -> DiscoveryResult {
+pub fn mtu_path_discovery(target_host: &str) -> DiscoveryResult {
     let mut result = DiscoveryResult {
         host: target_host.to_string(),
         mtu: None,
@@ -4447,7 +4111,7 @@ fn mtu_path_discovery_internal(target_host: &str) -> DiscoveryResult {
 }
 
 #[cfg(target_os = "linux")]
-fn dns_resolution_latency_internal(domain: &str, iterations: usize) -> DnsLatencyMetrics {
+pub fn dns_resolution_latency(domain: &str, iterations: usize) -> DnsLatencyMetrics {
     let mut latencies = Vec::new();
     for _ in 0..iterations {
         let start = std::time::Instant::now();
@@ -4479,7 +4143,7 @@ fn dns_resolution_latency_internal(domain: &str, iterations: usize) -> DnsLatenc
 }
 
 #[cfg(target_os = "macos")]
-fn dns_resolution_latency_internal(domain: &str, iterations: usize) -> DnsLatencyMetrics {
+pub fn dns_resolution_latency(domain: &str, iterations: usize) -> DnsLatencyMetrics {
     let mut latencies = Vec::new();
     for _ in 0..iterations {
         let start = std::time::Instant::now();
@@ -4511,7 +4175,7 @@ fn dns_resolution_latency_internal(domain: &str, iterations: usize) -> DnsLatenc
 }
 
 #[cfg(target_os = "windows")]
-fn dns_resolution_latency_internal(domain: &str, iterations: usize) -> DnsLatencyMetrics {
+pub fn dns_resolution_latency(domain: &str, iterations: usize) -> DnsLatencyMetrics {
     let mut latencies = Vec::new();
     for _ in 0..iterations {
         let start = std::time::Instant::now();
@@ -4543,7 +4207,7 @@ fn dns_resolution_latency_internal(domain: &str, iterations: usize) -> DnsLatenc
 }
 
 #[cfg(target_os = "linux")]
-fn bgp_route_announcements_internal() -> BgpStatus {
+pub fn bgp_route_announcements() -> BgpStatus {
     BgpStatus {
         enabled: std::process::Command::new("systemctl")
             .args(["is-active", "bgpd"])
@@ -4556,7 +4220,7 @@ fn bgp_route_announcements_internal() -> BgpStatus {
 }
 
 #[cfg(target_os = "macos")]
-fn bgp_route_announcements_internal() -> BgpStatus {
+pub fn bgp_route_announcements() -> BgpStatus {
     BgpStatus {
         enabled: false,
         announced_prefixes: Vec::new(),
@@ -4565,7 +4229,7 @@ fn bgp_route_announcements_internal() -> BgpStatus {
 }
 
 #[cfg(target_os = "windows")]
-fn bgp_route_announcements_internal() -> BgpStatus {
+pub fn bgp_route_announcements() -> BgpStatus {
     BgpStatus {
         enabled: std::process::Command::new("sc")
             .args(["query", "RemoteAccess"])
@@ -4595,8 +4259,8 @@ fn parse_ss_connection_states(output: &str) -> StateHistogram {
     };
     for line in output.lines().skip(1) {
         let parts: Vec<&str> = line.split_whitespace().collect();
-        if !parts.is_empty() {
-            match parts[0] {
+        if let [first, ..] = parts.as_slice() {
+            match *first {
                 "ESTAB" => histogram.established += 1,
                 "TIME-WAIT" => histogram.time_wait += 1,
                 "SYN-RECV" => histogram.syn_recv += 1,
@@ -4611,7 +4275,7 @@ fn parse_ss_connection_states(output: &str) -> StateHistogram {
 }
 
 #[cfg(target_os = "linux")]
-fn connection_state_histogram_internal() -> StateHistogram {
+pub fn connection_state_histogram() -> StateHistogram {
     let mut histogram = StateHistogram {
         established: 0,
         time_wait: 0,
@@ -4668,7 +4332,7 @@ fn parse_netstat_connection_states_macos(output: &str) -> StateHistogram {
 }
 
 #[cfg(target_os = "macos")]
-fn connection_state_histogram_internal() -> StateHistogram {
+pub fn connection_state_histogram() -> StateHistogram {
     let mut histogram = StateHistogram {
         established: 0,
         time_wait: 0,
@@ -4721,7 +4385,7 @@ fn parse_netstat_connection_states_windows(output: &str) -> StateHistogram {
 }
 
 #[cfg(target_os = "windows")]
-fn connection_state_histogram_internal() -> StateHistogram {
+pub fn connection_state_histogram() -> StateHistogram {
     let mut histogram = StateHistogram {
         established: 0,
         time_wait: 0,
@@ -4741,7 +4405,7 @@ fn connection_state_histogram_internal() -> StateHistogram {
 }
 
 #[cfg(target_os = "linux")]
-fn arp_table_entries_internal() -> Vec<ArpEntry> {
+pub fn arp_table_entries() -> Vec<ArpEntry> {
     let mut entries = Vec::new();
     if let Ok(output) = std::process::Command::new("arp").args(["-n"]).output() {
         if let Ok(s) = String::from_utf8(output.stdout) {
@@ -4774,18 +4438,18 @@ fn parse_arp_n_row(line: &str) -> Option<ArpEntry> {
 }
 
 #[cfg(target_os = "macos")]
-fn arp_table_entries_internal() -> Vec<ArpEntry> {
+pub fn arp_table_entries() -> Vec<ArpEntry> {
     let mut entries = Vec::new();
     if let Ok(output) = std::process::Command::new("arp").args(["-an"]).output() {
         if let Ok(s) = String::from_utf8(output.stdout) {
             for line in s.lines() {
                 let parts: Vec<&str> = line.split_whitespace().collect();
                 // RSA-0050: needs parts[5] (interface) ⇒ guard >= 6, not >= 5.
-                if parts.len() >= 6 {
+                if let [_, ip_field, _, mac_field, _, interface_field, ..] = parts.as_slice() {
                     entries.push(ArpEntry {
-                        ip: parts[1].trim_matches('(').trim_matches(')').to_owned(),
-                        mac: parts[3].to_owned(),
-                        interface: parts[5].to_owned(),
+                        ip: (*ip_field).trim_matches('(').trim_matches(')').to_owned(),
+                        mac: (*mac_field).to_owned(),
+                        interface: (*interface_field).to_owned(),
                         age_secs: None,
                         is_permanent: line.contains("permanent"),
                     });
@@ -4797,16 +4461,16 @@ fn arp_table_entries_internal() -> Vec<ArpEntry> {
 }
 
 #[cfg(target_os = "windows")]
-fn arp_table_entries_internal() -> Vec<ArpEntry> {
+pub fn arp_table_entries() -> Vec<ArpEntry> {
     let mut entries = Vec::new();
     if let Ok(output) = std::process::Command::new("arp").args(["-a"]).output() {
         if let Ok(s) = String::from_utf8(output.stdout) {
             for line in s.lines() {
                 let parts: Vec<&str> = line.split_whitespace().collect();
-                if parts.len() >= 3 {
+                if let [ip_field, mac_field, _, ..] = parts.as_slice() {
                     entries.push(ArpEntry {
-                        ip: parts[0].to_string(),
-                        mac: parts[1].to_string(),
+                        ip: (*ip_field).to_string(),
+                        mac: (*mac_field).to_string(),
                         interface: "-".to_string(),
                         age_secs: None,
                         is_permanent: line.contains("static"),
@@ -4819,7 +4483,7 @@ fn arp_table_entries_internal() -> Vec<ArpEntry> {
 }
 
 #[cfg(target_os = "linux")]
-fn listening_sockets_summary_internal() -> Vec<ListeningSocket> {
+pub fn listening_sockets_summary() -> Vec<ListeningSocket> {
     let Ok(output) = std::process::Command::new("ss").args(["-tlnp"]).output() else {
         return Vec::new();
     };
@@ -4842,12 +4506,13 @@ fn parse_ss_listening_sockets(output: &str) -> Vec<ListeningSocket> {
     for line in output.lines().skip(1) {
         let parts: Vec<&str> = line.split_whitespace().collect();
         if parts.len() >= 4
-            && let Some(colon_idx) = parts[3].rfind(':')
+            && let [protocol, _, _, local, ..] = parts.as_slice()
+            && let Some((address, port_str)) = local.rsplit_once(':')
         {
-            let port: u16 = parts[3][colon_idx + 1..].parse().unwrap_or(0);
+            let port: u16 = port_str.parse().unwrap_or(0);
             sockets.push(ListeningSocket {
-                protocol: parts[0].to_string(),
-                address: parts[3][..colon_idx].to_string(),
+                protocol: (*protocol).to_string(),
+                address: address.to_string(),
                 port,
                 pid: None,
                 process_name: None,
@@ -4873,12 +4538,15 @@ fn parse_netstat_listening_sockets_macos(output: &str) -> Vec<ListeningSocket> {
     let mut sockets = Vec::new();
     for line in output.lines().skip(1) {
         let parts: Vec<&str> = line.split_whitespace().collect();
-        if parts.len() >= 4 && parts[3].contains("LISTEN") {
-            if let Some(colon_idx) = parts[3].rfind('.') {
-                let port: u16 = parts[3][colon_idx + 1..].parse().unwrap_or(0);
+        if parts.len() >= 4
+            && let [protocol, _, _, local, ..] = parts.as_slice()
+            && local.contains("LISTEN")
+        {
+            if let Some((address, port_str)) = local.rsplit_once('.') {
+                let port: u16 = port_str.parse().unwrap_or(0);
                 sockets.push(ListeningSocket {
-                    protocol: parts[0].to_owned(),
-                    address: parts[3][..colon_idx].to_string(),
+                    protocol: (*protocol).to_owned(),
+                    address: address.to_string(),
                     port,
                     pid: None,
                     process_name: None,
@@ -4890,7 +4558,7 @@ fn parse_netstat_listening_sockets_macos(output: &str) -> Vec<ListeningSocket> {
 }
 
 #[cfg(target_os = "macos")]
-fn listening_sockets_summary_internal() -> Vec<ListeningSocket> {
+pub fn listening_sockets_summary() -> Vec<ListeningSocket> {
     if let Ok(output) = std::process::Command::new("netstat")
         .args(["-tln"])
         .output()
@@ -4911,12 +4579,15 @@ fn parse_netstat_listening_sockets_windows(output: &str) -> Vec<ListeningSocket>
     let mut sockets = Vec::new();
     for line in output.lines() {
         let parts: Vec<&str> = line.split_whitespace().collect();
-        if parts.len() >= 4 && parts[3].contains("LISTEN") {
-            if let Some(colon_idx) = parts[1].rfind(':') {
-                let port: u16 = parts[1][colon_idx + 1..].parse().unwrap_or(0);
+        if parts.len() >= 4
+            && let [protocol, local, _, state_field, ..] = parts.as_slice()
+            && state_field.contains("LISTEN")
+        {
+            if let Some((address, port_str)) = local.rsplit_once(':') {
+                let port: u16 = port_str.parse().unwrap_or(0);
                 sockets.push(ListeningSocket {
-                    protocol: parts[0].to_string(),
-                    address: parts[1][..colon_idx].to_string(),
+                    protocol: (*protocol).to_string(),
+                    address: address.to_string(),
                     port,
                     pid: parts.get(4).and_then(|p| p.parse().ok()),
                     process_name: None,
@@ -4928,7 +4599,7 @@ fn parse_netstat_listening_sockets_windows(output: &str) -> Vec<ListeningSocket>
 }
 
 #[cfg(target_os = "windows")]
-fn listening_sockets_summary_internal() -> Vec<ListeningSocket> {
+pub fn listening_sockets_summary() -> Vec<ListeningSocket> {
     if let Ok(output) = std::process::Command::new("netstat")
         .args(["-ano"])
         .output()
@@ -4940,7 +4611,7 @@ fn listening_sockets_summary_internal() -> Vec<ListeningSocket> {
 }
 
 #[cfg(target_os = "linux")]
-fn network_drop_stats_internal() -> Vec<InterfaceDropStats> {
+pub fn network_drop_stats() -> Vec<InterfaceDropStats> {
     let mut stats = Vec::new();
     if let Ok(output) = std::process::Command::new("ip")
         .args(["stats", "dev"])
@@ -4969,7 +4640,7 @@ fn network_drop_stats_internal() -> Vec<InterfaceDropStats> {
 }
 
 #[cfg(target_os = "macos")]
-fn network_drop_stats_internal() -> Vec<InterfaceDropStats> {
+pub fn network_drop_stats() -> Vec<InterfaceDropStats> {
     let mut stats = Vec::new();
     if let Ok(output) = std::process::Command::new("ifconfig").output() {
         if let Ok(s) = String::from_utf8(output.stdout) {
@@ -4993,7 +4664,7 @@ fn network_drop_stats_internal() -> Vec<InterfaceDropStats> {
 }
 
 #[cfg(target_os = "windows")]
-fn network_drop_stats_internal() -> Vec<InterfaceDropStats> {
+pub fn network_drop_stats() -> Vec<InterfaceDropStats> {
     let mut stats = Vec::new();
     if let Ok(output) = std::process::Command::new("netsh")
         .args(["interface", "ipv4", "show", "interface"])
@@ -5017,7 +4688,7 @@ fn network_drop_stats_internal() -> Vec<InterfaceDropStats> {
 // ============================================================================
 
 #[cfg(target_os = "linux")]
-fn tls_certificate_expiry_all_internal(paths: &[&str]) -> Vec<CertExpiry> {
+pub fn tls_certificate_expiry_all(paths: &[&str]) -> Vec<CertExpiry> {
     let mut results = Vec::new();
     for path in paths {
         if let Ok(output) = std::process::Command::new("openssl")
@@ -5068,7 +4739,7 @@ fn tls_certificate_expiry_all_internal(paths: &[&str]) -> Vec<CertExpiry> {
 }
 
 #[cfg(target_os = "macos")]
-fn tls_certificate_expiry_all_internal(paths: &[&str]) -> Vec<CertExpiry> {
+pub fn tls_certificate_expiry_all(paths: &[&str]) -> Vec<CertExpiry> {
     let mut results = Vec::new();
     for path in paths {
         if let Ok(output) = std::process::Command::new("openssl")
@@ -5114,13 +4785,56 @@ fn tls_certificate_expiry_all_internal(paths: &[&str]) -> Vec<CertExpiry> {
     results
 }
 
+/// RSA-0046 script constants + builder. The `-Command` text is ALWAYS a
+/// compile-time constant; every caller-supplied value is passed through the
+/// child process environment and read inside the script as `$env:NAME`.
+///
+/// Why environment variables (the strictest of the reviewed options):
+/// the value never appears in any command text, so PowerShell's tokenizer
+/// never sees it — `'`, `;`, `` ` ``, `$()`, newlines are inert data, and
+/// there is no quoting scheme to get wrong (PowerShell escapes `'` by
+/// doubling, but any quoting scheme fails the moment a value is
+/// re-tokenized). `-Command <script> <value>` does not give the discrete
+/// binding `-File` does, `-File` would require shipping a script file next
+/// to the binary, and `-EncodedCommand` still carries the value inside
+/// script text unless the value separately flows through `$env:` — so the
+/// environment is the channel with no script-text exposure. A NUL byte in a
+/// value cannot inject anything: `std::process::Command::env` makes the
+/// spawn fail with an error, which every call site already handles like any
+/// other spawn failure. All four RSA-0046 sites (cert path, TLS target,
+/// dir-size sum/count) go through this one builder; the metacharacter
+/// battery in `mod tests` pins that no value can alter the command text.
+#[cfg(any(target_os = "windows", test))]
+const PS_SCRIPT_CERT_EXPIRY: &str = "$cert = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2($env:RUSTYNET_SYSINFO_CERT_PATH); Write-Host $cert.Subject; Write-Host $cert.NotAfter";
+#[cfg(any(target_os = "windows", test))]
+const PS_SCRIPT_TLS_CIPHER: &str = "[System.Net.ServicePointManager]::SecurityProtocol = [System.Net.SecurityProtocolType]::Tls12; $req = [System.Net.HttpWebRequest]::Create(('https://' + $env:RUSTYNET_SYSINFO_TLS_TARGET)); $req.GetResponse() | Out-Null";
+#[cfg(any(target_os = "windows", test))]
+const PS_SCRIPT_DIR_SIZE_SUM: &str = "(Get-ChildItem -LiteralPath $env:RUSTYNET_SYSINFO_DIR_PATH -Recurse -ErrorAction SilentlyContinue | Measure-Object -Property Length -Sum).Sum";
+#[cfg(any(target_os = "windows", test))]
+const PS_SCRIPT_DIR_SIZE_COUNT: &str = "(Get-ChildItem -LiteralPath $env:RUSTYNET_SYSINFO_DIR_PATH -Recurse -File -ErrorAction SilentlyContinue | Measure-Object).Count";
+
+#[cfg(any(target_os = "windows", test))]
+fn powershell_constant_command(
+    script: &'static str,
+    env: &[(&'static str, &str)],
+) -> std::process::Command {
+    let mut command = std::process::Command::new("powershell");
+    command.args(["-NoProfile", "-Command", script]);
+    for (name, value) in env {
+        command.env(name, value);
+    }
+    command
+}
+
 #[cfg(target_os = "windows")]
-fn tls_certificate_expiry_all_internal(paths: &[&str]) -> Vec<CertExpiry> {
+pub fn tls_certificate_expiry_all(paths: &[&str]) -> Vec<CertExpiry> {
     let mut results = Vec::new();
     for path in paths {
-        if let Ok(output) = std::process::Command::new("powershell")
-            .args(["-NoProfile", "-Command", &format!("$cert = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2('{}'); Write-Host $cert.Subject; Write-Host $cert.NotAfter", path)])
-            .output()
+        if let Ok(output) = powershell_constant_command(
+            PS_SCRIPT_CERT_EXPIRY,
+            &[("RUSTYNET_SYSINFO_CERT_PATH", path)],
+        )
+        .output()
         {
             if let Ok(s) = String::from_utf8(output.stdout) {
                 let lines: Vec<&str> = s.lines().collect();
@@ -5149,7 +4863,7 @@ fn tls_certificate_expiry_all_internal(paths: &[&str]) -> Vec<CertExpiry> {
 }
 
 #[cfg(target_os = "linux")]
-fn selinux_status_internal() -> SeLinuxStatus {
+pub fn selinux_status() -> SeLinuxStatus {
     let enabled = std::path::Path::new("/sys/fs/selinux").exists();
     let mut mode = "disabled".to_string();
 
@@ -5179,7 +4893,7 @@ fn selinux_status_internal() -> SeLinuxStatus {
 }
 
 #[cfg(target_os = "macos")]
-fn selinux_status_internal() -> SeLinuxStatus {
+pub fn selinux_status() -> SeLinuxStatus {
     SeLinuxStatus {
         enabled: false,
         mode: "not_applicable".to_owned(),
@@ -5189,7 +4903,7 @@ fn selinux_status_internal() -> SeLinuxStatus {
 }
 
 #[cfg(target_os = "windows")]
-fn selinux_status_internal() -> SeLinuxStatus {
+pub fn selinux_status() -> SeLinuxStatus {
     SeLinuxStatus {
         enabled: false,
         mode: "not_applicable".to_string(),
@@ -5199,7 +4913,7 @@ fn selinux_status_internal() -> SeLinuxStatus {
 }
 
 #[cfg(target_os = "linux")]
-fn apparmor_profile_status_internal() -> Vec<AppArmorProfile> {
+pub fn apparmor_profile_status() -> Vec<AppArmorProfile> {
     let mut profiles = Vec::new();
 
     if let Ok(output) = std::process::Command::new("aa-status").output() {
@@ -5208,9 +4922,7 @@ fn apparmor_profile_status_internal() -> Vec<AppArmorProfile> {
                 for line in s.lines() {
                     if line.contains("profile") {
                         let parts: Vec<&str> = line.split_whitespace().collect();
-                        if parts.len() >= 2 {
-                            let name = parts[parts.len() - 2];
-                            let mode = parts.last().unwrap_or(&"unknown");
+                        if let [.., name, mode] = parts.as_slice() {
                             profiles.push(AppArmorProfile {
                                 name: name.to_string(),
                                 mode: mode.to_string(),
@@ -5237,7 +4949,7 @@ fn apparmor_profile_status_internal() -> Vec<AppArmorProfile> {
 }
 
 #[cfg(target_os = "macos")]
-fn apparmor_profile_status_internal() -> Vec<AppArmorProfile> {
+pub fn apparmor_profile_status() -> Vec<AppArmorProfile> {
     Vec::new()
 }
 
@@ -5246,7 +4958,7 @@ fn apparmor_profile_status_internal() -> Vec<AppArmorProfile> {
 // arm the unconditional call in `apparmor_profile_status` fails to compile on
 // Windows (E0425), which broke the Windows daemon/trust-CLI build-release.
 #[cfg(target_os = "windows")]
-fn apparmor_profile_status_internal() -> Vec<AppArmorProfile> {
+pub fn apparmor_profile_status() -> Vec<AppArmorProfile> {
     Vec::new()
 }
 
@@ -5290,7 +5002,7 @@ fn key_permission_check_from_stat(
     };
 
     let parts: Vec<&str> = stdout.split_whitespace().collect();
-    if parts.len() < 2 {
+    let [owner_group, mode, ..] = parts.as_slice() else {
         issues.push(format!(
             "{path}: malformed stat output (expected \"owner:group mode\"), got {stdout:?}"
         ));
@@ -5305,10 +5017,7 @@ fn key_permission_check_from_stat(
             is_correct: false,
             issues,
         };
-    }
-
-    let owner_group = parts[0];
-    let mode = parts[1];
+    };
 
     let owner_parts: Vec<&str> = owner_group.split(':').collect();
     let owner = owner_parts
@@ -5350,7 +5059,7 @@ fn key_permission_check_from_stat(
 }
 
 #[cfg(target_os = "linux")]
-fn cryptographic_key_permissions_internal() -> Vec<KeyPermissionCheck> {
+pub fn cryptographic_key_permissions() -> Vec<KeyPermissionCheck> {
     let mut checks = Vec::new();
     let key_paths = vec![
         "/etc/rustynet/keys/private.key",
@@ -5383,17 +5092,17 @@ fn cryptographic_key_permissions_internal() -> Vec<KeyPermissionCheck> {
 }
 
 #[cfg(target_os = "macos")]
-fn cryptographic_key_permissions_internal() -> Vec<KeyPermissionCheck> {
+pub fn cryptographic_key_permissions() -> Vec<KeyPermissionCheck> {
     Vec::new()
 }
 
 #[cfg(target_os = "windows")]
-fn cryptographic_key_permissions_internal() -> Vec<KeyPermissionCheck> {
+pub fn cryptographic_key_permissions() -> Vec<KeyPermissionCheck> {
     Vec::new()
 }
 
 #[cfg(target_os = "linux")]
-fn tls_cipher_suite_strength_internal(host: &str, port: u16) -> CipherSuiteInfo {
+pub fn tls_cipher_suite_strength(host: &str, port: u16) -> CipherSuiteInfo {
     let target = format!("{host}:{port}");
 
     if let Ok(output) = std::process::Command::new("openssl")
@@ -5447,7 +5156,7 @@ fn tls_cipher_suite_strength_internal(host: &str, port: u16) -> CipherSuiteInfo 
 }
 
 #[cfg(target_os = "macos")]
-fn tls_cipher_suite_strength_internal(host: &str, port: u16) -> CipherSuiteInfo {
+pub fn tls_cipher_suite_strength(host: &str, port: u16) -> CipherSuiteInfo {
     let target = format!("{host}:{port}");
 
     if let Ok(output) = std::process::Command::new("openssl")
@@ -5500,12 +5209,14 @@ fn tls_cipher_suite_strength_internal(host: &str, port: u16) -> CipherSuiteInfo 
 }
 
 #[cfg(target_os = "windows")]
-fn tls_cipher_suite_strength_internal(host: &str, port: u16) -> CipherSuiteInfo {
+pub fn tls_cipher_suite_strength(host: &str, port: u16) -> CipherSuiteInfo {
     let target = format!("{}:{}", host, port);
 
-    if let Ok(output) = std::process::Command::new("powershell")
-        .args(["-NoProfile", "-Command", &format!("[System.Net.ServicePointManager]::SecurityProtocol = [System.Net.SecurityProtocolType]::Tls12; $req = [System.Net.HttpWebRequest]::Create('https://{}:{}'); $req.GetResponse() | Out-Null", host, port)])
-        .output()
+    if let Ok(output) = powershell_constant_command(
+        PS_SCRIPT_TLS_CIPHER,
+        &[("RUSTYNET_SYSINFO_TLS_TARGET", target.as_str())],
+    )
+    .output()
     {
         if output.status.success() {
             return CipherSuiteInfo {
@@ -5529,45 +5240,8 @@ fn tls_cipher_suite_strength_internal(host: &str, port: u16) -> CipherSuiteInfo 
     }
 }
 
-#[cfg(target_os = "linux")]
-fn sudoers_configuration_audit_internal() -> SudoersAudit {
-    let mut total_rules = 0;
-    let mut dangerous_rules = Vec::new();
-    let mut nopasswd_entries = 0;
-
-    if let Ok(content) = fs::read_to_string("/etc/sudoers") {
-        for line in content.lines() {
-            let trimmed = line.trim();
-            if trimmed.is_empty() || trimmed.starts_with('#') {
-                continue;
-            }
-
-            total_rules += 1;
-
-            if trimmed.contains("NOPASSWD") {
-                nopasswd_entries += 1;
-                dangerous_rules.push(format!("NOPASSWD rule: {trimmed}"));
-            }
-
-            if trimmed.contains("ALL=(ALL)") || trimmed.contains("ALL = (ALL)") {
-                dangerous_rules.push(format!("Full sudo rule: {trimmed}"));
-            }
-
-            if trimmed.contains("!authenticate") {
-                dangerous_rules.push(format!("No auth required: {trimmed}"));
-            }
-        }
-    }
-
-    SudoersAudit {
-        total_rules,
-        dangerous_rules,
-        nopasswd_entries,
-    }
-}
-
-#[cfg(target_os = "macos")]
-fn sudoers_configuration_audit_internal() -> SudoersAudit {
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub fn sudoers_configuration_audit() -> SudoersAudit {
     let mut total_rules = 0;
     let mut dangerous_rules = Vec::new();
     let mut nopasswd_entries = 0;
@@ -5604,7 +5278,7 @@ fn sudoers_configuration_audit_internal() -> SudoersAudit {
 }
 
 #[cfg(target_os = "windows")]
-fn sudoers_configuration_audit_internal() -> SudoersAudit {
+pub fn sudoers_configuration_audit() -> SudoersAudit {
     SudoersAudit {
         total_rules: 0,
         dangerous_rules: Vec::new(),
@@ -5612,18 +5286,18 @@ fn sudoers_configuration_audit_internal() -> SudoersAudit {
     }
 }
 
-fn open_security_vulnerabilities_internal(advisory_db_path: &str) -> VulnerabilityReport {
+pub fn open_security_vulnerabilities(advisory_db_path: &str) -> VulnerabilityReport {
     let mut vulnerable_packages = Vec::new();
 
     if let Ok(content) = fs::read_to_string(advisory_db_path) {
         for line in content.lines() {
             if !line.starts_with('#') && !line.is_empty() {
                 let parts: Vec<&str> = line.split(',').collect();
-                if parts.len() >= 3 {
+                if let [name_field, cve_field, _, tail @ ..] = parts.as_slice() {
                     vulnerable_packages.push(VulnPackage {
-                        name: parts[0].to_owned(),
-                        version: parts.get(3..).map(|p| p.join(",")).unwrap_or_default(),
-                        cves: vec![parts[1].to_owned()],
+                        name: (*name_field).to_owned(),
+                        version: tail.join(","),
+                        cves: vec![(*cve_field).to_owned()],
                     });
                 }
             }
@@ -5654,7 +5328,7 @@ fn parse_sysctl_u32(content: &str) -> u32 {
 }
 
 #[cfg(target_os = "linux")]
-fn kernel_security_parameters_internal() -> KernelSecurityParams {
+pub fn kernel_security_parameters() -> KernelSecurityParams {
     let read_bool = |path: &str| {
         fs::read_to_string(path)
             .map(|content| parse_sysctl_bool_enabled(&content))
@@ -5672,19 +5346,8 @@ fn kernel_security_parameters_internal() -> KernelSecurityParams {
     }
 }
 
-#[cfg(target_os = "macos")]
-fn kernel_security_parameters_internal() -> KernelSecurityParams {
-    KernelSecurityParams {
-        aslr_enabled: true,
-        kptr_restrict: 0,
-        dmesg_restrict: false,
-        panic_on_oops: false,
-        unprivileged_userns_clone: false,
-    }
-}
-
-#[cfg(target_os = "windows")]
-fn kernel_security_parameters_internal() -> KernelSecurityParams {
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+pub fn kernel_security_parameters() -> KernelSecurityParams {
     KernelSecurityParams {
         aslr_enabled: true,
         kptr_restrict: 0,
@@ -5699,15 +5362,15 @@ fn kernel_security_parameters_internal() -> KernelSecurityParams {
 // ============================================================================
 
 #[cfg(target_os = "linux")]
-fn file_descriptor_usage_internal() -> FdUsage {
+pub fn file_descriptor_usage() -> FdUsage {
     let mut used = 0;
     let mut limit = 0;
 
     if let Ok(content) = fs::read_to_string("/proc/sys/fs/file-nr") {
         let parts: Vec<&str> = content.split_whitespace().collect();
-        if parts.len() >= 2 {
-            used = parts[0].parse().unwrap_or(0);
-            limit = parts[1].parse().unwrap_or(0);
+        if let [used_field, limit_field, ..] = parts.as_slice() {
+            used = used_field.parse().unwrap_or(0);
+            limit = limit_field.parse().unwrap_or(0);
         }
     }
 
@@ -5726,7 +5389,7 @@ fn file_descriptor_usage_internal() -> FdUsage {
 }
 
 #[cfg(target_os = "macos")]
-fn file_descriptor_usage_internal() -> FdUsage {
+pub fn file_descriptor_usage() -> FdUsage {
     let mut used = 0;
     if let Ok(output) = std::process::Command::new("lsof").output() {
         if let Ok(s) = String::from_utf8(output.stdout) {
@@ -5743,7 +5406,7 @@ fn file_descriptor_usage_internal() -> FdUsage {
 }
 
 #[cfg(target_os = "windows")]
-fn file_descriptor_usage_internal() -> FdUsage {
+pub fn file_descriptor_usage() -> FdUsage {
     let mut handle_count = 0;
 
     if let Ok(output) = std::process::Command::new("powershell")
@@ -5768,7 +5431,7 @@ fn file_descriptor_usage_internal() -> FdUsage {
 }
 
 #[cfg(target_os = "linux")]
-fn memory_fragmentation_ratio_internal() -> MemFragmentation {
+pub fn memory_fragmentation_ratio() -> MemFragmentation {
     let mut swappiness = 60;
     if let Ok(content) = fs::read_to_string("/proc/sys/vm/swappiness") {
         swappiness = content.trim().parse().unwrap_or(60);
@@ -5781,25 +5444,10 @@ fn memory_fragmentation_ratio_internal() -> MemFragmentation {
     }
 }
 
-/// Extract the value portion of a macOS `sysctl <key>` line printed in
-/// `key = value` form (used for `vm.swappiness`, distinct from the colon
-/// form other `sysctl` call sites use). Same first/second-`=` truncation
-/// caveat as [`parse_macos_sysctl_colon_value`]; `None` when there is no
-/// `=` at all.
-#[allow(dead_code)]
-fn parse_macos_sysctl_equals_value(output: &str) -> Option<&str> {
-    output.split('=').nth(1).map(str::trim)
-}
-
 #[cfg(target_os = "macos")]
-fn memory_fragmentation_ratio_internal() -> MemFragmentation {
+pub fn memory_fragmentation_ratio() -> MemFragmentation {
     let mut swappiness = 60;
-    if let Ok(output) = std::process::Command::new("sysctl")
-        .arg("vm.swappiness")
-        .output()
-        && let Ok(s) = String::from_utf8(output.stdout)
-        && let Some(val) = parse_macos_sysctl_equals_value(&s)
-    {
+    if let Some(val) = macos_sysctl("vm.swappiness", '=') {
         swappiness = val.parse().unwrap_or(60);
     }
 
@@ -5811,7 +5459,7 @@ fn memory_fragmentation_ratio_internal() -> MemFragmentation {
 }
 
 #[cfg(target_os = "windows")]
-fn memory_fragmentation_ratio_internal() -> MemFragmentation {
+pub fn memory_fragmentation_ratio() -> MemFragmentation {
     MemFragmentation {
         heap_fragmentation_percent: 0.0,
         page_cache_hits_percent: 0.0,
@@ -5820,7 +5468,7 @@ fn memory_fragmentation_ratio_internal() -> MemFragmentation {
 }
 
 #[cfg(target_os = "linux")]
-fn network_socket_limit_usage_internal() -> SocketLimitUsage {
+pub fn network_socket_limit_usage() -> SocketLimitUsage {
     let mut time_wait_count = 0;
 
     if let Ok(content) = fs::read_to_string("/proc/net/tcp") {
@@ -5837,7 +5485,7 @@ fn network_socket_limit_usage_internal() -> SocketLimitUsage {
 }
 
 #[cfg(target_os = "macos")]
-fn network_socket_limit_usage_internal() -> SocketLimitUsage {
+pub fn network_socket_limit_usage() -> SocketLimitUsage {
     let mut time_wait_count = 0;
 
     if let Ok(output) = std::process::Command::new("netstat")
@@ -5859,7 +5507,7 @@ fn network_socket_limit_usage_internal() -> SocketLimitUsage {
 }
 
 #[cfg(target_os = "windows")]
-fn network_socket_limit_usage_internal() -> SocketLimitUsage {
+pub fn network_socket_limit_usage() -> SocketLimitUsage {
     let mut time_wait_count = 0;
 
     if let Ok(output) = std::process::Command::new("powershell")
@@ -5881,16 +5529,25 @@ fn network_socket_limit_usage_internal() -> SocketLimitUsage {
 }
 
 #[cfg(target_os = "linux")]
-fn inode_usage_per_filesystem_internal() -> Vec<InodeUsage> {
+pub fn inode_usage_per_filesystem() -> Vec<InodeUsage> {
     let mut inodes = Vec::new();
     if let Ok(output) = std::process::Command::new("df").args(["-i"]).output() {
         if let Ok(s) = String::from_utf8(output.stdout) {
             for line in s.lines().skip(1) {
                 let parts: Vec<&str> = line.split_whitespace().collect();
-                if parts.len() >= 6 {
-                    let total = parts[1].parse().unwrap_or(0);
-                    let used = parts[2].parse().unwrap_or(0);
-                    let available = parts[3].parse().unwrap_or(0);
+                if let [
+                    _,
+                    total_field,
+                    used_field,
+                    available_field,
+                    _,
+                    filesystem_field,
+                    ..,
+                ] = parts.as_slice()
+                {
+                    let total = total_field.parse().unwrap_or(0);
+                    let used = used_field.parse().unwrap_or(0);
+                    let available = available_field.parse().unwrap_or(0);
                     let percent_used = if total > 0 {
                         (used as f64 / total as f64) * 100.0
                     } else {
@@ -5898,7 +5555,7 @@ fn inode_usage_per_filesystem_internal() -> Vec<InodeUsage> {
                     };
 
                     inodes.push(InodeUsage {
-                        filesystem: parts[5].to_string(),
+                        filesystem: (*filesystem_field).to_string(),
                         total_inodes: total as u64,
                         used_inodes: used as u64,
                         available: available as u64,
@@ -5912,16 +5569,25 @@ fn inode_usage_per_filesystem_internal() -> Vec<InodeUsage> {
 }
 
 #[cfg(target_os = "macos")]
-fn inode_usage_per_filesystem_internal() -> Vec<InodeUsage> {
+pub fn inode_usage_per_filesystem() -> Vec<InodeUsage> {
     let mut inodes = Vec::new();
     if let Ok(output) = std::process::Command::new("df").args(["-i"]).output() {
         if let Ok(s) = String::from_utf8(output.stdout) {
             for line in s.lines().skip(1) {
                 let parts: Vec<&str> = line.split_whitespace().collect();
-                if parts.len() >= 6 {
-                    let total = parts[1].parse().unwrap_or(0);
-                    let used = parts[2].parse().unwrap_or(0);
-                    let available = parts[3].parse().unwrap_or(0);
+                if let [
+                    _,
+                    total_field,
+                    used_field,
+                    available_field,
+                    _,
+                    filesystem_field,
+                    ..,
+                ] = parts.as_slice()
+                {
+                    let total = total_field.parse().unwrap_or(0);
+                    let used = used_field.parse().unwrap_or(0);
+                    let available = available_field.parse().unwrap_or(0);
                     let percent_used = if total > 0 {
                         (f64::from(used) / f64::from(total)) * 100.0
                     } else {
@@ -5929,7 +5595,7 @@ fn inode_usage_per_filesystem_internal() -> Vec<InodeUsage> {
                     };
 
                     inodes.push(InodeUsage {
-                        filesystem: parts[5].to_owned(),
+                        filesystem: (*filesystem_field).to_owned(),
                         total_inodes: total as u64,
                         used_inodes: used as u64,
                         available: available as u64,
@@ -5943,7 +5609,7 @@ fn inode_usage_per_filesystem_internal() -> Vec<InodeUsage> {
 }
 
 #[cfg(target_os = "windows")]
-fn inode_usage_per_filesystem_internal() -> Vec<InodeUsage> {
+pub fn inode_usage_per_filesystem() -> Vec<InodeUsage> {
     let mut inodes = Vec::new();
     if let Ok(output) = std::process::Command::new("powershell")
         .args(["-NoProfile", "-Command", "Get-Volume | Select-Object DriveLetter,Size,SizeRemaining | ConvertTo-Csv -NoTypeInformation"])
@@ -5952,9 +5618,9 @@ fn inode_usage_per_filesystem_internal() -> Vec<InodeUsage> {
         if let Ok(s) = String::from_utf8(output.stdout) {
             for line in s.lines().skip(1) {
                 let parts: Vec<&str> = line.split(',').collect();
-                if parts.len() >= 3 {
-                    let total = parts[1].trim_matches('"').parse().unwrap_or(0u64);
-                    let available = parts[2].trim_matches('"').parse().unwrap_or(0u64);
+                if let [drive_field, total_field, available_field, ..] = parts.as_slice() {
+                    let total = (*total_field).trim_matches('"').parse().unwrap_or(0u64);
+                    let available = (*available_field).trim_matches('"').parse().unwrap_or(0u64);
                     let used = total.saturating_sub(available);
                     let percent_used = if total > 0 {
                         (used as f64 / total as f64) * 100.0
@@ -5963,7 +5629,7 @@ fn inode_usage_per_filesystem_internal() -> Vec<InodeUsage> {
                     };
 
                     inodes.push(InodeUsage {
-                        filesystem: format!("{}:\\", parts[0].trim_matches('"')),
+                        filesystem: format!("{}:\\", drive_field.trim_matches('"')),
                         total_inodes: total,
                         used_inodes: used,
                         available,
@@ -5977,7 +5643,7 @@ fn inode_usage_per_filesystem_internal() -> Vec<InodeUsage> {
 }
 
 #[cfg(target_os = "linux")]
-fn process_thread_count_all_internal() -> ThreadCount {
+pub fn process_thread_count_all() -> ThreadCount {
     let mut total_threads = 0;
     let mut limit = 0;
 
@@ -6016,7 +5682,7 @@ fn process_thread_count_all_internal() -> ThreadCount {
 }
 
 #[cfg(target_os = "macos")]
-fn process_thread_count_all_internal() -> ThreadCount {
+pub fn process_thread_count_all() -> ThreadCount {
     let mut total_threads = 0;
 
     if let Ok(output) = std::process::Command::new("ps")
@@ -6039,7 +5705,7 @@ fn process_thread_count_all_internal() -> ThreadCount {
 }
 
 #[cfg(target_os = "windows")]
-fn process_thread_count_all_internal() -> ThreadCount {
+pub fn process_thread_count_all() -> ThreadCount {
     let mut total_threads = 0;
 
     if let Ok(output) = std::process::Command::new("powershell")
@@ -6064,7 +5730,7 @@ fn process_thread_count_all_internal() -> ThreadCount {
 }
 
 #[cfg(target_os = "linux")]
-fn memory_pressure_stall_info_internal() -> PressureStallInfo {
+pub fn memory_pressure_stall_info() -> PressureStallInfo {
     let mut memory_some = 0.0;
     let mut cpu_some = 0.0;
     let mut io_some = 0.0;
@@ -6106,17 +5772,8 @@ fn memory_pressure_stall_info_internal() -> PressureStallInfo {
     }
 }
 
-#[cfg(target_os = "macos")]
-fn memory_pressure_stall_info_internal() -> PressureStallInfo {
-    PressureStallInfo {
-        memory_some_percent_10s: 0.0,
-        cpu_some_percent_10s: 0.0,
-        io_some_percent_10s: 0.0,
-    }
-}
-
-#[cfg(target_os = "windows")]
-fn memory_pressure_stall_info_internal() -> PressureStallInfo {
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+pub fn memory_pressure_stall_info() -> PressureStallInfo {
     PressureStallInfo {
         memory_some_percent_10s: 0.0,
         cpu_some_percent_10s: 0.0,
@@ -6128,7 +5785,7 @@ fn memory_pressure_stall_info_internal() -> PressureStallInfo {
 // DAEMON FUNCTIONS (6) - STUB IMPLEMENTATIONS FOR COMPLETENESS
 // ============================================================================
 
-fn rustynetd_goroutine_count_internal() -> GoroutineCount {
+pub fn rustynetd_goroutine_count() -> GoroutineCount {
     let mut count = 0usize;
     let since_startup = 0u64;
     let leaked_estimate = 0usize;
@@ -6162,7 +5819,7 @@ fn rustynetd_goroutine_count_internal() -> GoroutineCount {
 }
 
 #[cfg(target_family = "unix")]
-fn ipc_socket_responsiveness_internal(_timeout_ms: u64) -> IpcLatency {
+pub fn ipc_socket_responsiveness(_timeout_ms: u64) -> IpcLatency {
     let socket_path = "/run/rustynet.sock";
     let mut min_ms = f64::INFINITY;
     let mut max_ms = 0.0;
@@ -6201,7 +5858,7 @@ fn ipc_socket_responsiveness_internal(_timeout_ms: u64) -> IpcLatency {
 }
 
 #[cfg(not(target_family = "unix"))]
-fn ipc_socket_responsiveness_internal(_timeout_ms: u64) -> IpcLatency {
+pub fn ipc_socket_responsiveness(_timeout_ms: u64) -> IpcLatency {
     IpcLatency {
         min_ms: f64::INFINITY,
         max_ms: 0.0,
@@ -6212,7 +5869,7 @@ fn ipc_socket_responsiveness_internal(_timeout_ms: u64) -> IpcLatency {
 }
 
 #[cfg_attr(not(target_os = "linux"), allow(unused_mut, unused_variables))]
-fn daemon_crash_logs_recent_internal(lines: usize) -> Vec<CrashLog> {
+pub fn daemon_crash_logs_recent(lines: usize) -> Vec<CrashLog> {
     let mut logs = Vec::new();
 
     #[cfg(target_os = "linux")]
@@ -6248,7 +5905,7 @@ fn daemon_crash_logs_recent_internal(lines: usize) -> Vec<CrashLog> {
     logs
 }
 
-fn daemon_open_file_handles_internal() -> Vec<OpenHandle> {
+pub fn daemon_open_file_handles() -> Vec<OpenHandle> {
     let mut handles = Vec::new();
 
     if let Ok(output) = std::process::Command::new("pgrep")
@@ -6293,7 +5950,7 @@ fn daemon_open_file_handles_internal() -> Vec<OpenHandle> {
 }
 
 #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
-fn systemd_unit_dependency_graph_internal() -> DependencyGraph {
+pub fn systemd_unit_dependency_graph() -> DependencyGraph {
     let mut units = Vec::new();
 
     #[cfg(target_os = "linux")]
@@ -6305,9 +5962,9 @@ fn systemd_unit_dependency_graph_internal() -> DependencyGraph {
             if let Ok(s) = String::from_utf8(output.stdout) {
                 for line in s.lines().skip(1) {
                     let parts: Vec<&str> = line.split_whitespace().collect();
-                    if parts.len() >= 2 {
+                    if let [name_field, ..] = parts.as_slice() {
                         units.push(UnitDeps {
-                            name: parts[0].to_string(),
+                            name: (*name_field).to_string(),
                             wants: Vec::new(),
                             requires: Vec::new(),
                             blocking_units: Vec::new(),
@@ -6321,7 +5978,7 @@ fn systemd_unit_dependency_graph_internal() -> DependencyGraph {
     DependencyGraph { units }
 }
 
-fn process_cpu_time_distribution_internal() -> ProcessCpuTime {
+pub fn process_cpu_time_distribution() -> ProcessCpuTime {
     let mut user_ms = 0u64;
     let system_ms = 0u64;
     let children_time_ms = 0u64;
@@ -6333,9 +5990,9 @@ fn process_cpu_time_distribution_internal() -> ProcessCpuTime {
         if let Ok(s) = String::from_utf8(output.stdout) {
             if let Some(line) = s.lines().nth(1) {
                 let parts: Vec<&str> = line.split(':').collect();
-                if parts.len() >= 2 {
-                    let minutes = parts[0].trim().parse::<u64>().unwrap_or(0);
-                    let seconds = parts[1]
+                if let [minutes_field, seconds_field, ..] = parts.as_slice() {
+                    let minutes = minutes_field.trim().parse::<u64>().unwrap_or(0);
+                    let seconds = seconds_field
                         .split('.')
                         .next()
                         .unwrap_or("0")
@@ -6373,7 +6030,7 @@ fn process_cpu_time_distribution_internal() -> ProcessCpuTime {
 // ============================================================================
 
 #[cfg_attr(not(target_os = "linux"), allow(unused_mut, unused_variables))]
-fn disk_io_latency_histogram_internal(device: &str, duration_secs: u64) -> IoLatencyHistogram {
+pub fn disk_io_latency_histogram(device: &str, duration_secs: u64) -> IoLatencyHistogram {
     let mut p50_ms = 0.0;
     let mut p95_ms = 0.0;
     let mut p99_ms = 0.0;
@@ -6391,8 +6048,10 @@ fn disk_io_latency_histogram_internal(device: &str, duration_secs: u64) -> IoLat
                     if line.contains("await") {
                         let parts: Vec<&str> = line.split_whitespace().collect();
                         for (i, part) in parts.iter().enumerate() {
-                            if part.contains("await") && i + 1 < parts.len() {
-                                if let Ok(await_val) = parts[i + 1].parse::<f64>() {
+                            if part.contains("await")
+                                && let Some(next_field) = parts.get(i + 1)
+                            {
+                                if let Ok(await_val) = next_field.parse::<f64>() {
                                     p50_ms = (await_val * 0.5).min(p50_ms + await_val);
                                     p95_ms = (await_val * 0.95).min(p95_ms + await_val);
                                     p99_ms = (await_val * 0.99).min(p99_ms + await_val);
@@ -6418,7 +6077,7 @@ fn disk_io_latency_histogram_internal(device: &str, duration_secs: u64) -> IoLat
 }
 
 #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
-fn filesystem_journal_status_internal() -> JournalStatus {
+pub fn filesystem_journal_status() -> JournalStatus {
     let mut journal_size_mb = 0u64;
     let mut recovery_needed = false;
     let mut orphaned_inodes = 0usize;
@@ -6470,7 +6129,7 @@ fn filesystem_journal_status_internal() -> JournalStatus {
 }
 
 #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
-fn block_device_error_counters_internal() -> Vec<DeviceErrors> {
+pub fn block_device_error_counters() -> Vec<DeviceErrors> {
     let mut errors = Vec::new();
 
     #[cfg(target_os = "linux")]
@@ -6498,45 +6157,8 @@ fn block_device_error_counters_internal() -> Vec<DeviceErrors> {
     errors
 }
 
-#[cfg(target_os = "linux")]
-fn directory_size_snapshot_internal(paths: &[&str]) -> Vec<DirSize> {
-    let mut results = Vec::new();
-
-    for path in paths {
-        if let Ok(output) = std::process::Command::new("du")
-            .args(["-sb", path])
-            .output()
-        {
-            if let Ok(s) = String::from_utf8(output.stdout) {
-                if let Some(size_str) = s.split_whitespace().next() {
-                    let size = size_str.parse().unwrap_or(0u64);
-
-                    let mut file_count = 0;
-                    if let Ok(output) = std::process::Command::new("find")
-                        .args([path, "-type", "f"])
-                        .output()
-                    {
-                        if let Ok(s) = String::from_utf8(output.stdout) {
-                            file_count = s.lines().count();
-                        }
-                    }
-
-                    results.push(DirSize {
-                        path: path.to_string(),
-                        size_bytes: size,
-                        file_count,
-                        largest_files: Vec::new(),
-                    });
-                }
-            }
-        }
-    }
-
-    results
-}
-
-#[cfg(target_os = "macos")]
-fn directory_size_snapshot_internal(paths: &[&str]) -> Vec<DirSize> {
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub fn directory_size_snapshot(paths: &[&str]) -> Vec<DirSize> {
     let mut results = Vec::new();
 
     for path in paths {
@@ -6573,21 +6195,25 @@ fn directory_size_snapshot_internal(paths: &[&str]) -> Vec<DirSize> {
 }
 
 #[cfg(target_os = "windows")]
-fn directory_size_snapshot_internal(paths: &[&str]) -> Vec<DirSize> {
+pub fn directory_size_snapshot(paths: &[&str]) -> Vec<DirSize> {
     let mut results = Vec::new();
 
     for path in paths {
-        if let Ok(output) = std::process::Command::new("powershell")
-            .args(["-NoProfile", "-Command", &format!("(Get-ChildItem -Path '{}' -Recurse -ErrorAction SilentlyContinue | Measure-Object -Property Length -Sum).Sum", path)])
-            .output()
+        if let Ok(output) = powershell_constant_command(
+            PS_SCRIPT_DIR_SIZE_SUM,
+            &[("RUSTYNET_SYSINFO_DIR_PATH", path)],
+        )
+        .output()
         {
             if let Ok(s) = String::from_utf8(output.stdout) {
                 let size = s.trim().parse().unwrap_or(0u64);
 
                 let mut file_count = 0;
-                if let Ok(output) = std::process::Command::new("powershell")
-                    .args(["-NoProfile", "-Command", &format!("(Get-ChildItem -Path '{}' -Recurse -File -ErrorAction SilentlyContinue | Measure-Object).Count", path)])
-                    .output()
+                if let Ok(output) = powershell_constant_command(
+                    PS_SCRIPT_DIR_SIZE_COUNT,
+                    &[("RUSTYNET_SYSINFO_DIR_PATH", path)],
+                )
+                .output()
                 {
                     if let Ok(s) = String::from_utf8(output.stdout) {
                         file_count = s.trim().parse().unwrap_or(0);
@@ -6608,7 +6234,7 @@ fn directory_size_snapshot_internal(paths: &[&str]) -> Vec<DirSize> {
 }
 
 #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
-fn filesystem_cache_efficiency_internal() -> CacheEfficiency {
+pub fn filesystem_cache_efficiency() -> CacheEfficiency {
     let mut cache_hit_rate_percent = 0.0;
     let mut dirty_pages_mb = 0u64;
     let mut writeback_queue_depth = 0usize;
@@ -6619,9 +6245,9 @@ fn filesystem_cache_efficiency_internal() -> CacheEfficiency {
             if let Ok(s) = String::from_utf8(output.stdout) {
                 for line in s.lines().skip(1) {
                     let parts: Vec<&str> = line.split_whitespace().collect();
-                    if parts.len() >= 3 {
-                        if let Ok(us) = parts[0].parse::<u64>() {
-                            if let Ok(sy) = parts[1].parse::<u64>() {
+                    if let [us_field, sy_field, _, ..] = parts.as_slice() {
+                        if let Ok(us) = us_field.parse::<u64>() {
+                            if let Ok(sy) = sy_field.parse::<u64>() {
                                 cache_hit_rate_percent =
                                     (us as f64 / (us as f64 + sy as f64 + 1.0)) * 100.0;
                             }
@@ -6658,7 +6284,7 @@ fn filesystem_cache_efficiency_internal() -> CacheEfficiency {
 // COMPLIANCE FUNCTIONS (4) - STUB IMPLEMENTATIONS FOR COMPLETENESS
 // ============================================================================
 
-fn file_integrity_check_internal(paths: &[&str]) -> Vec<IntegrityResult> {
+pub fn file_integrity_check(paths: &[&str]) -> Vec<IntegrityResult> {
     let mut results = Vec::new();
 
     for path in paths {
@@ -6683,7 +6309,7 @@ fn file_integrity_check_internal(paths: &[&str]) -> Vec<IntegrityResult> {
 }
 
 #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
-fn syslog_configuration_audit_internal() -> SyslogAudit {
+pub fn syslog_configuration_audit() -> SyslogAudit {
     let mut forwarding_enabled = false;
     let mut destinations = Vec::new();
     let mut log_retention_days = 30u32;
@@ -6769,7 +6395,7 @@ fn parse_getfacl_output(output: &str) -> (String, String, Vec<String>) {
     (owner, group, extended_acl)
 }
 
-fn access_control_list_audit_internal(paths: &[&str]) -> Vec<AclInfo> {
+pub fn access_control_list_audit(paths: &[&str]) -> Vec<AclInfo> {
     let mut results = Vec::new();
 
     for path in paths {
@@ -6802,7 +6428,7 @@ fn access_control_list_audit_internal(paths: &[&str]) -> Vec<AclInfo> {
 }
 
 #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
-fn boot_integrity_check_internal() -> BootIntegrity {
+pub fn boot_integrity_check() -> BootIntegrity {
     let mut secure_boot_enabled = false;
     let mut measurements_ok = false;
     let mut pcrs = Vec::new();
@@ -6856,7 +6482,7 @@ fn boot_integrity_check_internal() -> BootIntegrity {
 // BASELINE FUNCTIONS (3) - STUB IMPLEMENTATIONS FOR COMPLETENESS
 // ============================================================================
 
-fn system_state_snapshot_internal() -> SystemSnapshot {
+pub fn system_state_snapshot() -> SystemSnapshot {
     let timestamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
@@ -6910,10 +6536,10 @@ fn system_state_snapshot_internal() -> SystemSnapshot {
     let mut load_avg_15 = 0.0;
     if let Ok(content) = fs::read_to_string("/proc/loadavg") {
         let parts: Vec<&str> = content.split_whitespace().collect();
-        if parts.len() >= 3 {
-            load_avg_1 = parts[0].parse().unwrap_or(0.0);
-            load_avg_5 = parts[1].parse().unwrap_or(0.0);
-            load_avg_15 = parts[2].parse().unwrap_or(0.0);
+        if let [l1, l5, l15, ..] = parts.as_slice() {
+            load_avg_1 = l1.parse().unwrap_or(0.0);
+            load_avg_5 = l5.parse().unwrap_or(0.0);
+            load_avg_15 = l15.parse().unwrap_or(0.0);
         }
     }
 
@@ -6928,9 +6554,9 @@ fn system_state_snapshot_internal() -> SystemSnapshot {
     }
 }
 
-fn compare_to_baseline_internal(snapshot: &SystemSnapshot) -> AnomalyReport {
+pub fn compare_to_baseline(snapshot: &SystemSnapshot) -> AnomalyReport {
     let mut anomalies = Vec::new();
-    let baseline = system_state_snapshot_internal();
+    let baseline = system_state_snapshot();
 
     if baseline.process_count > snapshot.process_count + 50 {
         anomalies.push(Anomaly {
@@ -6971,7 +6597,7 @@ fn compare_to_baseline_internal(snapshot: &SystemSnapshot) -> AnomalyReport {
     AnomalyReport { anomalies }
 }
 
-fn performance_regression_detection_internal(
+pub fn performance_regression_detection(
     metrics_history: &[(String, u64)],
 ) -> Vec<RegressionAnalysis> {
     let mut regressions = Vec::new();
@@ -6990,9 +6616,9 @@ fn performance_regression_detection_internal(
     }
 
     for (name, values) in metrics_by_name {
-        if values.len() >= 2 {
-            let first = values[0] as f64;
-            let last = values[values.len() - 1] as f64;
+        if let [first_value, .., last_value] = values.as_slice() {
+            let first = *first_value as f64;
+            let last = *last_value as f64;
             // Guard against a zero first sample (division would yield
             // inf/NaN and never compare true against the threshold).
             if first == 0.0 {
@@ -7199,7 +6825,7 @@ fn pkg_family_for(distro_id: Option<&str>, distro_like: &[String]) -> Option<Pkg
 #[cfg(test)]
 mod tests {
     use super::parse_arp_n_row;
-    use super::performance_regression_detection_internal;
+    use super::performance_regression_detection;
     use super::{parse_linux_operstate, parse_proc_version_release};
 
     #[test]
@@ -7422,14 +7048,14 @@ Inter-|   Receive                                    |  Transmit
 
     #[test]
     fn regression_detection_needs_at_least_two_samples() {
-        assert!(performance_regression_detection_internal(&[]).is_empty());
-        assert!(performance_regression_detection_internal(&samples("latency", &[100])).is_empty());
+        assert!(performance_regression_detection(&[]).is_empty());
+        assert!(performance_regression_detection(&samples("latency", &[100])).is_empty());
     }
 
     #[test]
     fn regression_detection_flags_large_increase_as_increasing() {
         // 100 -> 200 is +100%, well over the 50% threshold.
-        let result = performance_regression_detection_internal(&samples("latency_ms", &[100, 200]));
+        let result = performance_regression_detection(&samples("latency_ms", &[100, 200]));
         assert_eq!(result.len(), 1, "a large increase must be reported");
         assert_eq!(result[0].metric, "latency_ms");
         assert_eq!(result[0].trend, "increasing");
@@ -7446,8 +7072,7 @@ Inter-|   Receive                                    |  Transmit
         // outer `change_percent > 50.0` gate dropped every decrease, so this
         // returned empty and the decreasing label was unreachable. 1000 -> 200
         // is -80%, a real regression for a throughput-style metric.
-        let result =
-            performance_regression_detection_internal(&samples("throughput_rps", &[1000, 200]));
+        let result = performance_regression_detection(&samples("throughput_rps", &[1000, 200]));
         assert_eq!(result.len(), 1, "a large decrease must be reported");
         assert_eq!(result[0].metric, "throughput_rps");
         assert_eq!(result[0].trend, "decreasing");
@@ -7461,19 +7086,15 @@ Inter-|   Receive                                    |  Transmit
     #[test]
     fn regression_detection_ignores_changes_within_threshold() {
         // +25% and -25% are both under the 50% magnitude threshold.
-        assert!(
-            performance_regression_detection_internal(&samples("cpu_pct", &[100, 125])).is_empty()
-        );
-        assert!(
-            performance_regression_detection_internal(&samples("cpu_pct", &[100, 75])).is_empty()
-        );
+        assert!(performance_regression_detection(&samples("cpu_pct", &[100, 125])).is_empty());
+        assert!(performance_regression_detection(&samples("cpu_pct", &[100, 75])).is_empty());
     }
 
     #[test]
     fn regression_detection_skips_zero_first_sample_without_panicking() {
         // A zero baseline would divide to inf/NaN; it must be skipped, not
         // reported and not panic.
-        let result = performance_regression_detection_internal(&samples("errors", &[0, 500]));
+        let result = performance_regression_detection(&samples("errors", &[0, 500]));
         assert!(
             result.is_empty(),
             "zero first sample must not yield a regression, got {} entries",
@@ -7485,8 +7106,7 @@ Inter-|   Receive                                    |  Transmit
     fn regression_detection_uses_first_and_last_sample_per_metric() {
         // Only the first and last per-metric samples matter; intermediate
         // values are spanned. 100 -> (150) -> 300 is +200%.
-        let result =
-            performance_regression_detection_internal(&samples("rss_mb", &[100, 150, 300]));
+        let result = performance_regression_detection(&samples("rss_mb", &[100, 150, 300]));
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].trend, "increasing");
         assert!((result[0].slope_percent_per_day - 200.0).abs() < 1e-9);
@@ -7498,7 +7118,7 @@ Inter-|   Receive                                    |  Transmit
         history.extend(samples("throughput_rps", &[1000, 100])); // -90% decreasing
         history.extend(samples("cpu_pct", &[100, 110])); // +10% ignored
 
-        let mut result = performance_regression_detection_internal(&history);
+        let mut result = performance_regression_detection(&history);
         // HashMap iteration order is unspecified — sort for a stable assertion.
         result.sort_by(|a, b| a.metric.cmp(&b.metric));
         assert_eq!(result.len(), 2, "only the two >50% movers are reported");
@@ -7974,11 +7594,11 @@ user:bob:rwx
     #[test]
     fn macos_sysctl_colon_value_extracts_trimmed_segment() {
         assert_eq!(
-            super::parse_macos_sysctl_colon_value("hw.ncpu: 8\n"),
+            super::parse_macos_sysctl_value("hw.ncpu: 8\n", ':'),
             Some("8")
         );
         assert_eq!(
-            super::parse_macos_sysctl_colon_value("machdep.cpu.brand_string: Apple M1\n"),
+            super::parse_macos_sysctl_value("machdep.cpu.brand_string: Apple M1\n", ':'),
             Some("Apple M1")
         );
     }
@@ -7989,30 +7609,40 @@ user:bob:rwx
         // segment between the first and second colon, not "everything
         // after the first colon" — a value containing its own colon is
         // truncated.
-        assert_eq!(super::parse_macos_sysctl_colon_value("a:b:c"), Some("b"));
+        assert_eq!(super::parse_macos_sysctl_value("a:b:c", ':'), Some("b"));
     }
 
     #[test]
     fn macos_sysctl_colon_value_none_without_a_second_segment() {
-        assert_eq!(super::parse_macos_sysctl_colon_value("garbage"), None);
-        assert_eq!(super::parse_macos_sysctl_colon_value(""), None);
+        assert_eq!(super::parse_macos_sysctl_value("garbage", ':'), None);
+        assert_eq!(super::parse_macos_sysctl_value("", ':'), None);
         // A colon with nothing after it is a present-but-empty value.
-        assert_eq!(super::parse_macos_sysctl_colon_value("key:"), Some(""));
+        assert_eq!(super::parse_macos_sysctl_value("key:", ':'), Some(""));
     }
 
     #[test]
     fn macos_sysctl_equals_value_extracts_trimmed_segment() {
         assert_eq!(
-            super::parse_macos_sysctl_equals_value("vm.swappiness = 60\n"),
+            super::parse_macos_sysctl_value("vm.swappiness = 60\n", '='),
             Some("60")
         );
     }
 
     #[test]
     fn macos_sysctl_equals_value_truncates_at_second_equals_and_none_without_one() {
-        assert_eq!(super::parse_macos_sysctl_equals_value("a=b=c"), Some("b"));
-        assert_eq!(super::parse_macos_sysctl_equals_value("noequals"), None);
-        assert_eq!(super::parse_macos_sysctl_equals_value(""), None);
+        assert_eq!(super::parse_macos_sysctl_value("a=b=c", '='), Some("b"));
+        assert_eq!(super::parse_macos_sysctl_value("noequals", '='), None);
+        assert_eq!(super::parse_macos_sysctl_value("", '='), None);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_sysctl_reads_hw_ncpu_through_the_shared_spawn_helper() {
+        // Spawns the real `sysctl`: `hw.ncpu` always prints `hw.ncpu: N`,
+        // so the spawn/decode half must hand the parser a value.
+        let val = super::macos_sysctl("hw.ncpu", ':').expect("sysctl hw.ncpu printed a value");
+        let cores: usize = val.parse().unwrap_or(0);
+        assert!(cores > 0, "got {val:?}");
     }
 
     // ---- `hex_to_ip`: golden-fixture + panic-safety regression ----
@@ -8340,21 +7970,21 @@ UnknownState                  9
 
     #[test]
     fn split_parsers_never_panic_on_adversarial_input() {
-        // Parser-never-panics invariant for every pure parser split out of
-        // an IO-fused `*_internal` fn in this batch (getfacl / sysctl /
-        // macOS+Windows socket enumeration, plus `hex_to_ip`). Each
-        // closure discards its result — only the absence of a panic is
-        // asserted; a real panic propagates and fails the test with a
-        // backtrace pointing at the offending parser and input.
+        // Parser-never-panics invariant for every pure parser that was split
+        // out of its IO-fused caller (getfacl / sysctl / macOS+Windows socket
+        // enumeration, plus `hex_to_ip`). Each closure discards its result —
+        // only the absence of a panic is asserted; a real panic propagates and
+        // fails the test with a backtrace pointing at the offending parser
+        // and input.
         let parsers: Vec<ProbeParser> = vec![
             Box::new(|s| {
                 let _ = super::parse_getfacl_output(s);
             }),
             Box::new(|s| {
-                let _ = super::parse_macos_sysctl_colon_value(s);
+                let _ = super::parse_macos_sysctl_value(s, ':');
             }),
             Box::new(|s| {
-                let _ = super::parse_macos_sysctl_equals_value(s);
+                let _ = super::parse_macos_sysctl_value(s, '=');
             }),
             Box::new(|s| {
                 let _ = super::hex_to_ip(s);
@@ -8534,7 +8164,7 @@ UnknownState                  9
     }
 
     // Regression guard for the E0425 Windows compile break (2026-09-04):
-    // apparmor is a Linux-only LSM, so `apparmor_profile_status_internal` must
+    // apparmor is a Linux-only LSM, so `apparmor_profile_status` must
     // have a non-Linux arm (macOS + Windows) or the unconditional call in
     // `apparmor_profile_status` fails to compile off Linux. A missing arm shows
     // up first as a compile error; this test additionally pins the
@@ -8591,4 +8221,953 @@ tcp4 0 0 *.22 *.* LISTEN
             .expect("row without PERM must parse");
         assert!(!entry.is_permanent);
     }
+
+    // ---- RSA-0046 (CWE-78: powershell -Command single-quote interpolation) ----
+    // The `-Command` script text must stay a compile-time constant; every
+    // caller-supplied value travels only through the child process
+    // environment and is read inside the script as `$env:NAME`. A value
+    // carrying PowerShell metacharacters (single quote, semicolon, backtick,
+    // `$(...)`) must not be able to alter the command text in any way.
+
+    const RSA0046_SITES: [(&str, &str); 4] = [
+        (super::PS_SCRIPT_CERT_EXPIRY, "RUSTYNET_SYSINFO_CERT_PATH"),
+        (super::PS_SCRIPT_TLS_CIPHER, "RUSTYNET_SYSINFO_TLS_TARGET"),
+        (super::PS_SCRIPT_DIR_SIZE_SUM, "RUSTYNET_SYSINFO_DIR_PATH"),
+        (super::PS_SCRIPT_DIR_SIZE_COUNT, "RUSTYNET_SYSINFO_DIR_PATH"),
+    ];
+
+    #[test]
+    fn powershell_constant_command_argv_is_noprofile_command_script() {
+        let (script, name) = RSA0046_SITES[0];
+        let command = super::powershell_constant_command(script, &[(name, "/tmp/ok.pem")]);
+        assert_eq!(command.get_program(), "powershell");
+        let args: Vec<String> = command
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            args,
+            vec![
+                "-NoProfile".to_string(),
+                "-Command".to_string(),
+                script.to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn powershell_constant_command_carries_value_only_via_env() {
+        let (script, name) = RSA0046_SITES[1];
+        let command = super::powershell_constant_command(script, &[(name, "gateway.internal:443")]);
+        let envs: Vec<(String, String)> = command
+            .get_envs()
+            .filter_map(|(k, v)| {
+                v.map(|v| {
+                    (
+                        k.to_string_lossy().into_owned(),
+                        v.to_string_lossy().into_owned(),
+                    )
+                })
+            })
+            .collect();
+        assert_eq!(
+            envs,
+            vec![(
+                "RUSTYNET_SYSINFO_TLS_TARGET".to_string(),
+                "gateway.internal:443".to_string()
+            )]
+        );
+    }
+
+    #[test]
+    fn rsa0046_metacharacter_values_cannot_alter_command_text() {
+        const EVIL: [&str; 6] = [
+            "'; Start-Process calc; '",
+            "a;b",
+            "back`tick",
+            "$(calc)",
+            "x'`$(whoami);'",
+            "path with spaces' and \"dquotes\"",
+        ];
+        for (script, name) in RSA0046_SITES {
+            for evil in EVIL {
+                let command = super::powershell_constant_command(script, &[(name, evil)]);
+                let args: Vec<String> = command
+                    .get_args()
+                    .map(|a| a.to_string_lossy().into_owned())
+                    .collect();
+                assert_eq!(args.first().map(String::as_str), Some("-NoProfile"));
+                assert_eq!(args.get(1).map(String::as_str), Some("-Command"));
+                assert_eq!(
+                    args.get(2).map(String::as_str),
+                    Some(script),
+                    "script text must stay byte-identical for value {evil:?}"
+                );
+                assert!(
+                    args.iter().all(|a| !a.contains(evil)),
+                    "untrusted value reached argv: {evil:?}"
+                );
+                let envs: Vec<(String, String)> = command
+                    .get_envs()
+                    .filter_map(|(k, v)| {
+                        v.map(|v| {
+                            (
+                                k.to_string_lossy().into_owned(),
+                                v.to_string_lossy().into_owned(),
+                            )
+                        })
+                    })
+                    .collect();
+                assert_eq!(envs, vec![(name.to_string(), evil.to_string())]);
+            }
+        }
+    }
+
+    #[test]
+    fn rsa0046_site_scripts_bind_values_only_through_env_variables() {
+        for (script, name) in RSA0046_SITES {
+            assert!(
+                script.contains(concat!("$env:", "RUSTYNET_SYSINFO_")),
+                "script does not read its value from the environment: {script}"
+            );
+            assert!(
+                script.contains(name),
+                "script does not read its own declared env var {name}: {script}"
+            );
+            assert!(
+                !script.contains("'{"),
+                "single-quote interpolation channel present: {script}"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod aq08_step7_differential {
+    //! AQ-08 step 7 (AQ-08 §7, rustynet-sysinfo): seeded-mutation differential
+    //! harness. Each `old_*` function is a verbatim copy of the parser body
+    //! from the pre-step commit (HEAD before this patch), renamed only. For a
+    //! golden fixture plus 2000 deterministic mutations per parser (truncation,
+    //! line delete/duplicate/swap, byte replacement, junk injection, oversize
+    //! padding, multibyte insertion, empty input), the old and new parsers
+    //! must produce identical results. Any divergence fails the test and names
+    //! the parser, the seed and the offending input.
+
+    use super::*;
+
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x >> 12;
+            x ^= x << 25;
+            x ^= x >> 27;
+            self.0 = x;
+            x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        }
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n as u64) as usize
+        }
+    }
+
+    const JUNK: &[&str] = &[
+        "1234567890",
+        "deadbeef",
+        "0",
+        "-",
+        "?",
+        "LISTEN",
+        "ESTAB",
+        "8.8.8.8",
+        "fe80::1%utun0",
+        "\"quoted,comma\"",
+        "0100007F:1F90",
+        "\t",
+        "  ",
+        "4294967295",
+        "18446744073709551616",
+        "-3",
+        "1e9",
+        "0x10",
+        "é",
+        "中",
+        "established",
+        "600",
+        "root:wheel",
+        "*",
+        "[",
+        "]",
+    ];
+
+    fn mutate(input: &str, rng: &mut Rng) -> String {
+        let mut s = input.to_string();
+        match rng.below(10) {
+            0 => {
+                // truncate at a char boundary
+                if !s.is_empty() {
+                    let mut cut = rng.below(s.len());
+                    while cut < s.len() && !s.is_char_boundary(cut) {
+                        cut += 1;
+                    }
+                    s.truncate(cut);
+                }
+            }
+            1 => {
+                // delete a random line
+                let starts: Vec<usize> = std::iter::once(0)
+                    .chain(s.match_indices('\n').map(|(i, _)| i + 1))
+                    .collect();
+                if starts.len() > 1 || !s.is_empty() {
+                    let k = rng.below(starts.len());
+                    let start = starts[k];
+                    let end = s[start..].find('\n').map_or(s.len(), |p| start + p + 1);
+                    s.replace_range(start..end, "");
+                }
+            }
+            2 => {
+                // duplicate a random line
+                let starts: Vec<usize> = std::iter::once(0)
+                    .chain(s.match_indices('\n').map(|(i, _)| i + 1))
+                    .collect();
+                if !s.is_empty() {
+                    let k = rng.below(starts.len());
+                    let start = starts[k];
+                    let end = s[start..].find('\n').map_or(s.len(), |p| start + p + 1);
+                    let line = s[start..end].to_string();
+                    s.insert_str(end, &line);
+                }
+            }
+            3 => {
+                // replace a random char with a junk token
+                let count = s.chars().count();
+                if count > 0 {
+                    let k = rng.below(count);
+                    let byte_idx = s.char_indices().nth(k).map_or(0, |(i, _)| i);
+                    let ch_len = s[byte_idx..].chars().next().map_or(1, char::len_utf8);
+                    let w = JUNK[rng.below(JUNK.len())];
+                    s.replace_range(byte_idx..byte_idx + ch_len, w);
+                }
+            }
+            4 => {
+                // insert junk at a char boundary
+                let w = JUNK[rng.below(JUNK.len())];
+                let mut pos = rng.below(s.len() + 1);
+                while pos < s.len() && !s.is_char_boundary(pos) {
+                    pos += 1;
+                }
+                s.insert_str(pos, w);
+            }
+            5 => {
+                // append a junk line
+                s.push_str(&format!(
+                    "junk{} {}\n",
+                    rng.next(),
+                    JUNK[rng.below(JUNK.len())]
+                ));
+            }
+            6 => {
+                // empty input
+                s = String::new();
+            }
+            7 => {
+                // oversize padding (wide rows)
+                let big = "0.0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n".repeat(1 + rng.below(64));
+                s.push_str(&big);
+            }
+            8 => {
+                // whitespace attack: run of tabs/spaces at a boundary
+                let mut pos = rng.below(s.len() + 1);
+                while pos < s.len() && !s.is_char_boundary(pos) {
+                    pos += 1;
+                }
+                s.insert_str(pos, " \t \t ");
+            }
+            _ => {
+                // swap two lines
+                let starts: Vec<usize> = std::iter::once(0)
+                    .chain(s.match_indices('\n').map(|(i, _)| i + 1))
+                    .collect();
+                if starts.len() >= 2 {
+                    let a = rng.below(starts.len());
+                    let b = rng.below(starts.len());
+                    let (a, b) = (a.min(b), a.max(b));
+                    let ea = s[starts[a]..]
+                        .find('\n')
+                        .map_or(s.len(), |p| starts[a] + p + 1);
+                    let eb = s[starts[b]..]
+                        .find('\n')
+                        .map_or(s.len(), |p| starts[b] + p + 1);
+                    let la: String = s[starts[a]..ea].to_string();
+                    let lb: String = s[starts[b]..eb].to_string();
+                    s.replace_range(starts[b]..eb, &la);
+                    s.replace_range(starts[a]..ea, &lb);
+                }
+            }
+        }
+        s
+    }
+
+    fn run_diff<T, F, G>(parser: &str, seed: u64, n: usize, golden: &str, old_f: F, new_f: G)
+    where
+        T: PartialEq + std::fmt::Debug,
+        F: Fn(&str) -> T,
+        G: Fn(&str) -> T,
+    {
+        // runtime floor: a future edit cannot silently shrink the mutation
+        // count below one thousand cases per parser
+        assert!(n >= 1_000, "{parser}: mutation count floor");
+        let o = old_f(golden);
+        let w = new_f(golden);
+        assert_eq!(o, w, "DIVERGENCE in {parser} on GOLDEN: {golden:?}");
+        let mut rng = Rng(seed);
+        for i in 0..n {
+            let m = mutate(golden, &mut rng);
+            let o = old_f(&m);
+            let w = new_f(&m);
+            assert_eq!(
+                o, w,
+                "DIVERGENCE in {parser} at mutation {i} (seed {seed}): {m:?}"
+            );
+        }
+        eprintln!("{parser}: {n} mutations + golden OK");
+    }
+    // --- parse_proc_net_dev_bytes: old (verbatim from HEAD) vs new (production) ---
+    #[allow(dead_code)]
+    fn old_parse_proc_net_dev_bytes(content: &str, interface: &str) -> (u64, u64) {
+        for line in content.lines() {
+            if line.contains(interface) {
+                let parts: Vec<&str> = line.split_whitespace().collect();
+                if parts.len() >= 10 {
+                    let bytes_recv = parts[1].parse::<u64>().unwrap_or(0);
+                    let bytes_sent = parts[9].parse::<u64>().unwrap_or(0);
+                    return (bytes_sent, bytes_recv);
+                }
+            }
+        }
+        (0, 0)
+    }
+
+    #[test]
+    fn differential_parse_proc_net_dev_bytes() {
+        run_diff(
+            "parse_proc_net_dev_bytes",
+            2552007,
+            2000,
+            GOLDEN_PARSE_PROC_NET_DEV_BYTES,
+            |s| old_parse_proc_net_dev_bytes(s, "eth0"),
+            |s| parse_proc_net_dev_bytes(s, "eth0"),
+        );
+    }
+
+    // --- parse_wg_latest_handshake_timestamp: old (verbatim from HEAD) vs new (production) ---
+    #[allow(dead_code)]
+    fn old_parse_wg_latest_handshake_timestamp(stdout: &str) -> Option<u64> {
+        stdout.lines().find_map(|line| {
+            let parts: Vec<&str> = line.split_whitespace().collect();
+            if parts.len() >= 2 {
+                parts[1].parse::<u64>().ok()
+            } else {
+                None
+            }
+        })
+    }
+
+    #[test]
+    fn differential_parse_wg_latest_handshake_timestamp() {
+        run_diff(
+            "parse_wg_latest_handshake_timestamp",
+            3709007,
+            2000,
+            GOLDEN_PARSE_WG_LATEST_HANDSHAKE_TIMESTAMP,
+            old_parse_wg_latest_handshake_timestamp,
+            parse_wg_latest_handshake_timestamp,
+        );
+    }
+
+    // --- parse_wg_show_peers: old (verbatim from HEAD) vs new (production) ---
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[allow(dead_code)]
+    fn old_parse_wg_show_peers(stdout: &str) -> Vec<WireGuardPeer> {
+        let mut peers = Vec::new();
+        for line in stdout.lines() {
+            let parts: Vec<&str> = line.split_whitespace().collect();
+            if parts.len() >= 4 && parts[0] != "interface:" && parts[0] != "public" {
+                // `get(..8)` returns None if 8 is not a char boundary (non-ASCII);
+                // fall back to the whole field rather than panicking on a byte-slice
+                // at a mid-character index. Identical to `[..8]` for ASCII `wg`
+                // output where field 0 is a base64 key.
+                let name_prefix = parts[0].get(..8).unwrap_or(parts[0]);
+                peers.push(WireGuardPeer {
+                    name: format!("peer-{name_prefix}"),
+                    ip: parts.get(3).unwrap_or(&"-").to_string(),
+                    allowed_ips: parts.get(2).unwrap_or(&"-").to_string(),
+                    last_handshake_ago: None,
+                });
+            }
+        }
+        peers
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn differential_parse_wg_show_peers() {
+        run_diff(
+            "parse_wg_show_peers",
+            2038007,
+            2000,
+            GOLDEN_PARSE_WG_SHOW_PEERS,
+            old_parse_wg_show_peers,
+            parse_wg_show_peers,
+        );
+    }
+
+    // --- parse_proc_net_dev: old (verbatim from HEAD) vs new (production) ---
+    #[cfg(target_os = "linux")]
+    #[allow(dead_code)]
+    fn old_parse_proc_net_dev(content: &str) -> Vec<InterfaceStats> {
+        let mut stats = Vec::new();
+        for line in content.lines().skip(2) {
+            let parts: Vec<&str> = line.split_whitespace().collect();
+            if parts.len() >= 11 {
+                stats.push(InterfaceStats {
+                    name: parts[0].trim_end_matches(':').to_string(),
+                    bytes_in: parts[1].parse::<u64>().unwrap_or(0),
+                    bytes_out: parts[9].parse::<u64>().unwrap_or(0),
+                    packets_in: parts[2].parse::<u64>().unwrap_or(0),
+                    packets_out: parts[10].parse::<u64>().unwrap_or(0),
+                    errors: parts[3].parse::<u64>().unwrap_or(0),
+                    dropped: parts[4].parse::<u64>().unwrap_or(0),
+                });
+            }
+        }
+        stats
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn differential_parse_proc_net_dev() {
+        run_diff(
+            "parse_proc_net_dev",
+            1906007,
+            2000,
+            GOLDEN_PARSE_PROC_NET_DEV,
+            old_parse_proc_net_dev,
+            parse_proc_net_dev,
+        );
+    }
+
+    // --- parse_proc_loadavg: old (verbatim from HEAD) vs new (production) ---
+    #[cfg(target_os = "linux")]
+    #[allow(dead_code)]
+    fn old_parse_proc_loadavg(content: &str) -> (f64, f64, f64) {
+        let parts: Vec<&str> = content.split_whitespace().collect();
+        if parts.len() >= 3 {
+            (
+                parts[0].parse().unwrap_or(0.0),
+                parts[1].parse().unwrap_or(0.0),
+                parts[2].parse().unwrap_or(0.0),
+            )
+        } else {
+            (0.0, 0.0, 0.0)
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn differential_parse_proc_loadavg() {
+        run_diff(
+            "parse_proc_loadavg",
+            1899007,
+            2000,
+            GOLDEN_PARSE_PROC_LOADAVG,
+            old_parse_proc_loadavg,
+            parse_proc_loadavg,
+        );
+    }
+
+    // --- parse_powershell_tcp_state_groups: old (verbatim from HEAD) vs new (production) ---
+    #[allow(dead_code)]
+    fn old_parse_powershell_tcp_state_groups(output: &str) -> SocketStats {
+        let mut established = 0usize;
+        let mut listening = 0usize;
+        let mut time_wait = 0usize;
+
+        for line in output.lines().skip(2) {
+            let parts: Vec<&str> = line.split_whitespace().collect();
+            if parts.len() >= 2 {
+                let state = parts[0].to_lowercase();
+                let count = parts[1].parse::<usize>().unwrap_or(0);
+
+                if state.contains("established") {
+                    established = count;
+                } else if state.contains("listen") {
+                    listening = count;
+                } else if state.contains("time_wait") || state.contains("timewait") {
+                    time_wait = count;
+                }
+            }
+        }
+
+        SocketStats {
+            established,
+            listening,
+            time_wait,
+            total: established + listening + time_wait,
+        }
+    }
+
+    #[test]
+    fn differential_parse_powershell_tcp_state_groups() {
+        run_diff(
+            "parse_powershell_tcp_state_groups",
+            3556007,
+            2000,
+            GOLDEN_PARSE_POWERSHELL_TCP_STATE_GROUPS,
+            old_parse_powershell_tcp_state_groups,
+            parse_powershell_tcp_state_groups,
+        );
+    }
+
+    // --- hex_to_ip: old (verbatim from HEAD) vs new (production) ---
+    #[allow(dead_code)]
+    fn old_hex_to_ip(hex: &str) -> String {
+        let hex = hex.to_lowercase();
+        if hex.len() >= 8 {
+            let bytes: Vec<u8> = (0..4)
+                .filter_map(|i| hex.get(i * 2..i * 2 + 2))
+                .filter_map(|byte_str| u8::from_str_radix(byte_str, 16).ok())
+                .collect();
+            if bytes.len() == 4 {
+                return format!("{}.{}.{}.{}", bytes[3], bytes[2], bytes[1], bytes[0]);
+            }
+        }
+        "unknown".to_string()
+    }
+
+    #[test]
+    fn differential_hex_to_ip() {
+        run_diff(
+            "hex_to_ip",
+            959007,
+            2000,
+            GOLDEN_HEX_TO_IP,
+            old_hex_to_ip,
+            hex_to_ip,
+        );
+    }
+
+    // --- parse_proc_net_tcp_connections: old (verbatim from HEAD) vs new (production) ---
+    #[allow(dead_code)]
+    fn old_parse_proc_net_tcp_connections(content: &str) -> Vec<TcpConnection> {
+        let mut connections = Vec::new();
+        for line in content.lines().skip(1) {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            if fields.len() < 4 {
+                continue;
+            }
+            // /proc/net/tcp encodes each address as `<addr_hex>:<port_hex>`
+            // (8 hex chars + ':' + 4 hex chars for IPv4). split_once is the
+            // direct decoder. The earlier code split into a Vec, then called
+            // split_last (which returns a tuple of `(&last, rest)`), then
+            // tried to index `local_parts[0]` to access the original full
+            // string — that's a tuple-indexing type error
+            //   error[E0608]: cannot index into a value of type
+            //   `(&&str, &[&str])`
+            // and would have been semantically wrong even without the type
+            // error, since `local_parts.0` is the port, not the address+port
+            // string the slicing presumed.
+            if let Some((local_hex, local_port_hex)) = fields[1].split_once(':') {
+                let local_addr = hex_to_ip(local_hex);
+                if let Ok(port) = u16::from_str_radix(local_port_hex, 16) {
+                    let local = format!("{local_addr}:{port}");
+
+                    if let Some((remote_hex, remote_port_hex)) = fields[2].split_once(':') {
+                        let remote_addr = hex_to_ip(remote_hex);
+                        if let Ok(port) = u16::from_str_radix(remote_port_hex, 16) {
+                            let remote = format!("{remote_addr}:{port}");
+                            let state = fields[3].to_string();
+                            connections.push(TcpConnection {
+                                local_addr: local,
+                                remote_addr: remote,
+                                state,
+                                pid: None,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        connections
+    }
+
+    #[test]
+    fn differential_parse_proc_net_tcp_connections() {
+        run_diff(
+            "parse_proc_net_tcp_connections",
+            3196007,
+            2000,
+            GOLDEN_PARSE_PROC_NET_TCP_CONNECTIONS,
+            old_parse_proc_net_tcp_connections,
+            parse_proc_net_tcp_connections,
+        );
+    }
+
+    // --- parse_netstat_tcp_connections_macos: old (verbatim from HEAD) vs new (production) ---
+    #[allow(dead_code)]
+    fn old_parse_netstat_tcp_connections_macos(output: &str) -> Vec<TcpConnection> {
+        let mut connections = Vec::new();
+        for line in output.lines().skip(1) {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            // RSA-0050: indexes fields[5] (state) ⇒ needs >= 6, not >= 4.
+            if fields.len() < 6 {
+                continue;
+            }
+            connections.push(TcpConnection {
+                local_addr: fields[3].to_owned(),
+                remote_addr: fields[4].to_owned(),
+                state: fields[5].to_owned(),
+                pid: None,
+            });
+        }
+        connections
+    }
+
+    #[test]
+    fn differential_parse_netstat_tcp_connections_macos() {
+        run_diff(
+            "parse_netstat_tcp_connections_macos",
+            3735007,
+            2000,
+            GOLDEN_PARSE_NETSTAT_TCP_CONNECTIONS_MACOS,
+            old_parse_netstat_tcp_connections_macos,
+            parse_netstat_tcp_connections_macos,
+        );
+    }
+
+    // --- parse_powershell_tcp_connections_csv: old (verbatim from HEAD) vs new (production) ---
+    #[allow(dead_code)]
+    fn old_parse_powershell_tcp_connections_csv(output: &str) -> Vec<TcpConnection> {
+        let mut connections = Vec::new();
+        for line in output.lines().skip(1) {
+            let fields: Vec<&str> = line.split(',').collect();
+            if fields.len() >= 5 {
+                let local = format!(
+                    "{}:{}",
+                    fields[0].trim_matches('"'),
+                    fields[1].trim_matches('"')
+                );
+                let remote = format!(
+                    "{}:{}",
+                    fields[2].trim_matches('"'),
+                    fields[3].trim_matches('"')
+                );
+                connections.push(TcpConnection {
+                    local_addr: local,
+                    remote_addr: remote,
+                    state: fields[4].trim_matches('"').to_string(),
+                    pid: None,
+                });
+            }
+        }
+        connections
+    }
+
+    #[test]
+    fn differential_parse_powershell_tcp_connections_csv() {
+        run_diff(
+            "parse_powershell_tcp_connections_csv",
+            3858007,
+            2000,
+            GOLDEN_PARSE_POWERSHELL_TCP_CONNECTIONS_CSV,
+            old_parse_powershell_tcp_connections_csv,
+            parse_powershell_tcp_connections_csv,
+        );
+    }
+
+    // --- parse_ip_addr_inet_addresses: old (verbatim from HEAD) vs new (production) ---
+    #[cfg(target_os = "linux")]
+    #[allow(dead_code)]
+    fn old_parse_ip_addr_inet_addresses(stdout: &str) -> Vec<String> {
+        let mut addresses = Vec::new();
+        for line in stdout.lines() {
+            if line.contains("inet") {
+                let parts: Vec<&str> = line.split_whitespace().collect();
+                if parts.len() > 1 {
+                    addresses.push(parts[1].to_string());
+                }
+            }
+        }
+        addresses
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn differential_parse_ip_addr_inet_addresses() {
+        run_diff(
+            "parse_ip_addr_inet_addresses",
+            2937007,
+            2000,
+            GOLDEN_PARSE_IP_ADDR_INET_ADDRESSES,
+            old_parse_ip_addr_inet_addresses,
+            parse_ip_addr_inet_addresses,
+        );
+    }
+
+    // --- parse_ip_route_show: old (verbatim from HEAD) vs new (production) ---
+    #[cfg(target_os = "linux")]
+    #[allow(dead_code)]
+    fn old_parse_ip_route_show(stdout: &str) -> Vec<Route> {
+        let mut routes = Vec::new();
+        for line in stdout.lines() {
+            let parts: Vec<&str> = line.split_whitespace().collect();
+            if parts.len() >= 3 {
+                routes.push(Route {
+                    destination: parts[0].to_string(),
+                    gateway: parts.get(2).unwrap_or(&"direct").to_string(),
+                    interface: parts.get(4).unwrap_or(&"-").to_string(),
+                });
+            }
+        }
+        routes
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn differential_parse_ip_route_show() {
+        run_diff(
+            "parse_ip_route_show",
+            2049007,
+            2000,
+            GOLDEN_PARSE_IP_ROUTE_SHOW,
+            old_parse_ip_route_show,
+            parse_ip_route_show,
+        );
+    }
+
+    // --- parse_ss_listening_sockets: old (verbatim from HEAD) vs new (production) ---
+    #[cfg(target_os = "linux")]
+    #[allow(dead_code)]
+    fn old_parse_ss_listening_sockets(output: &str) -> Vec<ListeningSocket> {
+        let mut sockets = Vec::new();
+        for line in output.lines().skip(1) {
+            let parts: Vec<&str> = line.split_whitespace().collect();
+            if parts.len() >= 4
+                && let Some(colon_idx) = parts[3].rfind(':')
+            {
+                let port: u16 = parts[3][colon_idx + 1..].parse().unwrap_or(0);
+                sockets.push(ListeningSocket {
+                    protocol: parts[0].to_string(),
+                    address: parts[3][..colon_idx].to_string(),
+                    port,
+                    pid: None,
+                    process_name: None,
+                });
+            }
+        }
+        sockets
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn differential_parse_ss_listening_sockets() {
+        run_diff(
+            "parse_ss_listening_sockets",
+            2791007,
+            2000,
+            GOLDEN_PARSE_SS_LISTENING_SOCKETS,
+            old_parse_ss_listening_sockets,
+            parse_ss_listening_sockets,
+        );
+    }
+
+    // --- parse_netstat_listening_sockets_macos: old (verbatim from HEAD) vs new (production) ---
+    #[allow(dead_code)]
+    fn old_parse_netstat_listening_sockets_macos(output: &str) -> Vec<ListeningSocket> {
+        let mut sockets = Vec::new();
+        for line in output.lines().skip(1) {
+            let parts: Vec<&str> = line.split_whitespace().collect();
+            if parts.len() >= 4 && parts[3].contains("LISTEN") {
+                if let Some(colon_idx) = parts[3].rfind('.') {
+                    let port: u16 = parts[3][colon_idx + 1..].parse().unwrap_or(0);
+                    sockets.push(ListeningSocket {
+                        protocol: parts[0].to_owned(),
+                        address: parts[3][..colon_idx].to_string(),
+                        port,
+                        pid: None,
+                        process_name: None,
+                    });
+                }
+            }
+        }
+        sockets
+    }
+
+    #[test]
+    fn differential_parse_netstat_listening_sockets_macos() {
+        run_diff(
+            "parse_netstat_listening_sockets_macos",
+            3958007,
+            2000,
+            GOLDEN_PARSE_NETSTAT_LISTENING_SOCKETS_MACOS,
+            old_parse_netstat_listening_sockets_macos,
+            parse_netstat_listening_sockets_macos,
+        );
+    }
+
+    // --- parse_netstat_listening_sockets_windows: old (verbatim from HEAD) vs new (production) ---
+    #[allow(dead_code)]
+    fn old_parse_netstat_listening_sockets_windows(output: &str) -> Vec<ListeningSocket> {
+        let mut sockets = Vec::new();
+        for line in output.lines() {
+            let parts: Vec<&str> = line.split_whitespace().collect();
+            if parts.len() >= 4 && parts[3].contains("LISTEN") {
+                if let Some(colon_idx) = parts[1].rfind(':') {
+                    let port: u16 = parts[1][colon_idx + 1..].parse().unwrap_or(0);
+                    sockets.push(ListeningSocket {
+                        protocol: parts[0].to_string(),
+                        address: parts[1][..colon_idx].to_string(),
+                        port,
+                        pid: parts.get(4).and_then(|p| p.parse().ok()),
+                        process_name: None,
+                    });
+                }
+            }
+        }
+        sockets
+    }
+
+    #[test]
+    fn differential_parse_netstat_listening_sockets_windows() {
+        run_diff(
+            "parse_netstat_listening_sockets_windows",
+            4206007,
+            2000,
+            GOLDEN_PARSE_NETSTAT_LISTENING_SOCKETS_WINDOWS,
+            old_parse_netstat_listening_sockets_windows,
+            parse_netstat_listening_sockets_windows,
+        );
+    }
+
+    // --- key_permission_check_from_stat: old (verbatim from HEAD) vs new (production) ---
+    #[allow(dead_code)]
+    fn old_key_permission_check_from_stat(
+        path: &str,
+        stat_success: bool,
+        stdout: Option<&str>,
+    ) -> KeyPermissionCheck {
+        let mut issues = Vec::new();
+        if !stat_success {
+            issues.push(format!(
+                "{path}: stat failed (missing or unreadable); permissions NOT verified"
+            ));
+        }
+
+        let Some(stdout) = stdout else {
+            issues.push("stat output unavailable (spawn failure or non-UTF-8)".to_string());
+            return KeyPermissionCheck {
+                path: path.to_string(),
+                owner: "unknown".to_string(),
+                mode: String::new(),
+                context: None,
+                is_correct: false,
+                issues,
+            };
+        };
+
+        let parts: Vec<&str> = stdout.split_whitespace().collect();
+        if parts.len() < 2 {
+            issues.push(format!(
+                "{path}: malformed stat output (expected \"owner:group mode\"), got {stdout:?}"
+            ));
+            return KeyPermissionCheck {
+                path: path.to_string(),
+                owner: parts
+                    .first()
+                    .map(|s| (*s).to_string())
+                    .unwrap_or_else(|| "unknown".to_string()),
+                mode: String::new(),
+                context: None,
+                is_correct: false,
+                issues,
+            };
+        }
+
+        let owner_group = parts[0];
+        let mode = parts[1];
+
+        let owner_parts: Vec<&str> = owner_group.split(':').collect();
+        let owner = owner_parts
+            .first()
+            .copied()
+            .unwrap_or("unknown")
+            .to_string();
+
+        // Non-numeric or overflowing octal is unverifiable, not "maximally open":
+        // report it as incorrect rather than substituting 0o777.
+        let mode_val = match u32::from_str_radix(mode, 8) {
+            Ok(v) => v,
+            Err(_) => {
+                issues.push(format!("{path}: non-octal mode token {mode:?}"));
+                return KeyPermissionCheck {
+                    path: path.to_string(),
+                    owner,
+                    mode: mode.to_string(),
+                    context: None,
+                    is_correct: false,
+                    issues,
+                };
+            }
+        };
+        let is_correct = stat_success && (mode_val & 0o077) == 0;
+
+        if (mode_val & 0o077) != 0 {
+            issues.push("world/group readable".to_string());
+        }
+
+        KeyPermissionCheck {
+            path: path.to_string(),
+            owner,
+            mode: mode.to_string(),
+            context: None,
+            is_correct,
+            issues,
+        }
+    }
+
+    #[test]
+    fn differential_key_permission_check_from_stat() {
+        run_diff(
+            "key_permission_check_from_stat",
+            3196007,
+            2000,
+            GOLDEN_KEY_PERMISSION_CHECK_FROM_STAT,
+            |s| old_key_permission_check_from_stat("path", true, Some(s)),
+            |s| key_permission_check_from_stat("path", true, Some(s)),
+        );
+    }
+
+    const GOLDEN_PARSE_PROC_NET_DEV_BYTES: &str = "Inter-|   Receive                |   Transmit\n face |bytes    packets errs drop|bytes    packets errs\n  eth0: 100000 20 0 0 0 0 0 0 200000 40 0 0 0 0 0 0\n    lo: 500 4 0 0 0 0 0 0 500 4 0 0 0 0 0 0\n";
+    const GOLDEN_PARSE_WG_LATEST_HANDSHAKE_TIMESTAMP: &str = "interface: wg0\n  peer: abc123\n  latest_handshake: 1727000000\n  endpoint: 10.0.0.1:51820\npeer2 xyz 1727000001\n";
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    const GOLDEN_PARSE_WG_SHOW_PEERS: &str = "wg-peer-a 11 10.0.0.2/32 10.0.0.0/24\nwg-peer-b 12 10.0.0.3/32 10.0.1.0/24\ninterface: wg0\npublic abcd1234\n";
+    #[cfg(target_os = "linux")]
+    const GOLDEN_PARSE_PROC_NET_DEV: &str = "Inter-|   Receive                  |  Transmit\n face |bytes    packets errs drop fifo frame compressed multicast|bytes packets\n  eth0: 100000 20 0 0 0 0 0 0 200000 40 0 0\n    lo: 500 4 0 0 0 0 0 0 500 4 0 0\n";
+    #[cfg(target_os = "linux")]
+    const GOLDEN_PARSE_PROC_LOADAVG: &str = "1.25 0.75 0.35 2/100 12345\n";
+    const GOLDEN_PARSE_POWERSHELL_TCP_STATE_GROUPS: &str =
+        "\n\nEstablished      12\nListen           3\nTimeWait         5\nBound            1\n";
+    const GOLDEN_HEX_TO_IP: &str = "0100007F";
+    const GOLDEN_PARSE_PROC_NET_TCP_CONNECTIONS: &str = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt\n   0: 0100007F:1F90 00000000:0000 0A 00000000:00000000 00:00000000 00000000\n   1: 0200007F:0035 08080808:0035 01 00000000:00000000 00:00000000 00000000\n";
+    const GOLDEN_PARSE_NETSTAT_TCP_CONNECTIONS_MACOS: &str = "Proto Recv-Q Send-Q  Local Address      Foreign Address    (state)\ntcp4       0      0  127.0.0.1.8080     10.0.0.1.52341     ESTABLISHED\ntcp6       0      0  *.22               *.*                LISTEN\n";
+    const GOLDEN_PARSE_POWERSHELL_TCP_CONNECTIONS_CSV: &str = "\"LocalAddress\",\"LocalPort\",\"RemoteAddress\",\"RemotePort\",\"State\"\n\"10.0.0.1\",\"445\",\"10.0.0.2\",\"51000\",\"Established\"\n\"127.0.0.1\",\"5040\",\"0.0.0.0\",\"0\",\"Bound\"\n";
+    #[cfg(target_os = "linux")]
+    const GOLDEN_PARSE_IP_ADDR_INET_ADDRESSES: &str = "1: lo: <LOOPBACK,UP,LOWER_UP> mtu 65536\n    inet 127.0.0.1/8 scope host lo\n    inet6 ::1/128 scope host\n2: eth0: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500\n    inet 10.1.2.3/24 brd 10.1.2.255 scope global eth0\n";
+    #[cfg(target_os = "linux")]
+    const GOLDEN_PARSE_IP_ROUTE_SHOW: &str = "default via 10.0.0.1 dev eth0 proto dhcp metric 100\n10.0.0.0/24 dev eth0 proto kernel scope link src 10.0.0.5\n";
+    #[cfg(target_os = "linux")]
+    const GOLDEN_PARSE_SS_LISTENING_SOCKETS: &str = "State   Recv-Q  Send-Q  Local Address:Port  Peer Address:Port\nLISTEN  0       128     0.0.0.0:22          0.0.0.0:*\nLISTEN  0       128     [::]:22             [::]:*\n";
+    const GOLDEN_PARSE_NETSTAT_LISTENING_SOCKETS_MACOS: &str = "Proto Recv-Q Send-Q  Local Address      Foreign Address    (state)\ntcp4       0      0  127.0.0.1.8080.LISTEN *.*            LISTEN\ntcp6       0      0  *.22               *.*                LISTEN\n";
+    const GOLDEN_PARSE_NETSTAT_LISTENING_SOCKETS_WINDOWS: &str = "  Proto  Local Address      Foreign Address    State          PID\n  TCP    0.0.0.0:445        0.0.0.0:0          LISTENING      1234\n  TCP    127.0.0.1:5040     0.0.0.0:0          LISTENING      5678\n";
+    const GOLDEN_KEY_PERMISSION_CHECK_FROM_STAT: &str = "root:wheel 600";
 }

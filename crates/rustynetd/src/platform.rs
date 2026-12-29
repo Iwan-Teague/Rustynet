@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 use std::fmt;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClientPlatform {
@@ -55,6 +56,38 @@ pub fn validate_platform_parity(
         return Err(PlatformParityError::LeakMatrixFailed);
     }
     Ok(())
+}
+
+/// Wall-clock seconds since the Unix epoch, shared by the per-OS collectors.
+/// Returns `0` when the platform clock is behind the epoch so age math fails
+/// closed downstream. The `Result`-returning clocks in `peer_gossip` and
+/// `enrollment_token` are deliberately separate: they fail closed on clock
+/// error instead of returning 0.
+pub(crate) fn current_unix_seconds() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// UID of `username` via nix, `None` when the user is not present on this
+/// host (callers fail closed on `None`).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn resolve_uid_for_username(username: &str) -> Option<u32> {
+    nix::unistd::User::from_name(username)
+        .ok()
+        .flatten()
+        .map(|user| user.uid.as_raw())
+}
+
+/// GID of `groupname` via nix, `None` when the group is not present on this
+/// host (callers fail closed on `None`).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn resolve_gid_for_groupname(groupname: &str) -> Option<u32> {
+    nix::unistd::Group::from_name(groupname)
+        .ok()
+        .flatten()
+        .map(|group| group.gid.as_raw())
 }
 
 #[cfg(test)]

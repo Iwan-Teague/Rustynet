@@ -30,6 +30,11 @@
 //! control-plane decision lives in `rustynet-control::tandem_dns_redirect`
 //! and this module only renders what that decision authorized.
 
+pub use crate::tandem_dns_redirect_common::TandemDnsRedirectRenderError;
+use crate::tandem_dns_redirect_common::{
+    validate_generation, validate_interface_name, validate_selected_sources,
+    validate_service_address,
+};
 use rustynet_control::managed_dns_handoff::{ManagedDnsEndpoint, MeshIpv4Prefix};
 use rustynet_control::tandem_dns::TandemScope;
 use rustynet_control::tandem_dns_redirect::{
@@ -40,94 +45,6 @@ use std::net::Ipv4Addr;
 
 /// Maximum characters accepted for a Linux interface name (kernel limit 15).
 const MAX_INTERFACE_NAME_LEN: usize = 15;
-
-/// Characters permitted inside an interface name in rendered rule text.
-fn is_interface_name_char(c: char) -> bool {
-    c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')
-}
-
-/// Strict interface-name validation before any interpolation into rule text.
-fn validate_interface_name(name: &str) -> Result<(), TandemDnsRedirectRenderError> {
-    if name.is_empty() || name.len() > MAX_INTERFACE_NAME_LEN {
-        return Err(TandemDnsRedirectRenderError {
-            reason: format!(
-                "interface name must be 1-{MAX_INTERFACE_NAME_LEN} ascii characters, got length {}",
-                name.len()
-            ),
-        });
-    }
-    if !name.chars().all(is_interface_name_char) {
-        return Err(TandemDnsRedirectRenderError {
-            reason: "interface name contains characters outside [A-Za-z0-9._-]".to_string(),
-        });
-    }
-    Ok(())
-}
-
-/// Strict generation validation: generation-scoped table names carry a
-/// non-zero decimal generation suffix, mirroring the base `_g<N>` convention.
-fn validate_generation(generation: u32) -> Result<(), TandemDnsRedirectRenderError> {
-    if generation == 0 {
-        return Err(TandemDnsRedirectRenderError {
-            reason: "generation must be non-zero".to_string(),
-        });
-    }
-    Ok(())
-}
-
-/// Strict service-address validation: the DNAT target must sit inside the
-/// mesh prefix so a mis-typed endpoint can never point the redirect at an
-/// arbitrary off-mesh address.
-fn validate_service_address(
-    endpoint: &ManagedDnsEndpoint,
-    mesh_prefix: Option<&MeshIpv4Prefix>,
-) -> Result<Ipv4Addr, TandemDnsRedirectRenderError> {
-    let address = endpoint.mesh_address();
-    match mesh_prefix {
-        Some(prefix) if prefix.contains(address) => Ok(address),
-        _ => Err(TandemDnsRedirectRenderError {
-            reason: "service address missing or outside the mesh prefix".to_string(),
-        }),
-    }
-}
-
-/// Parse and validate an explicit selected-source list for
-/// [`TandemScope::NodeIds`]-scoped redirection. The list must be non-empty;
-/// every entry must be a valid IPv4 address. Order is preserved so rendering
-/// is deterministic for a given input.
-fn validate_selected_sources(
-    sources: &[String],
-) -> Result<Vec<Ipv4Addr>, TandemDnsRedirectRenderError> {
-    if sources.is_empty() {
-        return Err(TandemDnsRedirectRenderError {
-            reason: "explicit selected-source list must not be empty".to_string(),
-        });
-    }
-    let mut parsed = Vec::with_capacity(sources.len());
-    for source in sources {
-        let addr: Ipv4Addr = source.parse().map_err(|_| TandemDnsRedirectRenderError {
-            reason: format!("selected source {source:?} is not a valid IPv4 address"),
-        })?;
-        parsed.push(addr);
-    }
-    Ok(parsed)
-}
-
-/// Render error: every refusal carries a concrete reason and Display text
-/// prefixed with "render refused" so a caller can never mistake a refusal for
-/// an empty rule set.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TandemDnsRedirectRenderError {
-    pub reason: String,
-}
-
-impl std::fmt::Display for TandemDnsRedirectRenderError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "render refused: {}", self.reason)
-    }
-}
-
-impl std::error::Error for TandemDnsRedirectRenderError {}
 
 /// Fully-validated inputs for rendering one generation of the tandem DNS
 /// redirect tables. Construction is fallible: every field is checked before
@@ -159,8 +76,8 @@ impl TandemDnsRedirectRenderInput {
         endpoint: &ManagedDnsEndpoint,
         mesh_prefix: Option<&MeshIpv4Prefix>,
     ) -> Result<Self, TandemDnsRedirectRenderError> {
-        validate_interface_name(tunnel_iface)?;
-        validate_generation(generation)?;
+        validate_interface_name(tunnel_iface, MAX_INTERFACE_NAME_LEN)?;
+        validate_generation(u64::from(generation))?;
         let service_address = validate_service_address(endpoint, mesh_prefix)?;
         let selected_sources = match scope {
             TandemScope::AllClientsUsingExit => SelectedSources::AllClientsUsingExit,
@@ -279,7 +196,7 @@ pub fn render_tandem_dns_redirect_install(input: &TandemDnsRedirectRenderInput) 
 pub fn render_tandem_dns_redirect_teardown(
     generation: u32,
 ) -> Result<String, TandemDnsRedirectRenderError> {
-    validate_generation(generation)?;
+    validate_generation(u64::from(generation))?;
     Ok(format!(
         "delete table ip rustynet_tdns_nat4_g{generation}\ndelete table inet rustynet_tdns_filter_g{generation}\n"
     ))

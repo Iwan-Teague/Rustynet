@@ -6,7 +6,7 @@ use ratatui::{
     widgets::{Block, Borders, Paragraph},
 };
 
-use crate::app::App;
+use crate::app::{App, bare_stage_name};
 use crate::data::run_matrix::RunSummary;
 
 pub fn render(f: &mut Frame, area: Rect, app: &App) {
@@ -284,7 +284,7 @@ fn short_stage_name(name: &str) -> String {
     // that prefix so the remainder matches the plain stage name shown in
     // the Stage Grid, instead of looking like a name that doesn't exist
     // anywhere.
-    let name = name.rsplit("::").next().unwrap_or(name);
+    let name = bare_stage_name(name);
     for prefix in &["linux_stage_", "macos_stage_", "windows_stage_"] {
         if let Some(rest) = name.strip_prefix(prefix) {
             return rest.to_owned();

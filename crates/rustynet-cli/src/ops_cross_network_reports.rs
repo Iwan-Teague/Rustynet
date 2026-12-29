@@ -1,13 +1,26 @@
 #![forbid(unsafe_code)]
+// AQ-08 (6b part 2): panic-family lock. Test code is exempt so the verbatim
+// `old_*` copies in `mod aq08_6b_differential` still compile.
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::indexing_slicing
+    )
+)]
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{Map, Value, json};
+
+use crate::ops_common::{is_lower_hex_sha40, resolve_path, write_markdown};
+use crate::secret_material::unix_now;
 
 const CHECK_PASS: &str = "pass";
 const CHECK_FAIL: &str = "fail";
@@ -353,22 +366,6 @@ fn report_spec_by_filename(filename: &str) -> Option<&'static CrossNetworkReport
     REPORT_SPECS.iter().find(|spec| spec.filename == filename)
 }
 
-fn unix_now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
-}
-
-fn resolve_path(path: &Path) -> Result<PathBuf, String> {
-    if path.is_absolute() {
-        return Ok(path.to_path_buf());
-    }
-    let cwd = std::env::current_dir()
-        .map_err(|err| format!("resolve current directory failed: {err}"))?;
-    Ok(cwd.join(path))
-}
-
 fn canonical_existing_file(path: &Path) -> Option<PathBuf> {
     let resolved = resolve_path(path).ok()?;
     if !resolved.exists() {
@@ -601,13 +598,6 @@ fn parse_check_overrides(items: &[String]) -> Result<HashMap<String, String>, St
         overrides.insert(key.to_owned(), value.to_owned());
     }
     Ok(overrides)
-}
-
-fn is_lower_hex_commit(value: &str) -> bool {
-    value.len() == 40
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
 fn resolve_artifact_path(report_path: &Path, raw: &str) -> PathBuf {
@@ -869,6 +859,13 @@ impl CrossNetworkSshTrustSummaryView {
         }
         m
     }
+}
+
+/// Test seam: the stage tests round-trip the summary the scenarios write
+/// through the REAL validator instead of re-spelling its format.
+#[cfg(test)]
+pub(crate) fn validate_ssh_trust_summary_for_tests(path: &Path) -> Vec<String> {
+    validate_ssh_trust_summary_artifact(path)
 }
 
 fn validate_ssh_trust_summary_artifact(path: &Path) -> Vec<String> {
@@ -1640,7 +1637,7 @@ fn validate_report_payload(
     }
 
     let git_commit = typed.git_commit.as_deref().unwrap_or_default();
-    if !is_lower_hex_commit(git_commit) {
+    if !is_lower_hex_sha40(git_commit) {
         problems.push("git_commit must be a 40-character lowercase hex commit id".to_owned());
     }
 
@@ -2272,21 +2269,34 @@ fn collect_matrix_paths(
         return Ok(Vec::new());
     }
     let mut out = Vec::new();
-    let entries = fs::read_dir(&base_dir).map_err(|err| {
-        format!(
-            "list artifact directory failed ({}): {err}",
-            base_dir.display()
-        )
-    })?;
+    collect_json_paths(&base_dir, &mut out)?;
+    out.sort();
+    Ok(out)
+}
+
+/// Scenario stages write their reports one directory level down, at
+/// `<artifact-dir>/<suite>/<suite>_report.json`, or
+/// `<suite>_<profile>_report.json` for profile index > 0 (see
+/// `stage_report_path_for_idx` in the orchestrator stage module), while
+/// the phase10 harness writes the same filenames flat into the artifact
+/// dir. Walk recursively so both layouts resolve; callers filter by
+/// `REPORT_SPECS` suite name, so unrelated JSON files are ignored.
+fn collect_json_paths(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+    let entries = fs::read_dir(dir)
+        .map_err(|err| format!("list artifact directory failed ({}): {err}", dir.display()))?;
     for entry in entries {
         let entry = entry.map_err(|err| format!("read directory entry failed: {err}"))?;
         let path = entry.path();
-        if path.extension().and_then(|value| value.to_str()) == Some("json") {
+        let file_type = entry
+            .file_type()
+            .map_err(|err| format!("read directory entry type failed: {err}"))?;
+        if file_type.is_dir() {
+            collect_json_paths(&path, out)?;
+        } else if path.extension().and_then(|value| value.to_str()) == Some("json") {
             out.push(path);
         }
     }
-    out.sort();
-    Ok(out)
+    Ok(())
 }
 
 pub fn default_required_nat_profiles() -> Vec<String> {
@@ -2522,18 +2532,6 @@ fn markdown_for_nat_matrix(
     lines.join("\n")
 }
 
-fn write_markdown(path: &Path, body: &str) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|err| {
-            format!(
-                "create output parent directory failed ({}): {err}",
-                parent.display()
-            )
-        })?;
-    }
-    fs::write(path, body).map_err(|err| format!("write output failed ({}): {err}", path.display()))
-}
-
 pub fn execute_ops_generate_cross_network_remote_exit_report(
     config: GenerateCrossNetworkRemoteExitReportConfig,
 ) -> Result<String, String> {
@@ -2682,10 +2680,12 @@ pub fn execute_ops_generate_cross_network_remote_exit_report(
         config.path_status_line,
         config.path_evidence_report,
     )? {
-        payload
-            .as_object_mut()
-            .expect("payload object")
-            .insert("path_evidence".to_owned(), path_evidence);
+        // AQ-08: `payload` is built as `Value::Object` above, so the old
+        // `.expect("payload object")` could not panic. The `if let` mirrors
+        // the adjacent CHECK_FAIL insert below; behaviour identical.
+        if let Some(object) = payload.as_object_mut() {
+            object.insert("path_evidence".to_owned(), path_evidence);
+        }
     }
     if status == CHECK_FAIL {
         let failure_summary = if config.failure_summary.trim().is_empty() {
@@ -3399,6 +3399,30 @@ mod tests {
             &default_required_nat_profiles(),
         )
         .expect("complete canonical reports should validate");
+    }
+
+    #[test]
+    fn collect_matrix_paths_finds_reports_nested_under_suite_dirs() {
+        let temp_dir = TempDir::create().expect("temp dir");
+        let suite_dir = temp_dir.path().join("cross_network_direct_remote_exit");
+        fs::create_dir_all(&suite_dir).expect("create suite dir");
+        let nested = suite_dir.join("cross_network_direct_remote_exit_report.json");
+        fs::write(&nested, "{}\n").expect("write nested report");
+        let nested_profile =
+            suite_dir.join("cross_network_direct_remote_exit_baseline_lan_report.json");
+        fs::write(&nested_profile, "{}\n").expect("write nested per-profile report");
+
+        let paths =
+            collect_matrix_paths(&[], Some(temp_dir.path().to_path_buf())).expect("collect paths");
+
+        assert!(
+            paths.iter().any(|path| path == &nested),
+            "nested suite report must be discovered, got: {paths:?}"
+        );
+        assert!(
+            paths.iter().any(|path| path == &nested_profile),
+            "nested per-profile report must be discovered, got: {paths:?}"
+        );
     }
 
     #[test]
@@ -4450,5 +4474,49 @@ mod tests {
             Some("ride-through"),
             "scalar extras must be preserved verbatim"
         );
+    }
+}
+
+#[cfg(test)]
+mod aq08_6b_differential {
+    //! AQ-08 6b part 2 differential harness for the `path_evidence` payload
+    //! insert in the check-report builder.
+    //!
+    //! `payload` is constructed as `Value::Object` immediately before the
+    //! insert, so the old `.expect("payload object")` could not panic. The
+    //! helpers below mirror the old and new insert shapes; tests pin equality
+    //! for object payloads (the only shape reachable at the call site).
+
+    use super::*;
+    use serde_json::json;
+
+    fn old_insert_path_evidence(payload: &mut Value, path_evidence: Value) {
+        payload
+            .as_object_mut()
+            .expect("payload object")
+            .insert("path_evidence".to_owned(), path_evidence);
+    }
+
+    fn new_insert_path_evidence(payload: &mut Value, path_evidence: Value) {
+        if let Some(object) = payload.as_object_mut() {
+            object.insert("path_evidence".to_owned(), path_evidence);
+        }
+    }
+
+    #[test]
+    fn differential_path_evidence_insert() {
+        for extra in [
+            json!({}),
+            json!({"participants": {}, "checks": {"reachability": "pass"}}),
+            json!({"source_artifacts": [], "log_artifacts": [], "implementation_state": "not_implemented"}),
+        ] {
+            let evidence = json!({"probe": "icmp", "rtt_ms": 12});
+            let mut old_payload = extra.clone();
+            let mut new_payload = extra.clone();
+            old_insert_path_evidence(&mut old_payload, evidence.clone());
+            new_insert_path_evidence(&mut new_payload, evidence);
+            assert_eq!(old_payload, new_payload, "divergence for base {extra}");
+            assert!(old_payload.get("path_evidence").is_some());
+        }
     }
 }

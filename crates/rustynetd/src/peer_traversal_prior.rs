@@ -24,6 +24,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::key_material::hex_lower;
 use crate::traversal::CandidateSource;
 
 /// Decay half-life for the Beta pseudo-counts (24h).
@@ -187,7 +188,7 @@ impl PeerPriorStore {
         let body_line = lines.next()?;
         let digest_line = lines.next()?;
         let expected = digest_line.strip_prefix("digest_sha256=")?;
-        let actual = hex_digest(body_line.as_bytes());
+        let actual = hex_lower(&Sha256::digest(body_line.as_bytes()));
         if actual != expected {
             return None;
         }
@@ -213,7 +214,7 @@ impl PeerPriorStore {
             serde_json::to_string(&body).map_err(|err| format!("encode prior store: {err}"))?;
         let payload = format!(
             "{body_line}\ndigest_sha256={}\n",
-            hex_digest(body_line.as_bytes())
+            hex_lower(&Sha256::digest(body_line.as_bytes()))
         );
         if let Some(parent) = self.path.parent()
             && !parent.as_os_str().is_empty()
@@ -283,21 +284,13 @@ impl PeerPriorStore {
     }
 }
 
-fn hex_digest(bytes: &[u8]) -> String {
-    let digest = Sha256::digest(bytes);
-    let mut out = String::with_capacity(64);
-    for byte in digest {
-        out.push_str(&format!("{byte:02x}"));
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::{
         CandidateClass, ClassStat, PRIOR_DECAY_HALF_LIFE_SECS, PeerPriorStore, PeerTraversalPrior,
     };
     use crate::traversal::CandidateSource;
+    use sha2::{Digest, Sha256};
     use std::net::IpAddr;
 
     /// A store written under a different schema version must be discarded, not
@@ -334,7 +327,7 @@ mod tests {
             "\"version\":999",
         );
         assert_ne!(foreign, body, "the version field must have been rewritten");
-        let digest = super::hex_digest(foreign.as_bytes());
+        let digest = crate::key_material::hex_lower(&Sha256::digest(foreign.as_bytes()));
         std::fs::write(&path, format!("{foreign}\ndigest_sha256={digest}\n")).expect("write");
 
         assert_eq!(

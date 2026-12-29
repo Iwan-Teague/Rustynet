@@ -11,6 +11,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
+use crate::ops_common::hex_encode;
+
 const DEFAULT_AUDIT_DB_RELATIVE_PATH: &str = ".cargo-audit-db";
 const DEFAULT_AUDIT_HOME_RELATIVE_PATH: &str = ".ci-home";
 const DEFAULT_CARGO_HOME_RELATIVE_PATH: &str = ".cargo-home";
@@ -131,7 +133,7 @@ pub fn execute_ops_run_phase1_ci_gates() -> Result<String, String> {
         "scripts/ci/check_backend_boundary_leakage.sh",
         &[],
     )?;
-    run_self_op(
+    run_self_command(
         &["ops", "check-no-unsafe-rust-sources"],
         Some(&root_dir),
         &[],
@@ -150,7 +152,7 @@ pub fn execute_ops_run_phase1_ci_gates() -> Result<String, String> {
         "RUSTYNET_PHASE1_PERF_SAMPLES_PATH",
         DEFAULT_PHASE1_PERF_SAMPLES_PATH,
     )?;
-    run_self_op(
+    run_self_command(
         &["ops", "run-phase1-baseline"],
         Some(&root_dir),
         &[(
@@ -353,7 +355,7 @@ pub fn execute_ops_run_phase10_ci_gates() -> Result<String, String> {
             "RUSTYNET_PHASE10_EVIDENCE_ENVIRONMENT",
             DEFAULT_PHASE10_EVIDENCE_ENVIRONMENT,
         )?;
-        run_self_op(
+        run_self_command(
             &["ops", "generate-phase10-artifacts"],
             Some(&root_dir),
             &[(
@@ -398,12 +400,12 @@ pub fn execute_ops_run_phase10_ci_gates() -> Result<String, String> {
         &[],
         &shared_env,
     )?;
-    run_self_op(
+    run_self_command(
         &["ops", "verify-phase10-provenance"],
         Some(&root_dir),
         &shared_env,
     )?;
-    run_self_op(
+    run_self_command(
         &["ops", "verify-phase10-readiness"],
         Some(&root_dir),
         &shared_env,
@@ -775,6 +777,9 @@ fn verify_membership_phase10_report(report_path: &Path) -> Result<String, String
 }
 
 pub fn execute_ops_run_supply_chain_integrity_gates() -> Result<String, String> {
+    // Snapshot the running image BEFORE any cargo child can relink
+    // target/debug/rustynet-cli out from under the nested self-ops.
+    crate::self_exec::pin_stable_self_executable()?;
     let root_dir = repo_root()?;
     require_commands(&["cargo", "rustup", "rustc"])?;
     require_cargo_subcommands(&["audit", "deny"])?;
@@ -827,12 +832,12 @@ pub fn execute_ops_run_supply_chain_integrity_gates() -> Result<String, String> 
         &release_sbom_path,
         &release_sbom_sha256_path,
     )?;
-    run_self_op(
+    run_self_command(
         &["ops", "sign-release-artifact"],
         Some(&root_dir),
         &base_env,
     )?;
-    run_self_op(
+    run_self_command(
         &["ops", "verify-release-artifact"],
         Some(&root_dir),
         &base_env,
@@ -863,7 +868,7 @@ pub fn execute_ops_run_supply_chain_integrity_gates() -> Result<String, String> 
             unsigned_provenance_path.display()
         )
     })?;
-    if let Err(err) = run_self_op(
+    if let Err(err) = run_self_command(
         &[
             "ops",
             "write-unsigned-release-provenance",
@@ -886,7 +891,7 @@ pub fn execute_ops_run_supply_chain_integrity_gates() -> Result<String, String> 
         &release_sbom_path,
         &release_sbom_sha256_path,
     )?;
-    if run_self_op_allow_failure(
+    if run_self_command_allow_failure(
         &["ops", "verify-release-artifact"],
         Some(&root_dir),
         &unsigned_env,
@@ -914,7 +919,7 @@ pub fn execute_ops_run_supply_chain_integrity_gates() -> Result<String, String> 
             return Err(err);
         }
     };
-    if let Err(err) = run_self_op(
+    if let Err(err) = run_self_command(
         &["ops", "sign-release-artifact"],
         Some(&root_dir),
         &tampered_env,
@@ -926,7 +931,7 @@ pub fn execute_ops_run_supply_chain_integrity_gates() -> Result<String, String> 
         cleanup_files(&cleanup_paths);
         return Err(err);
     }
-    if run_self_op_allow_failure(
+    if run_self_command_allow_failure(
         &["ops", "verify-release-artifact"],
         Some(&root_dir),
         &tampered_env,
@@ -942,6 +947,9 @@ pub fn execute_ops_run_supply_chain_integrity_gates() -> Result<String, String> 
 }
 
 pub fn execute_ops_run_security_regression_gates() -> Result<String, String> {
+    // Nested flows re-enter this module mid-run; the pin is an idempotent
+    // no-op then, and the first entry happened before any cargo relink.
+    crate::self_exec::pin_stable_self_executable()?;
     let root_dir = repo_root()?;
     let required_tests = [
         [
@@ -1112,7 +1120,7 @@ pub fn execute_ops_run_active_network_security_gates(
     require_commands(&["cargo", "ssh"])?;
 
     let rogue_ip = config.rogue_endpoint_ip.clone();
-    run_self_op(
+    run_self_command(
         &["ops", "validate-ipv4-address", "--ip", rogue_ip.as_str()],
         Some(&root_dir),
         &[],
@@ -1304,10 +1312,10 @@ pub fn execute_ops_run_phase10_hp2_gates() -> Result<String, String> {
         )?;
     }
     let backend_tests = [
-        "tests::latest_handshake_parser_rejects_oversized_or_malformed_output",
-        "tests::linux_backend_reads_latest_handshake_for_configured_peer",
-        "tests::linux_backend_reports_transport_socket_identity_blocker",
-        "tests::macos_backend_reports_transport_socket_identity_blocker",
+        "linux_command::tests::latest_handshake_parser_rejects_oversized_or_malformed_output",
+        "linux_command::tests::linux_backend_reads_latest_handshake_for_configured_peer",
+        "linux_command::tests::linux_backend_reports_transport_socket_identity_blocker",
+        "macos_command::tests::macos_backend_reports_transport_socket_identity_blocker",
     ];
     for test_name in backend_tests {
         run_logged_test(
@@ -1331,7 +1339,7 @@ pub fn execute_ops_run_phase10_hp2_gates() -> Result<String, String> {
     let source_dir_value = source_dir.to_string_lossy().to_string();
     let path_log_value = path_selection_log.to_string_lossy().to_string();
     let probe_log_value = probe_security_log.to_string_lossy().to_string();
-    run_self_op(
+    run_self_command(
         &[
             "ops",
             "write-phase10-hp2-traversal-reports",
@@ -1397,7 +1405,7 @@ pub fn execute_ops_create_release_provenance(
         &sbom_json,
         &sbom_digest,
     )?;
-    run_self_op(
+    run_self_command(
         &["ops", "sign-release-artifact"],
         Some(&root_dir),
         &env_pairs,
@@ -1604,21 +1612,31 @@ fn prepare_security_cargo_context(
 }
 
 fn run_security_audit_and_deny(
-    _root_dir: &Path,
-    _security: &SecurityCargoContext,
+    root_dir: &Path,
+    security: &SecurityCargoContext,
 ) -> Result<(), String> {
-    println!("Skipping run_security_audit_and_deny on remote host (verified locally).");
-    return Ok(());
-    #[allow(unreachable_code)]
-    let mut env_pairs_owned = Vec::new();
-    env_pairs_owned.push((
+    run_security_audit_and_deny_with(root_dir, security, &mut run_command_inherit)
+}
+
+type SecurityCommandRunner<'a> =
+    dyn FnMut(&str, &[&str], Option<&Path>, &[(&str, &str)]) -> Result<(), String> + 'a;
+
+/// Runs `cargo audit` then `cargo deny check`. Fail closed: any command
+/// failure is returned and the gate must not pass. The runner is injected so
+/// tests can witness that both commands are really invoked.
+fn run_security_audit_and_deny_with(
+    root_dir: &Path,
+    security: &SecurityCargoContext,
+    runner: &mut SecurityCommandRunner<'_>,
+) -> Result<(), String> {
+    let mut env_pairs_owned = vec![(
         "CARGO_HOME".to_owned(),
-        _security.effective_cargo_home.to_string_lossy().to_string(),
-    ));
-    if let Some(home) = &_security.effective_home {
+        security.effective_cargo_home.to_string_lossy().to_string(),
+    )];
+    if let Some(home) = &security.effective_home {
         env_pairs_owned.push(("HOME".to_owned(), home.to_string_lossy().to_string()));
     }
-    if let Some(rustup_home) = &_security.effective_rustup_home {
+    if let Some(rustup_home) = &security.effective_rustup_home {
         env_pairs_owned.push((
             "RUSTUP_HOME".to_owned(),
             rustup_home.to_string_lossy().to_string(),
@@ -1628,11 +1646,11 @@ fn run_security_audit_and_deny(
         .iter()
         .map(|(key, value)| (key.as_str(), value.as_str()))
         .collect::<Vec<_>>();
-    let audit_db_value = _security.audit_db.to_string_lossy().to_string();
+    let audit_db_value = security.audit_db.to_string_lossy().to_string();
 
     let audit_args = vec![
         "run",
-        _security.security_toolchain.as_str(),
+        security.security_toolchain.as_str(),
         "cargo",
         "audit",
         "--deny",
@@ -1642,20 +1660,22 @@ fn run_security_audit_and_deny(
         "--db",
         audit_db_value.as_str(),
     ];
-    run_command_inherit("rustup", &audit_args, Some(_root_dir), &env_pairs)?;
+    runner("rustup", &audit_args, Some(root_dir), &env_pairs)
+        .map_err(|err| format!("cargo audit failed (supply-chain gate): {err}"))?;
 
     let mut deny_args = vec![
         "run",
-        _security.security_toolchain.as_str(),
+        security.security_toolchain.as_str(),
         "cargo",
         "deny",
         "check",
     ];
-    if _security.deny_disable_fetch {
+    if security.deny_disable_fetch {
         deny_args.push("--disable-fetch");
     }
     deny_args.extend(["bans", "licenses", "sources", "advisories"]);
-    run_command_inherit("rustup", &deny_args, Some(_root_dir), &env_pairs)?;
+    runner("rustup", &deny_args, Some(root_dir), &env_pairs)
+        .map_err(|err| format!("cargo deny failed (supply-chain gate): {err}"))?;
     Ok(())
 }
 
@@ -1847,24 +1867,30 @@ fn require_commands(commands: &[&str]) -> Result<(), String> {
 }
 
 fn require_cargo_subcommands(subcommands: &[&str]) -> Result<(), String> {
-    for subcommand in subcommands {
-        if *subcommand == "audit" || *subcommand == "deny" {
-            println!("Skipping check for optional cargo subcommand: {subcommand}");
-            continue;
-        }
-        let status = Command::new("cargo")
+    require_cargo_subcommands_with(subcommands, &mut |subcommand| {
+        Command::new("cargo")
             .arg(subcommand)
             .arg("--version")
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .status();
-        match status {
-            Ok(status) if status.success() => {}
-            _ => {
-                return Err(format!(
-                    "missing required cargo subcommand: cargo {subcommand}\ninstall toolchain components/tools and retry."
-                ));
-            }
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false)
+    })
+}
+
+/// Every listed subcommand (including `audit` and `deny`) must be present:
+/// the supply-chain gate has no optional tools. `probe` returns true when
+/// `cargo <subcommand> --version` succeeds.
+fn require_cargo_subcommands_with(
+    subcommands: &[&str],
+    probe: &mut dyn FnMut(&str) -> bool,
+) -> Result<(), String> {
+    for subcommand in subcommands {
+        if !probe(subcommand) {
+            return Err(format!(
+                "missing required cargo subcommand: cargo {subcommand}\ninstall toolchain components/tools and retry."
+            ));
         }
     }
     Ok(())
@@ -1913,27 +1939,6 @@ fn run_script_strings(
     }
 }
 
-fn run_self_op(
-    args: &[&str],
-    cwd: Option<&Path>,
-    env_pairs: &[(&str, &str)],
-) -> Result<(), String> {
-    let status = run_self_op_allow_failure(args, cwd, env_pairs)?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(format!("command {args:?} failed with status {status}"))
-    }
-}
-
-fn run_self_op_allow_failure(
-    args: &[&str],
-    cwd: Option<&Path>,
-    env_pairs: &[(&str, &str)],
-) -> Result<ExitStatus, String> {
-    run_self_command_allow_failure(args, cwd, env_pairs)
-}
-
 fn run_self_command(
     args: &[&str],
     cwd: Option<&Path>,
@@ -1952,8 +1957,7 @@ fn run_self_command_allow_failure(
     cwd: Option<&Path>,
     env_pairs: &[(&str, &str)],
 ) -> Result<ExitStatus, String> {
-    let current_exe =
-        env::current_exe().map_err(|err| format!("resolve current executable failed: {err}"))?;
+    let current_exe = crate::self_exec::stable_self_executable()?;
     let mut command = Command::new(current_exe);
     if let Some(dir) = cwd {
         command.current_dir(dir);
@@ -2471,14 +2475,6 @@ fn sha256_file_hex(path: &Path) -> Result<String, String> {
     Ok(hex_encode(digest.as_slice()))
 }
 
-fn hex_encode(bytes: &[u8]) -> String {
-    let mut output = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        output.push_str(format!("{byte:02x}").as_str());
-    }
-    output
-}
-
 fn path_as_utf8<'a>(path: &'a Path, label: &str) -> Result<&'a str, String> {
     path.to_str()
         .ok_or_else(|| format!("{label} path is not utf-8: {}", path.display()))
@@ -2563,6 +2559,126 @@ struct CapturedStatusOutput {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_security_context() -> SecurityCargoContext {
+        SecurityCargoContext {
+            audit_db: PathBuf::from("/db"),
+            security_toolchain: "1.88.0-test".to_owned(),
+            effective_home: None,
+            effective_cargo_home: PathBuf::from("/cargo"),
+            effective_rustup_home: None,
+            deny_disable_fetch: true,
+        }
+    }
+
+    #[test]
+    fn security_gate_really_runs_audit_then_deny() {
+        let mut calls: Vec<Vec<String>> = Vec::new();
+        let mut runner = |program: &str,
+                          args: &[&str],
+                          _cwd: Option<&Path>,
+                          _env: &[(&str, &str)]|
+         -> Result<(), String> {
+            let mut c = vec![program.to_owned()];
+            c.extend(args.iter().map(|a| (*a).to_owned()));
+            calls.push(c);
+            Ok(())
+        };
+        run_security_audit_and_deny_with(Path::new("/r"), &test_security_context(), &mut runner)
+            .unwrap();
+        assert_eq!(calls.len(), 2, "audit and deny must both run");
+        assert_eq!(calls[0][0], "rustup");
+        assert!(calls[0].contains(&"audit".to_owned()));
+        assert!(calls[0].contains(&"1.88.0-test".to_owned()));
+        let deny_pos = calls[0].iter().position(|a| a == "--deny").unwrap();
+        assert_eq!(calls[0][deny_pos + 1], "warnings");
+        assert!(calls[0].contains(&"--no-fetch".to_owned()));
+        let db_pos = calls[0].iter().position(|a| a == "--db").unwrap();
+        assert_eq!(calls[0][db_pos + 1], "/db");
+        assert_eq!(calls[1][0], "rustup");
+        assert!(calls[1].contains(&"deny".to_owned()));
+        assert!(calls[1].contains(&"check".to_owned()));
+        assert!(calls[1].contains(&"--disable-fetch".to_owned()));
+        for kind in ["bans", "licenses", "sources", "advisories"] {
+            assert!(
+                calls[1].contains(&kind.to_owned()),
+                "missing deny kind {kind}"
+            );
+        }
+    }
+
+    #[test]
+    fn security_gate_omits_disable_fetch_when_fetch_allowed() {
+        let mut ctx = test_security_context();
+        ctx.deny_disable_fetch = false;
+        let mut deny_args: Vec<String> = Vec::new();
+        let mut runner = |_: &str, args: &[&str], _: Option<&Path>, _: &[(&str, &str)]| {
+            if args.contains(&"deny") {
+                deny_args = args.iter().map(|a| (*a).to_owned()).collect();
+            }
+            Ok(())
+        };
+        run_security_audit_and_deny_with(Path::new("/r"), &ctx, &mut runner).unwrap();
+        assert!(!deny_args.is_empty());
+        assert!(!deny_args.contains(&"--disable-fetch".to_owned()));
+    }
+
+    #[test]
+    fn security_gate_fails_closed_when_audit_or_deny_fails() {
+        let mut seen = 0usize;
+        let mut fail_audit = |_: &str, args: &[&str], _: Option<&Path>, _: &[(&str, &str)]| {
+            seen += 1;
+            if args.contains(&"audit") {
+                Err("vulnerability found".to_owned())
+            } else {
+                Ok(())
+            }
+        };
+        let err = run_security_audit_and_deny_with(
+            Path::new("/r"),
+            &test_security_context(),
+            &mut fail_audit,
+        )
+        .unwrap_err();
+        assert!(err.contains("cargo audit failed"));
+        assert_eq!(seen, 1, "deny must not mask an audit failure");
+
+        let mut fail_deny = |_: &str, args: &[&str], _: Option<&Path>, _: &[(&str, &str)]| {
+            if args.contains(&"deny") {
+                Err("banned crate".to_owned())
+            } else {
+                Ok(())
+            }
+        };
+        let err = run_security_audit_and_deny_with(
+            Path::new("/r"),
+            &test_security_context(),
+            &mut fail_deny,
+        )
+        .unwrap_err();
+        assert!(err.contains("cargo deny failed"));
+    }
+
+    #[test]
+    fn require_cargo_subcommands_has_no_audit_or_deny_exemption() {
+        let mut probed = Vec::new();
+        let mut missing_audit = |name: &str| {
+            probed.push(name.to_owned());
+            name != "audit"
+        };
+        let err =
+            require_cargo_subcommands_with(&["deny", "audit"], &mut missing_audit).unwrap_err();
+        assert!(err.contains("cargo audit"), "{err}");
+        assert_eq!(probed, vec!["deny", "audit"], "deny must be probed too");
+
+        let mut missing_deny = |name: &str| name != "deny";
+        let err =
+            require_cargo_subcommands_with(&["audit", "deny"], &mut missing_deny).unwrap_err();
+        assert!(err.contains("cargo deny"), "{err}");
+
+        let mut all_present = |_: &str| true;
+        assert!(require_cargo_subcommands_with(&["audit", "deny"], &mut all_present).is_ok());
+    }
 
     #[test]
     fn parse_truthy_accepts_expected_values() {

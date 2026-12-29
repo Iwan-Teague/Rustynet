@@ -29,10 +29,11 @@
 //! `pf_rules_have_v6_block`, `count_pcap_datagrams`) so it is fully unit-tested
 //! without the live lab.
 
+use crate::linux_ipv6_leak::count_pcap_datagrams;
+use crate::platform::current_unix_seconds;
 use serde::{Deserialize, Serialize};
 #[cfg(target_os = "macos")]
 use std::process::Command;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const MACOS_IPV6_LEAK_SCHEMA_VERSION: u32 = 1;
 
@@ -130,13 +131,6 @@ pub fn build_macos_ipv6_leak_snapshot(
     }
 }
 
-fn current_unix_seconds() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
-}
-
 /// True iff the pf ruleset contains a `block drop` rule that covers IPv6: a
 /// family-agnostic `block drop ... all` (pf `all` spans inet+inet6) or an
 /// explicit `block drop ... inet6 ...`. An `inet`-only block is NOT v6
@@ -159,31 +153,6 @@ fn pf_rules_have_v6_block(stdout: &str) -> bool {
         }
     }
     false
-}
-
-/// Count outbound datagrams in a `tcpdump -r` text dump (banners/summaries
-/// ignored). The capture filter excludes link-local + multicast, so any line
-/// is a leaked global-scope datagram.
-fn count_pcap_datagrams(pcap_text: &str) -> u32 {
-    let mut count = 0u32;
-    for raw in pcap_text.lines() {
-        let line = raw.trim();
-        if line.is_empty() {
-            continue;
-        }
-        let lower = line.to_ascii_lowercase();
-        if lower.starts_with("reading from file")
-            || lower.starts_with("listening on")
-            || lower.contains("packets captured")
-            || lower.contains("packets received")
-            || lower.contains("packets dropped")
-            || lower.starts_with("tcpdump:")
-        {
-            continue;
-        }
-        count = count.saturating_add(1);
-    }
-    count
 }
 
 #[cfg(target_os = "macos")]

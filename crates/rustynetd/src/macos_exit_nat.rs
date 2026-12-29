@@ -254,7 +254,7 @@ fn normalize_pf_nat_rule(line: &str) -> String {
         .replace(" from any to any ", " to any ")
 }
 
-fn contains_forbidden_route_primitive(lines: &[String]) -> bool {
+pub(crate) fn contains_forbidden_route_primitive(lines: &[String]) -> bool {
     lines.iter().any(|line| {
         line.contains(" route-to ") || line.contains(" reply-to ") || line.contains(" dup-to ")
     })

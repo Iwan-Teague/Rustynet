@@ -8,6 +8,7 @@ authors.workspace = true
 [dependencies]
 ed25519-dalek = "2"
 rustynet-policy = { path = "../rustynet-policy" }
+rustynet-windows-native = { path = "../rustynet-windows-native" }
 sha2 = "0.10"
 
 [features]

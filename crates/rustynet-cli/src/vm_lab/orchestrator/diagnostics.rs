@@ -10,7 +10,7 @@ use serde_json::json;
 
 use crate::vm_lab::orchestrator::context::OrchestrationContext;
 use crate::vm_lab::orchestrator::error::StageOutcome;
-use crate::vm_lab::orchestrator::evidence::RustNativeStageRecorder;
+use crate::vm_lab::orchestrator::evidence::{RustNativeStageRecorder, registry_severity_str};
 use crate::vm_lab::orchestrator::role::NodeRole;
 use crate::vm_lab::orchestrator::runner::StageObserver;
 use crate::vm_lab::orchestrator::stage::{OrchestrationStage, StageFanout, StageId};
@@ -615,16 +615,6 @@ pub(crate) fn apply_stage_deadlines(
         .collect()
 }
 
-/// Mirror of `evidence::registry_severity_str` (private to the evidence
-/// module): the registry severity string for a stage, defaulting `hard` for
-/// an unregistered name.
-fn timed_out_registry_severity(stage: &str) -> &'static str {
-    match crate::live_lab_stage_registry::find_stage(stage).map(|spec| spec.severity) {
-        Some(crate::live_lab_stage_registry::StageSeverity::Soft) => "soft",
-        _ => "hard",
-    }
-}
-
 /// [`StageObserver`] wrapper that records a deadline-cancelled stage's
 /// terminal `stages.tsv` row with the registry's closed-taxonomy `timed_out`
 /// status (via the SAME shared recorder primitive the inner recorder uses —
@@ -699,7 +689,7 @@ impl StageObserver for TimeoutAwareStageRecorder<'_> {
         if let Err(err) = crate::live_lab_stage_recorder::record_stage_finish(
             self.inner.report_dir,
             name,
-            timed_out_registry_severity(name),
+            registry_severity_str(name),
             status,
             "124",
             &log_path.to_string_lossy(),
@@ -1314,6 +1304,7 @@ mod deadline_tests {
             started_at: RefCell::new(HashMap::new()),
             errors: RefCell::new(Vec::new()),
             run_instance_id: None,
+            operator_skips: Default::default(),
         };
         let observer = TimeoutAwareStageRecorder::new(&recorder, Arc::clone(&ledger));
         let mut ctx = make_ctx(report_dir.clone());

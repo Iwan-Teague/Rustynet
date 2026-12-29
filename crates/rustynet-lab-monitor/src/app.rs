@@ -60,6 +60,12 @@ fn empty_stage_groups() -> Vec<StageGroup> {
         .collect()
 }
 
+/// The bare stage name behind a `"{node_alias}::{stage}"` record (the name
+/// itself when it carries no `::`).
+pub(crate) fn bare_stage_name(name: &str) -> &str {
+    name.rsplit("::").next().unwrap_or(name)
+}
+
 /// For a FAILED run, locates `first_failed_stage` (alias-prefix stripped)
 /// directly in the canonical PRE/BOOTSTRAP/LIVE LAB pipeline order (`groups`,
 /// i.e. `App::planned_stage_groups`) and derives (passed, total) per group
@@ -73,7 +79,7 @@ fn position_based_failure_breakdown(
     groups: &[StageGroup],
     first_failed_stage: &str,
 ) -> Option<([(usize, usize); 3], usize)> {
-    let bare = first_failed_stage.rsplit("::").next().unwrap_or("");
+    let bare = bare_stage_name(first_failed_stage);
     if bare.is_empty() {
         return None;
     }
@@ -214,7 +220,7 @@ fn run_plan_summary(repo_root: &Path, run: &RunSummary) -> Option<PlanCounts> {
     let subset_passed = section.iter().map(|(p, _)| *p).sum();
     let subset_total = section.iter().map(|(_, t)| *t).sum();
     let failing_section = if run.overall_result.eq_ignore_ascii_case("fail") {
-        let bare = run.first_failed_stage.rsplit("::").next().unwrap_or("");
+        let bare = bare_stage_name(&run.first_failed_stage);
         manifest
             .stages
             .iter()

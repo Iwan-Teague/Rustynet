@@ -83,11 +83,12 @@ fn scheme_reference_present(lowered: &str, scheme: &str) -> bool {
     let mut from = 0;
     while let Some(pos) = lowered[from..].find(scheme) {
         let abs = from + pos;
-        // `get` keeps the boundary check total without indexing.
+        // `abs` is an index into `bytes` by construction (`find` over
+        // `lowered[from..]`), so the `None` arm is unreachable.
         let boundary_before = abs == 0
-            || bytes
+            || !bytes
                 .get(abs - 1)
-                .is_none_or(|b| !b.is_ascii_alphanumeric());
+                .is_some_and(|&byte| byte.is_ascii_alphanumeric());
         let after = &lowered[abs + scheme.len()..];
         if boundary_before && after.starts_with(' ') || after.starts_with('\t') {
             return true;
@@ -340,16 +341,15 @@ impl TamperEvidentAuditLog {
             if entry.index != position as u64 {
                 return false;
             }
+            // position comes from enumerate(), so `position - 1` is always
+            // a valid index into `self.entries`; the fallback is unreachable.
             let expected_previous = if position == 0 {
                 "genesis".to_owned()
             } else {
-                // `position` is the enumerate index of an existing entry, so the
-                // predecessor lookup always succeeds; an unreachable miss fails
-                // closed (validation false) rather than fabricating a link.
-                match self.entries.get(position - 1) {
-                    Some(prev) => prev.entry_hash.clone(),
-                    None => return false,
-                }
+                self.entries
+                    .get(position - 1)
+                    .map(|previous| previous.entry_hash.clone())
+                    .unwrap_or_default()
             };
             if entry.previous_hash != expected_previous {
                 return false;
@@ -417,23 +417,24 @@ impl TamperEvidentAuditLog {
             }
             if let Some(value) = line.strip_prefix("entry=") {
                 let fields = value.split('|').collect::<Vec<_>>();
-                // Exactly six `|`-separated fields, destructured in one
-                // step so no positional indexing can panic.
-                let [
-                    index_s,
-                    timestamp_s,
-                    actor,
-                    action,
-                    previous_hash,
-                    entry_hash,
-                ] = fields
-                    .try_into()
-                    .map_err(|_: Vec<&str>| OperationsError::InvalidFormat)?;
+                let Ok(
+                    [
+                        index_raw,
+                        timestamp_raw,
+                        actor,
+                        action,
+                        previous_hash,
+                        entry_hash,
+                    ],
+                ) = <[&str; 6]>::try_from(fields.as_slice())
+                else {
+                    return Err(OperationsError::InvalidFormat);
+                };
                 let entry = AuditEntry {
-                    index: index_s
+                    index: index_raw
                         .parse::<u64>()
                         .map_err(|_| OperationsError::InvalidFormat)?,
-                    timestamp_unix: timestamp_s
+                    timestamp_unix: timestamp_raw
                         .parse::<u64>()
                         .map_err(|_| OperationsError::InvalidFormat)?,
                     actor: actor.to_owned(),

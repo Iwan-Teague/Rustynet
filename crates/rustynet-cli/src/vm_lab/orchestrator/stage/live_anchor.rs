@@ -1,4 +1,5 @@
 #![allow(dead_code)]
+use super::{default_ssh_user, stderr_snippet};
 use crate::vm_lab::VmGuestPlatform;
 use crate::vm_lab::orchestrator::context::OrchestrationContext;
 use crate::vm_lab::orchestrator::error::StageOutcome;
@@ -230,24 +231,6 @@ fn node_id_for_role(ctx: &OrchestrationContext, label: &str) -> Result<String, S
         .get(assignment.alias.as_str())
         .cloned()
         .ok_or_else(|| format!("no node_id for {}", assignment.alias))
-}
-
-fn default_ssh_user(platform: VmGuestPlatform) -> &'static str {
-    match platform {
-        VmGuestPlatform::Windows => "administrator",
-        VmGuestPlatform::Macos => "admin",
-        _ => "debian",
-    }
-}
-
-fn stderr_snippet(stderr: &[u8]) -> String {
-    String::from_utf8_lossy(stderr)
-        .chars()
-        .take(500)
-        .collect::<String>()
-        .replace('\n', " ")
-        .trim()
-        .to_owned()
 }
 
 #[cfg(test)]

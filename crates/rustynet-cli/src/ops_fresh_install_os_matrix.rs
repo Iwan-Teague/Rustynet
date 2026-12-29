@@ -4,9 +4,12 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::UNIX_EPOCH;
 
 use serde_json::{Map, Value, json};
+
+use crate::ops_common::{is_lower_hex_sha40, resolve_path};
+use crate::secret_material::unix_now;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RebindLinuxFreshInstallOsMatrixInputsConfig {
@@ -57,22 +60,6 @@ pub struct WriteFreshInstallOsMatrixReadinessFixturesConfig {
     pub head_commit: String,
     pub stale_commit: String,
     pub now_unix: u64,
-}
-
-fn unix_now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
-}
-
-fn resolve_path(path: &Path) -> Result<PathBuf, String> {
-    if path.is_absolute() {
-        return Ok(path.to_path_buf());
-    }
-    let cwd = std::env::current_dir()
-        .map_err(|err| format!("resolve current directory failed: {err}"))?;
-    Ok(cwd.join(path))
 }
 
 fn repo_root() -> Result<PathBuf, String> {
@@ -361,13 +348,6 @@ struct FreshInstallVerifyContext<'a> {
     now_unix: u64,
     max_age_seconds: u64,
     root: &'a Path,
-}
-
-fn is_lower_hex_sha40(value: &str) -> bool {
-    value.len() == 40
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
 fn require_nonempty_string_field(

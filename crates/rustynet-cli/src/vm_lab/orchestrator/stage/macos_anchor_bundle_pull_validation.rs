@@ -5,7 +5,7 @@
 //! engine; now wired into the engine of record so an elected macOS anchor
 //! run produces real runtime evidence instead of a bookkeeping delegation.
 
-use crate::vm_lab::VmGuestPlatform;
+use super::macos_anchor_alias;
 use crate::vm_lab::orchestrator::context::OrchestrationContext;
 use crate::vm_lab::orchestrator::error::StageOutcome;
 use crate::vm_lab::orchestrator::role::NodeRole;
@@ -107,33 +107,6 @@ impl OrchestrationStage for MacosAnchorBundlePullValidationStage {
             Err(err) => StageOutcome::Failed(format!("{macos_alias}: {err}")),
         }
     }
-}
-
-/// Resolve the single macOS anchor node alias, or fail with a skip reason.
-/// Skips (not failures) when no macOS node is assigned the anchor role: the
-/// stage is a no-op on topologies without an elected macOS anchor.
-fn macos_anchor_alias(ctx: &OrchestrationContext) -> Result<String, String> {
-    let mut macos_anchor: Option<String> = None;
-    for assignment in &ctx.assignments {
-        if assignment.role != NodeRole::Anchor {
-            continue;
-        }
-        let is_macos = ctx
-            .adapters
-            .get(assignment.alias.as_str())
-            .map(|adapter| adapter.platform() == VmGuestPlatform::Macos)
-            .unwrap_or(false);
-        if is_macos {
-            if macos_anchor.is_some() {
-                return Err(
-                    "multiple macOS nodes are assigned the anchor role in this topology".to_owned(),
-                );
-            }
-            macos_anchor = Some(assignment.alias.clone());
-        }
-    }
-    macos_anchor
-        .ok_or_else(|| "no macOS node is assigned the anchor role in this topology".to_owned())
 }
 
 #[cfg(test)]

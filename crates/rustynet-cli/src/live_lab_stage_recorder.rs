@@ -220,19 +220,17 @@ pub fn record_stage_start(
     started_at: &str,
     run_instance_id: Option<&str>,
 ) -> Result<(), String> {
-    upsert_row(
+    record_stage_finish(
         report_dir,
-        StageRow {
-            stage: stage.to_owned(),
-            severity: severity.to_owned(),
-            status: STATUS_RUNNING.to_owned(),
-            rc: String::new(),
-            log_path: log_path.to_owned(),
-            summary: summary.to_owned(),
-            started_at: started_at.to_owned(),
-            finished_at: String::new(),
-            run_instance_id: run_instance_id.map(str::to_owned),
-        },
+        stage,
+        severity,
+        STATUS_RUNNING,
+        "",
+        log_path,
+        summary,
+        started_at,
+        "",
+        run_instance_id,
     )
 }
 

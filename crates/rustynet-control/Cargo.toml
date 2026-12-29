@@ -5,6 +5,14 @@ edition.workspace = true
 license.workspace = true
 authors.workspace = true
 
+[features]
+# Default-on. The `persistence` feature gates the bundled SQLite store
+# (`rusqlite` -> `libsqlite3-sys` C build). A `--no-default-features` build
+# compiles no C SQLite, so mobile targets without a C cross-compiler can build
+# the rest of this crate.
+default = ["persistence"]
+persistence = ["dep:rusqlite"]
+
 [dependencies]
 rustynet-dns-zone = { path = "../rustynet-dns-zone" }
 rustynet-policy = { path = "../rustynet-policy" }
@@ -12,18 +20,16 @@ rustynet-crypto = { path = "../rustynet-crypto" }
 subtle = "2"
 sha2 = "0.10"
 hkdf = "0.12"
-# SQLCipher continuous page encryption (AES-256 + per-page HMAC) for the
-# control database at rest. NOT `bundled-sqlcipher-vendored-openssl`: that
-# pulls `openssl`/`openssl-sys`, which the supply-chain bans reject. Plain
-# `bundled-sqlcipher` links system libcrypto (Linux/Windows) / CommonCrypto
-# (Apple). This crate is the workspace's only rusqlite consumer, so the
-# feature switch cannot collide via feature unification.
-rusqlite = { version = "0.32", features = ["bundled-sqlcipher"] }
+# AQ-45 step 1 (charter/design/rustynet-control-db-atrest-v0.2.md §3/§8):
+# pure-Rust XChaCha20-Poly1305; same 0.10 line rustynet-crypto already pins,
+# so no new package enters Cargo.lock.
+chacha20poly1305 = "0.10"
+rusqlite = { version = "0.32", features = ["bundled"], optional = true }
 ed25519-dalek = "2"
 hmac = "0.12"
 rand.workspace = true
 zeroize = "1"
-nix = { version = "0.29", default-features = false, features = ["user"] }
+nix = { version = "0.29", default-features = false, features = ["fs", "user"] }
 
 [target.'cfg(windows)'.dependencies]
 rustynet-windows-native = { path = "../rustynet-windows-native" }
@@ -33,16 +39,15 @@ rustynet-windows-native = { path = "../rustynet-windows-native" }
 rustynet-alloc-meter = { path = "../../third_party/rustynet-alloc-meter" }
 tempfile = "3"
 
+# AQ-08 step 1 (charter/governance/action-queue.md): panic-family clippy
+# lints enforced here ahead of workspace-wide adoption. All other crates
+# still use `[lints] workspace = true`; once [workspace.lints.clippy] is
+# adopted at the workspace root, replace this table with it.
 [lints.rust]
 unsafe_code = "forbid"
 
-# AQ-08 (rev-04 S2.1 / R-ENF-6): panic-path denial for trust-bearing crates.
-# Explicit tables instead of `workspace = true` so the rest of the workspace
-# can adopt the clippy denials crate-by-crate; keep in sync with the
-# [workspace.lints] intent when the rollout completes.
 [lints.clippy]
 unwrap_used = "deny"
 expect_used = "deny"
 panic = "deny"
 indexing_slicing = "deny"
-

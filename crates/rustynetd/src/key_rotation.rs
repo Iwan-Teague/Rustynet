@@ -50,6 +50,8 @@ use rustynet_control::key_rotation::{
     VerifierArchive,
 };
 
+use crate::key_material::hex_lower;
+
 /// Default drain window during which rotation waits for in-flight
 /// handshakes to resolve. Five seconds matches the existing reconcile
 /// cadence: any handshake that has not made progress in 5s is no longer
@@ -277,10 +279,9 @@ impl LocalKeyRotationLedger {
             })?;
         }
 
-        let watermark_current_epoch_value: u64 = parse_field(&fields, "current_epoch")?;
         let mut watermark = PerEpochReplayWatermark::new(RotationEpoch(0));
-        if watermark_current_epoch_value > 0 {
-            watermark.advance_to(RotationEpoch(watermark_current_epoch_value))?;
+        if current_epoch_value > 0 {
+            watermark.advance_to(RotationEpoch(current_epoch_value))?;
         }
         let freeze_count: usize = parse_field(&fields, "freeze_count")?;
         for index in 0..freeze_count {
@@ -335,34 +336,24 @@ impl LocalKeyRotationLedger {
         }
 
         let digest_value: String = parse_field(&fields, "digest")?;
-        let expected_body_without_digest = {
-            let mut probe = LocalKeyRotationLedger {
-                state,
-                current_epoch,
-                archive: archive.clone(),
-                watermark: watermark.clone(),
-                audit: audit.clone(),
-            };
-            // Reconstruct the canonical payload from the typed pieces
-            // so any field-ordering mismatch with the on-disk source
-            // surfaces as a digest mismatch — fail closed.
-            probe.audit = audit.clone();
-            probe.canonical_payload()
+        let ledger = LocalKeyRotationLedger {
+            state,
+            current_epoch,
+            archive,
+            watermark,
+            audit,
         };
-        let recomputed = sha256_hex(expected_body_without_digest.as_bytes());
+        // Reconstruct the canonical payload from the typed pieces
+        // so any field-ordering mismatch with the on-disk source
+        // surfaces as a digest mismatch — fail closed.
+        let recomputed = sha256_hex(ledger.canonical_payload().as_bytes());
         if recomputed != digest_value {
             return Err(RotationError::LedgerCorrupt(
                 "ledger digest mismatch".to_owned(),
             ));
         }
 
-        Ok(LocalKeyRotationLedger {
-            state,
-            current_epoch,
-            archive,
-            watermark,
-            audit,
-        })
+        Ok(ledger)
     }
 }
 
@@ -870,16 +861,29 @@ fn sha256_hex(input: &[u8]) -> String {
     hex_lower(&digest)
 }
 
-fn hex_lower(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        out.push_str(&format!("{byte:02x}"));
-    }
-    out
-}
-
 fn read_bounded(path: &Path, max: usize) -> Result<String, RotationError> {
     use std::io::Read;
+    // Pre-open gate, mirroring the sibling secret-file reads in
+    // key_material: refuse symlinks and non-regular files by metadata
+    // BEFORE opening. File::open follows symlinks (a swapped link would
+    // silently read foreign ledger material) and blocks forever on a
+    // FIFO (the reader bound cannot fire — no byte is ever consumed),
+    // so the size cap alone cannot close this gap.
+    let meta = fs::symlink_metadata(path).map_err(|err| {
+        RotationError::LedgerCorrupt(format!("inspect ledger {} failed: {err}", path.display()))
+    })?;
+    if meta.file_type().is_symlink() {
+        return Err(RotationError::LedgerCorrupt(format!(
+            "ledger {} must not be a symlink",
+            path.display()
+        )));
+    }
+    if !meta.file_type().is_file() {
+        return Err(RotationError::LedgerCorrupt(format!(
+            "ledger {} must be a regular file",
+            path.display()
+        )));
+    }
     let file = fs::File::open(path)
         .map_err(|err| RotationError::LedgerCorrupt(format!("open failed: {err}")))?;
     let mut buf = String::new();
@@ -1543,6 +1547,47 @@ mod tests {
             "expected LedgerCorrupt, got {err:?}"
         );
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn load_rejects_symlinked_ledger() {
+        // A swapped symlink at the ledger path must be refused by the
+        // pre-open gate, not silently followed into foreign material.
+        let (tmp, _content) = persisted_genesis_ledger("symlink");
+        let target = tmp.with_extension("real");
+        std::fs::rename(&tmp, &target).expect("rename ledger");
+        std::os::unix::fs::symlink(&target, &tmp).expect("symlink ledger");
+
+        let err = LocalKeyRotationLedger::load(&tmp).expect_err("symlink must fail");
+        assert!(
+            matches!(err, RotationError::LedgerCorrupt(ref m) if m.contains("must not be a symlink")),
+            "expected symlink rejection, got {err:?}"
+        );
+        let _ = std::fs::remove_file(&tmp);
+        let _ = std::fs::remove_file(&target);
+    }
+
+    #[test]
+    fn load_rejects_non_regular_ledger() {
+        // A directory (or any non-regular file) at the ledger path must be
+        // refused by the pre-open gate; File::open alone would happily open
+        // a directory and a FIFO would block forever.
+        let dir = std::env::temp_dir().join(format!(
+            "rustynet-rotation-noreg-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("create dir ledger");
+
+        let err = LocalKeyRotationLedger::load(&dir).expect_err("directory must fail");
+        assert!(
+            matches!(err, RotationError::LedgerCorrupt(ref m) if m.contains("must be a regular file")),
+            "expected regular-file rejection, got {err:?}"
+        );
+        let _ = std::fs::remove_dir(&dir);
     }
 
     #[test]

@@ -67,6 +67,7 @@ use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
+use crate::transport::{hex_lower, parse_fixed_hex};
 use rustynet_control::blind_relay::{
     BLIND_RELAY_TOKEN_SCOPE_V2, BlindRelayLegSlot, BlindRelayTokenKindV2,
     MAX_BLIND_RELAY_HELLO_WIRE_BYTES, MAX_BLIND_RELAY_LEG_TOKEN_TTL_SECS,
@@ -361,17 +362,6 @@ impl fmt::Display for AddressArtifactError {
     }
 }
 
-/// Borrowed inputs to [`AddressValidationKeyRing::verify_artifact_for_domain`],
-/// grouped so the verifier's parameter list stays within the lint budget.
-#[derive(Debug, Clone, Copy)]
-pub struct ArtifactVerifyInput<'a> {
-    pub domain: &'a [u8],
-    pub observed: &'a SocketAddr,
-    pub client_nonce: &'a [u8; 32],
-    pub privacy_epoch: u64,
-    pub artifact: &'a [u8; 32],
-}
-
 /// Rotating HMAC key material for the address-validation artifacts.
 ///
 /// Keys are held zeroized-on-drop. Rotation is strictly forward (a new epoch
@@ -443,8 +433,8 @@ impl AddressValidationKeyRing {
     }
 
     fn artifact_tag(
-        domain: &[u8],
         key: &[u8; 32],
+        domain: &[u8],
         observed: &SocketAddr,
         client_nonce: &[u8; 32],
         privacy_epoch: u64,
@@ -460,14 +450,19 @@ impl AddressValidationKeyRing {
         mac.update(client_nonce);
         mac.update(&privacy_epoch.to_be_bytes());
         let full = mac.finalize().into_bytes();
-        let mut tag = [0u8; BLIND_ADDR_VALIDATION_TAG_LEN];
-        tag.copy_from_slice(&full[..BLIND_ADDR_VALIDATION_TAG_LEN]);
+        // The HMAC-SHA256 output is 32 bytes and the tag is 20, so the slice
+        // cannot be short; a `None` still fails closed on InvalidArtifact.
+        let tag: [u8; BLIND_ADDR_VALIDATION_TAG_LEN] = full
+            .get(..BLIND_ADDR_VALIDATION_TAG_LEN)
+            .and_then(|bytes| bytes.try_into().ok())
+            .ok_or(AddressArtifactError::InvalidArtifact)?;
         Ok(tag)
     }
 
     /// Issue the 32-byte address-validation artifact a client presents back as
     /// its hello `relay_challenge`. Bound to the observed source address, the
-    /// client nonce, the privacy epoch, and a short expiry.
+    /// client nonce, the privacy epoch, and a short expiry. HMAC input is
+    /// domain-separated with [`BLIND_ADDR_VALIDATION_DOMAIN`].
     pub fn issue_artifact(
         &self,
         observed: &SocketAddr,
@@ -484,11 +479,10 @@ impl AddressValidationKeyRing {
         )
     }
 
-    /// Domain-parameterized issuance: identical to [`Self::issue_artifact`] but
-    /// keyed under a caller-supplied MAC domain prefix. The v1 hello path uses
-    /// its own domain (`rustynet-relay-hello-addr-validation-v1`) so an artifact
-    /// minted for the blind-relay path can never be replayed as a v1 hello
-    /// artifact, and vice versa.
+    /// [`Self::issue_artifact`] under an EXPLICIT HMAC domain tag. OI-10:
+    /// the v1 relay-hello gate mints artifacts under its own
+    /// `RELAY_ADDR_VALIDATION_DOMAIN` so an artifact issued by one protocol
+    /// can never verify on the other (cross-protocol artifact replay).
     pub fn issue_artifact_for_domain(
         &self,
         domain: &[u8],
@@ -510,8 +504,8 @@ impl AddressValidationKeyRing {
             .key_for(key_epoch)
             .ok_or(AddressArtifactError::UnknownKeyEpoch)?;
         let tag = Self::artifact_tag(
-            domain,
             key,
+            domain,
             observed,
             client_nonce,
             privacy_epoch,
@@ -528,7 +522,8 @@ impl AddressValidationKeyRing {
     /// Verify a presented artifact against the observed address, the hello's
     /// client nonce, and the token's privacy epoch. Uses constant-time tag
     /// comparison. Expired means expired PAST the skew window; artifacts never
-    /// extend any session's life.
+    /// extend any session's life. HMAC input is domain-separated with
+    /// [`BLIND_ADDR_VALIDATION_DOMAIN`].
     pub fn verify_artifact(
         &self,
         observed: &SocketAddr,
@@ -539,35 +534,29 @@ impl AddressValidationKeyRing {
         clock_skew_tolerance_secs: u64,
     ) -> Result<(), AddressArtifactError> {
         self.verify_artifact_for_domain(
-            ArtifactVerifyInput {
-                domain: BLIND_ADDR_VALIDATION_DOMAIN,
-                observed,
-                client_nonce,
-                privacy_epoch,
-                artifact,
-            },
+            BLIND_ADDR_VALIDATION_DOMAIN,
+            observed,
+            client_nonce,
+            privacy_epoch,
+            artifact,
             now_unix,
             clock_skew_tolerance_secs,
         )
     }
 
-    /// Domain-parameterized verification: the mirror of
-    /// [`Self::issue_artifact_for_domain`]. Uses constant-time tag comparison.
-    /// Expired means expired PAST the skew window; artifacts never extend any
-    /// session's life.
+    /// [`Self::verify_artifact`] under an EXPLICIT HMAC domain tag (OI-10
+    /// domain separation; see [`Self::issue_artifact_for_domain`]).
+    #[allow(clippy::too_many_arguments)]
     pub fn verify_artifact_for_domain(
         &self,
-        input: ArtifactVerifyInput<'_>,
+        domain: &[u8],
+        observed: &SocketAddr,
+        client_nonce: &[u8; 32],
+        privacy_epoch: u64,
+        artifact: &[u8; 32],
         now_unix: u64,
         clock_skew_tolerance_secs: u64,
     ) -> Result<(), AddressArtifactError> {
-        let ArtifactVerifyInput {
-            domain,
-            observed,
-            client_nonce,
-            privacy_epoch,
-            artifact,
-        } = input;
         // Constant-time: client_nonce is random material even for the degenerate
         // all-zero check, and the workspace secret-equality audit requires it.
         if client_nonce.ct_eq(&[0u8; 32]).unwrap_u8() == 1 {
@@ -590,8 +579,8 @@ impl AddressValidationKeyRing {
             .key_for(key_epoch)
             .ok_or(AddressArtifactError::UnknownKeyEpoch)?;
         let expected = Self::artifact_tag(
-            domain,
             key,
+            domain,
             observed,
             client_nonce,
             privacy_epoch,
@@ -664,28 +653,6 @@ pub fn blind_replay_digest_pop(
         .into()
 }
 
-fn blind_replay_hex(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        out.push_str(&format!("{byte:02x}"));
-    }
-    out
-}
-
-fn parse_blind_replay_digest_hex(value: &str) -> Result<[u8; 32], String> {
-    if value.len() != 64 {
-        return Err("blind replay digest must be 64 hex characters".to_owned());
-    }
-    let mut digest = [0u8; 32];
-    for (index, chunk) in value.as_bytes().chunks_exact(2).enumerate() {
-        let text = std::str::from_utf8(chunk)
-            .map_err(|err| format!("blind replay digest is not utf8: {err}"))?;
-        digest[index] = u8::from_str_radix(text, 16)
-            .map_err(|err| format!("blind replay digest is not hex: {err}"))?;
-    }
-    Ok(digest)
-}
-
 /// Durable digest-keyed replay store, mirroring the v1 `NonceStore`
 /// discipline (protocol-selection §3): line format `<64-hex digest>
 /// <inserted_at_unix>`, insert-then-persist with rollback on persist failure,
@@ -743,7 +710,10 @@ impl BlindReplayStore {
                     line_no + 1
                 ));
             }
-            entries.insert(parse_blind_replay_digest_hex(digest_hex)?, inserted_at_unix);
+            entries.insert(
+                parse_fixed_hex::<32>(digest_hex, "blind replay digest")?,
+                inserted_at_unix,
+            );
         }
         Ok(Self { entries, path })
     }
@@ -850,10 +820,7 @@ fn persist_blind_replay_map(path: &Path, entries: &HashMap<[u8; 32], u64>) -> Re
     lines.sort_by(|left, right| left.0.cmp(right.0));
     let mut content = String::with_capacity(entries.len() * BLIND_REPLAY_LINE_MAX_BYTES);
     for (digest, inserted_at_unix) in lines {
-        content.push_str(&format!(
-            "{} {inserted_at_unix}\n",
-            blind_replay_hex(digest)
-        ));
+        content.push_str(&format!("{} {inserted_at_unix}\n", hex_lower(digest)));
     }
 
     let mut options = fs::OpenOptions::new();
@@ -1448,6 +1415,26 @@ mod tests {
     use super::*;
     use ed25519_dalek::{Signer, SigningKey};
     use rustynet_control::blind_relay::{BlindRelayHelloV2, BlindRelayLegTokenV2};
+
+    #[test]
+    fn address_validation_key_ring_debug_redacts_hmac_keys() {
+        // AQ-126: liveness witness for the `AddressValidationKeyRing` entry
+        // in secret_log_audit::REVIEWED_REDACTING_DEBUG_IMPLS. The ring is
+        // built with a fixed non-zero HMAC key; the rendered Debug must
+        // never contain the key bytes (nor their decimal 171 / hex ab
+        // spellings).
+        let ring = AddressValidationKeyRing::new(7, [0xABu8; 32])
+            .expect("non-zero HMAC key must construct");
+        let rendered = format!("{ring:?}");
+        assert!(
+            rendered.contains("AddressValidationKeyRing"),
+            "expected the type name in the rendered form: {rendered}"
+        );
+        assert!(
+            !rendered.contains("171") && !rendered.to_lowercase().contains("ab"),
+            "AddressValidationKeyRing Debug must not surface HMAC key bytes: {rendered}"
+        );
+    }
 
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
@@ -2331,7 +2318,7 @@ mod tests {
         let expected = blind_replay_digest_leg(epoch, &nonce, &leg);
         let on_disk = std::fs::read_to_string(&rig.store_path).expect("store readable");
         assert!(
-            on_disk.contains(&blind_replay_hex(&expected)),
+            on_disk.contains(&hex_lower(&expected)),
             "leg digest must be durably committed"
         );
     }

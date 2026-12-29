@@ -1,6 +1,22 @@
 #![forbid(unsafe_code)]
+// AQ-08 (6b part 2): panic-family lock. Test code is exempt so the verbatim
+// `old_*` copies in `mod aq08_6b_differential` still compile.
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::indexing_slicing
+    )
+)]
 
+use crate::ops_common::hex_encode;
 use crate::ops_cross_network_reports;
+use crate::ops_timeutil::{
+    days_from_civil, days_in_month, parse_four_digits, parse_two_digits, resolve_path,
+};
+use crate::secret_material::unix_now;
 use std::fs;
 use std::fs::File;
 use std::fs::OpenOptions;
@@ -154,23 +170,20 @@ fn required_env_string(key: &str) -> Result<String, String> {
     env_optional_string(key)?.ok_or_else(|| format!("missing required environment variable: {key}"))
 }
 
-fn resolve_path(raw: &str) -> Result<PathBuf, String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err("path must not be empty".to_owned());
-    }
-    let path = PathBuf::from(trimmed);
-    if path.is_absolute() {
-        return Ok(path);
-    }
-    let cwd = std::env::current_dir()
-        .map_err(|err| format!("resolve current directory failed: {err}"))?;
-    Ok(cwd.join(path))
-}
-
 fn path_from_env_or_default(key: &str, default: &str) -> Result<PathBuf, String> {
     let raw = env_optional_string(key)?.unwrap_or_else(|| default.to_owned());
     resolve_path(raw.as_str())
+}
+
+/// An environment override for a path, else the lazily evaluated `default`.
+fn path_from_env_or_else(
+    key: &str,
+    default: impl FnOnce() -> Result<PathBuf, String>,
+) -> Result<PathBuf, String> {
+    match env_optional_string(key)? {
+        Some(value) => resolve_path(value.as_str()),
+        None => default(),
+    }
 }
 
 fn phase10_artifact_dir_from_env() -> Result<PathBuf, String> {
@@ -189,21 +202,6 @@ fn env_u64_with_default(key: &str, default: u64) -> Result<u64, String> {
     }
 }
 
-fn unix_now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
-}
-
-fn hex_encode(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        out.push_str(&format!("{byte:02x}"));
-    }
-    out
-}
-
 fn decode_hex_to_fixed<const N: usize>(value: &str) -> Result<[u8; N], String> {
     let normalized = value.trim();
     if normalized.len() != N * 2 {
@@ -211,12 +209,16 @@ fn decode_hex_to_fixed<const N: usize>(value: &str) -> Result<[u8; N], String> {
     }
     let mut out = [0u8; N];
     let bytes = normalized.as_bytes();
-    for (index, slot) in out.iter_mut().enumerate().take(N) {
-        let offset = index * 2;
-        let hi = (bytes[offset] as char)
+    // AQ-08: the `len() != N * 2` guard above means `chunks_exact(2)` yields
+    // exactly N pairs, so the old `bytes[offset]` / `bytes[offset + 1]`
+    // accesses could not panic. The slice-pattern pair keeps behaviour
+    // identical without indexing.
+    for (pair, slot) in bytes.chunks_exact(2).zip(out.iter_mut()) {
+        let [hi_byte, lo_byte] = pair else { continue };
+        let hi = (*hi_byte as char)
             .to_digit(16)
             .ok_or_else(|| "invalid hex character".to_owned())?;
-        let lo = (bytes[offset + 1] as char)
+        let lo = (*lo_byte as char)
             .to_digit(16)
             .ok_or_else(|| "invalid hex character".to_owned())?;
         *slot = ((hi << 4) | lo) as u8;
@@ -589,10 +591,9 @@ fn release_verifier_key_path_from_env_or_default() -> Result<PathBuf, String> {
 }
 
 fn release_provenance_path_from_env_or_default() -> Result<PathBuf, String> {
-    if let Some(value) = env_optional_string(RELEASE_PROVENANCE_PATH_ENV)? {
-        return resolve_path(value.as_str());
-    }
-    Ok(release_out_dir_from_env_or_default()?.join(DEFAULT_RELEASE_PROVENANCE_FILENAME))
+    path_from_env_or_else(RELEASE_PROVENANCE_PATH_ENV, || {
+        Ok(release_out_dir_from_env_or_default()?.join(DEFAULT_RELEASE_PROVENANCE_FILENAME))
+    })
 }
 
 fn phase6_parity_report_path_from_env_or_default() -> Result<PathBuf, String> {
@@ -603,20 +604,18 @@ fn phase6_parity_report_path_from_env_or_default() -> Result<PathBuf, String> {
 }
 
 fn phase6_parity_attestation_path_from_env_or_default() -> Result<PathBuf, String> {
-    if let Some(value) = env_optional_string(PHASE6_PARITY_ATTESTATION_PATH_ENV)? {
-        return resolve_path(value.as_str());
-    }
-    Ok(release_out_dir_from_env_or_default()?.join(DEFAULT_PHASE6_PARITY_ATTESTATION_FILENAME))
+    path_from_env_or_else(PHASE6_PARITY_ATTESTATION_PATH_ENV, || {
+        Ok(release_out_dir_from_env_or_default()?.join(DEFAULT_PHASE6_PARITY_ATTESTATION_FILENAME))
+    })
 }
 
 fn phase9_evidence_attestation_path_from_env_or_default() -> Result<PathBuf, String> {
-    if let Some(value) = env_optional_string(PHASE9_EVIDENCE_ATTESTATION_PATH_ENV)? {
-        return resolve_path(value.as_str());
-    }
-    Ok(
-        path_from_env_or_default("RUSTYNET_PHASE9_OUT_DIR", DEFAULT_PHASE9_OUT_DIR)?
-            .join(DEFAULT_PHASE9_EVIDENCE_ATTESTATION_FILENAME),
-    )
+    path_from_env_or_else(PHASE9_EVIDENCE_ATTESTATION_PATH_ENV, || {
+        Ok(
+            path_from_env_or_default("RUSTYNET_PHASE9_OUT_DIR", DEFAULT_PHASE9_OUT_DIR)?
+                .join(DEFAULT_PHASE9_EVIDENCE_ATTESTATION_FILENAME),
+        )
+    })
 }
 
 fn release_artifact_path_from_env_or_default() -> Result<PathBuf, String> {
@@ -624,17 +623,15 @@ fn release_artifact_path_from_env_or_default() -> Result<PathBuf, String> {
 }
 
 fn release_sbom_path_from_env_or_default() -> Result<PathBuf, String> {
-    if let Some(value) = env_optional_string(RELEASE_SBOM_PATH_ENV)? {
-        return resolve_path(value.as_str());
-    }
-    Ok(release_out_dir_from_env_or_default()?.join("sbom.cargo-metadata.json"))
+    path_from_env_or_else(RELEASE_SBOM_PATH_ENV, || {
+        Ok(release_out_dir_from_env_or_default()?.join("sbom.cargo-metadata.json"))
+    })
 }
 
 fn release_sbom_sha256_path_from_env_or_default() -> Result<PathBuf, String> {
-    if let Some(value) = env_optional_string(RELEASE_SBOM_SHA256_PATH_ENV)? {
-        return resolve_path(value.as_str());
-    }
-    Ok(release_out_dir_from_env_or_default()?.join("sbom.sha256"))
+    path_from_env_or_else(RELEASE_SBOM_SHA256_PATH_ENV, || {
+        Ok(release_out_dir_from_env_or_default()?.join("sbom.sha256"))
+    })
 }
 
 fn release_track_from_env_or_default() -> Result<String, String> {
@@ -1372,51 +1369,6 @@ fn phase9_require_measured_mode(payload: &Map<String, Value>, label: &str) -> Re
     Ok(())
 }
 
-fn parse_two_digits(value: &str, field: &str) -> Result<u32, String> {
-    if value.len() != 2 || !value.chars().all(|ch| ch.is_ascii_digit()) {
-        return Err(format!("invalid numeric field for {field}: {value}"));
-    }
-    value
-        .parse::<u32>()
-        .map_err(|err| format!("invalid numeric field for {field}: {err}"))
-}
-
-fn parse_four_digits(value: &str, field: &str) -> Result<i32, String> {
-    if value.len() != 4 || !value.chars().all(|ch| ch.is_ascii_digit()) {
-        return Err(format!("invalid numeric field for {field}: {value}"));
-    }
-    value
-        .parse::<i32>()
-        .map_err(|err| format!("invalid numeric field for {field}: {err}"))
-}
-
-fn is_leap_year(year: i32) -> bool {
-    (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
-}
-
-fn days_in_month(year: i32, month: u32) -> Option<u32> {
-    let days = match month {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 if is_leap_year(year) => 29,
-        2 => 28,
-        _ => return None,
-    };
-    Some(days)
-}
-
-fn days_from_civil(year: i32, month: u32, day: u32) -> i64 {
-    let mut y = i64::from(year);
-    let m = i64::from(month);
-    let d = i64::from(day);
-    y -= if m <= 2 { 1 } else { 0 };
-    let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = y - era * 400;
-    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe - 719_468
-}
-
 fn parse_utc_to_unix(value: &str, field: &str) -> Result<i64, String> {
     let trimmed = value.trim();
     if trimmed.is_empty() {
@@ -1432,7 +1384,7 @@ fn parse_utc_to_unix(value: &str, field: &str) -> Result<i64, String> {
             .find_map(|(index, ch)| (index > 10 && (ch == '+' || ch == '-')).then_some(index))
             .ok_or_else(|| format!("invalid UTC timestamp for {field}: {value}"))?;
         let (base, zone) = trimmed.split_at(tz_start);
-        if zone.len() != 6 {
+        if zone.len() != 6 || !zone.is_ascii() {
             return Err(format!("invalid UTC timestamp for {field}: {value}"));
         }
         if &zone[3..4] != ":" {
@@ -1452,12 +1404,15 @@ fn parse_utc_to_unix(value: &str, field: &str) -> Result<i64, String> {
         .split_once('T')
         .ok_or_else(|| format!("invalid UTC timestamp for {field}: {value}"))?;
     let date_fields = date_part.split('-').collect::<Vec<_>>();
-    if date_fields.len() != 3 {
+    // AQ-08: the `len() != 3` guard below made the old `date_fields[0..=2]`
+    // accesses panic-free; the refutable let-else returns the identical error
+    // without indexing.
+    let [year_raw, month_raw, day_raw] = date_fields.as_slice() else {
         return Err(format!("invalid UTC timestamp for {field}: {value}"));
-    }
-    let year = parse_four_digits(date_fields[0], field)?;
-    let month = parse_two_digits(date_fields[1], field)?;
-    let day = parse_two_digits(date_fields[2], field)?;
+    };
+    let year = parse_four_digits(year_raw, field)?;
+    let month = parse_two_digits(month_raw, field)?;
+    let day = parse_two_digits(day_raw, field)?;
     let max_day = days_in_month(year, month)
         .ok_or_else(|| format!("invalid UTC timestamp for {field}: {value}"))?;
     if day == 0 || day > max_day {
@@ -1474,12 +1429,15 @@ fn parse_utc_to_unix(value: &str, field: &str) -> Result<i64, String> {
         return Err(format!("invalid UTC timestamp for {field}: {value}"));
     }
     let time_fields = time_core.split(':').collect::<Vec<_>>();
-    if time_fields.len() != 3 {
+    // AQ-08: same guarded let-else pattern as the date fields above; the old
+    // `time_fields[0..=2]` accesses could not panic and the error surface is
+    // unchanged.
+    let [hour_raw, minute_raw, second_raw] = time_fields.as_slice() else {
         return Err(format!("invalid UTC timestamp for {field}: {value}"));
-    }
-    let hour = parse_two_digits(time_fields[0], field)?;
-    let minute = parse_two_digits(time_fields[1], field)?;
-    let second = parse_two_digits(time_fields[2], field)?;
+    };
+    let hour = parse_two_digits(hour_raw, field)?;
+    let minute = parse_two_digits(minute_raw, field)?;
+    let second = parse_two_digits(second_raw, field)?;
     if hour > 23 || minute > 59 || second > 59 {
         return Err(format!("invalid UTC timestamp for {field}: {value}"));
     }
@@ -3162,14 +3120,6 @@ struct Phase10PerfBudgetReportView {
     extra: Map<String, Value>,
 }
 
-fn phase9_require_string(
-    document: &Map<String, Value>,
-    key: &str,
-    label: &str,
-) -> Result<String, String> {
-    object_string_field(document, key, label)
-}
-
 fn phase9_require_bool(
     document: &Map<String, Value>,
     key: &str,
@@ -3814,7 +3764,7 @@ pub fn execute_ops_verify_phase9_readiness() -> Result<String, String> {
         now_unix,
         max_evidence_age_seconds,
     )?;
-    phase9_require_string(
+    object_string_field(
         &compatibility_policy,
         "policy_version",
         "compatibility_policy",
@@ -3899,8 +3849,8 @@ pub fn execute_ops_verify_phase9_readiness() -> Result<String, String> {
         now_unix,
         max_evidence_age_seconds,
     )?;
-    let window_start = phase9_require_string(&slo, "window_start_utc", "slo_error_budget_report")?;
-    let window_end = phase9_require_string(&slo, "window_end_utc", "slo_error_budget_report")?;
+    let window_start = object_string_field(&slo, "window_start_utc", "slo_error_budget_report")?;
+    let window_end = object_string_field(&slo, "window_end_utc", "slo_error_budget_report")?;
     let window_start_unix = parse_utc_to_unix(window_start.as_str(), "slo window_start_utc")?;
     let window_end_unix = parse_utc_to_unix(window_end.as_str(), "slo window_end_utc")?;
     if window_end_unix <= window_start_unix {
@@ -3982,7 +3932,7 @@ pub fn execute_ops_verify_phase9_readiness() -> Result<String, String> {
         max_evidence_age_seconds,
     )?;
     let incident_executed_at =
-        phase9_require_string(&incident, "executed_at_utc", "incident_drill_report")?;
+        object_string_field(&incident, "executed_at_utc", "incident_drill_report")?;
     let _ = parse_utc_to_unix(incident_executed_at.as_str(), "incident executed_at_utc")?;
     if !phase9_require_bool(&incident, "postmortem_completed", "incident_drill_report")? {
         return Err("incident gate failed: postmortem not completed".to_owned());
@@ -4006,7 +3956,7 @@ pub fn execute_ops_verify_phase9_readiness() -> Result<String, String> {
         now_unix,
         max_evidence_age_seconds,
     )?;
-    let dr_executed_at = phase9_require_string(&dr, "executed_at_utc", "dr_failover_report")?;
+    let dr_executed_at = object_string_field(&dr, "executed_at_utc", "dr_failover_report")?;
     let _ = parse_utc_to_unix(dr_executed_at.as_str(), "dr executed_at_utc")?;
     if phase9_require_integer(&dr, "region_count", "dr_failover_report")? < 2 {
         return Err("dr gate failed: fewer than two regions validated".to_owned());
@@ -4034,7 +3984,7 @@ pub fn execute_ops_verify_phase9_readiness() -> Result<String, String> {
         max_evidence_age_seconds,
     )?;
     let default_backend =
-        phase9_require_string(&backend, "default_backend", "backend_agility_report")?;
+        object_string_field(&backend, "default_backend", "backend_agility_report")?;
     if !default_backend.eq_ignore_ascii_case("wireguard") {
         return Err("backend agility gate failed: default backend must be wireguard".to_owned());
     }
@@ -4147,12 +4097,12 @@ pub fn execute_ops_verify_phase9_readiness() -> Result<String, String> {
         let entry_obj = entry
             .as_object()
             .ok_or_else(|| "crypto schedule gate failed: invalid entry type".to_owned())?;
-        let deprecates_at = phase9_require_string(
+        let deprecates_at = object_string_field(
             entry_obj,
             "deprecates_at_utc",
             "crypto deprecation schedule entry",
         )?;
-        let removal_at = phase9_require_string(
+        let removal_at = object_string_field(
             entry_obj,
             "removal_at_utc",
             "crypto deprecation schedule entry",
@@ -5001,6 +4951,13 @@ mod tests {
         write_phase10_provenance_keypair,
     };
     use ed25519_dalek::SigningKey;
+
+    #[test]
+    fn parse_utc_to_unix_refuses_multibyte_offset_without_panicking() {
+        let err = super::parse_utc_to_unix("2026-01-01T00:00:00+\u{c911}:1", "timestamp")
+            .expect_err("must fail");
+        assert!(err.contains("invalid UTC timestamp"));
+    }
 
     // X2: Cycle 73 typed view tests for Phase 10 perf-budget report
     // shape. Same DRY pattern as Phase1MetricEntryView — one
@@ -6341,5 +6298,103 @@ test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
             Some("2026-05-01T00:00:00Z")
         );
         assert!(map.contains_key("idle_cpu_percent"));
+    }
+}
+
+#[cfg(test)]
+mod aq08_6b_differential {
+    //! AQ-08 6b part 2 differential harness for `decode_hex_to_fixed` and the
+    //! date/time field extraction inside the UTC timestamp parser.
+    //!
+    //! `old_*` helpers are verbatim copies of the pre-AQ-08 index-based logic.
+    //! The old code could not panic: the hex path checked `len() != N * 2`
+    //! and the timestamp path returned the same `Err` on `len() != 3` that
+    //! the new let-else arms return. Tests pin output equality across seeded
+    //! and mutated inputs.
+
+    use super::*;
+
+    fn old_decode_hex_to_fixed<const N: usize>(value: &str) -> Result<[u8; N], String> {
+        let normalized = value.trim();
+        if normalized.len() != N * 2 {
+            return Err(format!("expected {} hex characters", N * 2));
+        }
+        let mut out = [0u8; N];
+        let bytes = normalized.as_bytes();
+        for (index, slot) in out.iter_mut().enumerate().take(N) {
+            let offset = index * 2;
+            let hi = (bytes[offset] as char)
+                .to_digit(16)
+                .ok_or_else(|| "invalid hex character".to_owned())?;
+            let lo = (bytes[offset + 1] as char)
+                .to_digit(16)
+                .ok_or_else(|| "invalid hex character".to_owned())?;
+            *slot = ((hi << 4) | lo) as u8;
+        }
+        Ok(out)
+    }
+
+    #[test]
+    fn differential_decode_hex_to_fixed() {
+        let inputs = [
+            "".to_owned(),
+            "00".to_owned(),
+            " 00  ".to_owned(),
+            "0011".to_owned(),
+            "001122".to_owned(),
+            "00112g".to_owned(),
+            "0g1122".to_owned(),
+            "00112233".to_owned(),
+            "0011223300445566778899aabbccddeeff".to_owned(),
+            "0011223300445566778899AABBCCDDEEFF".to_owned(),
+            "\u{0}011\u{0}".to_owned(),
+        ];
+        for input in inputs {
+            assert_eq!(
+                decode_hex_to_fixed::<4>(&input),
+                old_decode_hex_to_fixed::<4>(&input),
+                "divergence for {input:?}"
+            );
+            assert_eq!(
+                decode_hex_to_fixed::<16>(&input),
+                old_decode_hex_to_fixed::<16>(&input),
+                "divergence for {input:?}"
+            );
+        }
+    }
+
+    type Triplet<'a> = (&'a str, &'a str, &'a str);
+
+    fn old_split_triplet<'a>(parts: &[&'a str]) -> Option<Triplet<'a>> {
+        if parts.len() != 3 {
+            return None;
+        }
+        Some((parts[0], parts[1], parts[2]))
+    }
+
+    fn new_split_triplet<'a>(parts: &[&'a str]) -> Option<Triplet<'a>> {
+        match parts {
+            [a, b, c] => Some((*a, *b, *c)),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn differential_timestamp_triplet_extraction() {
+        let matrices: Vec<Vec<&str>> = vec![
+            vec![],
+            vec!["2024"],
+            vec!["2024", "01"],
+            vec!["2024", "01", "02"],
+            vec!["2024", "01", "02", "03"],
+            vec!["12", "34", "56"],
+        ];
+        for parts in &matrices {
+            assert_eq!(
+                new_split_triplet(parts),
+                old_split_triplet(parts),
+                "divergence for {parts:?}"
+            );
+        }
     }
 }

@@ -28,7 +28,7 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -333,12 +333,6 @@ fn write_private_atomic(path: &Path, contents: &[u8]) -> Result<(), String> {
         format!("rename failed ({}): {err}", path.display())
     })?;
     Ok(())
-}
-
-fn sha256_hex(bytes: &[u8]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(bytes);
-    format!("{:x}", hasher.finalize())
 }
 
 /// Journal + rollback storage for one transaction.
@@ -839,15 +833,12 @@ pub struct NetworkTransactionEngine<'a, P: NetworkMutationPort> {
     journal: NetworkTxnJournal,
 }
 
-fn now_epoch_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
-}
-
 pub fn new_transaction_id() -> String {
-    format!("txn-{}-{}", now_epoch_secs(), std::process::id())
+    format!(
+        "txn-{}-{}",
+        crate::secret_material::unix_now(),
+        std::process::id()
+    )
 }
 
 impl<'a, P: NetworkMutationPort> NetworkTransactionEngine<'a, P> {
@@ -883,7 +874,7 @@ impl<'a, P: NetworkMutationPort> NetworkTransactionEngine<'a, P> {
                 backend: backend.as_str().to_owned(),
                 management_host: management_host.clone(),
                 original_power: power,
-                original_config_sha256: sha256_hex(&config_bytes),
+                original_config_sha256: crate::vm_lab::sha256_hex_bytes(&config_bytes),
                 rollback_file: format!("{}.config.plist", sanitize_file_stem(utm_name)),
                 already_compliant: nics_match_targets(&current, &targets),
                 target_nics: targets,
@@ -904,7 +895,7 @@ impl<'a, P: NetworkMutationPort> NetworkTransactionEngine<'a, P> {
             utm_names: vm_records.iter().map(|vm| vm.utm_name.clone()).collect(),
             owner_pid: std::process::id(),
             owner_command,
-            created_at_epoch_secs: now_epoch_secs(),
+            created_at_epoch_secs: crate::secret_material::unix_now(),
             resources: Vec::new(),
         };
         let lease_store = LeaseStore::new(state_dir)?;
@@ -922,7 +913,7 @@ impl<'a, P: NetworkMutationPort> NetworkTransactionEngine<'a, P> {
             profile_id: profile.id.as_str().to_owned(),
             profile_digest: profile.canonical_digest(),
             lease_id: lease.lease_id.clone(),
-            created_at_epoch_secs: now_epoch_secs(),
+            created_at_epoch_secs: crate::secret_material::unix_now(),
             vms: vm_records,
             steps: Vec::new(),
             outcome: TxnOutcome::InProgress,
@@ -975,7 +966,9 @@ impl<'a, P: NetworkMutationPort> NetworkTransactionEngine<'a, P> {
                     let utm_name = self.journal.vms[index].utm_name.clone();
                     let rollback_file = self.journal.vms[index].rollback_file.clone();
                     let bytes = self.port.read_config(&utm_name)?;
-                    if sha256_hex(&bytes) != self.journal.vms[index].original_config_sha256 {
+                    if crate::vm_lab::sha256_hex_bytes(&bytes)
+                        != self.journal.vms[index].original_config_sha256
+                    {
                         return Err(format!(
                             "configuration of {utm_name} changed between planning and snapshot; aborting"
                         ));
@@ -1158,7 +1151,8 @@ pub fn rollback_journal<P: NetworkMutationPort>(
         }
         let restore_one = (|| -> Result<(), String> {
             let current = port.read_config(&record.utm_name)?;
-            let config_intact = sha256_hex(&current) == record.original_config_sha256;
+            let config_intact =
+                crate::vm_lab::sha256_hex_bytes(&current) == record.original_config_sha256;
             if config_intact && !record.config_applied {
                 // The configuration was never modified: do not rewrite an
                 // untouched file; only undo a stop this transaction caused.
@@ -1171,7 +1165,7 @@ pub fn rollback_journal<P: NetworkMutationPort>(
                 return Ok(());
             }
             let original = store.load_rollback_config(&record.rollback_file)?;
-            if sha256_hex(&original) != record.original_config_sha256 {
+            if crate::vm_lab::sha256_hex_bytes(&original) != record.original_config_sha256 {
                 return Err(format!(
                     "rollback snapshot for {} does not match its recorded digest; refusing to restore corrupted state",
                     record.utm_name
@@ -1183,7 +1177,7 @@ pub fn rollback_journal<P: NetworkMutationPort>(
             }
             port.restore_config_bytes(&record.utm_name, &original)?;
             let now = port.read_config(&record.utm_name)?;
-            if sha256_hex(&now) != record.original_config_sha256 {
+            if crate::vm_lab::sha256_hex_bytes(&now) != record.original_config_sha256 {
                 return Err(format!(
                     "restored configuration of {} does not verify against the original digest",
                     record.utm_name
@@ -2247,7 +2241,7 @@ mod tests {
             profile,
             &two_vm_entries(),
             "mock-command".to_owned(),
-            format!("txn-test-{}", now_epoch_secs()),
+            format!("txn-test-{}", crate::secret_material::unix_now()),
         )
         .unwrap()
     }

@@ -177,8 +177,8 @@ impl VerifierArchive {
     fn prune_to_retention(&mut self) {
         while self.entries.len() > self.retention {
             // BTreeMap iteration is ordered, so removing the first key
-            // drops the oldest epoch. The `while` guard above guarantees
-            // at least one entry exists, so `keys().next()` yields here.
+            // drops the oldest epoch. The archive is non-empty because
+            // `len() > retention`, so the `else` arm is unreachable.
             let Some(oldest) = self.entries.keys().next().copied() else {
                 break;
             };

@@ -175,18 +175,7 @@ fn validation_kind_for(platform: VmGuestPlatform) -> Option<ExitNatLifecycleVali
     }
 }
 
-fn outcome_for(failures: &[String], reported_skips: &[(String, String)]) -> StageOutcome {
-    if !failures.is_empty() {
-        StageOutcome::Failed(failures.join("; "))
-    } else if !reported_skips.is_empty() {
-        StageOutcome::Skipped(format!(
-            "no node executed this validation; {} node(s) reported a runtime skip",
-            reported_skips.len()
-        ))
-    } else {
-        StageOutcome::Passed
-    }
-}
+use super::role_transition_ordering_eval::aggregate_outcome as outcome_for;
 
 fn reported_skips_json_bytes(reported_skips: &[(String, String)]) -> Vec<u8> {
     let skipped: Vec<serde_json::Value> = reported_skips

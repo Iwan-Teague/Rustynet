@@ -15,6 +15,8 @@ use nix::fcntl::{Flock, FlockArg};
 
 use sha2::{Digest, Sha256};
 
+use crate::key_material::hex_lower;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReconnectPolicy {
     pub initial_backoff_ms: u64,
@@ -123,7 +125,7 @@ pub fn persist_session_snapshot(
             "false"
         }
     ));
-    let digest = sha256_hex(body.as_bytes());
+    let digest = hex_lower(&Sha256::digest(body.as_bytes()));
     body.push_str(&format!("digest={digest}\n"));
 
     write_atomic_locked(path, body.as_bytes())?;
@@ -203,7 +205,7 @@ pub fn load_session_snapshot(
     }
 
     let expected = digest.ok_or(ResilienceError::InvalidFormat)?;
-    let actual = sha256_hex(body_without_digest.as_bytes());
+    let actual = hex_lower(&Sha256::digest(body_without_digest.as_bytes()));
     if expected != actual {
         return Err(ResilienceError::IntegrityMismatch);
     }
@@ -214,15 +216,6 @@ pub fn load_session_snapshot(
         selected_exit_node: selected_exit_node.ok_or(ResilienceError::InvalidFormat)?,
         lan_access_enabled: lan_access_enabled.ok_or(ResilienceError::InvalidFormat)?,
     })
-}
-
-fn sha256_hex(bytes: &[u8]) -> String {
-    let digest = Sha256::digest(bytes);
-    let mut out = String::with_capacity(digest.len() * 2);
-    for byte in digest {
-        out.push_str(&format!("{byte:02x}"));
-    }
-    out
 }
 
 fn write_atomic_locked(path: &Path, bytes: &[u8]) -> Result<(), ResilienceError> {
@@ -291,6 +284,31 @@ fn create_restricted_file(path: &Path) -> Result<File, ResilienceError> {
 /// This replaces an earlier `O_EXCL` lockfile-as-mutex that had no stale-lock
 /// recovery: a single ungraceful daemon exit left the lock file behind and
 /// every subsequent `persist_state` failed with a spurious I/O error.
+///
+/// # Single-writer precondition
+///
+/// The `PermissionDenied` recovery below assumes AT MOST ONE foreign-UID
+/// writer per lock file at a time. Today that holds by construction: the only
+/// production caller is `persist_session_snapshot` (daemon state file), while
+/// root-run membership operations persist a DIFFERENT file through
+/// `persist_membership_snapshot`, so root and the daemon never contend on the
+/// same path. The precondition is documented rather than enforced because
+/// enforcing it (e.g. a registry of live UIDs) would add state without adding
+/// safety beyond what the heartbeat sidecar already provides.
+///
+/// # Liveness-aware recovery
+///
+/// `flock` is per-inode: unlinking a lock file whose holder is still ALIVE
+/// splits the lock into two inodes — the orphaned holder keeps its flock and
+/// the new acquirer takes a fresh one, so two writers can interleave into the
+/// snapshot. Every successful acquisition therefore writes a heartbeat
+/// sidecar (`<lock>.hb`, pid + unix timestamp) and removes it on clean
+/// release. On `PermissionDenied` the sidecar decides:
+/// - holder pid alive (`kill(pid, 0)` succeeds) -> WAIT, do not steal; the
+///   holder's `Drop` unlinks the lock file and the next open succeeds;
+/// - holder pid dead, or sidecar missing/unreadable/corrupt -> fail open with
+///   unlink + recreate, exactly the pre-sidecar behavior (a zombie holder
+///   counts as alive until reaped, bounded by the wait deadline).
 #[cfg(unix)]
 fn acquire_lock(path: &Path) -> Result<StateLockGuard, ResilienceError> {
     const MAX_WAIT: Duration = Duration::from_secs(3);
@@ -305,6 +323,7 @@ fn acquire_lock(path: &Path) -> Result<StateLockGuard, ResilienceError> {
         match options.open(path) {
             Ok(file) => match Flock::lock(file, FlockArg::LockExclusiveNonblock) {
                 Ok(flock) => {
+                    write_heartbeat_sidecar(path);
                     return Ok(StateLockGuard {
                         path: path.to_path_buf(),
                         _flock: flock,
@@ -321,8 +340,23 @@ fn acquire_lock(path: &Path) -> Result<StateLockGuard, ResilienceError> {
                 }
             },
             Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
-                // Wrong-owned lock file (e.g. left by a root-run op). We own the
-                // state dir, so unlink it and recreate under our own UID.
+                // Wrong-owned lock file (e.g. left by a root-run op). We own
+                // the state dir, so we may unlink and recreate it — but only
+                // when the holder is not still alive (see the liveness-aware
+                // recovery note above).
+                if sidecar_holder_alive(path) {
+                    if Instant::now() >= deadline {
+                        return Err(ResilienceError::Io);
+                    }
+                    sleep(Duration::from_millis(WAIT_MS));
+                    continue;
+                }
+                // Dead (or unknown) holder: drop both the lock and its
+                // sidecar, then recreate under our own UID. The sidecar must
+                // go too — a foreign-owned one would survive the lock's
+                // recreation and keep answering "alive" with the dead holder's
+                // pid until the next clean release.
+                let _ = fs::remove_file(sidecar_path_for(path));
                 if fs::remove_file(path).is_err() || Instant::now() >= deadline {
                     return Err(ResilienceError::Io);
                 }
@@ -330,6 +364,56 @@ fn acquire_lock(path: &Path) -> Result<StateLockGuard, ResilienceError> {
             }
             Err(_) => return Err(ResilienceError::Io),
         }
+    }
+}
+
+#[cfg(unix)]
+fn sidecar_path_for(lock_path: &Path) -> PathBuf {
+    let mut out = lock_path.as_os_str().to_os_string();
+    out.push(".hb");
+    PathBuf::from(out)
+}
+
+/// Best-effort heartbeat write on successful acquisition. A failed write only
+/// degrades the next `PermissionDenied` recovery to the fail-open path.
+#[cfg(unix)]
+fn write_heartbeat_sidecar(lock_path: &Path) {
+    let mut options = OpenOptions::new();
+    options.write(true).create(true).truncate(true).mode(0o644);
+    if let Ok(mut file) = options.open(sidecar_path_for(lock_path)) {
+        let stamp = format!(
+            "pid={} ts={}\n",
+            std::process::id(),
+            crate::traversal::now_unix_secs()
+        );
+        let _ = file.write_all(stamp.as_bytes());
+        let _ = file.sync_all();
+    }
+}
+
+/// True when the sidecar names a pid that still exists. Missing, unreadable,
+/// or unparseable sidecars count as "no known holder" (fail open).
+#[cfg(unix)]
+fn sidecar_holder_alive(lock_path: &Path) -> bool {
+    let Ok(content) = fs::read_to_string(sidecar_path_for(lock_path)) else {
+        return false;
+    };
+    let Some(pid) = content
+        .lines()
+        .next()
+        .and_then(|line| {
+            line.split_whitespace()
+                .find(|token| token.starts_with("pid="))
+                .and_then(|token| token["pid=".len()..].parse::<i32>().ok())
+        })
+    else {
+        return false;
+    };
+    match nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None) {
+        Ok(()) => true,
+        Err(nix::errno::Errno::ESRCH) => false,
+        // EPERM and friends: the process exists but is not ours to signal.
+        Err(_) => true,
     }
 }
 
@@ -347,7 +431,11 @@ fn acquire_lock(path: &Path) -> Result<StateLockGuard, ResilienceError> {
         options.write(true).create_new(true);
         match options.open(path) {
             Ok(mut handle) => {
-                let stamp = format!("pid={} ts={}\n", std::process::id(), unix_now());
+                let stamp = format!(
+                    "pid={} ts={}\n",
+                    std::process::id(),
+                    crate::traversal::now_unix_secs()
+                );
                 let _ = handle.write_all(stamp.as_bytes());
                 let _ = handle.sync_all();
                 return Ok(StateLockGuard {
@@ -399,14 +487,6 @@ fn temp_path_for(path: &Path) -> PathBuf {
     PathBuf::from(out)
 }
 
-#[cfg(not(unix))]
-fn unix_now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_secs())
-        .unwrap_or(0)
-}
-
 struct StateLockGuard {
     path: PathBuf,
     // Unix: the advisory flock is released when this descriptor closes (on drop
@@ -427,21 +507,26 @@ impl Drop for StateLockGuard {
         // contender either shares this inode (flock-excluded until release) or
         // creates a fresh one, which can only happen after this write completed.
         let _ = fs::remove_file(&self.path);
+        // The heartbeat sidecar describes THIS holder only; removing it keeps a
+        // stale pid from masquerading as a live holder on the next acquisition.
+        #[cfg(unix)]
+        let _ = fs::remove_file(sidecar_path_for(&self.path));
     }
 }
 
 #[cfg(test)]
 mod tests {
     use std::thread;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use std::sync::Arc;
 
     use super::{
         MAX_SESSION_SNAPSHOT_BYTES, ReconnectPolicy, ResilienceError, SessionStateSnapshot,
         acquire_lock, load_session_snapshot, lock_path_for, next_reconnect_delay_jittered_ms,
-        next_reconnect_delay_ms, persist_session_snapshot,
+        next_reconnect_delay_ms, persist_session_snapshot, sidecar_path_for,
     };
+    use sha2::{Digest, Sha256};
 
     #[test]
     fn reconnect_policy_exponential_backoff_is_capped() {
@@ -668,7 +753,7 @@ mod tests {
         // digest absence.
         let path = snapshot_test_path("missing-timestamp");
         let body = "peer_ids=\nselected_exit_node=none\nlan_access_enabled=true\n";
-        let digest = super::sha256_hex(body.as_bytes());
+        let digest = crate::key_material::hex_lower(&Sha256::digest(body.as_bytes()));
         std::fs::write(&path, format!("{body}digest={digest}\n")).unwrap();
         let err =
             load_session_snapshot(&path).expect_err("missing timestamp_unix must fail closed");
@@ -680,7 +765,7 @@ mod tests {
     fn load_rejects_malformed_timestamp_unix() {
         let path = snapshot_test_path("bad-timestamp");
         let body = "timestamp_unix=not_a_number\npeer_ids=\nselected_exit_node=none\nlan_access_enabled=true\n";
-        let digest = super::sha256_hex(body.as_bytes());
+        let digest = crate::key_material::hex_lower(&Sha256::digest(body.as_bytes()));
         std::fs::write(&path, format!("{body}digest={digest}\n")).unwrap();
         // Parse error sets timestamp = None, then ok_or yields InvalidFormat.
         let err = load_session_snapshot(&path).expect_err("non-numeric timestamp must fail closed");
@@ -864,6 +949,160 @@ mod tests {
         assert!(
             !lock_path.exists(),
             "lock file must be removed on clean release"
+        );
+
+        let _ = std::fs::remove_file(&lock_path);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn acquire_lock_steals_wrong_owned_lock_when_sidecar_pid_is_dead() {
+        // RSA-0078 regression: a lock file we cannot open for write (wrong UID,
+        // e.g. left by a root-run op) whose sidecar holder is DEAD must be
+        // unlinked and recreated — the pre-sidecar fail-open behaviour — and
+        // the sidecar must be rewritten under the new holder's pid.
+        use std::os::unix::fs::PermissionsExt;
+
+        let unique = format!(
+            "rustynet-lock-dead-sidecar-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock should be valid")
+                .as_nanos()
+        );
+        let path = std::env::temp_dir().join(unique);
+        let lock_path = lock_path_for(&path);
+        let sidecar = sidecar_path_for(&lock_path);
+
+        // A reliably dead pid: spawn a child, let it exit, reap it.
+        let dead_pid = {
+            let mut child = std::process::Command::new("sleep")
+                .arg("0.05")
+                .spawn()
+                .expect("spawn should succeed");
+            thread::sleep(Duration::from_millis(200));
+            let _ = child.wait();
+            child.id()
+        };
+
+        std::fs::write(&lock_path, b"stale").expect("seed lock file");
+        std::fs::write(&sidecar, format!("pid={dead_pid} ts=1\n"))
+            .expect("seed sidecar");
+        let mut permissions = std::fs::metadata(&lock_path)
+            .expect("stat lock")
+            .permissions();
+        permissions.set_mode(0o400);
+        std::fs::set_permissions(&lock_path, permissions).expect("chmod lock");
+
+        let started = Instant::now();
+        let guard = acquire_lock(&lock_path)
+            .expect("dead sidecar holder must be stolen from, not waited on");
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "steal of a dead holder must be immediate"
+        );
+
+        let sidecar_content =
+            std::fs::read_to_string(&sidecar).expect("sidecar must be rewritten");
+        assert!(
+            sidecar_content.contains(&format!("pid={}", std::process::id())),
+            "sidecar must name the new holder: {sidecar_content}"
+        );
+        drop(guard);
+        assert!(
+            !sidecar.exists(),
+            "sidecar must be removed on clean release"
+        );
+
+        let _ = std::fs::remove_file(&lock_path);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn acquire_lock_waits_for_live_sidecar_holder_before_stealing() {
+        // RSA-0078 regression: flock is per-inode, so unlinking a lock whose
+        // holder is ALIVE splits it into two inodes and two writers can
+        // interleave. With a live sidecar holder the acquirer must WAIT (not
+        // steal) until the holder is gone, then take over.
+        use std::os::unix::fs::PermissionsExt;
+
+        let unique = format!(
+            "rustynet-lock-live-sidecar-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock should be valid")
+                .as_nanos()
+        );
+        let path = std::env::temp_dir().join(unique);
+        let lock_path = lock_path_for(&path);
+        let sidecar = sidecar_path_for(&lock_path);
+
+        // A holder that exits after ~0.3 s; a reaper thread turns the exit
+        // into ESRCH for kill(pid, 0) (an unreaped zombie still signals Ok).
+        let mut child = std::process::Command::new("sleep")
+            .arg("0.3")
+            .spawn()
+            .expect("spawn should succeed");
+        let live_pid = child.id();
+        let reaper = thread::spawn(move || {
+            let _ = child.wait();
+        });
+
+        std::fs::write(&lock_path, b"held").expect("seed lock file");
+        std::fs::write(&sidecar, format!("pid={live_pid} ts=1\n"))
+            .expect("seed sidecar");
+        let mut permissions = std::fs::metadata(&lock_path)
+            .expect("stat lock")
+            .permissions();
+        permissions.set_mode(0o400);
+        std::fs::set_permissions(&lock_path, permissions).expect("chmod lock");
+
+        let started = Instant::now();
+        let guard =
+            acquire_lock(&lock_path).expect("live holder must release, then steal must succeed");
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(150),
+            "must have waited for the live holder instead of stealing immediately (elapsed {elapsed:?})"
+        );
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "must have stolen shortly after the holder died, not hit the wait deadline"
+        );
+        drop(guard);
+        let _ = reaper.join();
+
+        let _ = std::fs::remove_file(&lock_path);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn heartbeat_sidecar_written_and_removed_with_lock() {
+        let unique = format!(
+            "rustynet-lock-sidecar-lifecycle-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock should be valid")
+                .as_nanos()
+        );
+        let path = std::env::temp_dir().join(unique);
+        let lock_path = lock_path_for(&path);
+        let sidecar = sidecar_path_for(&lock_path);
+
+        assert!(!sidecar.exists());
+        {
+            let _guard = acquire_lock(&lock_path).expect("acquire should succeed");
+            assert!(
+                sidecar.exists(),
+                "sidecar must be written on successful acquisition"
+            );
+        }
+        assert!(
+            !sidecar.exists(),
+            "sidecar must be removed on clean release"
         );
 
         let _ = std::fs::remove_file(&lock_path);

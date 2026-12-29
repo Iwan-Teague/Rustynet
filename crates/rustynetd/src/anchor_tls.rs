@@ -25,6 +25,8 @@ use rustls::server::{ClientHello, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
 use sha2::Digest;
 
+use crate::key_material::hex_lower;
+
 /// Common name / SAN carried by the anchor certificate. IP-address clients
 /// send no SNI, so the certificate identity is only meaningful to the pin;
 /// verification is by fingerprint, never by name.
@@ -161,14 +163,6 @@ impl AnchorTlsIdentity {
     }
 }
 
-fn hex_lower(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        out.push_str(&format!("{byte:02x}"));
-    }
-    out
-}
-
 /// Loads the persisted anchor TLS identity, generating and persisting a new
 /// self-signed one when neither file exists yet. Fails closed whenever the
 /// on-disk state is ambiguous, unreadable, or too permissive.
@@ -301,12 +295,7 @@ fn write_private_bytes(path: &Path, bytes: &[u8], mode: u32) -> Result<(), Ancho
 /// happens between validation and read, so a local attacker cannot swap the
 /// file between the check and the open (the previous `symlink_metadata` +
 /// separate `File::open` TOCTOU window is closed).
-fn read_tls_file(
-    path: &Path,
-    kind: &'static str,
-    expected_mode: u32,
-) -> Result<Vec<u8>, AnchorTlsError> {
-    let _ = kind;
+fn read_tls_file(path: &Path, expected_mode: u32) -> Result<Vec<u8>, AnchorTlsError> {
     #[cfg(not(unix))]
     {
         // Fail closed: without POSIX modes the 0600/0644 custody check cannot
@@ -378,8 +367,8 @@ fn load_anchor_tls_identity(
     // the clear, the cert file indirectly). `Zeroizing` scrubs them on drop —
     // covering every early-return error path below — instead of leaving the
     // plaintext copies as uninitialized heap after the DER is extracted.
-    let cert_bytes = zeroize::Zeroizing::new(read_tls_file(cert_path, "certificate", 0o644)?);
-    let key_bytes = zeroize::Zeroizing::new(read_tls_file(key_path, "key", 0o600)?);
+    let cert_bytes = zeroize::Zeroizing::new(read_tls_file(cert_path, 0o644)?);
+    let key_bytes = zeroize::Zeroizing::new(read_tls_file(key_path, 0o600)?);
     let certificate_der = CertificateDer::from_pem_slice(&cert_bytes)
         .map_err(|error| AnchorTlsError::CertificateParse(error.to_string()))?;
     let key_der = PrivateKeyDer::from_pem_slice(&key_bytes)

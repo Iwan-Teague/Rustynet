@@ -1,8 +1,8 @@
 //! Anchor port-mapping-authority status check.
 //!
-//! `anchor_runtime_view_from_membership` (`gossip_runtime.rs`) already
+//! `select_port_mapping_authority_node_id` (`gossip_runtime.rs`) already
 //! computes the Pin-then-Seniority `port_mapping_authority_node_id`
-//! election from signed membership, but that view was previously only
+//! election from signed membership, but that election was previously only
 //! consumed internally by `daemon.rs::port_mapping_bring_up_skip_reason` —
 //! there was no way to observe the election result from outside the running
 //! daemon process. This module reads the persisted membership snapshot
@@ -31,7 +31,7 @@ use rustynet_control::roles::RoleCapability;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
-use crate::gossip_runtime::anchor_runtime_view_from_membership;
+use crate::gossip_runtime::select_port_mapping_authority_node_id;
 
 pub const DEFAULT_MACOS_MEMBERSHIP_SNAPSHOT_PATH: &str =
     "/usr/local/var/rustynet/membership/membership.snapshot";
@@ -76,8 +76,8 @@ pub fn collect_anchor_port_mapping_status_report(
                             .contains(&RoleCapability::AnchorPortMappingAuthoritative)
                     })
                     .unwrap_or(false);
-                let view = anchor_runtime_view_from_membership(&state);
-                (holds, view.port_mapping_authority_node_id, Vec::new())
+                let authority_node_id = select_port_mapping_authority_node_id(&state.nodes);
+                (holds, authority_node_id, Vec::new())
             }
             Err(err) => (
                 false,
@@ -142,7 +142,7 @@ mod tests {
         let mk_node = |node_id: &str, joined_at: u64| MembershipNode {
             node_id: node_id.to_owned(),
             node_pubkey_hex: hex64(0xBB),
-            owner: "owner@example.local".to_owned(),
+            owner: "owner".to_owned(),
             status: MembershipNodeStatus::Active,
             roles: Vec::new(),
             capabilities: anchor_caps(),
@@ -227,7 +227,7 @@ mod tests {
         let mk_node = |node_id: &str, joined_at: u64| MembershipNode {
             node_id: node_id.to_owned(),
             node_pubkey_hex: hex64(0xBB),
-            owner: "owner@example.local".to_owned(),
+            owner: "owner".to_owned(),
             status: MembershipNodeStatus::Active,
             roles: Vec::new(),
             capabilities: vec![RoleCapability::AnchorGossipSeed],

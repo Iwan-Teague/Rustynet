@@ -42,10 +42,14 @@ use std::fmt;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use crate::vm_lab::VmGuestPlatform;
+// POSIX single-quote shell escape (each `'` becomes `'\''`; the result keeps
+// the surrounding quotes) — the crate's one `shell_quote`, so the copied
+// POSIX body-gen escapes argv elements and paths exactly like the rest of
+// vm_lab.
 use crate::vm_lab::orchestrator::adapter::ssh;
 use crate::vm_lab::orchestrator::connection::NodeConnection;
 use crate::vm_lab::orchestrator::error::AdapterError;
+use crate::vm_lab::{VmGuestPlatform, shell_quote};
 
 // ── Public types ─────────────────────────────────────────────────────────────
 
@@ -342,23 +346,6 @@ const TRANSPORT_TIMEOUT: Duration = Duration::from_secs(180);
 /// identical to the audited bin implementation.
 fn transport_capture(conn: &NodeConnection, body: &str) -> Result<String, String> {
     ssh::run_remote(conn, body, TRANSPORT_TIMEOUT).map_err(|err| err.to_string())
-}
-
-/// POSIX single-quote shell escape: each `'` becomes `'\''`. A verbatim
-/// copy of the bin-support `shell_quote` so the copied POSIX body-gen
-/// escapes argv elements and paths identically. The returned value
-/// already includes the surrounding single quotes.
-fn shell_quote(value: &str) -> String {
-    let mut out = String::from("'");
-    for ch in value.chars() {
-        if ch == '\'' {
-            out.push_str("'\\''");
-        } else {
-            out.push(ch);
-        }
-    }
-    out.push('\'');
-    out
 }
 
 // ── Linux backend ────────────────────────────────────────────────────────────

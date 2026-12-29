@@ -35,6 +35,23 @@
 //! control-plane decision lives in `rustynet-control::tandem_dns_redirect`
 //! and this module only renders what that decision authorized.
 
+// AQ-08 step 3c: deny the panic-family lints in this module's non-test code.
+// The crate-wide Cargo.toml [lints] table replaces this at the end of AQ-08 step 3.
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::indexing_slicing
+    )
+)]
+
+pub use crate::tandem_dns_redirect_common::TandemDnsRedirectRenderError;
+use crate::tandem_dns_redirect_common::{
+    validate_generation, validate_interface_name, validate_selected_sources,
+    validate_service_address,
+};
 use rustynet_control::managed_dns_handoff::{ManagedDnsEndpoint, MeshIpv4Prefix};
 use rustynet_control::tandem_dns::TandemScope;
 #[cfg(test)]
@@ -62,94 +79,6 @@ pub const PF_TRANSLATION_DUMP_ARG: &str = "nat";
 
 /// The `pfctl -s` subcommand that dumps the filter ruleset.
 pub const PF_FILTER_DUMP_ARG: &str = "rules";
-
-/// Characters permitted inside an interface name in rendered rule text.
-fn is_interface_name_char(c: char) -> bool {
-    c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')
-}
-
-/// Strict interface-name validation before any interpolation into rule text.
-fn validate_interface_name(name: &str) -> Result<(), TandemDnsRedirectRenderError> {
-    if name.is_empty() || name.len() > MAX_INTERFACE_NAME_LEN {
-        return Err(TandemDnsRedirectRenderError {
-            reason: format!(
-                "interface name must be 1-{MAX_INTERFACE_NAME_LEN} ascii characters, got length {}",
-                name.len()
-            ),
-        });
-    }
-    if !name.chars().all(is_interface_name_char) {
-        return Err(TandemDnsRedirectRenderError {
-            reason: "interface name contains characters outside [A-Za-z0-9._-]".to_string(),
-        });
-    }
-    Ok(())
-}
-
-/// Strict generation validation: the generation-scoped anchor name carries a
-/// non-zero decimal generation suffix, mirroring the base `_g<N>` convention.
-fn validate_generation(generation: u64) -> Result<(), TandemDnsRedirectRenderError> {
-    if generation == 0 {
-        return Err(TandemDnsRedirectRenderError {
-            reason: "generation must be non-zero".to_string(),
-        });
-    }
-    Ok(())
-}
-
-/// Strict service-address validation: the rdr target must sit inside the mesh
-/// prefix so a mis-typed endpoint can never point the redirect at an
-/// arbitrary off-mesh address.
-fn validate_service_address(
-    endpoint: &ManagedDnsEndpoint,
-    mesh_prefix: Option<&MeshIpv4Prefix>,
-) -> Result<Ipv4Addr, TandemDnsRedirectRenderError> {
-    let address = endpoint.mesh_address();
-    match mesh_prefix {
-        Some(prefix) if prefix.contains(address) => Ok(address),
-        _ => Err(TandemDnsRedirectRenderError {
-            reason: "service address missing or outside the mesh prefix".to_string(),
-        }),
-    }
-}
-
-/// Parse and validate an explicit selected-source list for
-/// [`TandemScope::NodeIds`]-scoped redirection. The list must be non-empty;
-/// every entry must be a valid IPv4 address. Order is preserved so rendering
-/// is deterministic for a given input.
-fn validate_selected_sources(
-    sources: &[String],
-) -> Result<Vec<Ipv4Addr>, TandemDnsRedirectRenderError> {
-    if sources.is_empty() {
-        return Err(TandemDnsRedirectRenderError {
-            reason: "explicit selected-source list must not be empty".to_string(),
-        });
-    }
-    let mut parsed = Vec::with_capacity(sources.len());
-    for source in sources {
-        let addr: Ipv4Addr = source.parse().map_err(|_| TandemDnsRedirectRenderError {
-            reason: format!("selected source {source:?} is not a valid IPv4 address"),
-        })?;
-        parsed.push(addr);
-    }
-    Ok(parsed)
-}
-
-/// Render error: every refusal carries a concrete reason and Display text
-/// prefixed with "render refused" so a caller can never mistake a refusal for
-/// an empty rule set.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TandemDnsRedirectRenderError {
-    pub reason: String,
-}
-
-impl std::fmt::Display for TandemDnsRedirectRenderError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "render refused: {}", self.reason)
-    }
-}
-
-impl std::error::Error for TandemDnsRedirectRenderError {}
 
 /// The anchor name for one generation of the tandem DNS redirect anchor.
 /// Fails closed on a zero generation (an unprovisioned generation must never
@@ -206,7 +135,7 @@ impl MacosTandemDnsRedirectPfConfig {
         endpoint: &ManagedDnsEndpoint,
         mesh_prefix: Option<&MeshIpv4Prefix>,
     ) -> Result<Self, TandemDnsRedirectRenderError> {
-        validate_interface_name(tunnel_interface)?;
+        validate_interface_name(tunnel_interface, MAX_INTERFACE_NAME_LEN)?;
         validate_generation(generation)?;
         let service_address = validate_service_address(endpoint, mesh_prefix)?;
         let selected_sources = match scope {
@@ -509,7 +438,11 @@ fn evaluate_against_expected(live_rules: &str, expected: &[String], label: &str)
         }
         let normalized = normalize_pf_rule_line(line);
         match expected.iter().position(|want| *want == normalized) {
-            Some(index) => seen[index] = true,
+            Some(index) => {
+                if let Some(slot) = seen.get_mut(index) {
+                    *slot = true;
+                }
+            }
             None => reasons.push(format!(
                 "{label} ruleset contains an unreviewed rule: {line}"
             )),
@@ -519,7 +452,7 @@ fn evaluate_against_expected(live_rules: &str, expected: &[String], label: &str)
         reasons.push(format!("{label} ruleset is empty"));
     }
     for (index, want) in expected.iter().enumerate() {
-        if !seen[index] {
+        if seen.get(index) != Some(&true) {
             reasons.push(format!("{label} ruleset is missing expected rule: {want}"));
         }
     }

@@ -17,11 +17,12 @@
 //! pure evaluator — the snapshot-load enum + drift-rules are
 //! platform-neutral. Only the default state path differs.
 
-use crate::resilience::{ResilienceError, load_session_snapshot};
-use crate::windows_mesh_status::{WindowsMeshSnapshotLoad, evaluate_windows_mesh_status};
+use crate::platform::current_unix_seconds;
+use crate::windows_mesh_status::{
+    WindowsMeshSnapshotLoad, evaluate_windows_mesh_status, load_mesh_snapshot,
+};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const DEFAULT_LINUX_STATE_PATH: &str = "/var/lib/rustynet/rustynetd.state";
 
@@ -50,29 +51,7 @@ pub fn collect_linux_mesh_status_report(options: &LinuxMeshStatusOptions) -> Lin
         .unwrap_or_else(|| PathBuf::from(DEFAULT_LINUX_STATE_PATH));
     let state_path_str = state_path.display().to_string();
     let now_unix = current_unix_seconds();
-    let snapshot = match load_session_snapshot(state_path.as_path()) {
-        Ok(snap) => {
-            let age = now_unix.saturating_sub(snap.timestamp_unix as i64);
-            WindowsMeshSnapshotLoad::Ok {
-                timestamp_unix: snap.timestamp_unix,
-                age_seconds: age,
-                peer_ids: snap.peer_ids,
-                selected_exit_node: snap.selected_exit_node,
-                lan_access_enabled: snap.lan_access_enabled,
-            }
-        }
-        Err(ResilienceError::Io) => WindowsMeshSnapshotLoad::Missing {
-            reason: format!("runtime state path is unreadable on this host: {state_path_str}"),
-        },
-        Err(ResilienceError::IntegrityMismatch) => WindowsMeshSnapshotLoad::IntegrityMismatch {
-            reason: format!("runtime state file failed integrity verification: {state_path_str}"),
-        },
-        Err(ResilienceError::InvalidFormat) => WindowsMeshSnapshotLoad::InvalidFormat {
-            reason: format!(
-                "runtime state file does not match the expected on-disk format: {state_path_str}"
-            ),
-        },
-    };
+    let snapshot = load_mesh_snapshot(state_path.as_path(), now_unix);
     let drift_reasons = evaluate_windows_mesh_status(
         &snapshot,
         options.expected_peer_ids.as_slice(),
@@ -90,16 +69,10 @@ pub fn collect_linux_mesh_status_report(options: &LinuxMeshStatusOptions) -> Lin
     }
 }
 
-fn current_unix_seconds() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]
     fn collector_marks_overall_fail_when_state_file_missing() {

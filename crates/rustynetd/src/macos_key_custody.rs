@@ -25,6 +25,8 @@
 //! Wired through the CLI as `rustynetd macos-key-custody-check`. The
 //! orchestrator's `MacosDaemonProbe` dispatches the `KeyCustody` op here.
 
+#[cfg(target_os = "macos")]
+use crate::platform::{resolve_gid_for_groupname, resolve_uid_for_username};
 use serde::{Deserialize, Serialize};
 
 pub const MACOS_WG_KEYS_DIR: &str = "/usr/local/var/rustynet/keys";
@@ -405,22 +407,6 @@ fn build_entries() -> Vec<MacosKeyCustodyEntry> {
 }
 
 #[cfg(target_os = "macos")]
-fn resolve_uid(username: &str) -> Option<u32> {
-    nix::unistd::User::from_name(username)
-        .ok()
-        .flatten()
-        .map(|u| u.uid.as_raw())
-}
-
-#[cfg(target_os = "macos")]
-fn resolve_gid(groupname: &str) -> Option<u32> {
-    nix::unistd::Group::from_name(groupname)
-        .ok()
-        .flatten()
-        .map(|g| g.gid.as_raw())
-}
-
-#[cfg(target_os = "macos")]
 fn probe_required_dir(
     path: &'static str,
     label: &'static str,
@@ -445,8 +431,8 @@ fn probe_required_dir(
     let uid = meta.uid();
     let gid = meta.gid();
     let actual_mode = meta.mode() & 0o7777;
-    let expected_uid = resolve_uid(owner).unwrap_or(u32::MAX);
-    let expected_gid = resolve_gid(group).unwrap_or(u32::MAX);
+    let expected_uid = resolve_uid_for_username(owner).unwrap_or(u32::MAX);
+    let expected_gid = resolve_gid_for_groupname(group).unwrap_or(u32::MAX);
     if meta.file_type().is_symlink()
         || !meta.is_dir()
         || actual_mode != mode
@@ -504,8 +490,8 @@ fn probe_required_file(
     let uid = meta.uid();
     let gid = meta.gid();
     let actual_mode = meta.mode() & 0o7777;
-    let expected_uid = resolve_uid(owner).unwrap_or(u32::MAX);
-    let expected_gid = resolve_gid(group).unwrap_or(u32::MAX);
+    let expected_uid = resolve_uid_for_username(owner).unwrap_or(u32::MAX);
+    let expected_gid = resolve_gid_for_groupname(group).unwrap_or(u32::MAX);
     let mode_ok = allowed_modes.contains(&actual_mode);
     if meta.file_type().is_symlink()
         || !meta.is_file()
@@ -749,7 +735,7 @@ mod tests {
 
     #[test]
     fn reviewed_entry_paths_pinned_in_canonical_order() {
-        // Snapshot the five reviewed entries that the (off-platform)
+        // Snapshot the six reviewed entries that the (off-platform)
         // collector emits today. A future refactor that drops one,
         // reorders the set, or adds a new reviewed artifact has to
         // update this snapshot in the same commit.
@@ -774,6 +760,10 @@ mod tests {
                     (
                         "plaintext key passphrase (forbidden)",
                         MACOS_WG_PLAINTEXT_PASSPHRASE_PATH,
+                    ),
+                    (
+                        MACOS_WG_PASSPHRASE_KEYCHAIN_ENTRY_LABEL,
+                        keychain_entry_path("<off-platform>").as_str(),
                     ),
                 ]
             );

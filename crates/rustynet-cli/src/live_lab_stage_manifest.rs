@@ -19,7 +19,6 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::live_lab_stage_registry::{self, STAGES, TargetSelectors};
 
@@ -248,7 +247,7 @@ pub fn build_stage_manifest(
         .collect();
     StageManifest {
         schema_version: STAGE_MANIFEST_SCHEMA_VERSION,
-        generated_at_unix: unix_now(),
+        generated_at_unix: crate::secret_material::unix_now(),
         run_command: run_command.to_owned(),
         run_mode: run_mode.to_owned(),
         selectors: ManifestSelectors::from(selectors),
@@ -331,13 +330,6 @@ pub fn ensure_stage_manifest_with_plan(
     manifest.native_run = native_run;
     let path = write_stage_manifest(report_dir, &manifest)?;
     Ok((path, newly_created))
-}
-
-fn unix_now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_secs())
-        .unwrap_or(0)
 }
 
 #[cfg(test)]

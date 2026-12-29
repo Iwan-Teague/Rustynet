@@ -45,12 +45,13 @@
 //! Wired through the CLI as `rustynetd macos-mesh-status-check`. The
 //! orchestrator's `MacosDaemonProbe` dispatches the `MeshStatus` op here.
 
-use crate::resilience::{ResilienceError, load_session_snapshot};
-use crate::windows_mesh_status::{WindowsMeshSnapshotLoad, evaluate_windows_mesh_status};
+use crate::platform::current_unix_seconds;
+use crate::windows_mesh_status::{
+    WindowsMeshSnapshotLoad, evaluate_windows_mesh_status, load_mesh_snapshot,
+};
 use rustynet_control::membership::{MembershipNodeStatus, load_membership_snapshot};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const DEFAULT_MACOS_STATE_PATH: &str = "/usr/local/var/rustynet/rustynetd.state";
 
@@ -136,29 +137,7 @@ pub fn collect_macos_mesh_status_report(options: &MacosMeshStatusOptions) -> Mac
         .unwrap_or_else(|| PathBuf::from(DEFAULT_MACOS_MEMBERSHIP_SNAPSHOT_PATH));
     let membership_snapshot_path_str = membership_snapshot_path.display().to_string();
     let now_unix = current_unix_seconds();
-    let snapshot = match load_session_snapshot(state_path.as_path()) {
-        Ok(snap) => {
-            let age = now_unix.saturating_sub(snap.timestamp_unix as i64);
-            WindowsMeshSnapshotLoad::Ok {
-                timestamp_unix: snap.timestamp_unix,
-                age_seconds: age,
-                peer_ids: snap.peer_ids,
-                selected_exit_node: snap.selected_exit_node,
-                lan_access_enabled: snap.lan_access_enabled,
-            }
-        }
-        Err(ResilienceError::Io) => WindowsMeshSnapshotLoad::Missing {
-            reason: format!("runtime state path is unreadable on this host: {state_path_str}"),
-        },
-        Err(ResilienceError::IntegrityMismatch) => WindowsMeshSnapshotLoad::IntegrityMismatch {
-            reason: format!("runtime state file failed integrity verification: {state_path_str}"),
-        },
-        Err(ResilienceError::InvalidFormat) => WindowsMeshSnapshotLoad::InvalidFormat {
-            reason: format!(
-                "runtime state file does not match the expected on-disk format: {state_path_str}"
-            ),
-        },
-    };
+    let snapshot = load_mesh_snapshot(state_path.as_path(), now_unix);
     // Verify the signed membership state BEFORE deriving any node id from it,
     // then assert the node-id expectations against the VERIFIED member list.
     let (member_node_ids, membership_drift_reasons) =
@@ -229,13 +208,6 @@ pub fn collect_macos_mesh_status_report(options: &MacosMeshStatusOptions) -> Mac
     }
 }
 
-fn current_unix_seconds() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -265,7 +237,7 @@ mod tests {
             .map(|(index, node_id)| MembershipNode {
                 node_id: (*node_id).to_owned(),
                 node_pubkey_hex: hex64(0xBB),
-                owner: "owner@example.local".to_owned(),
+                owner: "owner".to_owned(),
                 status: MembershipNodeStatus::Active,
                 roles: Vec::new(),
                 // State validation requires every ACTIVE node to hold at
@@ -719,7 +691,7 @@ mod tests {
         let mk_node = |node_id: &str, status: MembershipNodeStatus| MembershipNode {
             node_id: node_id.to_owned(),
             node_pubkey_hex: hex64(0xBB),
-            owner: "owner@example.local".to_owned(),
+            owner: "owner".to_owned(),
             status,
             roles: Vec::new(),
             // Only ACTIVE nodes require a capability to pass validation.

@@ -14,6 +14,7 @@
 //! performs internally, so a valid signature cannot be mauled into a distinct
 //! accepted encoding.
 
+use crate::ops_common::hex_encode;
 use ed25519_dalek::{Signature, VerifyingKey};
 use rustynet_crypto::{Ed25519SigningProvider, SigningProvider, SigningProviderKind};
 use serde::{Deserialize, Serialize};
@@ -126,7 +127,7 @@ impl std::error::Error for ManifestError {}
 
 /// Lowercase-hex sha256 of `bytes`.
 pub fn sha256_hex(bytes: &[u8]) -> String {
-    to_hex(&Sha256::digest(bytes))
+    hex_encode(&Sha256::digest(bytes))
 }
 
 /// CI side: build and sign a manifest over `artifacts` with the release `seed`.
@@ -200,7 +201,7 @@ fn sign_manifest_with_provider(
     // Fail closed on signing errors: shipping a manifest with an empty
     // signature would merely defer the failure to install time. A signing
     // failure must stop the release build here.
-    let signature_hex = to_hex(
+    let signature_hex = hex_encode(
         &provider
             .sign_attestation(&payload)
             .map_err(|_| ManifestError::SignatureInvalid)?,
@@ -348,14 +349,6 @@ fn canonical_payload(
     s.into_bytes()
 }
 
-fn to_hex(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        out.push_str(&format!("{b:02x}"));
-    }
-    out
-}
-
 fn from_hex(value: &str) -> Result<Vec<u8>, ()> {
     let bytes = value.as_bytes();
     if bytes.is_empty() || (bytes.len() & 1) != 0 {
@@ -399,7 +392,7 @@ mod tests {
     }
 
     fn verifier_hex_for(seed: [u8; 32]) -> String {
-        to_hex(SigningKey::from_bytes(&seed).verifying_key().as_bytes())
+        hex_encode(SigningKey::from_bytes(&seed).verifying_key().as_bytes())
     }
 
     fn sample_artifacts() -> Vec<ManifestArtifact> {
@@ -518,7 +511,7 @@ mod tests {
         .expect("fixed provider signs");
         // The emitted manifest must carry exactly what the provider signed —
         // no re-hexing, truncation, or field swap between payload and envelope.
-        assert_eq!(manifest.signature_hex, to_hex(&FIXED_SIG));
+        assert_eq!(manifest.signature_hex, hex_encode(&FIXED_SIG));
         assert_eq!(manifest.verifier_key_hex, "aa55");
         assert_eq!(manifest.signer_key_id, "kms://fixed");
     }
@@ -562,7 +555,7 @@ mod tests {
 
     #[test]
     fn verification_refuses_a_pinned_all_zero_verifier_key() {
-        let zero_key_hex = to_hex(&[0u8; 32]);
+        let zero_key_hex = hex_encode(&[0u8; 32]);
         let mut manifest = signed();
         // Even a signature that is otherwise well-formed must not verify
         // when the pinned key is the degenerate all-zero identity.

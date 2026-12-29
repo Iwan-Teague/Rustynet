@@ -101,6 +101,23 @@ pub struct NegativeControlDaemonKillMidStageStage;
 const NO_DEPS: &[StageId] = &[];
 const NO_ROLES: &[NodeRole] = &[];
 
+/// QH-90: the daemon-kill control targets the SAME Linux node as the
+/// killswitch-bypass control (`select_linux_control_target` prefers the
+/// Client-role Linux node for both) and SIGKILLs `rustynetd` on it —
+/// systemd then restarts the daemon and its `rustynet_g*` nft tables
+/// rebuild for several seconds. Observed live (2026-09-26, box-l3b): the
+/// bypass control started ONE SECOND after the kill and skipped with "the
+/// inet rustynet_g* table has no killswitch chain" because it read a
+/// mid-restart table set. The bypass therefore must run BEFORE the kill.
+/// That is a pure-ordering need, not a truth prerequisite: the bypass does
+/// not need the daemon-kill to PASS (or even run), and a bypass skip must
+/// NOT skip-cascade the daemon-kill — so this is `ordering_after`
+/// (§3.1 ordering-only edge, ignored if the bypass is absent from the
+/// plan), never `dependencies`. The bypass control's own bounded settle
+/// loop remains as belt-and-braces for the other restart source (the chaos
+/// daemon-fault stage runs earlier in the plan).
+const ORDERED_AFTER_KILLSWITCH_BYPASS: &[StageId] = &[StageId::NegativeControlKillswitchBypass];
+
 impl OrchestrationStage for NegativeControlSignedBundleRejectionStage {
     fn id(&self) -> StageId {
         StageId::NegativeControlSignedBundleRejection
@@ -251,12 +268,12 @@ impl OrchestrationStage for NegativeControlPlantedResidueStage {
         // arm is `DetectedNamingPlant`, so a witness line appended here records
         // the sabotage-plant + clean-assert-detection inversion with the real
         // target alias. A witness write failure fails the control.
-        if matches!(outcome, StageOutcome::Passed)
-            && let Err(err) = write_planted_residue_witness(&ctx.report_dir, &target)
-        {
-            return StageOutcome::Failed(format!(
-                "planted-residue negative control: witness write failed: {err}"
-            ));
+        if matches!(outcome, StageOutcome::Passed) {
+            if let Err(err) = write_planted_residue_witness(&ctx.report_dir, &target) {
+                return StageOutcome::Failed(format!(
+                    "planted-residue negative control: witness write failed: {err}"
+                ));
+            }
         }
         outcome
     }
@@ -271,6 +288,9 @@ impl OrchestrationStage for NegativeControlDaemonKillMidStageStage {
     }
     fn dependencies(&self) -> &[StageId] {
         NO_DEPS
+    }
+    fn ordering_after(&self) -> &[StageId] {
+        ORDERED_AFTER_KILLSWITCH_BYPASS
     }
     fn applies_to_roles(&self) -> &[NodeRole] {
         NO_ROLES
@@ -2973,12 +2993,6 @@ mod tests {
                 crate::vm_lab::orchestrator::stage::StageId::NegativeControlEnrollmentTokenReplay,
                 crate::vm_lab::orchestrator::stage::negative_control_enrollment_replay::REPLAY_TRANSCRIPT_RELATIVE,
             ),
-            (
-                // QH-88: the live wire-forgery control declares its attack
-                // transcript (impl in stage/negative_control_wire_forgery.rs).
-                crate::vm_lab::orchestrator::stage::StageId::NegativeControlWireForgery,
-                crate::vm_lab::orchestrator::stage::negative_control_wire_forgery::WIRE_FORGERY_TRANSCRIPT_RELATIVE,
-            ),
         ];
         let mut declared: HashSet<String> = HashSet::new();
         for (id, expected_path) in expected {
@@ -2999,7 +3013,7 @@ mod tests {
             StageId::NegativeControlPlantedResidue.evidence(),
             StageEvidence::StageLog
         );
-        assert_eq!(declared.len(), 5);
+        assert_eq!(declared.len(), 4);
     }
 
     fn planted_witness_temp_dir(label: &str) -> PathBuf {

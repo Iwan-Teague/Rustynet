@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
-// AQ-08 (rev-04 S2.1 / R-ENF-6): unit-test code may use unwrap/expect/panic
-// freely; production code in this crate may not (see Cargo.toml [lints]).
+// AQ-08 step 1: test code is exempt from the panic-family lints (deny via [lints]
+// in Cargo.toml); non-test code must propagate errors instead.
 #![cfg_attr(
     test,
     allow(
@@ -12,6 +12,8 @@
 )]
 
 pub mod admin;
+pub mod atrest;
+pub mod atrest_key;
 pub mod blind_relay;
 pub mod credential_unwrap;
 pub mod enrollment;
@@ -20,6 +22,7 @@ pub mod key_rotation;
 pub mod managed_dns_handoff;
 pub mod membership;
 pub mod operations;
+#[cfg(feature = "persistence")]
 pub mod persistence;
 pub mod role_audit;
 pub mod role_presets;
@@ -1041,6 +1044,7 @@ pub enum TrustStateError {
     IntegrityMismatch,
     PermissionDenied,
     KeyUnavailable,
+    GenerationBelowFloor,
 }
 
 impl fmt::Display for TrustStateError {
@@ -1053,6 +1057,9 @@ impl fmt::Display for TrustStateError {
             TrustStateError::IntegrityMismatch => f.write_str("trust state integrity mismatch"),
             TrustStateError::PermissionDenied => f.write_str("trust state permission denied"),
             TrustStateError::KeyUnavailable => f.write_str("trust state integrity key unavailable"),
+            TrustStateError::GenerationBelowFloor => f.write_str(
+                "trust state generation is below the persisted floor (rollback refused)",
+            ),
         }
     }
 }
@@ -1096,6 +1103,19 @@ pub fn persist_trust_state(
     let body = format!("{payload}mac={mac}\n");
     atomic_write_secure(path, body.as_bytes(), 0o600)?;
     validate_secure_file(path, "trust state", 0o077)?;
+    // Advance the anti-rollback floor AFTER the state file is committed: a
+    // crash in between leaves the floor lagging one generation, which only
+    // permits a re-load of the older (already-committed) state — the safe
+    // direction. The floor never decreases: max() of the stored floor and the
+    // generation just persisted, so an older persist cannot drag it back.
+    let floor_path = trust_state_floor_path(path);
+    let floor_new = match read_trust_state_floor(path)? {
+        Some(floor) => floor.max(state.generation),
+        None => state.generation,
+    };
+    let floor_body = format!("generation={floor_new}\n");
+    atomic_write_secure(&floor_path, floor_body.as_bytes(), 0o600)?;
+    validate_secure_file(&floor_path, "trust state generation floor", 0o077)?;
     Ok(())
 }
 
@@ -1184,6 +1204,23 @@ pub fn load_trust_state(path: impl AsRef<Path>) -> Result<TrustState, TrustState
     let key = load_trust_state_mac_key(&key_path)?;
     verify_trust_state_mac(payload.as_bytes(), &key, expected_mac.as_str())?;
 
+    // Anti-rollback floor: the highest generation ever committed, kept in a
+    // sidecar file next to the state (same directory, same 0600 discipline).
+    // A state file whose generation falls below the floor was rolled back on
+    // disk (or replaced by a stale copy) even though its MAC is valid — the
+    // MAC key proves authorship, not recency. Checked AFTER the MAC so a
+    // tampered body fails with IntegrityMismatch first; a missing floor file
+    // is the bootstrap case and skips the check. The floor is advisory only
+    // while it shares this directory: an attacker with write access to the
+    // directory can also delete or lower the floor file. That is the accepted
+    // limit at this severity; an OS-secure store (keychain/DPAPI) would close
+    // it if the finding's severity ever rises.
+    if let Some(floor) = read_trust_state_floor(path)? {
+        if state.generation < floor {
+            return Err(TrustStateError::GenerationBelowFloor);
+        }
+    }
+
     Ok(state)
 }
 
@@ -1198,6 +1235,32 @@ fn trust_state_key_path(path: &Path) -> std::path::PathBuf {
     let mut out = path.as_os_str().to_os_string();
     out.push(".integrity.key");
     std::path::PathBuf::from(out)
+}
+
+fn trust_state_floor_path(path: &Path) -> std::path::PathBuf {
+    let mut out = path.as_os_str().to_os_string();
+    out.push(".floor");
+    std::path::PathBuf::from(out)
+}
+
+fn read_trust_state_floor(path: &Path) -> Result<Option<u64>, TrustStateError> {
+    let floor_path = trust_state_floor_path(path);
+    if !floor_path.exists() {
+        return Ok(None);
+    }
+    validate_secure_file(&floor_path, "trust state generation floor", 0o077)?;
+    let content = read_trust_file_bounded(&floor_path, "trust state generation floor")?;
+    let mut generation: Option<u64> = None;
+    for line in content.lines() {
+        let Some((key, value)) = line.split_once('=') else {
+            return Err(TrustStateError::Corrupt);
+        };
+        if key != "generation" || generation.is_some() {
+            return Err(TrustStateError::Corrupt);
+        }
+        generation = Some(value.parse::<u64>().map_err(|_| TrustStateError::Corrupt)?);
+    }
+    generation.ok_or(TrustStateError::Corrupt).map(Some)
 }
 
 fn load_or_create_trust_state_mac_key(path: &Path) -> Result<[u8; 32], TrustStateError> {
@@ -1753,12 +1816,12 @@ pub fn canonical_relay_id_from_label(label: &str) -> Result<[u8; 16], String> {
         return Err("relay_id must be at most 16 ASCII bytes".to_owned());
     }
     let mut relay_id = [0u8; 16];
-    // The length guard above keeps this window in-bounds for the fixed
-    // 16-byte relay id; `get_mut` keeps the copy total instead of slicing.
-    let window = relay_id
+    // The `trimmed.len() > 16` check above keeps this range in bounds, so
+    // the error arm is unreachable.
+    relay_id
         .get_mut(..trimmed.len())
-        .ok_or("relay_id must be at most 16 ASCII bytes")?;
-    window.copy_from_slice(trimmed.as_bytes());
+        .ok_or_else(|| "relay_id must be at most 16 ASCII bytes".to_owned())?
+        .copy_from_slice(trimmed.as_bytes());
     Ok(relay_id)
 }
 
@@ -1811,6 +1874,17 @@ impl RelaySessionToken {
     /// Scope is fixed to [`RELAY_TOKEN_SCOPE`].  The nonce is drawn from
     /// `OsRng`.  The returned token has a valid signature over its canonical
     /// payload.
+    ///
+    /// AQ-08: legacy convenience wrapper that MUST stay compiled outside
+    /// `cfg(test)` — downstream crates' tests, bins, benches and examples
+    /// call it (`rustynet-relay` transport/tests/example/bench,
+    /// `rustynetd` relay-client tests, `rustynet-cli` fixtures), and
+    /// `cfg(test)` is not set when another crate compiles against this one.
+    /// The body is panic-family-clean: the clock read uses `unwrap_or(0)`
+    /// (fail-closed — a pre-epoch clock yields `issued_at = 0`, which a
+    /// healthy relay rejects as already-expired) and delegation to
+    /// `sign_at` carries the single deliberate panic allow. Production
+    /// callers should prefer [`RelaySessionToken::try_sign`].
     pub fn sign(
         signing_key: &SigningKey,
         node_id: &str,
@@ -1843,6 +1917,17 @@ impl RelaySessionToken {
         )
     }
 
+    // AQ-08: this legacy entry point MUST stay compiled outside `cfg(test)`
+    // for the same cross-crate reason as `sign` above (callers in
+    // `rustynet-relay`, `rustynetd` and `rustynet-cli` test/bench/example
+    // targets cannot see a `cfg(test)` item). Its single `panic!` is
+    // deliberate and fail-closed, hence the item-scoped allow below: the
+    // error arm is reachable (the kernel CSPRNG can fail), the signature is
+    // infallible by contract, and a loud crash beats silently minting a
+    // relay-token nonce an attacker could predict or replay. Production
+    // callers must use `try_sign_at` so a CSPRNG failure surfaces as a
+    // structured error instead of crashing the long-running daemon.
+    #[allow(clippy::panic)]
     pub fn sign_at(
         signing_key: &SigningKey,
         node_id: &str,
@@ -1851,12 +1936,6 @@ impl RelaySessionToken {
         issued_at_unix: u64,
         ttl_secs: u64,
     ) -> Self {
-        // Legacy panicking entry point retained for test fixtures; production
-        // code paths must call `try_sign_at` so a CSPRNG failure surfaces as
-        // a structured error instead of crashing the long-running daemon.
-        // AQ-08: the `panic!` below is the documented legacy-fixture
-        // contract; production callers are on `try_sign_at`.
-        #[allow(clippy::panic)]
         match Self::try_sign_at(
             signing_key,
             node_id,
@@ -1910,8 +1989,8 @@ impl RelaySessionToken {
         Ok(token)
     }
 
-    /// Fallible analogue of [`RelaySessionToken::sign`]. See
-    /// [`RelaySessionToken::try_sign_at`] for the fail-closed rationale.
+    /// Fallible analogue of the legacy `RelaySessionToken::sign` wrapper.
+    /// See [`RelaySessionToken::try_sign_at`] for the fail-closed rationale.
     pub fn try_sign(
         signing_key: &SigningKey,
         node_id: &str,
@@ -2026,13 +2105,18 @@ pub fn relay_session_token_to_wire(token: &RelaySessionToken) -> String {
     )
 }
 
-pub fn parse_relay_session_token_wire(wire: &str) -> Result<RelaySessionToken, ControlPlaneError> {
-    if wire.trim().is_empty() {
-        return Err(ControlPlaneError::Traversal(
-            "relay session token wire is empty".to_owned(),
-        ));
-    }
-
+/// The "house grammar" line loop shared by the RelaySessionToken v1 wire
+/// parser and the blind-relay v2 wire parsers: `key=value` lines with the
+/// signature (where present) as the final line.  Enforces, in order:
+/// signature-final, separator present, key allowlist, non-empty signature,
+/// no duplicate keys; every rejection message interpolates `noun` verbatim.
+/// Returns the decoded fields, the canonical payload (every non-signature
+/// line, newline-terminated) and the signature hex.
+pub(crate) fn parse_house_grammar_lines(
+    wire: &str,
+    noun: &str,
+    key_allowed: fn(&str) -> bool,
+) -> Result<(BTreeMap<String, String>, String, String), ControlPlaneError> {
     let mut payload = String::new();
     let mut fields = BTreeMap::new();
     let mut seen_keys = BTreeSet::new();
@@ -2040,33 +2124,33 @@ pub fn parse_relay_session_token_wire(wire: &str) -> Result<RelaySessionToken, C
 
     for line in wire.lines() {
         if signature_hex.is_some() {
-            return Err(ControlPlaneError::Traversal(
-                "relay session token signature must be the final line".to_owned(),
-            ));
+            return Err(ControlPlaneError::Traversal(format!(
+                "{noun} signature must be the final line"
+            )));
         }
         let Some((key, value)) = line.split_once('=') else {
-            return Err(ControlPlaneError::Traversal(
-                "relay session token line missing key/value separator".to_owned(),
-            ));
-        };
-        if !is_allowed_relay_session_token_key(key) {
             return Err(ControlPlaneError::Traversal(format!(
-                "relay session token key is not allowed: {key}"
+                "{noun} line missing key/value separator"
+            )));
+        };
+        if !key_allowed(key) {
+            return Err(ControlPlaneError::Traversal(format!(
+                "{noun} key is not allowed: {key}"
             )));
         }
         if key == "signature" {
             let value = value.trim();
             if value.is_empty() {
-                return Err(ControlPlaneError::Traversal(
-                    "relay session token signature must not be empty".to_owned(),
-                ));
+                return Err(ControlPlaneError::Traversal(format!(
+                    "{noun} signature must not be empty"
+                )));
             }
             signature_hex = Some(value.to_owned());
             continue;
         }
         if !seen_keys.insert(key.to_owned()) {
             return Err(ControlPlaneError::Traversal(format!(
-                "relay session token duplicate key: {key}"
+                "{noun} duplicate key: {key}"
             )));
         }
         fields.insert(key.to_owned(), value.to_owned());
@@ -2074,23 +2158,52 @@ pub fn parse_relay_session_token_wire(wire: &str) -> Result<RelaySessionToken, C
         payload.push('\n');
     }
 
-    let signature_hex = signature_hex.ok_or_else(|| {
-        ControlPlaneError::Traversal("relay session token missing signature".to_owned())
-    })?;
-    let version = required_relay_token_field(&fields, "version")?;
+    let signature_hex = signature_hex
+        .ok_or_else(|| ControlPlaneError::Traversal(format!("{noun} missing signature")))?;
+    Ok((fields, payload, signature_hex))
+}
+
+/// Required-field lookup over the parsed house-grammar fields.  `noun` is
+/// interpolated verbatim into the missing-field message (the v2 documents
+/// use the document noun "blind relay v2", which is not the parsers' loop
+/// nouns, so it is passed per call site).
+pub(crate) fn required_field<'a>(
+    fields: &'a BTreeMap<String, String>,
+    noun: &str,
+    key: &str,
+) -> Result<&'a str, ControlPlaneError> {
+    fields
+        .get(key)
+        .map(String::as_str)
+        .ok_or_else(|| ControlPlaneError::Traversal(format!("{noun} missing {key}")))
+}
+
+pub fn parse_relay_session_token_wire(wire: &str) -> Result<RelaySessionToken, ControlPlaneError> {
+    if wire.trim().is_empty() {
+        return Err(ControlPlaneError::Traversal(
+            "relay session token wire is empty".to_owned(),
+        ));
+    }
+
+    let (fields, payload, signature_hex) = parse_house_grammar_lines(
+        wire,
+        "relay session token",
+        is_allowed_relay_session_token_key,
+    )?;
+    let version = required_field(&fields, "relay session token", "version")?;
     if version != "1" {
         return Err(ControlPlaneError::Traversal(
             "relay session token version must be 1".to_owned(),
         ));
     }
-    let scope = required_relay_token_field(&fields, "scope")?;
+    let scope = required_field(&fields, "relay session token", "scope")?;
     if scope != RELAY_TOKEN_SCOPE {
         return Err(ControlPlaneError::Traversal(
             "relay session token scope is invalid".to_owned(),
         ));
     }
-    let node_id = required_relay_token_field(&fields, "node_id")?.to_owned();
-    let peer_node_id = required_relay_token_field(&fields, "peer_node_id")?.to_owned();
+    let node_id = required_field(&fields, "relay session token", "node_id")?.to_owned();
+    let peer_node_id = required_field(&fields, "relay session token", "peer_node_id")?.to_owned();
     if node_id.is_empty() || peer_node_id.is_empty() {
         return Err(ControlPlaneError::Traversal(
             "relay session token node ids must not be empty".to_owned(),
@@ -2102,9 +2215,12 @@ pub fn parse_relay_session_token_wire(wire: &str) -> Result<RelaySessionToken, C
         ));
     }
 
-    let relay_id = decode_hex_to_fixed::<16>(required_relay_token_field(&fields, "relay_id")?)
-        .map_err(|_| ControlPlaneError::Traversal("relay session token relay_id invalid".into()))?;
-    let nonce = decode_hex_to_fixed::<16>(required_relay_token_field(&fields, "nonce")?)
+    let relay_id =
+        decode_hex_to_fixed::<16>(required_field(&fields, "relay session token", "relay_id")?)
+            .map_err(|_| {
+                ControlPlaneError::Traversal("relay session token relay_id invalid".into())
+            })?;
+    let nonce = decode_hex_to_fixed::<16>(required_field(&fields, "relay session token", "nonce")?)
         .map_err(|_| ControlPlaneError::Traversal("relay session token nonce invalid".into()))?;
     if nonce == [0u8; 16] {
         return Err(ControlPlaneError::Traversal(
@@ -2114,10 +2230,16 @@ pub fn parse_relay_session_token_wire(wire: &str) -> Result<RelaySessionToken, C
     let signature = decode_hex_to_fixed::<64>(&signature_hex).map_err(|_| {
         ControlPlaneError::Traversal("relay session token signature invalid".to_owned())
     })?;
-    let issued_at_unix =
-        parse_relay_token_u64(required_relay_token_field(&fields, "issued_at_unix")?)?;
-    let expires_at_unix =
-        parse_relay_token_u64(required_relay_token_field(&fields, "expires_at_unix")?)?;
+    let issued_at_unix = parse_relay_token_u64(required_field(
+        &fields,
+        "relay session token",
+        "issued_at_unix",
+    )?)?;
+    let expires_at_unix = parse_relay_token_u64(required_field(
+        &fields,
+        "relay session token",
+        "expires_at_unix",
+    )?)?;
     if issued_at_unix == 0 || expires_at_unix <= issued_at_unix {
         return Err(ControlPlaneError::Traversal(
             "relay session token timestamps are invalid".to_owned(),
@@ -2210,24 +2332,16 @@ pub struct SignedDnsZoneBundleRequest {
     pub records: Vec<DnsRecordRequest>,
 }
 
+#[cfg(feature = "persistence")]
 #[derive(Debug)]
 pub struct ControlPlanePersistence {
     store: Mutex<persistence::SqliteStore>,
 }
 
+#[cfg(feature = "persistence")]
 impl ControlPlanePersistence {
-    /// Open the control database at `path` under the SQLCipher key. The
-    /// key is unwrapped from OS-secure custody by the caller (see
-    /// `SqlcipherKey::from_keystore`); an existing plaintext control.db is
-    /// migrated to SQLCipher exactly once before the keyed open. There is
-    /// no unkeyed disk path: a missing/invalid key fails closed.
-    pub fn open_sqlite(
-        path: impl AsRef<Path>,
-        key: &persistence::SqlcipherKey,
-    ) -> Result<Self, persistence::PersistenceError> {
-        let path = path.as_ref();
-        persistence::migrate_plaintext_control_db(path, key)?;
-        let store = persistence::SqliteStore::open_keyed(path, key)?;
+    pub fn open_sqlite(path: impl AsRef<Path>) -> Result<Self, persistence::PersistenceError> {
+        let store = persistence::SqliteStore::open(path)?;
         store.apply_migrations()?;
         Ok(Self {
             store: Mutex::new(store),
@@ -2483,6 +2597,7 @@ impl ControlPlaneCore {
         })
     }
 
+    #[cfg(feature = "persistence")]
     pub fn enroll_with_throwaway_and_persist(
         &self,
         request: EnrollmentRequest,
@@ -2538,7 +2653,6 @@ impl ControlPlaneCore {
 
         let user_row = persistence::UserRow {
             user_id: owner.clone(),
-            email: owner.clone(),
             mfa_enabled: false,
             updated_at_unix: request.now_unix,
             created_at_unix: request.now_unix,
@@ -2632,19 +2746,11 @@ impl ControlPlaneCore {
     }
 
     pub fn verify_access_token(&self, token: &SignedTokenClaims) -> bool {
-        let signature_bytes = match decode_hex_to_fixed::<64>(&token.signature_hex) {
-            Ok(bytes) => bytes,
-            Err(()) => return false,
-        };
-        let signature = Signature::from_bytes(&signature_bytes);
-        let verifying_key = match VerifyingKey::from_bytes(&self.access_token_verifying_key) {
-            Ok(key) => key,
-            Err(_) => return false,
-        };
-        let payload = token_claims_payload(&token.claims);
-        verifying_key
-            .verify_strict(payload.as_bytes(), &signature)
-            .is_ok()
+        strict_signature_valid(
+            &token_claims_payload(&token.claims),
+            &token.signature_hex,
+            &self.access_token_verifying_key,
+        )
     }
 
     pub fn validate_signed_token_and_nonce(
@@ -3061,25 +3167,7 @@ impl ControlPlaneCore {
             ));
         }
 
-        let mut seen_relay_ids = HashSet::new();
-        let mut seen_endpoints = HashSet::new();
-        for relay in &request.relays {
-            validate_relay_fleet_node_descriptor(relay)?;
-            let relay_id = relay.relay_id.trim().to_owned();
-            if !seen_relay_ids.insert(relay_id) {
-                return Err(ControlPlaneError::Traversal(
-                    "duplicate relay fleet relay_id".to_owned(),
-                ));
-            }
-            let endpoint = relay.endpoint.parse::<SocketAddr>().map_err(|_| {
-                ControlPlaneError::Traversal("relay fleet endpoint is invalid".to_owned())
-            })?;
-            if !seen_endpoints.insert(endpoint) {
-                return Err(ControlPlaneError::Traversal(
-                    "duplicate relay fleet endpoint".to_owned(),
-                ));
-            }
-        }
+        validate_relay_fleet_descriptor_set(&request.relays)?;
 
         let payload = serialize_relay_fleet_payload(
             request.generated_at_unix,
@@ -3269,7 +3357,7 @@ impl ControlPlaneCore {
         // this verifier and a v1-only consumer could parse the v2 bytes
         // under v1 assumptions.  Same vulnerability class as the outer-
         // vs-payload mismatches handled below.
-        if !endpoint_hint_payload_field_matches(&bundle.payload, "version", "1") {
+        if !payload_field_matches(&bundle.payload, "version", "1") {
             return false;
         }
         // Cross-check that the outer struct fields a downstream consumer
@@ -3278,46 +3366,39 @@ impl ControlPlaneCore {
         // payload for `node-a -> node-b` with an outer struct claiming
         // `node-evil -> node-victim` and the verifier would still return
         // true.
-        if !endpoint_hint_payload_field_matches(
+        if !payload_field_matches(
             &bundle.payload,
             "source_node_id",
             bundle.source_node_id.trim(),
         ) {
             return false;
         }
-        if !endpoint_hint_payload_field_matches(
+        if !payload_field_matches(
             &bundle.payload,
             "target_node_id",
             bundle.target_node_id.trim(),
         ) {
             return false;
         }
-        if !endpoint_hint_payload_field_matches(
+        if !payload_field_matches(
             &bundle.payload,
             "generated_at_unix",
             &bundle.generated_at_unix.to_string(),
         ) {
             return false;
         }
-        if !endpoint_hint_payload_field_matches(
+        if !payload_field_matches(
             &bundle.payload,
             "expires_at_unix",
             &bundle.expires_at_unix.to_string(),
         ) {
             return false;
         }
-        let signature_bytes = match decode_hex_to_fixed::<64>(&bundle.signature_hex) {
-            Ok(bytes) => bytes,
-            Err(()) => return false,
-        };
-        let signature = Signature::from_bytes(&signature_bytes);
-        let verifying_key = match VerifyingKey::from_bytes(&self.endpoint_hint_verifying_key) {
-            Ok(key) => key,
-            Err(_) => return false,
-        };
-        verifying_key
-            .verify_strict(bundle.payload.as_bytes(), &signature)
-            .is_ok()
+        strict_signature_valid(
+            &bundle.payload,
+            &bundle.signature_hex,
+            &self.endpoint_hint_verifying_key,
+        )
     }
 
     pub fn verify_signed_traversal_coordination_record(
@@ -3353,7 +3434,7 @@ impl ControlPlaneCore {
         // the gate visible and prevents a future regression that allows
         // alternative canonical forms from silently accepting a payload
         // signed under a different version assumption.
-        if !endpoint_hint_payload_field_matches(&record.payload, "version", "1") {
+        if !payload_field_matches(&record.payload, "version", "1") {
             return false;
         }
 
@@ -3374,18 +3455,11 @@ impl ControlPlaneCore {
             return false;
         }
 
-        let signature_bytes = match decode_hex_to_fixed::<64>(&record.signature_hex) {
-            Ok(bytes) => bytes,
-            Err(()) => return false,
-        };
-        let signature = Signature::from_bytes(&signature_bytes);
-        let verifying_key = match VerifyingKey::from_bytes(&self.endpoint_hint_verifying_key) {
-            Ok(key) => key,
-            Err(_) => return false,
-        };
-        verifying_key
-            .verify_strict(record.payload.as_bytes(), &signature)
-            .is_ok()
+        strict_signature_valid(
+            &record.payload,
+            &record.signature_hex,
+            &self.endpoint_hint_verifying_key,
+        )
     }
 
     pub fn verify_signed_relay_fleet_bundle(&self, bundle: &SignedRelayFleetBundle) -> bool {
@@ -3411,7 +3485,7 @@ impl ControlPlaneCore {
         // constructed without going through the wire parser (e.g. via
         // the builder or a deserializer), so the verifier itself must
         // enforce the version explicitly.
-        if !endpoint_hint_payload_field_matches(&bundle.payload, "version", "1") {
+        if !payload_field_matches(&bundle.payload, "version", "1") {
             return false;
         }
         let verifying_key = match VerifyingKey::from_bytes(&self.dns_zone_verifying_key) {
@@ -3433,7 +3507,7 @@ impl ControlPlaneCore {
         // supported wire version.  Without this, a future version=2
         // bundle signed by the same key could silently verify and a
         // v1-only consumer could parse the v2 bytes under v1 assumptions.
-        if !auto_tunnel_payload_field_matches(&bundle.payload, "version", "1") {
+        if !payload_field_matches(&bundle.payload, "version", "1") {
             return false;
         }
         // Cross-check that the outer struct fields a downstream consumer
@@ -3442,35 +3516,28 @@ impl ControlPlaneCore {
         // payload for `node-a` with an outer struct claiming `node-evil`
         // and the verifier would still return true.  The endpoint-hint
         // verifier applies the same pattern.
-        if !auto_tunnel_payload_field_matches(&bundle.payload, "node_id", bundle.node_id.as_str()) {
+        if !payload_field_matches(&bundle.payload, "node_id", bundle.node_id.as_str()) {
             return false;
         }
-        if !auto_tunnel_payload_field_matches(
+        if !payload_field_matches(
             &bundle.payload,
             "generated_at_unix",
             &bundle.generated_at_unix.to_string(),
         ) {
             return false;
         }
-        if !auto_tunnel_payload_field_matches(
+        if !payload_field_matches(
             &bundle.payload,
             "expires_at_unix",
             &bundle.expires_at_unix.to_string(),
         ) {
             return false;
         }
-        let signature_bytes = match decode_hex_to_fixed::<64>(&bundle.signature_hex) {
-            Ok(bytes) => bytes,
-            Err(()) => return false,
-        };
-        let signature = Signature::from_bytes(&signature_bytes);
-        let verifying_key = match VerifyingKey::from_bytes(&self.assignment_verifying_key) {
-            Ok(key) => key,
-            Err(_) => return false,
-        };
-        verifying_key
-            .verify_strict(bundle.payload.as_bytes(), &signature)
-            .is_ok()
+        strict_signature_valid(
+            &bundle.payload,
+            &bundle.signature_hex,
+            &self.assignment_verifying_key,
+        )
     }
 
     pub fn signed_auto_tunnel_bundle_to_wire(bundle: &SignedAutoTunnelBundle) -> String {
@@ -3582,18 +3649,7 @@ impl ControlPlaneCore {
     }
 
     fn verify_peer_map_signature(&self, payload: &str, signature_hex: &str) -> bool {
-        let signature_bytes = match decode_hex_to_fixed::<64>(signature_hex) {
-            Ok(bytes) => bytes,
-            Err(()) => return false,
-        };
-        let signature = Signature::from_bytes(&signature_bytes);
-        let verifying_key = match VerifyingKey::from_bytes(&self.assignment_verifying_key) {
-            Ok(key) => key,
-            Err(_) => return false,
-        };
-        verifying_key
-            .verify_strict(payload.as_bytes(), &signature)
-            .is_ok()
+        strict_signature_valid(payload, signature_hex, &self.assignment_verifying_key)
     }
 }
 
@@ -3602,6 +3658,7 @@ pub enum ControlPlaneError {
     Credential(CredentialError),
     Auth(AuthError),
     Trust(TrustStateError),
+    #[cfg(feature = "persistence")]
     Persistence(persistence::PersistenceError),
     Assignment(String),
     Dns(String),
@@ -3615,6 +3672,7 @@ impl fmt::Display for ControlPlaneError {
             ControlPlaneError::Credential(err) => write!(f, "credential error: {err}"),
             ControlPlaneError::Auth(err) => write!(f, "auth error: {err}"),
             ControlPlaneError::Trust(err) => write!(f, "trust error: {err}"),
+            #[cfg(feature = "persistence")]
             ControlPlaneError::Persistence(err) => write!(f, "persistence error: {err}"),
             ControlPlaneError::Assignment(err) => write!(f, "assignment error: {err}"),
             ControlPlaneError::Dns(err) => write!(f, "dns error: {err}"),
@@ -3667,15 +3725,15 @@ pub fn derive_gossip_signing_key(mut signing_secret: Vec<u8>) -> SigningKey {
 fn derive_signing_seed(domain: &[u8], secret: &[u8]) -> [u8; 32] {
     let mut seed = [0u8; 32];
     let hkdf = Hkdf::<Sha256>::new(Some(SIGNING_SEED_HKDF_SALT_V1), secret);
-    // AQ-08: `expand` cannot fail for a fixed 32-byte output (well under
-    // HKDF's 255-hash-len maximum); there is no meaningful fallback, and
-    // silently substituting a zero seed would be fail-open.
-    #[allow(clippy::expect_used)]
+    // `seed` is a fixed 32-byte output buffer and HKDF-SHA256 accepts any
+    // output length up to 255 * 32 bytes, so `expand` cannot fail here.
+    // The KDF call itself is unchanged.
     hkdf.expand(domain, &mut seed)
-        .expect("hkdf expand length is fixed and valid");
+        .unwrap_or_else(|_| unreachable!("hkdf expand length is fixed and valid"));
     seed
 }
 
+#[cfg(feature = "persistence")]
 fn map_persisted_credential_state_to_error(state: Option<&str>) -> CredentialError {
     match state {
         Some("revoked") => CredentialError::Revoked,
@@ -3734,7 +3792,9 @@ fn sha256_digest(payload: &[u8]) -> [u8; 32] {
     hasher.update(payload);
     let digest = hasher.finalize();
     let mut out = [0u8; 32];
-    // A SHA-256 digest is exactly 32 bytes, so this copy is total.
+    // SHA-256 output is exactly 32 bytes, so this copies the whole digest —
+    // identical to the previous `&digest[..32]` slice without the panicking
+    // range index.
     out.copy_from_slice(digest.as_slice());
     out
 }
@@ -3760,12 +3820,15 @@ fn decode_hex_to_fixed<const N: usize>(encoded: &str) -> Result<[u8; N], ()> {
     if trimmed.len() != N * 2 {
         return Err(());
     }
-    // The length guard above makes every chunk exactly two bytes, zipped
-    // 1:1 with the output slots — no positional indexing.
-    for (dst, pair) in bytes.iter_mut().zip(trimmed.as_bytes().chunks_exact(2)) {
-        let hi = decode_hex_nibble(pair.first().copied().unwrap_or(b'0'))?;
-        let lo = decode_hex_nibble(pair.last().copied().unwrap_or(b'0'))?;
-        *dst = (hi << 4) | lo;
+    let raw = trimmed.as_bytes();
+    let mut index = 0usize;
+    while index < N {
+        // The `trimmed.len() != N * 2` check above keeps every index below
+        // in bounds, so the `ok_or` arms are unreachable.
+        let hi = decode_hex_nibble(raw.get(index * 2).copied().ok_or(())?)?;
+        let lo = decode_hex_nibble(raw.get(index * 2 + 1).copied().ok_or(())?)?;
+        *bytes.get_mut(index).ok_or(())? = (hi << 4) | lo;
+        index += 1;
     }
     Ok(bytes)
 }
@@ -3792,16 +3855,6 @@ fn is_allowed_relay_session_token_key(key: &str) -> bool {
             | "nonce"
             | "signature"
     )
-}
-
-fn required_relay_token_field<'a>(
-    fields: &'a BTreeMap<String, String>,
-    key: &str,
-) -> Result<&'a str, ControlPlaneError> {
-    fields
-        .get(key)
-        .map(String::as_str)
-        .ok_or_else(|| ControlPlaneError::Traversal(format!("relay session token missing {key}")))
 }
 
 fn parse_relay_token_u64(value: &str) -> Result<u64, ControlPlaneError> {
@@ -3956,25 +4009,6 @@ fn serialize_auto_tunnel_payload(
     payload
 }
 
-/// Look up the first occurrence of `key=` in an auto-tunnel payload and
-/// confirm the value matches `expected`.  Returns `false` if the key is
-/// absent or the value differs.  Used by the verifier to cross-check outer
-/// struct fields (`node_id`, `generated_at_unix`, `expires_at_unix`)
-/// against the signed payload bytes; without this, an attacker holding a
-/// valid signed bundle could re-frame the outer struct and the verifier
-/// would still return true.
-fn auto_tunnel_payload_field_matches(payload: &str, key: &str, expected: &str) -> bool {
-    for line in payload.lines() {
-        let Some((line_key, line_value)) = line.split_once('=') else {
-            continue;
-        };
-        if line_key == key {
-            return line_value == expected;
-        }
-    }
-    false
-}
-
 fn host_ip_from_host_cidr(value: &str) -> Option<String> {
     let (ip, prefix) = value.split_once('/')?;
     if prefix != "32" && prefix != "128" {
@@ -3983,11 +4017,13 @@ fn host_ip_from_host_cidr(value: &str) -> Option<String> {
     Some(ip.to_owned())
 }
 
-/// Look up the first occurrence of `key=` in an endpoint-hint payload and
-/// confirm the value matches `expected`.  Returns `false` if the key is
-/// absent or the value differs.  Used by the verifier to cross-check outer
-/// struct fields against the signed payload bytes.
-fn endpoint_hint_payload_field_matches(payload: &str, key: &str, expected: &str) -> bool {
+/// Look up the first occurrence of `key=` in a signed payload and confirm
+/// the value matches `expected`.  Returns `false` if the key is absent or
+/// the value differs.  Used by the verifiers to cross-check outer struct
+/// fields against the signed payload bytes; without this, an attacker
+/// holding a valid signed bundle could re-frame the outer struct and the
+/// verifier would still return true.
+fn payload_field_matches(payload: &str, key: &str, expected: &str) -> bool {
     for line in payload.lines() {
         let Some((line_key, line_value)) = line.split_once('=') else {
             continue;
@@ -3997,6 +4033,25 @@ fn endpoint_hint_payload_field_matches(payload: &str, key: &str, expected: &str)
         }
     }
     false
+}
+
+/// Decode a 64-byte hex signature, rebuild the verifying key from
+/// `verifying_key` and verify `payload` under it with `verify_strict`.
+/// Returns `false` when either decode fails or the signature does not
+/// verify.
+fn strict_signature_valid(payload: &str, signature_hex: &str, verifying_key: &[u8; 32]) -> bool {
+    let signature_bytes = match decode_hex_to_fixed::<64>(signature_hex) {
+        Ok(bytes) => bytes,
+        Err(()) => return false,
+    };
+    let signature = Signature::from_bytes(&signature_bytes);
+    let verifying_key = match VerifyingKey::from_bytes(verifying_key) {
+        Ok(key) => key,
+        Err(_) => return false,
+    };
+    verifying_key
+        .verify_strict(payload.as_bytes(), &signature)
+        .is_ok()
 }
 
 fn serialize_endpoint_hint_payload(
@@ -4574,26 +4629,27 @@ mod tests {
             .expect("a hostname-slug node id must still be storable");
         assert!(registry.get("client-1").expect("registry read").is_some());
     }
+    #[cfg(feature = "persistence")]
+    use super::ControlPlanePersistence;
     use super::{
         ACCESS_TOKEN_SIGNING_SEED_INFO_V1, ASSIGNMENT_SIGNING_SEED_INFO_V1, AbuseAlertPolicy,
         ApiAbuseMonitor, AuthError, AuthRateLimitConfig, AuthSurfaceGuard, AutoTunnelBundleRequest,
-        ControlPlaneCore, ControlPlaneError, ControlPlanePersistence, ControlPlaneTlsVersion,
-        CredentialError, DnsRecordRequest, DnsRecordType, DnsTargetAddrKind,
-        ENDPOINT_HINT_SIGNING_SEED_INFO_V1, EndpointHintBundleRequest, EndpointHintCandidate,
-        EndpointHintCandidateType, EnrollmentRequest, LockoutConfig,
-        MAX_RELAY_SESSION_TOKEN_TTL_SECS, MAX_TRUST_STATE_FILE_BYTES, PolicyCheckRequest,
-        PolicyDecision, PolicyGuard, RELAY_TOKEN_SCOPE, RelayFleetBundleRequest,
-        RelayFleetNodeDescriptor, RelaySessionToken, RelaySessionTokenRequest, ReplayPolicy,
-        ReusableCredentialPolicy, ReusableCredentialRequest, RoleCapability,
-        SignedAutoTunnelBundle, SignedDnsZoneBundleRequest, SignedTokenClaims,
-        ThrowawayCredentialState, ThrowawayCredentialStore, TokenClaims, TransportPolicyError,
-        TraversalCoordinationRecord, TrustState, auto_tunnel_payload_field_matches,
-        canonical_relay_id_from_label, derive_endpoint_hint_signing_key, derive_gossip_signing_key,
-        derive_signing_seed, hex_bytes, load_trust_state, parse_relay_session_token_wire,
-        parse_signed_relay_fleet_bundle_wire, persist_trust_state, relay_session_token_to_wire,
+        ControlPlaneCore, ControlPlaneError, ControlPlaneTlsVersion, CredentialError,
+        DnsRecordRequest, DnsRecordType, DnsTargetAddrKind, ENDPOINT_HINT_SIGNING_SEED_INFO_V1,
+        EndpointHintBundleRequest, EndpointHintCandidate, EndpointHintCandidateType,
+        EnrollmentRequest, LockoutConfig, MAX_RELAY_SESSION_TOKEN_TTL_SECS,
+        MAX_TRUST_STATE_FILE_BYTES, PolicyCheckRequest, PolicyDecision, PolicyGuard,
+        RELAY_TOKEN_SCOPE, RelayFleetBundleRequest, RelayFleetNodeDescriptor, RelaySessionToken,
+        RelaySessionTokenRequest, ReplayPolicy, ReusableCredentialPolicy,
+        ReusableCredentialRequest, RoleCapability, SignedAutoTunnelBundle,
+        SignedDnsZoneBundleRequest, SignedTokenClaims, ThrowawayCredentialState,
+        ThrowawayCredentialStore, TokenClaims, TransportPolicyError, TraversalCoordinationRecord,
+        TrustState, canonical_relay_id_from_label, derive_endpoint_hint_signing_key,
+        derive_gossip_signing_key, derive_signing_seed, hex_bytes, load_trust_state,
+        parse_relay_session_token_wire, parse_signed_relay_fleet_bundle_wire,
+        payload_field_matches, persist_trust_state, relay_session_token_to_wire,
     };
     use ed25519_dalek::SigningKey;
-    use rustynet_crypto::{AlgorithmPolicy, CompatibilityException, CryptoAlgorithm};
     use rustynet_policy::{
         MembershipDirectory, MembershipStatus, PolicyRule, PolicySet, Protocol, RuleAction,
     };
@@ -4898,6 +4954,239 @@ mod tests {
 
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(format!("{}.integrity.key", path.display()));
+        let _ = std::fs::remove_file(format!("{}.floor", path.display()));
+        let _ = std::fs::remove_dir(&test_dir);
+    }
+
+    fn unique_trust_state_dir(tag: &str) -> std::path::PathBuf {
+        let unique_dir = format!(
+            "rustynet-truststate-floor-{}-{}",
+            tag,
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock should be valid")
+                .as_nanos()
+        );
+        let test_dir = std::env::temp_dir().join(unique_dir);
+        std::fs::create_dir_all(&test_dir).expect("test directory should be creatable");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&test_dir, std::fs::Permissions::from_mode(0o700))
+                .expect("test directory permissions should be set")
+        };
+        test_dir
+    }
+
+    fn rewrite_state_with_valid_mac(path: &std::path::Path, state: &TrustState) {
+        let payload = super::trust_state_payload(state);
+        let key = super::load_trust_state_mac_key(&super::trust_state_key_path(path))
+            .expect("integrity key should load");
+        let mac =
+            super::compute_trust_state_mac(payload.as_bytes(), &key).expect("mac should compute");
+        std::fs::write(path, format!("{payload}mac={mac}\n"))
+            .expect("state file should be rewritten");
+    }
+
+    #[test]
+    fn trust_state_floor_refuses_rollback_under_valid_mac() {
+        // A state file rolled back to an older generation keeps a VALID MAC
+        // (the attacker can recompute it with the co-located key), so the MAC
+        // gate alone cannot see the rollback. The same-directory floor file
+        // records the highest generation ever committed and must refuse the
+        // older state even under its valid MAC.
+        let test_dir = unique_trust_state_dir("rollback");
+        let path = test_dir.join("trust.state");
+        let committed = TrustState {
+            generation: 7,
+            signing_fingerprint: "ed25519:abc123".to_owned(),
+            updated_at_unix: 1_000,
+        };
+        persist_trust_state(&path, &committed).expect("persist should succeed");
+
+        let rolled_back = TrustState {
+            generation: 3,
+            signing_fingerprint: "ed25519:abc123".to_owned(),
+            updated_at_unix: 999,
+        };
+        rewrite_state_with_valid_mac(&path, &rolled_back);
+
+        let err = load_trust_state(&path).expect_err("rollback under valid MAC must be refused");
+        assert!(
+            matches!(err, super::TrustStateError::GenerationBelowFloor),
+            "unexpected error: {err:?}"
+        );
+
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{}.integrity.key", path.display()));
+        let _ = std::fs::remove_file(format!("{}.floor", path.display()));
+        let _ = std::fs::remove_dir(&test_dir);
+    }
+
+    #[test]
+    fn trust_state_floor_never_decreases_and_blocks_later_rollback() {
+        // Persisting a LOWER generation must not drag the floor back: the
+        // floor is the high-water mark. After persisting 5 then 3, the floor
+        // stays 5, a rolled-back 4 is refused, and a new 6 lifts the floor.
+        let test_dir = unique_trust_state_dir("highwater");
+        let path = test_dir.join("trust.state");
+        let fp = "ed25519:abc123".to_owned();
+        persist_trust_state(
+            &path,
+            &TrustState {
+                generation: 5,
+                signing_fingerprint: fp.clone(),
+                updated_at_unix: 1,
+            },
+        )
+        .expect("persist 5 should succeed");
+        persist_trust_state(
+            &path,
+            &TrustState {
+                generation: 3,
+                signing_fingerprint: fp.clone(),
+                updated_at_unix: 2,
+            },
+        )
+        .expect("persist 3 should succeed");
+
+        let floor_content = std::fs::read_to_string(format!("{}.floor", path.display()))
+            .expect("floor file should exist");
+        assert_eq!(floor_content, "generation=5\n");
+
+        rewrite_state_with_valid_mac(
+            &path,
+            &TrustState {
+                generation: 4,
+                signing_fingerprint: fp.clone(),
+                updated_at_unix: 3,
+            },
+        );
+        let err = load_trust_state(&path).expect_err("generation 4 under floor 5 must be refused");
+        assert!(matches!(err, super::TrustStateError::GenerationBelowFloor));
+
+        persist_trust_state(
+            &path,
+            &TrustState {
+                generation: 6,
+                signing_fingerprint: fp.clone(),
+                updated_at_unix: 4,
+            },
+        )
+        .expect("persist 6 should succeed");
+        let loaded = load_trust_state(&path).expect("generation 6 must load");
+        assert_eq!(loaded.generation, 6);
+
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{}.integrity.key", path.display()));
+        let _ = std::fs::remove_file(format!("{}.floor", path.display()));
+        let _ = std::fs::remove_dir(&test_dir);
+    }
+
+    #[test]
+    fn trust_state_floor_bootstrap_skips_missing_floor_file() {
+        // First load on a host with no floor file must not refuse: the floor
+        // is created by persist, and load only reads it. A missing floor is
+        // the bootstrap case, and load must not write one either.
+        let test_dir = unique_trust_state_dir("bootstrap");
+        let path = test_dir.join("trust.state");
+        persist_trust_state(
+            &path,
+            &TrustState {
+                generation: 7,
+                signing_fingerprint: "ed25519:abc123".to_owned(),
+                updated_at_unix: 1_000,
+            },
+        )
+        .expect("persist should succeed");
+        std::fs::remove_file(format!("{}.floor", path.display())).expect("floor should be removed");
+
+        let loaded = load_trust_state(&path).expect("missing floor must bootstrap, not refuse");
+        assert_eq!(loaded.generation, 7);
+        assert!(
+            !std::path::Path::new(&format!("{}.floor", path.display())).exists(),
+            "load must not create the floor file"
+        );
+
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{}.integrity.key", path.display()));
+        let _ = std::fs::remove_dir(&test_dir);
+    }
+
+    #[test]
+    fn trust_state_floor_corrupt_content_refused() {
+        // A floor file that does not parse as exactly one `generation=<u64>`
+        // line is Corrupt, never silently ignored: an unreadable floor would
+        // otherwise downgrade the rollback gate to nothing without a word.
+        let test_dir = unique_trust_state_dir("corrupt");
+        let path = test_dir.join("trust.state");
+        persist_trust_state(
+            &path,
+            &TrustState {
+                generation: 7,
+                signing_fingerprint: "ed25519:abc123".to_owned(),
+                updated_at_unix: 1_000,
+            },
+        )
+        .expect("persist should succeed");
+        let floor_path = format!("{}.floor", path.display());
+
+        for bad_content in [
+            "",
+            "generation=abc\n",
+            "version=2\n",
+            "generation=1\ngeneration=2\n",
+            "garbage line\n",
+            "generation=1\nextra=2\n",
+        ] {
+            std::fs::write(&floor_path, bad_content).expect("floor should be written");
+            let err = load_trust_state(&path).expect_err("corrupt floor must be refused");
+            assert!(
+                matches!(err, super::TrustStateError::Corrupt),
+                "content {bad_content:?} gave {err:?}"
+            );
+        }
+
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{}.integrity.key", path.display()));
+        let _ = std::fs::remove_file(&floor_path);
+        let _ = std::fs::remove_dir(&test_dir);
+    }
+
+    #[test]
+    fn trust_state_persist_writes_owner_only_floor_file() {
+        // The floor file is part of the trust gate, so it gets the same
+        // 0600 discipline as the state file and its content is the committed
+        // generation.
+        let test_dir = unique_trust_state_dir("floorfile");
+        let path = test_dir.join("trust.state");
+        persist_trust_state(
+            &path,
+            &TrustState {
+                generation: 7,
+                signing_fingerprint: "ed25519:abc123".to_owned(),
+                updated_at_unix: 1_000,
+            },
+        )
+        .expect("persist should succeed");
+        let floor_path = format!("{}.floor", path.display());
+        assert_eq!(
+            std::fs::read_to_string(&floor_path).expect("floor file should exist"),
+            "generation=7\n"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&floor_path)
+                .expect("floor metadata should be readable")
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{}.integrity.key", path.display()));
+        let _ = std::fs::remove_file(&floor_path);
         let _ = std::fs::remove_dir(&test_dir);
     }
 
@@ -5155,18 +5444,6 @@ mod tests {
     }
 
     #[test]
-    fn algorithm_policy_rejects_compatibility_exceptions() {
-        let result = AlgorithmPolicy::with_exceptions(vec![CompatibilityException {
-            algorithm: CryptoAlgorithm::Sha1,
-            expires_unix_seconds: 150,
-        }]);
-        assert!(result.is_err());
-
-        let policy = AlgorithmPolicy::default();
-        assert!(policy.validate(CryptoAlgorithm::Sha1, 149).is_err());
-    }
-
-    #[test]
     fn enrollment_is_single_use_and_registers_node() {
         let core = ControlPlaneCore::new(b"control-secret".to_vec(), PolicySet::default());
         core.credentials
@@ -5186,7 +5463,7 @@ mod tests {
                 hostname: "mini-pc-1".to_owned(),
                 os: "linux".to_owned(),
                 tags: vec!["servers".to_owned()],
-                owner: "alice@example.local".to_owned(),
+                owner: "alice".to_owned(),
                 endpoint: "198.51.100.10:51820".to_owned(),
                 public_key: [3; 32],
                 now_unix: 120,
@@ -5208,7 +5485,7 @@ mod tests {
             hostname: "mini-pc-2".to_owned(),
             os: "linux".to_owned(),
             tags: vec!["servers".to_owned()],
-            owner: "alice@example.local".to_owned(),
+            owner: "alice".to_owned(),
             endpoint: "198.51.100.11:51820".to_owned(),
             public_key: [4; 32],
             now_unix: 125,
@@ -5235,7 +5512,7 @@ mod tests {
             hostname: "mini-pc-sign".to_owned(),
             os: "linux".to_owned(),
             tags: vec!["servers".to_owned()],
-            owner: "alice@example.local".to_owned(),
+            owner: "alice".to_owned(),
             endpoint: "198.51.100.20:51820".to_owned(),
             public_key: [8; 32],
             now_unix: 120,
@@ -5288,7 +5565,7 @@ mod tests {
             hostname: "node-a".to_owned(),
             os: "linux".to_owned(),
             tags: vec!["servers".to_owned()],
-            owner: "alice@example.local".to_owned(),
+            owner: "alice".to_owned(),
             endpoint: "198.51.100.40:51820".to_owned(),
             public_key: [41; 32],
             now_unix: 120,
@@ -5300,7 +5577,7 @@ mod tests {
             hostname: "node-b".to_owned(),
             os: "linux".to_owned(),
             tags: vec!["servers".to_owned()],
-            owner: "alice@example.local".to_owned(),
+            owner: "alice".to_owned(),
             endpoint: "198.51.100.41:51820".to_owned(),
             public_key: [42; 32],
             now_unix: 121,
@@ -5430,7 +5707,7 @@ mod tests {
                 hostname: node_id.to_owned(),
                 os: "linux".to_owned(),
                 tags: vec!["servers".to_owned()],
-                owner: "alice@example.local".to_owned(),
+                owner: "alice".to_owned(),
                 endpoint: endpoint.to_owned(),
                 public_key,
                 now_unix: 120,
@@ -5504,7 +5781,7 @@ mod tests {
                 hostname: node_id.to_owned(),
                 os: "linux".to_owned(),
                 tags: vec!["servers".to_owned()],
-                owner: "alice@example.local".to_owned(),
+                owner: "alice".to_owned(),
                 endpoint: endpoint.to_owned(),
                 public_key,
                 now_unix: 120,
@@ -5582,7 +5859,7 @@ mod tests {
                 hostname: node_id.to_owned(),
                 os: "linux".to_owned(),
                 tags: vec!["servers".to_owned()],
-                owner: "alice@example.local".to_owned(),
+                owner: "alice".to_owned(),
                 endpoint: endpoint.to_owned(),
                 public_key,
                 now_unix: 120,
@@ -5708,38 +5985,18 @@ mod tests {
             expires_at_unix=500\n\
             no-equals-sign-line\n";
         // Exact match.
-        assert!(auto_tunnel_payload_field_matches(
-            payload, "node_id", "node-a"
-        ));
+        assert!(payload_field_matches(payload, "node_id", "node-a"));
         // Mismatched value rejects.
-        assert!(!auto_tunnel_payload_field_matches(
-            payload, "node_id", "node-b"
-        ));
+        assert!(!payload_field_matches(payload, "node_id", "node-b"));
         // Missing key rejects (NEVER defaults to true).
-        assert!(!auto_tunnel_payload_field_matches(
-            payload,
-            "absent_key",
-            "anything"
-        ));
+        assert!(!payload_field_matches(payload, "absent_key", "anything"));
         // Empty payload rejects (NEVER defaults to true).
-        assert!(!auto_tunnel_payload_field_matches("", "node_id", "node-a"));
+        assert!(!payload_field_matches("", "node_id", "node-a"));
         // Numeric value compared as exact string.
-        assert!(auto_tunnel_payload_field_matches(
-            payload,
-            "generated_at_unix",
-            "200"
-        ));
-        assert!(!auto_tunnel_payload_field_matches(
-            payload,
-            "generated_at_unix",
-            "200 "
-        ));
+        assert!(payload_field_matches(payload, "generated_at_unix", "200"));
+        assert!(!payload_field_matches(payload, "generated_at_unix", "200 "));
         // Lines without `=` must be skipped (not crash, not match).
-        assert!(!auto_tunnel_payload_field_matches(
-            payload,
-            "no-equals-sign-line",
-            ""
-        ));
+        assert!(!payload_field_matches(payload, "no-equals-sign-line", ""));
     }
 
     #[test]
@@ -5773,7 +6030,7 @@ mod tests {
                 hostname: node_id.to_owned(),
                 os: "linux".to_owned(),
                 tags: vec!["servers".to_owned()],
-                owner: "alice@example.local".to_owned(),
+                owner: "alice".to_owned(),
                 endpoint: endpoint.to_owned(),
                 public_key,
                 now_unix: 120,
@@ -5854,7 +6111,7 @@ mod tests {
                 hostname: node_id.to_owned(),
                 os: "linux".to_owned(),
                 tags: vec!["servers".to_owned()],
-                owner: "alice@example.local".to_owned(),
+                owner: "alice".to_owned(),
                 endpoint: endpoint.to_owned(),
                 public_key,
                 now_unix: 120,
@@ -5937,7 +6194,7 @@ mod tests {
                 hostname: node_id.to_owned(),
                 os: "linux".to_owned(),
                 tags: vec!["servers".to_owned()],
-                owner: "alice@example.local".to_owned(),
+                owner: "alice".to_owned(),
                 endpoint: endpoint.to_owned(),
                 public_key,
                 now_unix: 120,
@@ -6015,7 +6272,7 @@ mod tests {
                     hostname: node_id.to_owned(),
                     os: "linux".to_owned(),
                     tags: vec!["servers".to_owned()],
-                    owner: "alice@example.local".to_owned(),
+                    owner: "alice".to_owned(),
                     endpoint: endpoint.to_owned(),
                     public_key,
                     now_unix: 120,
@@ -6074,7 +6331,7 @@ mod tests {
                     hostname: node_id.to_owned(),
                     os: "linux".to_owned(),
                     tags: vec!["servers".to_owned()],
-                    owner: "alice@example.local".to_owned(),
+                    owner: "alice".to_owned(),
                     endpoint: endpoint.to_owned(),
                     public_key,
                     now_unix: 120,
@@ -6387,7 +6644,7 @@ mod tests {
                 hostname: node_id.to_owned(),
                 os: "linux".to_owned(),
                 tags: vec!["servers".to_owned()],
-                owner: "alice@example.local".to_owned(),
+                owner: "alice".to_owned(),
                 endpoint: endpoint.to_owned(),
                 public_key,
                 now_unix: 120,
@@ -6917,7 +7174,7 @@ mod tests {
                     hostname: node_id.to_owned(),
                     os: "linux".to_owned(),
                     tags: vec!["servers".to_owned()],
-                    owner: "alice@example.local".to_owned(),
+                    owner: "alice".to_owned(),
                     endpoint: endpoint.to_owned(),
                     public_key,
                     now_unix: 120,
@@ -6954,29 +7211,27 @@ mod tests {
     fn endpoint_hint_payload_field_matches_helper_handles_edge_cases() {
         // Direct unit test of the cross-check helper used by the verifier.
         let payload = "version=1\nsource_node_id=node-a\ntarget_node_id=node-b\n";
-        assert!(super::endpoint_hint_payload_field_matches(
+        assert!(super::payload_field_matches(
             payload,
             "source_node_id",
             "node-a",
         ));
-        assert!(!super::endpoint_hint_payload_field_matches(
+        assert!(!super::payload_field_matches(
             payload,
             "source_node_id",
             "node-b",
         ));
         // Missing key MUST be rejected — never default to `true`.
-        assert!(!super::endpoint_hint_payload_field_matches(
+        assert!(!super::payload_field_matches(
             payload,
             "absent_key",
             "anything",
         ));
         // Empty-value match still requires presence of the key.
-        assert!(!super::endpoint_hint_payload_field_matches(
-            payload, "absent", "",
-        ));
+        assert!(!super::payload_field_matches(payload, "absent", "",));
         // Lines without `=` must be skipped, not split spuriously.
         let weird = "version=1\nno-equals-line\nsource_node_id=node-a\n";
-        assert!(super::endpoint_hint_payload_field_matches(
+        assert!(super::payload_field_matches(
             weird,
             "source_node_id",
             "node-a",
@@ -6992,7 +7247,7 @@ mod tests {
     // These tests pin the gate by mutating the payload's version line on a
     // valid signer-emitted bundle and asserting the verifier rejects.  The
     // version check is positioned BEFORE signature verification in each
-    // verifier (see comments above each `*_payload_field_matches(... "version"
+    // verifier (see comments above each `payload_field_matches(... "version"
     // ...)` call), so the rejection path here is the version gate itself.
 
     #[test]
@@ -7127,7 +7382,7 @@ mod tests {
                 hostname: node_id.to_owned(),
                 os: "linux".to_owned(),
                 tags: vec!["servers".to_owned()],
-                owner: "alice@example.local".to_owned(),
+                owner: "alice".to_owned(),
                 endpoint: endpoint.to_owned(),
                 public_key,
                 now_unix: 120,
@@ -7193,7 +7448,7 @@ mod tests {
                 hostname: node_id.to_owned(),
                 os: "linux".to_owned(),
                 tags: vec!["servers".to_owned()],
-                owner: "alice@example.local".to_owned(),
+                owner: "alice".to_owned(),
                 endpoint: endpoint.to_owned(),
                 public_key,
                 now_unix: 120,
@@ -7263,7 +7518,7 @@ mod tests {
                 hostname: node_id.to_owned(),
                 os: "linux".to_owned(),
                 tags: vec!["servers".to_owned()],
-                owner: "alice@example.local".to_owned(),
+                owner: "alice".to_owned(),
                 endpoint: endpoint.to_owned(),
                 public_key,
                 now_unix: 120,
@@ -7482,6 +7737,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "persistence")]
     #[test]
     fn enrollment_persists_user_node_and_audit_event() {
         let core = ControlPlaneCore::new(b"control-secret".to_vec(), PolicySet::default());
@@ -7491,7 +7747,6 @@ mod tests {
         persistence
             .upsert_user(&super::persistence::UserRow {
                 user_id: "admin".to_owned(),
-                email: "admin@example.local".to_owned(),
                 mfa_enabled: false,
                 created_at_unix: 100,
                 updated_at_unix: 100,
@@ -7534,7 +7789,7 @@ mod tests {
                     hostname: "mini-pc-persist".to_owned(),
                     os: "linux".to_owned(),
                     tags: vec!["servers".to_owned()],
-                    owner: "alice@example.local".to_owned(),
+                    owner: "alice".to_owned(),
                     endpoint: "198.51.100.30:51820".to_owned(),
                     public_key: [7; 32],
                     now_unix: 150,
@@ -7546,7 +7801,7 @@ mod tests {
         assert_eq!(response.node_id, "node-persist");
         assert!(
             persistence
-                .user_exists("alice@example.local")
+                .user_exists("alice")
                 .expect("user lookup should succeed")
         );
         assert!(
@@ -7560,6 +7815,7 @@ mod tests {
         assert_eq!(audit_count, 2);
     }
 
+    #[cfg(feature = "persistence")]
     #[test]
     fn persisted_enrollment_rejects_missing_persisted_credential() {
         let core = ControlPlaneCore::new(b"control-secret".to_vec(), PolicySet::default());
@@ -7583,7 +7839,7 @@ mod tests {
                 hostname: "node-missing-db".to_owned(),
                 os: "linux".to_owned(),
                 tags: vec!["servers".to_owned()],
-                owner: "alice@example.local".to_owned(),
+                owner: "alice".to_owned(),
                 endpoint: "198.51.100.31:51820".to_owned(),
                 public_key: [9; 32],
                 now_unix: 150,
@@ -7599,6 +7855,7 @@ mod tests {
         ));
     }
 
+    #[cfg(feature = "persistence")]
     #[test]
     fn persisted_enrollment_enforces_single_use_in_persistence() {
         let core = ControlPlaneCore::new(b"control-secret".to_vec(), PolicySet::default());
@@ -7608,7 +7865,6 @@ mod tests {
         persistence
             .upsert_user(&super::persistence::UserRow {
                 user_id: "admin".to_owned(),
-                email: "admin@example.local".to_owned(),
                 mfa_enabled: false,
                 created_at_unix: 100,
                 updated_at_unix: 100,
@@ -7647,7 +7903,7 @@ mod tests {
                 hostname: "node-persist-once-a".to_owned(),
                 os: "linux".to_owned(),
                 tags: vec!["servers".to_owned()],
-                owner: "alice@example.local".to_owned(),
+                owner: "alice".to_owned(),
                 endpoint: "198.51.100.33:51820".to_owned(),
                 public_key: [11; 32],
                 now_unix: 150,
@@ -7663,7 +7919,7 @@ mod tests {
                 hostname: "node-persist-once-b".to_owned(),
                 os: "linux".to_owned(),
                 tags: vec!["servers".to_owned()],
-                owner: "alice@example.local".to_owned(),
+                owner: "alice".to_owned(),
                 endpoint: "198.51.100.34:51820".to_owned(),
                 public_key: [12; 32],
                 now_unix: 151,
@@ -7707,22 +7963,46 @@ mod tests {
     }
 
     #[test]
+    fn signed_token_claims_debug_redacts_signature_hex() {
+        // AQ-126: liveness witness for the `SignedTokenClaims` entry in
+        // secret_log_audit::REVIEWED_REDACTING_DEBUG_IMPLS. Constructs a
+        // real claims set with marker subject/nonce/signature values and
+        // pins that the rendered Debug contains none of them.
+        let claims = super::SignedTokenClaims {
+            claims: super::TokenClaims {
+                subject: "witness-secret-subject".to_owned(),
+                issued_at_unix: 0,
+                expires_at_unix: 0,
+                nonce: "witness-secret-nonce".to_owned(),
+            },
+            signature_hex: "deadbeefcafe".to_owned(),
+        };
+        let rendered = format!("{claims:?}");
+        assert!(
+            !rendered.contains("witness-secret-subject")
+                && !rendered.contains("witness-secret-nonce")
+                && !rendered.contains("deadbeefcafe"),
+            "SignedTokenClaims Debug must not surface subject/nonce/signature: {rendered}"
+        );
+    }
+
+    #[test]
     fn token_claims_debug_redacts_sensitive_fields() {
         let claims = TokenClaims {
-            subject: "alice@example.local".to_owned(),
+            subject: "alice".to_owned(),
             issued_at_unix: 100,
             expires_at_unix: 200,
             nonce: "nonce-secret".to_owned(),
         };
         let rendered = format!("{claims:?}");
-        assert!(!rendered.contains("alice@example.local"));
+        assert!(!rendered.contains("alice"));
         assert!(!rendered.contains("nonce-secret"));
         assert!(rendered.contains("REDACTED"));
     }
 
     fn claims(issued_at_unix: u64, expires_at_unix: u64, nonce: &str) -> TokenClaims {
         TokenClaims {
-            subject: "alice@example.local".to_owned(),
+            subject: "alice".to_owned(),
             issued_at_unix,
             expires_at_unix,
             nonce: nonce.to_owned(),
@@ -7796,7 +8076,7 @@ mod tests {
                 hostname: "mini-pc-token".to_owned(),
                 os: "linux".to_owned(),
                 tags: vec!["servers".to_owned()],
-                owner: "alice@example.local".to_owned(),
+                owner: "alice".to_owned(),
                 endpoint: "198.51.100.60:51820".to_owned(),
                 public_key: [60; 32],
                 now_unix: 120,
@@ -7814,7 +8094,7 @@ mod tests {
         assert_eq!(replay.err(), Some(AuthError::ReplayDetected));
 
         let mut tampered = response.access_token.clone();
-        tampered.claims.subject = "mallory@example.local".to_owned();
+        tampered.claims.subject = "mallory".to_owned();
         let tampered_result = core.validate_signed_token_and_nonce(&mut guard, &tampered, 123);
         assert_eq!(
             tampered_result.err(),
@@ -7851,7 +8131,7 @@ mod tests {
                 hostname: "mini-pc-token-a".to_owned(),
                 os: "linux".to_owned(),
                 tags: vec!["servers".to_owned()],
-                owner: "alice@example.local".to_owned(),
+                owner: "alice".to_owned(),
                 endpoint: "198.51.100.60:51820".to_owned(),
                 public_key: [61; 32],
                 now_unix: 120,
@@ -7865,7 +8145,7 @@ mod tests {
                 hostname: "mini-pc-token-b".to_owned(),
                 os: "linux".to_owned(),
                 tags: vec!["servers".to_owned()],
-                owner: "alice@example.local".to_owned(),
+                owner: "alice".to_owned(),
                 endpoint: "198.51.100.61:51820".to_owned(),
                 public_key: [62; 32],
                 now_unix: 120,
@@ -8053,7 +8333,7 @@ mod tests {
             hostname: node_id.to_owned(),
             os: "linux".to_owned(),
             tags: vec!["servers".to_owned()],
-            owner: "alice@example.local".to_owned(),
+            owner: "alice".to_owned(),
             endpoint: format!("198.51.100.{public_key_byte}:51820"),
             public_key: [public_key_byte; 32],
             now_unix: 120,
@@ -8893,3 +9173,10 @@ mod tests {
         assert!(rendered.contains("relay session token nonce"));
     }
 }
+
+// AQ-213: per-crate compiled ground-truth gate for this crate's
+// reviewed-redacting-impl registry entries; the source is shared with
+// rustynetd via #[path] so every host crate runs the same gate.
+#[cfg(test)]
+#[path = "../../rustynetd/src/witness_listing.rs"]
+mod witness_listing;

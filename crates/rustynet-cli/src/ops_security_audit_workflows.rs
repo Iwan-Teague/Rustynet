@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 
 use crate::text_truncate::truncate_string_at_char_boundary;
 
+use crate::ops_common::resolve_path;
 use crate::ops_security_audit::{
     EvaluateLiveCoveragePromotionConfig, ValidateLiveLabReportsConfig,
     execute_ops_evaluate_live_coverage_promotion, execute_ops_validate_live_lab_reports,
@@ -19,6 +20,9 @@ use crate::security_audit_catalog::{
     COMPARATIVE_CATALOG, CheckMetadata, ComparativeCatalogEntry, comparative_command_spec,
     comparative_status_order, sorted_validation_specs, validation_arg_flag,
     validation_check_metadata, validation_spec_by_key, validation_spec_by_mode,
+};
+use crate::security_audit_common::{
+    collect_report_paths, ensure_parent_dir, load_json_object, split_csv_string,
 };
 
 const CHECK_PASS: &str = "pass";
@@ -456,7 +460,7 @@ fn selected_validation_specs(
     if raw.trim().eq_ignore_ascii_case("all") {
         return Ok(sorted_validation_specs());
     }
-    let keys = split_csv(raw);
+    let keys = split_csv_string(raw);
     if keys.is_empty() {
         return Err("no validation keys supplied".to_owned());
     }
@@ -880,57 +884,6 @@ fn write_summary(path: &Path, body: String) -> Result<(), String> {
     fs::write(path, body).map_err(|err| format!("write {} failed: {err}", path.display()))
 }
 
-fn collect_report_paths(
-    reports: &[PathBuf],
-    report_dir: Option<&Path>,
-) -> Result<Vec<PathBuf>, String> {
-    let mut paths = Vec::new();
-    for path in reports {
-        paths.push(resolve_path(path.as_path())?);
-    }
-    if let Some(report_dir) = report_dir {
-        collect_json_files(resolve_path(report_dir)?.as_path(), &mut paths)?;
-    }
-    let mut deduped = Vec::new();
-    let mut seen = HashSet::new();
-    for path in paths {
-        if seen.insert(path.clone()) {
-            deduped.push(path);
-        }
-    }
-    if deduped.is_empty() {
-        return Err("no report files supplied".to_owned());
-    }
-    Ok(deduped)
-}
-
-fn collect_json_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
-    let metadata =
-        fs::metadata(dir).map_err(|err| format!("read {} failed: {err}", dir.display()))?;
-    if !metadata.is_dir() {
-        return Err(format!("{} is not a directory", dir.display()));
-    }
-    let mut entries = fs::read_dir(dir)
-        .map_err(|err| format!("read {} failed: {err}", dir.display()))?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|err| format!("read {} failed: {err}", dir.display()))?;
-    entries.sort_by_key(std::fs::DirEntry::path);
-    for entry in entries {
-        let path = entry.path();
-        let file_type = entry
-            .file_type()
-            .map_err(|err| format!("inspect {} failed: {err}", path.display()))?;
-        if file_type.is_dir() {
-            collect_json_files(path.as_path(), out)?;
-        } else if file_type.is_file()
-            && path.extension().and_then(|value| value.to_str()) == Some("json")
-        {
-            out.push(path);
-        }
-    }
-    Ok(())
-}
-
 fn derive_findings(
     report_path: &Path,
     payload: &serde_json::Map<String, Value>,
@@ -1272,7 +1225,7 @@ fn parse_optional_filter(raw: &str) -> Result<Option<HashSet<String>>, String> {
     if raw.trim().eq_ignore_ascii_case("all") {
         return Ok(None);
     }
-    let values = split_csv(raw)
+    let values = split_csv_string(raw)
         .into_iter()
         .map(|item| item.to_lowercase())
         .collect::<HashSet<_>>();
@@ -1545,45 +1498,6 @@ fn comparative_status_counts(entries: &[&ComparativeCatalogEntry]) -> HashMap<&'
         *counts.entry(entry.coverage_status).or_insert(0) += 1;
     }
     counts
-}
-
-fn split_csv(raw: &str) -> Vec<String> {
-    raw.split(',')
-        .map(str::trim)
-        .filter(|item| !item.is_empty())
-        .map(ToOwned::to_owned)
-        .collect()
-}
-
-fn ensure_parent_dir(path: &Path) -> Result<(), String> {
-    let Some(parent) = path.parent() else {
-        return Ok(());
-    };
-    fs::create_dir_all(parent).map_err(|err| format!("create {} failed: {err}", parent.display()))
-}
-
-fn resolve_path(path: &Path) -> Result<PathBuf, String> {
-    if path.is_absolute() {
-        Ok(path.to_path_buf())
-    } else {
-        let cwd =
-            env::current_dir().map_err(|err| format!("resolve current directory failed: {err}"))?;
-        Ok(cwd.join(path))
-    }
-}
-
-fn load_json_object(path: &Path) -> Result<serde_json::Map<String, Value>, String> {
-    let value = load_json_value(path)?;
-    value
-        .as_object()
-        .cloned()
-        .ok_or_else(|| format!("report must be a JSON object: {}", path.display()))
-}
-
-fn load_json_value(path: &Path) -> Result<Value, String> {
-    let body =
-        fs::read_to_string(path).map_err(|err| format!("read {} failed: {err}", path.display()))?;
-    serde_json::from_str(&body).map_err(|err| format!("parse {} failed: {err}", path.display()))
 }
 
 fn non_empty_output(primary: Vec<u8>, secondary: Vec<u8>) -> Option<String> {

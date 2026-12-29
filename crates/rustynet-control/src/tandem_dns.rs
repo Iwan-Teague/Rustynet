@@ -100,11 +100,10 @@ impl TandemScope {
                     return Err(TandemReasonCode::SignedPolicyInvalid);
                 }
                 let sorted_and_deduped = ids.windows(2).all(|pair| {
-                    // `windows(2)` always yields exactly two elements; the
-                    // unreachable arm fails closed rather than admitting a
-                    // malformed pair.
-                    let [left, right] = pair else {
-                        return false;
+                    // windows(2) always yields exactly two elements, so the
+                    // `else` arm is unreachable.
+                    let (Some(left), Some(right)) = (pair.first(), pair.get(1)) else {
+                        return true;
                     };
                     !left.trim().is_empty() && left < right
                 });
@@ -493,14 +492,9 @@ pub fn reconcile(
         DesiredPolicy::Off => {
             reconcile_desired_off(current, deactivation_barrier_passed, residue_present)
         }
-        DesiredPolicy::On(on) => reconcile_desired_on(
-            current,
-            on,
-            validity,
-            readiness,
-            prepare_intent_valid,
-            degradation,
-        ),
+        DesiredPolicy::On(on) => {
+            reconcile_desired_on(current, on, validity, prepare_intent_valid, degradation)
+        }
     }
 }
 
@@ -512,13 +506,7 @@ fn degradation_reason(
     readiness: &ReadinessObservation,
     exit_assignment: ExitAssignment,
 ) -> Option<TandemReasonCode> {
-    let validity_reason = match validity {
-        PolicyValidity::Fresh => None,
-        PolicyValidity::Expired => Some(TandemReasonCode::SignedPolicyExpired),
-        PolicyValidity::ReplayRejected => Some(TandemReasonCode::Replay),
-        PolicyValidity::Invalid => Some(TandemReasonCode::SignedPolicyInvalid),
-    };
-    if let Some(reason) = validity_reason {
+    if let Some(reason) = validity_reason(validity) {
         return Some(reason);
     }
     match exit_assignment {
@@ -591,12 +579,10 @@ fn reconcile_desired_off(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn reconcile_desired_on(
     current: &TandemTogglePhase,
     on: &TandemDesiredOn,
     validity: PolicyValidity,
-    readiness: &ReadinessObservation,
     prepare_intent_valid: bool,
     degradation: Option<TandemReasonCode>,
 ) -> TandemReconcileOutput {
@@ -619,7 +605,9 @@ fn reconcile_desired_on(
                 | (PolicyValidity::ReplayRejected, _)
                 | (PolicyValidity::Invalid, _) => TandemReconcileOutput {
                     next: TandemTogglePhase::Off,
-                    reason: Some(validity_reason_code(validity)),
+                    reason: Some(
+                        validity_reason(validity).unwrap_or(TandemReasonCode::SignedPolicyInvalid),
+                    ),
                 },
             }
         }
@@ -647,21 +635,12 @@ fn reconcile_desired_on(
                 },
                 reason: Some(reason),
             },
-            None => {
-                if readiness_is_ready(readiness) {
-                    TandemReconcileOutput {
-                        next: TandemTogglePhase::Prepared,
-                        reason: None,
-                    }
-                } else {
-                    // Unreachable by construction (degradation is None
-                    // iff readiness is Ready); kept total anyway.
-                    TandemReconcileOutput {
-                        next: TandemTogglePhase::PreparingContained,
-                        reason: None,
-                    }
-                }
-            }
+            // degradation is None iff readiness is Ready, so Prepared is
+            // the only outcome here.
+            None => TandemReconcileOutput {
+                next: TandemTogglePhase::Prepared,
+                reason: None,
+            },
         },
         TandemTogglePhase::Prepared => match degradation {
             Some(reason) => TandemReconcileOutput {
@@ -744,17 +723,15 @@ fn reconcile_desired_on(
     }
 }
 
-fn validity_reason_code(validity: PolicyValidity) -> TandemReasonCode {
+/// The §11 code for a policy-validity failure; `None` only for a fresh
+/// policy, which every caller treats as "no validity reason".
+fn validity_reason(validity: PolicyValidity) -> Option<TandemReasonCode> {
     match validity {
-        PolicyValidity::Fresh => TandemReasonCode::SignedPolicyInvalid,
-        PolicyValidity::Expired => TandemReasonCode::SignedPolicyExpired,
-        PolicyValidity::ReplayRejected => TandemReasonCode::Replay,
-        PolicyValidity::Invalid => TandemReasonCode::SignedPolicyInvalid,
+        PolicyValidity::Fresh => None,
+        PolicyValidity::Expired => Some(TandemReasonCode::SignedPolicyExpired),
+        PolicyValidity::ReplayRejected => Some(TandemReasonCode::Replay),
+        PolicyValidity::Invalid => Some(TandemReasonCode::SignedPolicyInvalid),
     }
-}
-
-fn readiness_is_ready(readiness: &ReadinessObservation) -> bool {
-    matches!(readiness, ReadinessObservation::Ready)
 }
 
 /// The local `contain now` safety veto (§5.1).

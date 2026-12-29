@@ -13,11 +13,11 @@
 //! observed state is out of scope for this slice; reading the persisted
 //! snapshot is sufficient because the daemon writes it on every reconcile.
 
+use crate::platform::current_unix_seconds;
 use crate::resilience::{ResilienceError, load_session_snapshot};
 use crate::windows_paths::DEFAULT_WINDOWS_STATE_PATH;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "load_status", rename_all = "snake_case")]
@@ -101,7 +101,32 @@ pub fn collect_windows_mesh_status_report(
             drift_reasons,
         };
     }
-    let snapshot = match load_session_snapshot(state_path.as_path()) {
+    let snapshot = load_mesh_snapshot(state_path.as_path(), now_unix);
+    let drift_reasons = evaluate_windows_mesh_status(
+        &snapshot,
+        options.expected_peer_ids.as_slice(),
+        options.max_age_seconds,
+    );
+    let overall_ok = drift_reasons.is_empty();
+    WindowsMeshStatusReport {
+        schema_version: 1,
+        state_path: state_path_str,
+        overall_ok,
+        snapshot,
+        expected_peer_ids: options.expected_peer_ids.clone(),
+        max_age_seconds: options.max_age_seconds,
+        drift_reasons,
+    }
+}
+
+/// Shared tail of the three mesh-status collectors: load the resilience
+/// session snapshot at `state_path` and map its outcome (sampled at
+/// `now_unix`, passed in so each collector keeps its own statement order)
+/// into the report's `WindowsMeshSnapshotLoad`. The three reason strings are
+/// byte-stable: they name the collector's own `state_path` display string.
+pub(crate) fn load_mesh_snapshot(state_path: &Path, now_unix: i64) -> WindowsMeshSnapshotLoad {
+    let state_path_str = state_path.display().to_string();
+    match load_session_snapshot(state_path) {
         Ok(snap) => {
             let age = now_unix.saturating_sub(snap.timestamp_unix as i64);
             WindowsMeshSnapshotLoad::Ok {
@@ -123,21 +148,6 @@ pub fn collect_windows_mesh_status_report(
                 "runtime state file does not match the expected on-disk format: {state_path_str}"
             ),
         },
-    };
-    let drift_reasons = evaluate_windows_mesh_status(
-        &snapshot,
-        options.expected_peer_ids.as_slice(),
-        options.max_age_seconds,
-    );
-    let overall_ok = drift_reasons.is_empty();
-    WindowsMeshStatusReport {
-        schema_version: 1,
-        state_path: state_path_str,
-        overall_ok,
-        snapshot,
-        expected_peer_ids: options.expected_peer_ids.clone(),
-        max_age_seconds: options.max_age_seconds,
-        drift_reasons,
     }
 }
 
@@ -186,13 +196,6 @@ pub fn evaluate_windows_mesh_status(
         }
     }
     reasons
-}
-
-fn current_unix_seconds() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
 }
 
 fn ensure_state_path_under_reviewed_root(path: &Path) -> Result<(), String> {

@@ -19,6 +19,11 @@
 //! construction is used for operator-controlled interface or hostname
 //! values.
 
+#[cfg(any(target_os = "macos", test))]
+use crate::linux_exit_dns_failclosed::dns_capture_args;
+#[cfg(target_os = "macos")]
+use crate::linux_exit_dns_failclosed::run_dig_probe;
+use crate::linux_exit_dns_failclosed::{validate_hostname, validate_probe_target, write_json};
 use crate::macos_dns_failclosed::{
     build_macos_dns_failclosed_report, collect_macos_dns_failclosed_snapshot,
 };
@@ -117,19 +122,11 @@ pub fn write_macos_exit_dns_failclosed_artifacts(
         .map_err(|err| format!("create {} failed: {err}", output_dir.display()))?;
 
     let dns_check = build_macos_dns_failclosed_report(collect_macos_dns_failclosed_snapshot());
-    write_json(
-        &output_dir.join("macos_dns_failclosed_check.json"),
-        &dns_check,
-        "macos_dns_failclosed_check.json",
-    )?;
+    write_json(output_dir, "macos_dns_failclosed_check.json", &dns_check)?;
 
     let pf_rules_stdout = capture_pf_rules_stdout().unwrap_or_default();
     let pf_rules = build_macos_pf_block_rules_report(pf_rules_stdout.as_str());
-    write_json(
-        &output_dir.join("pf_block_rules.json"),
-        &pf_rules,
-        "pf_block_rules.json",
-    )?;
+    write_json(output_dir, "pf_block_rules.json", &pf_rules)?;
 
     // Derive an off-tunnel DNS target (the LAN default gateway) so the probe
     // sends a real port-53 datagram toward a directly-reachable, NON-tunnel
@@ -167,11 +164,7 @@ pub fn write_macos_exit_dns_failclosed_artifacts(
         udp_probe_output.as_str(),
         tcp_probe_output.as_str(),
     );
-    write_json(
-        &output_dir.join("dns_block_probe.json"),
-        &probe_report,
-        "dns_block_probe.json",
-    )?;
+    write_json(output_dir, "dns_block_probe.json", &probe_report)?;
 
     let resolve_stdout =
         capture_tunnel_dns_resolution(options.tunnel_dns_hostname.as_str()).unwrap_or_default();
@@ -179,11 +172,7 @@ pub fn write_macos_exit_dns_failclosed_artifacts(
         options.tunnel_dns_hostname.as_str(),
         resolve_stdout.as_str(),
     );
-    write_json(
-        &output_dir.join("tunnel_path_resolves.json"),
-        &resolve_report,
-        "tunnel_path_resolves.json",
-    )?;
+    write_json(output_dir, "tunnel_path_resolves.json", &resolve_report)?;
     Ok(())
 }
 
@@ -282,16 +271,6 @@ pub fn parse_macos_route_gateway(route_output: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// Validate the derived probe target is a literal IP address. A point-to-point
-/// default route renders `gateway: link#N` (no usable unicast target), so a
-/// non-IP gateway must fail loud rather than produce an unsendable probe.
-fn validate_probe_target(value: &str) -> Result<(), String> {
-    value
-        .parse::<std::net::IpAddr>()
-        .map(|_| ())
-        .map_err(|_| format!("derived DNS probe target {value:?} is not a usable IP address"))
-}
-
 fn parse_pf_block_rule(pfctl_rules_stdout: &str, name: &str) -> MacosPfBlockRule {
     let matched = pfctl_rules_stdout
         .lines()
@@ -336,12 +315,6 @@ fn parse_pf_block_rule(pfctl_rules_stdout: &str, name: &str) -> MacosPfBlockRule
             enabled: "false".to_owned(),
         },
     }
-}
-
-fn write_json<T: Serialize>(path: &Path, value: &T, label: &str) -> Result<(), String> {
-    let encoded = serde_json::to_string_pretty(value)
-        .map_err(|err| format!("serialize {label} failed: {err}"))?;
-    fs::write(path, encoded).map_err(|err| format!("write {label} failed: {err}"))
 }
 
 /// Resolve the LAN egress interface to capture on. `auto` (or an empty
@@ -411,18 +384,6 @@ fn validate_iface_name(value: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn validate_hostname(value: &str) -> Result<(), String> {
-    if value.is_empty()
-        || value.len() > 253
-        || !value
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-'))
-    {
-        return Err("tunnel DNS hostname contains unsupported characters".to_owned());
-    }
-    Ok(())
-}
-
 /// Bounded retry budget for live anchor discovery. The killswitch anchor's
 /// generation rotates on every (re-)apply, so a single-shot `pfctl -s Anchors`
 /// sample can land in the rotation window with no matching anchor present. Poll
@@ -437,7 +398,7 @@ const DNS_ANCHOR_POLL_INTERVAL: Duration = Duration::from_secs(1);
 
 #[cfg(target_os = "macos")]
 fn capture_pf_rules_stdout() -> Result<String, String> {
-    use crate::macos_exit_killswitch_precedence::validate_pf_anchor_name;
+    use crate::macos_exit_killswitch_precedence::{run_pfctl, validate_pf_anchor_name};
     // The macOS exit dataplane loads its filter rules — including the labeled
     // LAN DNS-block rules `render_pf_rules` emits — into a generation-numbered
     // SUB-anchor `com.apple/rustynet_g<N>` (child of the `com.apple` anchor),
@@ -485,23 +446,6 @@ fn capture_pf_rules_stdout() -> Result<String, String> {
     })
 }
 
-#[cfg(target_os = "macos")]
-fn run_pfctl(args: &[&str]) -> Result<String, String> {
-    let output = Command::new("/sbin/pfctl")
-        .args(args)
-        .output()
-        .map_err(|err| format!("pfctl {} failed to start: {err}", args.join(" ")))?;
-    if !output.status.success() {
-        return Err(format!(
-            "pfctl {} failed: status={} stderr={}",
-            args.join(" "),
-            output.status.code().unwrap_or(-1),
-            String::from_utf8_lossy(&output.stderr).trim()
-        ));
-    }
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
-}
-
 #[cfg(not(target_os = "macos"))]
 fn capture_pf_rules_stdout() -> Result<String, String> {
     Ok(String::new())
@@ -533,7 +477,7 @@ fn capture_dns_block_path(
     duration: Duration,
 ) -> Result<(String, String), String> {
     let mut child = Command::new("/usr/sbin/tcpdump")
-        .args(["-n", "-i", iface, protocol, "and", "port", "53"])
+        .args(dns_capture_args(iface, protocol))
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
@@ -561,29 +505,6 @@ fn capture_dns_block_path(
         String::from_utf8_lossy(&output.stdout).into_owned(),
         probe_output,
     ))
-}
-
-/// Run a single `dig` DNS probe (argv-only) for `query` against `server` over
-/// the requested transport. Combines stdout + stderr so the caller can detect a
-/// parsed response header (`;; ->>HEADER<<-`, any rcode) versus a timeout.
-#[cfg(target_os = "macos")]
-fn run_dig_probe(protocol: &str, server: &str, query: &str) -> Result<String, String> {
-    let transport = if protocol == "tcp" { "+tcp" } else { "+notcp" };
-    let at_server = format!("@{server}");
-    let output = Command::new("/usr/bin/dig")
-        .args([
-            "+time=2",
-            "+tries=1",
-            transport,
-            at_server.as_str(),
-            query,
-            "A",
-        ])
-        .output()
-        .map_err(|err| format!("dig {protocol} probe failed to start: {err}"))?;
-    let mut combined = String::from_utf8_lossy(&output.stdout).into_owned();
-    combined.push_str(String::from_utf8_lossy(&output.stderr).as_ref());
-    Ok(combined)
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -661,6 +582,13 @@ fn capture_tunnel_dns_resolution(_hostname: &str) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dns_capture_is_line_buffered_so_a_sigkill_cannot_lose_leak_evidence() {
+        let args = dns_capture_args("eth0", "udp");
+        assert!(args.contains(&"-l"), "{args:?}");
+        assert_eq!(&args[3..], ["eth0", "udp", "and", "port", "53"]);
+    }
 
     #[test]
     fn pf_report_accepts_reviewed_udp_and_tcp_rules() {
