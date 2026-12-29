@@ -125,7 +125,7 @@ toml = { version = "0.8", optional = true }
 zip = { version = "2", default-features = false, features = ["deflate"], optional = true }
 zeroize = "1"
 tempfile = "3"
-signal-hook = { version = "0.3", default-features = false, optional = true }
+signal-hook = { version = "0.4", default-features = false, optional = true }
 
 [dev-dependencies]
 # TEST-ONLY (AQ-256): the lab substrate-transit write tool and the
