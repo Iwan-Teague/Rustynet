@@ -18,7 +18,7 @@ rustynet-dns-zone = { path = "../rustynet-dns-zone" }
 rustynet-policy = { path = "../rustynet-policy" }
 rustynet-crypto = { path = "../rustynet-crypto" }
 subtle = "2"
-sha2 = "0.10"
+sha2 = "0.11"
 hkdf = "0.12"
 # AQ-45 step 1 (charter/design/rustynet-control-db-atrest-v0.2.md §3/§8):
 # pure-Rust XChaCha20-Poly1305; same 0.10 line rustynet-crypto already pins,

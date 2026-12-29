@@ -549,6 +549,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f1dd6dbb5841937940781866fa1281a1ff7bd3bf827091440879f9994983d5c2"
 dependencies = [
  "block-buffer 0.12.1",
+ "const-oid 0.10.2",
  "crypto-common 0.2.2",
 ]
 
@@ -583,7 +584,7 @@ dependencies = [
  "ed25519",
  "rand_core 0.6.4",
  "serde",
- "sha2",
+ "sha2 0.10.9",
  "subtle",
  "zeroize",
 ]
@@ -1564,7 +1565,7 @@ dependencies = [
  "rustynetd",
  "serde",
  "serde_json",
- "sha2",
+ "sha2 0.11.3",
  "signal-hook",
  "socket2",
  "tar",
@@ -1590,7 +1591,7 @@ dependencies = [
  "rustynet-dns-zone",
  "rustynet-policy",
  "rustynet-windows-native",
- "sha2",
+ "sha2 0.11.3",
  "subtle",
  "tempfile",
  "zeroize",
@@ -1611,7 +1612,7 @@ dependencies = [
  "rand_core 0.10.1",
  "rustynet-windows-native",
  "security-framework",
- "sha2",
+ "sha2 0.11.3",
  "subtle",
  "zeroize",
 ]
@@ -1621,7 +1622,7 @@ name = "rustynet-dns-zone"
 version = "0.1.0"
 dependencies = [
  "ed25519-dalek",
- "sha2",
+ "sha2 0.11.3",
 ]
 
 [[package]]
@@ -1631,7 +1632,7 @@ dependencies = [
  "ed25519-dalek",
  "rustynet-policy",
  "rustynet-windows-native",
- "sha2",
+ "sha2 0.11.3",
 ]
 
 [[package]]
@@ -1660,7 +1661,7 @@ dependencies = [
  "rustynet-crypto",
  "serde",
  "serde_json",
- "sha2",
+ "sha2 0.11.3",
  "zeroize",
 ]
 
@@ -1689,7 +1690,7 @@ dependencies = [
  "rustynet-windows-native",
  "serde",
  "serde_json",
- "sha2",
+ "sha2 0.11.3",
  "socket2",
  "subtle",
  "tokio",
@@ -1750,7 +1751,7 @@ dependencies = [
  "rustynet-windows-native",
  "serde",
  "serde_json",
- "sha2",
+ "sha2 0.11.3",
  "signal-hook",
  "subtle",
  "tempfile",
@@ -1865,6 +1866,17 @@ dependencies = [
  "cfg-if",
  "cpufeatures 0.2.17",
  "digest 0.10.7",
+]
+
+[[package]]
+name = "sha2"
+version = "0.11.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "820083d430c52864bf834423fc988cbcf61685d6f9d22a765a64e3f6cfe3521c"
+dependencies = [
+ "cfg-if",
+ "cpufeatures 0.3.1",
+ "digest 0.11.3",
 ]
 
 [[package]]

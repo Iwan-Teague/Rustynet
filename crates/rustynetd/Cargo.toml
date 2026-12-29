@@ -22,7 +22,7 @@ rustynet-relay = { path = "../rustynet-relay" }
 # is unit-tested on non-Windows hosts. This is the intended end state.
 rustynet-windows-native = { path = "../rustynet-windows-native" }
 ed25519-dalek = "2"
-sha2 = "0.10"
+sha2 = "0.11"
 hmac = "0.12"
 base64 = "0.22"
 subtle = "2"

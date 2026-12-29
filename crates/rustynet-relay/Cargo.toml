@@ -15,7 +15,7 @@ rand.workspace = true
 # pinned to match rustynet-control's existing hmac/sha2/zeroize usage so the
 # workspace resolves to one copy of each.
 hmac = "0.12"
-sha2 = "0.10"
+sha2 = "0.11"
 zeroize = "1"
 rustynet-control = { path = "../rustynet-control" }
 tokio = { version = "1", features = ["io-util", "net", "rt-multi-thread", "macros", "sync", "time", "signal"], optional = true }

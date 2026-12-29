@@ -118,7 +118,7 @@ nix = { version = "0.29", default-features = false, features = ["user", "net", "
 rand.workspace = true
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
-sha2 = "0.10"
+sha2 = "0.11"
 socket2 = { version = "0.6", features = [], optional = true }
 tar = "0.4"
 toml = { version = "0.8", optional = true }
