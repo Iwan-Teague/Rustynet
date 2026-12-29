@@ -39,7 +39,7 @@ tempfile = "3"
 # stack is structurally TLS-1.3-only. rcgen generates the self-signed
 # anchor certificate at first startup; no CA/PKI.
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "logging"] }
-rcgen = { version = "0.13", default-features = false, features = ["crypto", "ring", "pem"] }
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring", "pem"] }
 time = "0.3"
 
 [target.'cfg(target_os = "macos")'.dependencies]
